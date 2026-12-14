@@ -187,7 +187,7 @@ _runtime_instance: Optional[BucketOWSRuntime] = None
 def get_runtime() -> BucketOWSRuntime:
     global _runtime_instance
     if _runtime_instance is None:
-        _runtime_instance = BucketOWSRuntime(persist=True)
+        _runtime_instance = BucketOWSRuntime()
     return _runtime_instance
 
 
