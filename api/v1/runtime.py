@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request
@@ -14,6 +15,7 @@ from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
 from open_notebook.auth.service import AuthService
 from open_notebook.backup.service import BackupService
 from open_notebook.chat.service import IsolatedChatService
+from open_notebook.database.state_store import SurrealBackend, build_backend_from_env
 from open_notebook.processing.queue import GPUConcurrencyController, ProcessingQueue
 from open_notebook.rag.engine import IsolatedRAGEngine
 from open_notebook.security.audit import AuditLogger
@@ -43,20 +45,46 @@ class AuthenticatedActor:
 class BucketOWSRuntime:
     """Agrega os serviços determinísticos do BucketOWS em execução."""
 
-    def __init__(self, storage_root: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        storage_root: Optional[str] = None,
+        *,
+        backend: Optional[SurrealBackend] = None,
+        persist: Optional[bool] = None,
+    ) -> None:
         sec_provider = get_secret_provider()
-        enc_key = sec_provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY") or "dev-local-enc-key-min16"
-        session_secret = sec_provider.get_secret("SESSION_SECRET") or "dev-local-session-secret-16"
+        app_env = os.environ.get("APP_ENV", "production").strip().lower()
+        in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        should_persist = (not in_pytest) if persist is None else persist
 
-        self.audit = AuditLogger()
+        if backend is not None:
+            self.backend: Optional[SurrealBackend] = backend
+        elif should_persist or os.environ.get("SURREAL_URL", "").strip():
+            self.backend = build_backend_from_env(require_for_prod=bool(should_persist))
+        else:
+            self.backend = None
+
+        enc_key = sec_provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY")
+        session_secret = sec_provider.get_secret("SESSION_SECRET")
+        if not enc_key:
+            if app_env in ("production", "prod", "staging") and not in_pytest:
+                raise RuntimeError("OPEN_NOTEBOOK_ENCRYPTION_KEY obrigatório.")
+            enc_key = "dev-local-enc-key-min16"
+        if not session_secret:
+            if app_env in ("production", "prod", "staging") and not in_pytest:
+                raise RuntimeError("SESSION_SECRET obrigatório.")
+            session_secret = "dev-local-session-secret-16"
+
+        self.audit = AuditLogger(backend=self.backend)
         self.keyring = KeyRing.from_master_secret(enc_key)
         self.cipher = SecretCipher(self.keyring)
-        self.pdp = PolicyDecisionPoint()
+        self.pdp = PolicyDecisionPoint(backend=self.backend)
         self.auth = AuthService(
             pdp=self.pdp,
             audit=self.audit,
             cipher=self.cipher,
             session_pepper=session_secret,
+            backend=self.backend,
         )
         self.storage = VaultStorage(root=storage_root)
         self.quarantine = QuarantinePipeline()
@@ -65,33 +93,92 @@ class BucketOWSRuntime:
             storage=self.storage,
             quarantine=self.quarantine,
             audit=self.audit,
+            backend=self.backend,
         )
-        self.queue = ProcessingQueue()
+        self.queue = ProcessingQueue(backend=self.backend)
         self.gpu = GPUConcurrencyController(
-            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1"))
+            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1")),
+            backend=self.backend,
         )
-        self.transcriber = TranscriberService()
-        self.rag = IsolatedRAGEngine(self.library)
+        self.transcriber = TranscriberService(backend=self.backend)
+        self.rag = IsolatedRAGEngine(self.library, backend=self.backend)
         self.chat = IsolatedChatService(
             pdp=self.pdp,
             library_service=self.library,
             rag=self.rag,
             audit=self.audit,
+            backend=self.backend,
         )
-        self.egress_guard = EgressPolicyGuard()
+        self.egress_guard = EgressPolicyGuard(backend=self.backend)
         self.ai_client = IsolatedAIClientService(
             cipher=self.cipher,
             egress_guard=self.egress_guard,
             audit=self.audit,
             gpu_controller=self.gpu,
+            backend=self.backend,
         )
         self.backup = BackupService(
             library_service=self.library,
             auth_service=self.auth,
             audit=self.audit,
+            backend=self.backend,
         )
-        self.maintenance_mode: bool = False
-        self.uploads_blocked: bool = False
+        self._maintenance_mode: bool = False
+        self._uploads_blocked: bool = False
+        self._load_system_flags()
+
+    def _load_system_flags(self) -> None:
+        if self.backend is None:
+            return
+        row = self.backend.get_by_id("system_flag:singleton")
+        if row:
+            self._maintenance_mode = bool(row.get("maintenance_mode", False))
+            self._uploads_blocked = bool(row.get("uploads_blocked", False))
+
+    @property
+    def maintenance_mode(self) -> bool:
+        if self.backend is not None:
+            self._load_system_flags()
+        return self._maintenance_mode
+
+    @maintenance_mode.setter
+    def maintenance_mode(self, value: bool) -> None:
+        self.set_system_flag(maintenance_mode=value)
+
+    @property
+    def uploads_blocked(self) -> bool:
+        if self.backend is not None:
+            self._load_system_flags()
+        return self._uploads_blocked
+
+    @uploads_blocked.setter
+    def uploads_blocked(self, value: bool) -> None:
+        self.set_system_flag(uploads_blocked=value)
+
+    def set_system_flag(
+        self,
+        *,
+        maintenance_mode: Optional[bool] = None,
+        uploads_blocked: Optional[bool] = None,
+    ) -> None:
+        if maintenance_mode is not None:
+            self._maintenance_mode = maintenance_mode
+        if uploads_blocked is not None:
+            self._uploads_blocked = uploads_blocked
+        if self.backend is not None:
+            self.backend.query(
+                """
+                UPSERT system_flag:singleton SET
+                    maintenance_mode = $mm,
+                    uploads_blocked = $ub,
+                    updated_at = $now;
+                """,
+                {
+                    "mm": self._maintenance_mode,
+                    "ub": self._uploads_blocked,
+                    "now": datetime.now(timezone.utc),
+                },
+            )
 
 
 _runtime_instance: Optional[BucketOWSRuntime] = None
@@ -100,7 +187,7 @@ _runtime_instance: Optional[BucketOWSRuntime] = None
 def get_runtime() -> BucketOWSRuntime:
     global _runtime_instance
     if _runtime_instance is None:
-        _runtime_instance = BucketOWSRuntime()
+        _runtime_instance = BucketOWSRuntime(persist=True)
     return _runtime_instance
 
 

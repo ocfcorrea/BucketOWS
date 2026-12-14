@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -15,8 +16,29 @@ from api.v1.runtime import (
     require_permission,
 )
 from open_notebook.auth.models import PermissionCatalog
+from open_notebook.security.egress import EgressPolicyViolation
 
 router = APIRouter(tags=["v1-rag-chat"])
+
+
+async def _try_query_embedding(rt: BucketOWSRuntime, text: str) -> Optional[List[float]]:
+    ollama_url = (
+        os.environ.get("OLLAMA_URL")
+        or os.environ.get("OLLAMA_BASE_URL")
+        or os.environ.get("OLLAMA_API_BASE")
+        or ""
+    ).strip()
+    if not ollama_url or os.environ.get("OLLAMA_EMBED_ON_SEARCH", "true").lower() == "false":
+        return None
+    embed_model = (
+        os.environ.get("OLLAMA_EMBEDDING_MODEL")
+        or os.environ.get("DEFAULT_EMBEDDING_MODEL")
+        or "embeddinggemma"
+    ).strip()
+    try:
+        return await rt.rag.embed_query_ollama(text, base_url=ollama_url, model=embed_model)
+    except Exception:
+        return None
 
 
 class SearchV1Request(BaseModel):
@@ -54,10 +76,12 @@ async def search_v1(
 ):
     require_permission(rt, actor, PermissionCatalog.AI_SEARCH)
     epoch = actor.user.permission_epoch if actor.user else 1
+    query_embedding = await _try_query_embedding(rt, payload.query)
     hits = rt.rag.search(
         user_id=actor.actor_id,
         permission_epoch=epoch,
         query=payload.query,
+        query_embedding=query_embedding,
         library_ids=payload.library_ids,
         folder_id=payload.folder_id,
         include_subfolders=payload.include_subfolders,
@@ -68,6 +92,7 @@ async def search_v1(
     )
     return {
         "total": len(hits),
+        "embedding_used": query_embedding is not None,
         "hits": [h.model_dump(mode="json") for h in hits],
     }
 
@@ -129,18 +154,21 @@ async def execute_chat_v1(
     """Monta contexto exclusivamente no servidor e aplica EgressPolicyGuard antes de chamar IA."""
     require_permission(rt, actor, PermissionCatalog.AI_CHAT_LOCAL)
     epoch = actor.user.permission_epoch if actor.user else 1
+    query_embedding = await _try_query_embedding(rt, payload.question)
     try:
         hits, grounded_prompt = rt.chat.build_server_context(
             actor_id=actor.actor_id,
             permission_epoch=epoch,
             session_id=payload.session_id,
             question=payload.question,
+            query_embedding=query_embedding,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    cfg = None
     if payload.credential_id:
         cred = rt.ai_client.credentials.get(payload.credential_id)
         if not cred:
@@ -153,7 +181,7 @@ async def execute_chat_v1(
             for h in hits
         )
         try:
-            cfg, _dlp = rt.ai_client.resolve_isolated_config(
+            cfg, dlp_res = rt.ai_client.resolve_isolated_config(
                 credential_id=payload.credential_id,
                 model=payload.model,
                 user_id=actor.actor_id,
@@ -167,11 +195,23 @@ async def execute_chat_v1(
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         provider_used = cfg.provider
         model_used = cfg.model
-        base_url = cfg.base_url or "http://bucketows-ollama:11434"
+        base_url = cfg.base_url or (
+            os.environ.get("OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("OLLAMA_API_BASE")
+            or "http://bucketows-ollama:11434"
+        )
+        if dlp_res.redacted_text:
+            grounded_prompt = dlp_res.redacted_text
     else:
         provider_used = "ollama"
         model_used = payload.model
-        base_url = "http://bucketows-ollama:11434"
+        base_url = (
+            os.environ.get("OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("OLLAMA_API_BASE")
+            or "http://bucketows-ollama:11434"
+        )
 
     if not hits and rt.chat.sessions[payload.session_id].mode == "library_only":
         answer_text = (
@@ -182,7 +222,10 @@ async def execute_chat_v1(
         if provider_used == "ollama":
             try:
                 answer_text = await rt.ai_client.call_ollama_chat(
-                    base_url=base_url, model=model_used, prompt=grounded_prompt
+                    base_url=base_url,
+                    model=model_used,
+                    prompt=grounded_prompt,
+                    user_id=actor.actor_id,
                 )
             except Exception as exc:
                 # Nunca realiza fallback silencioso para provedor externo
@@ -192,10 +235,23 @@ async def execute_chat_v1(
                     "Nenhum fallback externo automático foi executado.",
                 ) from exc
         else:
-            raise HTTPException(
-                status_code=501,
-                detail="Execução direta externa deve transitar pelo gateway bucketows-egress.",
-            )
+            if cfg is None:
+                raise HTTPException(status_code=400, detail="Configuração do provedor ausente.")
+            try:
+                answer_text = await rt.ai_client.execute_external_chat(
+                    cfg,
+                    prompt=grounded_prompt,
+                    user_id=actor.actor_id,
+                )
+            except EgressPolicyViolation as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Falha ao consultar provedor externo '{provider_used}' via gateway: {exc}",
+                ) from exc
 
     u_msg, a_msg = rt.chat.record_turn(
         actor_id=actor.actor_id,

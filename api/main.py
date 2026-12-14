@@ -210,14 +210,20 @@ async def _wait_for_database(migration_manager: AsyncMigrationManager) -> None:
 
 
 async def _run_database_migrations() -> None:
-    """Run startup database migrations after SurrealDB is reachable."""
+    """Verifica ou aplica migrations na inicialização conforme separação de papéis (Seção 7)."""
     migration_manager = AsyncMigrationManager()
     await _wait_for_database(migration_manager)
 
     current_version = await migration_manager.get_current_version()
     logger.info(f"Current database version: {current_version}")
 
+    run_on_api = os.environ.get("RUN_MIGRATIONS_ON_API_STARTUP", "false").strip().lower() == "true"
     if await migration_manager.needs_migration():
+        if not run_on_api:
+            raise RuntimeError(
+                f"Schema SurrealDB desatualizado (versão atual: {current_version}). "
+                "Execute migrations privilegiadas pelo serviço bucketows-init antes de iniciar a API."
+            )
         logger.warning("Database migrations are pending. Running migrations...")
         await migration_manager.run_migration_up()
         new_version = await migration_manager.get_current_version()
@@ -225,7 +231,7 @@ async def _run_database_migrations() -> None:
             f"Migrations completed successfully. Database is now at version {new_version}"
         )
     else:
-        logger.info("Database is already at the latest version. No migrations needed.")
+        logger.info("Database schema is already up to date.")
 
 
 @asynccontextmanager
@@ -250,6 +256,13 @@ async def lifespan(app: FastAPI):
         raise RuntimeError(f"Failed to run database migrations: {str(e)}") from e
 
     logger.success("API initialization completed successfully")
+
+    # Inicializa runtime persistente no SurrealDB e recupera tarefas com lease expirado
+    from api.v1.runtime import BucketOWSRuntime, set_runtime
+
+    rt = BucketOWSRuntime(persist=True)
+    rt.queue.recover_interrupted_on_startup(only_expired_leases=True)
+    set_runtime(rt)
 
     # Yield control to the application
     yield
@@ -418,34 +431,40 @@ async def open_notebook_error_handler(request: Request, exc: OpenNotebookError):
     )
 
 
-# Include BucketOWS v1 routers
+# Include BucketOWS v1 routers (RBAC granular obrigatório em todo recurso)
 app.include_router(v1_router)
 
-# Include legacy routers (todos protegidos por EnforceSessionGuardMiddleware)
-app.include_router(auth.router, prefix="/api", tags=["auth"])
+# Configuração segura somente leitura usada pelo frontend para verificar versão/DB
 app.include_router(config.router, prefix="/api", tags=["config"])
-app.include_router(notebooks.router, prefix="/api", tags=["notebooks"])
-app.include_router(search.router, prefix="/api", tags=["search"])
-app.include_router(models.router, prefix="/api", tags=["models"])
-app.include_router(transformations.router, prefix="/api", tags=["transformations"])
-app.include_router(notes.router, prefix="/api", tags=["notes"])
-app.include_router(embedding.router, prefix="/api", tags=["embedding"])
-app.include_router(
-    embedding_rebuild.router, prefix="/api/embeddings", tags=["embeddings"]
-)
-app.include_router(settings.router, prefix="/api", tags=["settings"])
-app.include_router(sources.router, prefix="/api", tags=["sources"])
-app.include_router(insights.router, prefix="/api", tags=["insights"])
-app.include_router(commands_router.router, prefix="/api", tags=["commands"])
-app.include_router(podcasts.router, prefix="/api", tags=["podcasts"])
-app.include_router(episode_profiles.router, prefix="/api", tags=["episode-profiles"])
-app.include_router(speaker_profiles.router, prefix="/api", tags=["speaker-profiles"])
-app.include_router(chat.router, prefix="/api", tags=["chat"])
-app.include_router(source_chat.router, prefix="/api", tags=["source-chat"])
-app.include_router(credentials.router, prefix="/api", tags=["credentials"])
-app.include_router(providers.router, prefix="/api", tags=["providers"])
-app.include_router(capabilities.router, prefix="/api", tags=["capabilities"])
-app.include_router(languages.router, prefix="/api", tags=["languages"])
+
+# Routers legados sem escopo multiusuário permanecem DESABILITADOS por padrão (Auditoria Seção 3)
+if os.environ.get("ENABLE_LEGACY_UNSCOPED_ROUTERS", "false").strip().lower() == "true":
+    logger.warning(
+        "ATENÇÃO: Routers legados sem escopo multiusuário habilitados via ENABLE_LEGACY_UNSCOPED_ROUTERS=true."
+    )
+    app.include_router(auth.router, prefix="/api", tags=["auth"])
+    app.include_router(notebooks.router, prefix="/api", tags=["notebooks"])
+    app.include_router(search.router, prefix="/api", tags=["search"])
+    app.include_router(models.router, prefix="/api", tags=["models"])
+    app.include_router(transformations.router, prefix="/api", tags=["transformations"])
+    app.include_router(notes.router, prefix="/api", tags=["notes"])
+    app.include_router(embedding.router, prefix="/api", tags=["embedding"])
+    app.include_router(
+        embedding_rebuild.router, prefix="/api/embeddings", tags=["embeddings"]
+    )
+    app.include_router(settings.router, prefix="/api", tags=["settings"])
+    app.include_router(sources.router, prefix="/api", tags=["sources"])
+    app.include_router(insights.router, prefix="/api", tags=["insights"])
+    app.include_router(commands_router.router, prefix="/api", tags=["commands"])
+    app.include_router(podcasts.router, prefix="/api", tags=["podcasts"])
+    app.include_router(episode_profiles.router, prefix="/api", tags=["episode-profiles"])
+    app.include_router(speaker_profiles.router, prefix="/api", tags=["speaker-profiles"])
+    app.include_router(chat.router, prefix="/api", tags=["chat"])
+    app.include_router(source_chat.router, prefix="/api", tags=["source-chat"])
+    app.include_router(credentials.router, prefix="/api", tags=["credentials"])
+    app.include_router(providers.router, prefix="/api", tags=["providers"])
+    app.include_router(capabilities.router, prefix="/api", tags=["capabilities"])
+    app.include_router(languages.router, prefix="/api", tags=["languages"])
 
 
 @app.get("/")
