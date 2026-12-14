@@ -17,8 +17,16 @@ export function LoginForm() {
   const [fullName, setFullName] = useState('')
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
+  const [bootstrapToken, setBootstrapToken] = useState('')
   const [totpCode, setTotpCode] = useState('')
-  const { login, bootstrapSuperadmin, isLoading, error, bootstrapRequired } = useAuth()
+  const {
+    login,
+    bootstrapSuperadmin,
+    isLoading,
+    error,
+    bootstrapRequired,
+    bootstrapTokenRequired,
+  } = useAuth()
   const { authRequired, checkAuthRequired, hasHydrated } = useAuthStore()
   const [isCheckingAuth, setIsCheckingAuth] = useState(true)
   const [configInfo, setConfigInfo] = useState<{ apiUrl: string; version: string; buildTime: string } | null>(null)
@@ -87,7 +95,13 @@ export function LoginForm() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (bootstrapRequired) {
-      await bootstrapSuperadmin(username, fullName, password, email)
+      await bootstrapSuperadmin(
+        username,
+        fullName,
+        password,
+        email,
+        bootstrapToken || undefined
+      )
     } else {
       await login(username, password, totpCode || undefined)
     }
@@ -138,6 +152,16 @@ export function LoginForm() {
                   onChange={(e) => setEmail(e.target.value)}
                   disabled={isLoading}
                 />
+                {bootstrapTokenRequired && (
+                  <Input
+                    type="password"
+                    placeholder="Token de Bootstrap (BOOTSTRAP_TOKEN)"
+                    value={bootstrapToken}
+                    onChange={(e) => setBootstrapToken(e.target.value)}
+                    disabled={isLoading}
+                    required
+                  />
+                )}
               </>
             )}
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import List, Literal, Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from api.v1.runtime import (
@@ -393,6 +393,7 @@ async def update_egress_policy(
     cfg = rt.egress_guard.config
     for field_name, val in payload.model_dump(exclude_none=True).items():
         setattr(cfg, field_name, val)
+    rt.egress_guard.save_to_backend()
     rt.audit.record(
         action="egress.policy.update",
         resource_type="system",
@@ -511,11 +512,12 @@ async def emergency_controls(
 ):
     require_permission(rt, actor, PermissionCatalog.SYSTEM_MAINTENANCE_EXECUTE)
     if payload.maintenance_mode is not None:
-        rt.maintenance_mode = payload.maintenance_mode
+        rt.set_system_flag(maintenance_mode=payload.maintenance_mode)
     if payload.uploads_blocked is not None:
-        rt.uploads_blocked = payload.uploads_blocked
+        rt.set_system_flag(uploads_blocked=payload.uploads_blocked)
     if payload.external_ai_kill_switch is not None:
         rt.egress_guard.config.emergency_kill_switch = payload.external_ai_kill_switch
+        rt.egress_guard.save_to_backend()
     rt.audit.record(
         action="security.emergency.toggle",
         resource_type="system",
@@ -568,6 +570,44 @@ async def system_health(
         "disk_used_percent": disk.used_percent,
         "disk_level": disk.level,
     }
+
+
+@router.get("/jobs")
+async def list_processing_jobs(
+    status: Optional[str] = Query(default=None),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
+    from open_notebook.processing.queue import JobStatus
+
+    st_enum = JobStatus(status) if status else None
+    return [j.model_dump(mode="json") for j in rt.queue.list_jobs(status=st_enum)]
+
+
+@router.get("/security/routes-inventory")
+async def routes_inventory(
+    request: Request,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Inventário real das rotas registradas no aplicativo FastAPI para auditoria de autorização."""
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
+    items = []
+    for route in request.app.routes:
+        path = getattr(route, "path", None)
+        methods = sorted(getattr(route, "methods", set()) or [])
+        if not path or not methods:
+            continue
+        items.append(
+            {
+                "path": path,
+                "methods": methods,
+                "scope": "v1_rbac" if path.startswith("/api/v1") else "system_or_legacy",
+                "name": getattr(route, "name", ""),
+            }
+        )
+    return {"total": len(items), "routes": sorted(items, key=lambda x: x["path"])}
 
 
 @router.get("/backup/status")

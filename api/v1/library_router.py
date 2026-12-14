@@ -147,9 +147,10 @@ async def upload_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    if rt.uploads_blocked:
+    if not rt.uploads_blocked:
+        raw = await file.read()
+    else:
         raise HTTPException(status_code=503, detail="Uploads temporariamente suspensos por emergência.")
-    raw = await file.read()
     try:
         doc, verdict = rt.library.upload_document(
             actor_id=actor.actor_id,
@@ -169,6 +170,19 @@ async def upload_document(
     except StorageQuotaError as exc:
         raise HTTPException(status_code=507, detail=str(exc)) from exc
 
+    job = None
+    if doc.status.value == "queued":
+        media_formats = {"mp3", "wav", "ogg", "flac", "aac", "m4a", "mp4", "mkv", "webm", "avi", "mov"}
+        jtype = "transcribe_media" if doc.format.lower() in media_formats else "ingest_document"
+        job = rt.queue.enqueue(
+            job_type=jtype,
+            document_id=doc.id,
+            document_version_id=doc.current_version_id,
+            actor_id=actor.actor_id,
+            idempotency_key=f"{jtype}:{doc.id}:{doc.current_version_id or 'v1'}",
+            payload={"library_id": library_id, "format": doc.format},
+        )
+
     return {
         "document": doc.model_dump(mode="json"),
         "quarantine": {
@@ -177,6 +191,7 @@ async def upload_document(
             "engine": verdict.engine,
             "reason": verdict.reason,
         },
+        "job": job.model_dump(mode="json") if job else None,
     }
 
 
@@ -280,7 +295,7 @@ async def trash_document(
 ):
     try:
         doc = rt.library.soft_delete_document(actor_id=actor.actor_id, document_id=document_id)
-        rt.rag.invalidate_cache()
+        rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -296,7 +311,7 @@ async def restore_document(
 ):
     try:
         doc = rt.library.restore_document(actor_id=actor.actor_id, document_id=document_id)
-        rt.rag.invalidate_cache()
+        rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

@@ -19,6 +19,7 @@ export function useAuth() {
     checkAuth,
     checkAuthRequired,
     bootstrapRequired,
+    bootstrapTokenRequired,
     error,
     hasHydrated,
     authRequired,
@@ -57,9 +58,10 @@ export function useAuth() {
     username: string,
     fullName: string,
     password: string,
-    email?: string
+    email?: string,
+    bootstrapToken?: string
   ) => {
-    const success = await bootstrapSuperadmin(username, fullName, password, email)
+    const success = await bootstrapSuperadmin(username, fullName, password, email, bootstrapToken)
     if (success) {
       router.push('/library')
     }
@@ -78,6 +80,7 @@ export function useAuth() {
     isLoading: isLoading || !hasHydrated || isCheckingAuth || !authInitialized,
     error,
     bootstrapRequired,
+    bootstrapTokenRequired,
     login: handleLogin,
     bootstrapSuperadmin: handleBootstrap,
     logout: handleLogout,
