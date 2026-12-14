@@ -1,0 +1,122 @@
+"""Fábrica da aplicação FastAPI endurecida do BucketOWS (OWASP ASVS 5.0 nível 2)."""
+
+from __future__ import annotations
+
+import os
+from typing import Optional
+
+from fastapi import FastAPI, Request
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+from starlette.responses import JSONResponse, Response
+from starlette.types import ASGIApp
+
+from api.middleware import MaxBodySizeMiddleware, get_max_upload_size_bytes
+from api.v1 import v1_router
+from api.v1.runtime import (
+    SESSION_COOKIE_NAME,
+    BucketOWSRuntime,
+    get_runtime,
+    set_runtime,
+)
+from open_notebook.security.headers import (
+    CSRFProtectionMiddleware,
+    SecurityHeadersMiddleware,
+)
+
+PUBLIC_V1_PATHS = frozenset(
+    {
+        "/",
+        "/health",
+        "/api/config",
+        "/api/v1/auth/status",
+        "/api/v1/auth/bootstrap",
+        "/api/v1/auth/login",
+        "/api/v1/auth/recovery/confirm",
+    }
+)
+
+
+class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
+    """Bloqueia qualquer rota não pública sem sessão válida ou token Bearer bkt_."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        super().__init__(app)
+
+    async def dispatch(
+        self, request: Request, call_next: RequestResponseEndpoint
+    ) -> Response:
+        path = request.url.path
+        if request.method == "OPTIONS" or path in PUBLIC_V1_PATHS:
+            return await call_next(request)
+
+        # Rotas /api/v1/* validam sessão/token nas dependências + guard global
+        # Rotas legadas /api/* (quando montadas) também exigem sessão ou token válido
+        if path.startswith("/api/"):
+            rt = get_runtime()
+            cookie = request.cookies.get(SESSION_COOKIE_NAME)
+            auth_header = request.headers.get("Authorization", "")
+            authenticated = False
+            if cookie:
+                try:
+                    rt.auth.authenticate_session(cookie)
+                    authenticated = True
+                except Exception:
+                    authenticated = False
+            elif auth_header.lower().startswith("bearer "):
+                raw = auth_header.split(" ", 1)[1].strip()
+                if raw.startswith("bkt_"):
+                    try:
+                        rt.auth.authenticate_api_token(raw)
+                        authenticated = True
+                    except Exception:
+                        authenticated = False
+            if not authenticated:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Autenticação individual obrigatória no BucketOWS."},
+                )
+        return await call_next(request)
+
+
+def create_bucketows_app(
+    *,
+    runtime: Optional[BucketOWSRuntime] = None,
+    lifespan=None,
+) -> FastAPI:
+    if runtime is not None:
+        set_runtime(runtime)
+
+    app_env = os.environ.get("APP_ENV", "production").strip().lower()
+    is_dev = app_env == "development"
+
+    application = FastAPI(
+        title="BucketOWS API",
+        description="API privada e segura do BucketOWS",
+        version="0.1.0",
+        lifespan=lifespan,
+        # Em produção, desabilita documentação pública interativa (Seção 86 / Correção 13)
+        docs_url="/docs" if is_dev else None,
+        redoc_url="/redoc" if is_dev else None,
+        openapi_url="/openapi.json" if is_dev else None,
+    )
+
+    application.add_middleware(EnforceSessionGuardMiddleware)
+    application.add_middleware(CSRFProtectionMiddleware, cookie_name=SESSION_COOKIE_NAME)
+    application.add_middleware(
+        MaxBodySizeMiddleware, max_body_size=get_max_upload_size_bytes()
+    )
+    application.add_middleware(
+        SecurityHeadersMiddleware, enable_hsts=(app_env == "production")
+    )
+
+    application.include_router(v1_router)
+
+    @application.get("/")
+    async def root():
+        return {"service": "BucketOWS API", "version": "1.0.0"}
+
+    @application.get("/health")
+    async def health():
+        return {"status": "healthy"}
+
+    return application

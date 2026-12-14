@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" fill="none" role="img" aria-label="BucketOWS Banner">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="accentGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="320" rx="20" fill="url(#bgGrad)"/>
+  <g opacity="0.14" stroke="#06B6D4" stroke-width="1">
+    <line x1="760" y1="40" x2="1120" y2="260"/>
+    <line x1="880" y1="30" x2="1040" y2="290"/>
+    <line x1="950" y1="280" x2="1160" y2="80"/>
+    <circle cx="880" cy="110" r="5" fill="#10B981"/>
+    <circle cx="1010" cy="180" r="6" fill="#06B6D4"/>
+    <circle cx="1080" cy="90" r="4" fill="#2563EB"/>
+    <circle cx="940" cy="230" r="5" fill="#F8FAFC"/>
+  </g>
+  <rect x="64" y="84" width="128" height="128" rx="28" fill="#0F172A" stroke="url(#accentGrad)" stroke-width="3"/>
+  <path d="M96 120C96 112.268 110.327 106 128 106C145.673 106 160 112.268 160 120V172C160 179.732 145.673 186 128 186C110.327 186 96 179.732 96 172V120Z" stroke="url(#accentGrad)" stroke-width="5"/>
+  <ellipse cx="128" cy="120" rx="32" ry="11" stroke="#06B6D4" stroke-width="4"/>
+  <path d="M96 146C96 153.732 110.327 160 128 160C145.673 160 160 153.732 160 146" stroke="#2563EB" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="114" cy="138" r="5" fill="#10B981"/>
+  <circle cx="142" cy="138" r="5" fill="#06B6D4"/>
+  <circle cx="128" cy="170" r="5" fill="#F8FAFC"/>
+  <path d="M114 138L142 138M114 138L128 170M142 138L128 170" stroke="#F8FAFC" stroke-opacity="0.75" stroke-width="2.5"/>
+
+  <text x="224" y="138" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="56" font-weight="800" letter-spacing="-1">Bucket<tspan fill="#06B6D4">OWS</tspan></text>
+  <text x="226" y="178" fill="#E2E8F0" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="22" font-weight="600">Sua biblioteca de conhecimento. Sua IA. Seus dados.</text>
+  <text x="226" y="214" fill="#94A3B8" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="16">Plataforma privada e self-hosted com RAG isolado, multiusuário RBAC, transcrição local e backup 3-2-1.</text>
+
+  <rect x="226" y="240" width="132" height="30" rx="15" fill="#1E293B" stroke="#2563EB"/>
+  <text x="292" y="260" text-anchor="middle" fill="#F8FAFC" font-family="system-ui, sans-serif" font-size="12" font-weight="600">Local-First AI</text>
+  <rect x="370" y="240" width="142" height="30" rx="15" fill="#1E293B" stroke="#10B981"/>
+  <text x="441" y="260" text-anchor="middle" fill="#10B981" font-family="system-ui, sans-serif" font-size="12" font-weight="600">Zero-Leak RAG</text>
+  <rect x="524" y="240" width="150" height="30" rx="15" fill="#1E293B" stroke="#06B6D4"/>
+  <text x="599" y="260" text-anchor="middle" fill="#06B6D4" font-family="system-ui, sans-serif" font-size="12" font-weight="600">Coolify &amp; Docker</text>
+</svg>

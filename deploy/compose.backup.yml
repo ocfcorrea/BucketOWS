@@ -1,0 +1,36 @@
+# BucketOWS — Serviço de Backup Restic 3-2-1
+services:
+  bucketows-backup:
+    build:
+      context: ..
+      dockerfile: docker/backup.Dockerfile
+    environment:
+      - SURREAL_HTTP_URL=http://bucketows-db:8000
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_USER:?Defina SURREAL_USER}
+      - SURREAL_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
+      - RESTIC_REPOSITORY=${RESTIC_REPOSITORY:?Defina RESTIC_REPOSITORY}
+      - RESTIC_PASSWORD=${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}
+      - BACKUP_RETENTION_DAILY=${BACKUP_RETENTION_DAILY:-14}
+      - BACKUP_RETENTION_WEEKLY=${BACKUP_RETENTION_WEEKLY:-8}
+      - BACKUP_RETENTION_MONTHLY=${BACKUP_RETENTION_MONTHLY:-12}
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/originals:/data/vault/originals:ro
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/extracted:/data/vault/extracted:ro
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/transcripts:/data/vault/transcripts:ro
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/backups:/backup
+    networks:
+      - bucketows-db-net
+      - bucketows-backup-outbound
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+networks:
+  bucketows-db-net:
+    external: true
+  bucketows-backup-outbound:
+    internal: false

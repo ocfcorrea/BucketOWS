@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Validação da estrutura de diretórios persistentes, permissões (sem 777) e espaço em disco
+ROOT="${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}"
+REQUIRED_DIRS=(
+  "database"
+  "vault/originals"
+  "vault/quarantine"
+  "vault/derivatives"
+  "vault/extracted"
+  "vault/transcripts"
+  "vault/previews"
+  "vault/exports"
+  "vault/tmp"
+  "models/ollama"
+  "models/whisper"
+  "models/embeddings"
+  "models/ocr"
+  "clamav"
+  "backups/staging"
+  "backups/manifests"
+  "config"
+  "logs"
+)
+
+echo "[BucketOWS] Validando armazenamento em: $ROOT"
+if [[ ! -d "$ROOT" ]]; then
+  echo "ERRO: Diretório raiz não encontrado: $ROOT" >&2
+  exit 1
+fi
+
+for rel in "${REQUIRED_DIRS[@]}"; do
+  target="$ROOT/$rel"
+  if [[ ! -d "$target" ]]; then
+    echo "AVISO: Subdiretório ausente: $target" >&2
+  else
+    mode=$(stat -c "%a" "$target" 2>/dev/null || stat -f "%Lp" "$target")
+    if [[ "$mode" == "777" ]]; then
+      echo "ERRO DE SEGURANÇA: Permissão 777 proibida em $target" >&2
+      exit 1
+    fi
+  fi
+done
+
+df -h "$ROOT"
+echo "[BucketOWS] Validação de armazenamento concluída."

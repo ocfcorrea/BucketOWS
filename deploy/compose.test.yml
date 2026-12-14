@@ -1,0 +1,36 @@
+# BucketOWS — Ambiente Efêmero de Testes e Validação de Restauração (totalmente isolado)
+services:
+  bucketows-test-db:
+    image: surrealdb/surrealdb:v2.7.0
+    command: ["start", "--user", "test_root", "--pass", "test_root_password", "memory"]
+    networks:
+      - test-net
+
+  bucketows-test-api:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment:
+      - APP_ENV=test
+      - SURREAL_URL=ws://bucketows-test-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows_test
+      - SURREAL_DATABASE=bucketows_test
+      - SURREAL_USER=test_root
+      - SURREAL_PASSWORD=test_root_password
+      - APP_SECRET=test-ephemeral-app-secret-0123456789abcdef
+      - SESSION_SECRET=test-ephemeral-session-secret-0123456789ab
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY=test-ephemeral-enc-key-0123456789abcdef
+      - STORAGE_ROOT=/data/vault
+      - CLAMAV_REQUIRED=false
+      - ALLOW_EXTERNAL_AI=false
+      - ALLOW_EXTERNAL_TELEMETRY=false
+    tmpfs:
+      - /data/vault:size=512m
+    networks:
+      - test-net
+    depends_on:
+      - bucketows-test-db
+
+networks:
+  test-net:
+    internal: true

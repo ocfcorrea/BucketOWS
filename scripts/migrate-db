@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Execução controlada de migrations versionadas no SurrealDB v2
+exec python3 -m open_notebook.cli.db migrate "$@"

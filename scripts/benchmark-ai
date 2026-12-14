@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Benchmark controlado dos modelos locais candidatos (Gemma 4 E2B QAT, Qwen3, EmbeddingGemma)
+# na GPU NVIDIA T1000 (4 GB VRAM) — utiliza apenas prompts sintéticos.
+exec uv run python -m open_notebook.cli.benchmark "$@"

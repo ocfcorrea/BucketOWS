@@ -1,0 +1,303 @@
+"""Políticas determinísticas de saída (EgressPolicyGuard), DLP e proteção SSRF."""
+
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import socket
+from enum import Enum
+from typing import Iterable, List, Literal, Optional, Set, Tuple
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, Field
+
+
+class DataClassification(str, Enum):
+    PUBLIC = "public"
+    INTERNAL = "internal"
+    CONFIDENTIAL = "confidential"
+    RESTRICTED = "restricted"
+
+    @property
+    def rank(self) -> int:
+        return {
+            DataClassification.PUBLIC: 0,
+            DataClassification.INTERNAL: 1,
+            DataClassification.CONFIDENTIAL: 2,
+            DataClassification.RESTRICTED: 3,
+        }[self]
+
+    @classmethod
+    def most_restrictive(
+        cls, classifications: Iterable["DataClassification"]
+    ) -> "DataClassification":
+        highest = cls.PUBLIC
+        for item in classifications:
+            if item.rank > highest.rank:
+                highest = item
+        return highest
+
+
+class EgressPolicyViolation(PermissionError):
+    """Violação determinística de política de comunicação externa."""
+
+
+class SSRFViolationError(ValueError):
+    """Endereço ou esquema bloqueado pela proteção contra SSRF."""
+
+
+class DLPFinding(BaseModel):
+    category: str
+    match_preview: str
+    severity: Literal["medium", "high", "critical"]
+
+
+class DLPResult(BaseModel):
+    blocked: bool = False
+    requires_approval: bool = False
+    findings: List[DLPFinding] = Field(default_factory=list)
+    redacted_text: str
+
+
+class DLPScanner:
+    """Scanner determinístico local pré-egress (nunca usa IA externa para decidir saída)."""
+
+    _PATTERNS: List[Tuple[str, re.Pattern[str], Literal["medium", "high", "critical"]]] = [
+        ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "critical"),
+        ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), "critical"),
+        ("google_api_key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "critical"),
+        ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "critical"),
+        ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "critical"),
+        ("bearer_token", re.compile(r"\bBearer\s+[A-Za-z0-9._\-]{20,}\b", re.I), "high"),
+        ("cpf_br", re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b"), "medium"),
+        ("cnpj_br", re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b"), "medium"),
+    ]
+
+    def scan(
+        self,
+        text: str,
+        mode: Literal["block", "alert", "require_approval", "mask"] = "block",
+    ) -> DLPResult:
+        findings: List[DLPFinding] = []
+        redacted = text
+        for category, pattern, severity in self._PATTERNS:
+            for m in pattern.finditer(text):
+                raw = m.group(0)
+                preview = raw[:4] + "..." + raw[-2:] if len(raw) > 8 else "***"
+                findings.append(
+                    DLPFinding(category=category, match_preview=preview, severity=severity)
+                )
+            if mode == "mask":
+                redacted = pattern.sub(f"[MASCARADO:{category}]", redacted)
+
+        if not findings:
+            return DLPResult(blocked=False, requires_approval=False, findings=[], redacted_text=text)
+
+        has_high_or_crit = any(f.severity in ("high", "critical") for f in findings)
+        return DLPResult(
+            blocked=(mode == "block" and has_high_or_crit),
+            requires_approval=(mode == "require_approval"),
+            findings=findings,
+            redacted_text=redacted if mode == "mask" else text,
+        )
+
+
+class EgressPolicyConfig(BaseModel):
+    """Configuração administrativa de comunicação externa (Administração → Comunicação externa)."""
+
+    allow_external_ai: bool = False
+    authorized_providers: Set[str] = Field(default_factory=set)
+    authorized_models: Set[str] = Field(default_factory=set)
+    authorized_user_ids: Set[str] = Field(default_factory=set)
+    authorized_library_ids: Set[str] = Field(default_factory=set)
+    allowed_classifications: Set[DataClassification] = Field(
+        default_factory=lambda: {DataClassification.PUBLIC, DataClassification.INTERNAL}
+    )
+    require_explicit_approval: bool = True
+    dlp_mode: Literal["block", "alert", "require_approval", "mask"] = "block"
+    emergency_kill_switch: bool = False
+
+
+class EgressRequestContext(BaseModel):
+    user_id: str
+    provider: str
+    model: str
+    is_local_provider: bool
+    library_ids: List[str] = Field(default_factory=list)
+    classifications: List[DataClassification] = Field(
+        default_factory=lambda: [DataClassification.INTERNAL]
+    )
+    resource_external_allowed: bool = False
+    user_approved_transfer: bool = False
+    payload_text: str = ""
+
+
+class EgressPolicyGuard:
+    """Portão determinístico obrigatório antes de qualquer chamada externa (Seções 44–45)."""
+
+    LOCAL_PROVIDERS = frozenset({"ollama", "local_whisper"})
+
+    def __init__(self, config: Optional[EgressPolicyConfig] = None) -> None:
+        self.config = config or EgressPolicyConfig(
+            allow_external_ai=(
+                os.environ.get("ALLOW_EXTERNAL_AI", "false").strip().lower() == "true"
+            )
+        )
+        self.dlp = DLPScanner()
+
+    def evaluate(self, ctx: EgressRequestContext) -> DLPResult:
+        provider_norm = ctx.provider.strip().lower()
+
+        # Execução estritamente local nunca sofre bloqueio de egresso externo
+        if ctx.is_local_provider or provider_norm in self.LOCAL_PROVIDERS:
+            return DLPResult(redacted_text=ctx.payload_text)
+
+        if self.config.emergency_kill_switch:
+            raise EgressPolicyViolation(
+                "Comunicação externa bloqueada pelo modo de emergência administrativo."
+            )
+
+        if not self.config.allow_external_ai:
+            raise EgressPolicyViolation(
+                "Envio para provedores externos está desabilitado na política global."
+            )
+
+        # 1. Provedor autorizado
+        if provider_norm not in {p.lower() for p in self.config.authorized_providers}:
+            raise EgressPolicyViolation(
+                f"Provedor externo '{ctx.provider}' não está autorizado."
+            )
+
+        # 2. Modelo autorizado
+        if ctx.model not in self.config.authorized_models:
+            raise EgressPolicyViolation(
+                f"Modelo '{ctx.model}' não está autorizado para envio externo."
+            )
+
+        # 3. Usuário autorizado
+        if ctx.user_id not in self.config.authorized_user_ids:
+            raise EgressPolicyViolation(
+                "Usuário não possui autorização para comunicação externa de IA."
+            )
+
+        # 4. Recurso autorizado
+        if not ctx.resource_external_allowed:
+            raise EgressPolicyViolation(
+                "A política de privacidade dos recursos selecionados proíbe envio externo."
+            )
+
+        if ctx.library_ids and self.config.authorized_library_ids:
+            unauthorized_libs = [
+                lib for lib in ctx.library_ids if lib not in self.config.authorized_library_ids
+            ]
+            if unauthorized_libs:
+                raise EgressPolicyViolation(
+                    "Biblioteca selecionada não está autorizada para consulta externa."
+                )
+
+        # 5. Classificação compatível (sempre vence a mais restritiva)
+        effective_class = DataClassification.most_restrictive(ctx.classifications)
+        if effective_class == DataClassification.RESTRICTED:
+            raise EgressPolicyViolation(
+                "Conteúdo com classificação RESTRITA nunca pode ser enviado a provedores externos."
+            )
+        if effective_class not in self.config.allowed_classifications:
+            raise EgressPolicyViolation(
+                f"Classificação '{effective_class.value}' não autorizada para envio externo."
+            )
+
+        # 6. Política de confirmação
+        if self.config.require_explicit_approval and not ctx.user_approved_transfer:
+            raise EgressPolicyViolation(
+                f"Confirmação explícita exigida antes de enviar trechos ao provedor '{ctx.provider}'."
+            )
+
+        dlp_result = self.dlp.scan(ctx.payload_text, mode=self.config.dlp_mode)
+        if dlp_result.blocked:
+            cats = ", ".join(sorted({f.category for f in dlp_result.findings}))
+            raise EgressPolicyViolation(
+                f"Envio bloqueado pelo DLP por conter dados sensíveis ({cats})."
+            )
+        if dlp_result.requires_approval and not ctx.user_approved_transfer:
+            raise EgressPolicyViolation(
+                "Envio requer aprovação explícita após detecção do DLP."
+            )
+
+        return dlp_result
+
+
+def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if hasattr(ip, "ipv4_mapped") and ip.ipv4_mapped:
+        return _is_forbidden_ip(ip.ipv4_mapped)
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+        or str(ip) == "fd00:ec2::254"
+    )
+
+
+def validate_external_url(
+    url: str,
+    *,
+    allow_internal_hosts: Optional[Set[str]] = None,
+    resolve_dns: bool = True,
+) -> str:
+    """Valida URL contra SSRF; bloqueia loopback, rede interna e metadados para usuários."""
+    if not url or not url.strip():
+        raise SSRFViolationError("URL não pode ser vazia.")
+
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https"):
+        raise SSRFViolationError(
+            f"Esquema '{parsed.scheme}' não permitido; use apenas http ou https."
+        )
+    hostname = (parsed.hostname or "").strip().lower()
+    if not hostname:
+        raise SSRFViolationError("Hostname inválido na URL.")
+
+    allowed_hosts = {h.lower() for h in (allow_internal_hosts or set())}
+    if hostname in allowed_hosts:
+        return url.strip()
+
+    if hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or hostname.endswith(
+        (".local", ".internal", ".localhost")
+    ):
+        raise SSRFViolationError(
+            f"Destino interno '{hostname}' bloqueado pela proteção contra SSRF."
+        )
+
+    try:
+        ip = ipaddress.ip_address(hostname)
+        if _is_forbidden_ip(ip):
+            raise SSRFViolationError(
+                f"Endereço IP restrito '{hostname}' bloqueado contra SSRF."
+            )
+        return url.strip()
+    except ValueError as exc:
+        if isinstance(exc, SSRFViolationError):
+            raise
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(hostname, None)
+        except socket.gaierror as exc:
+            raise SSRFViolationError(
+                f"Não foi possível resolver o host '{hostname}'."
+            ) from exc
+        for _fam, _type, _proto, _canon, sockaddr in infos:
+            ip_str = str(sockaddr[0])
+            try:
+                resolved_ip = ipaddress.ip_address(ip_str)
+            except ValueError:
+                continue
+            if _is_forbidden_ip(resolved_ip):
+                raise SSRFViolationError(
+                    f"Host '{hostname}' resolve para IP restrito '{ip_str}'."
+                )
+
+    return url.strip()

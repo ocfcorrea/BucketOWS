@@ -1,0 +1,74 @@
+name: BucketOWS CI
+
+on:
+  push:
+    branches:
+      - develop
+      - main
+      - security/*
+      - feature/*
+  pull_request:
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bucketows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  docs-and-python:
+    name: Docs, Lint, Mypy e Testes de Segurança
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Instalar dependências Python
+        run: uv sync --frozen
+
+      - name: Validar integridade documental
+        run: |
+          uv run python scripts/validate_docs.py
+          uv run pytest tests/test_docs_integrity.py -v
+
+      - name: Lint e tipagem Python (módulos BucketOWS)
+        run: |
+          uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli api/bucketows_app.py api/v1 scripts/validate_docs.py tests/security tests/test_docs_integrity.py
+          uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli api/bucketows_app.py api/v1 scripts/validate_docs.py
+
+      - name: Suíte de testes de segurança e criptografia
+        run: uv run pytest tests/test_encryption.py tests/security/ -v
+
+  frontend:
+    name: Frontend Lint, Testes e Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22.12"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Instalar dependências Node
+        run: npm ci
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: Testes unitários (Vitest)
+        run: npm run test
+
+      - name: Build Next.js
+        run: npm run build

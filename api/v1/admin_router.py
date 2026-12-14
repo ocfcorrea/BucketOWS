@@ -1,0 +1,587 @@
+"""Router `/api/v1/admin` — Usuários, Papéis, Matriz/Simulador, Segurança, Egress, Auditoria e Backup."""
+
+from __future__ import annotations
+
+from typing import List, Literal, Optional, Set
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
+
+from api.v1.runtime import (
+    AuthenticatedActor,
+    BucketOWSRuntime,
+    get_current_actor,
+    get_runtime,
+    require_permission,
+)
+from open_notebook.auth.models import (
+    Group,
+    PermissionCatalog,
+    ResourcePermissionRule,
+    Role,
+    RoleAssignment,
+    ScopeType,
+    UserStatus,
+)
+from open_notebook.security.egress import DataClassification
+from open_notebook.security.passwords import PasswordPolicyError
+
+router = APIRouter(prefix="/admin", tags=["v1-admin"])
+
+
+class AdminCreateUserRequest(BaseModel):
+    username: str = Field(..., min_length=3, max_length=64)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    password: str = Field(..., min_length=15, max_length=256)
+    email: Optional[str] = None
+    role_ids: List[str] = Field(default_factory=list)
+
+
+class UserStatusUpdateRequest(BaseModel):
+    status: UserStatus
+
+
+class AssignRoleRequest(BaseModel):
+    subject_type: Literal["user", "group"] = "user"
+    subject_id: str
+    role_id: str
+    scope_type: ScopeType = ScopeType.SYSTEM
+    scope_id: str = "system"
+
+
+class CreateCustomRoleRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=80)
+    description: str = ""
+    permissions: Set[str]
+    applicable_scopes: Set[ScopeType] = Field(default_factory=lambda: {ScopeType.LIBRARY, ScopeType.FOLDER})
+
+
+class PermissionRuleRequest(BaseModel):
+    subject_type: Literal["user", "group"] = "user"
+    subject_id: str
+    scope_type: ScopeType
+    scope_id: str
+    permission: str
+    effect: Literal["allow", "deny"]
+
+
+class CreateGroupRequest(BaseModel):
+    name: str
+    description: str = ""
+    member_user_ids: Set[str] = Field(default_factory=set)
+
+
+class EgressPolicyUpdateRequest(BaseModel):
+    allow_external_ai: Optional[bool] = None
+    authorized_providers: Optional[Set[str]] = None
+    authorized_models: Optional[Set[str]] = None
+    authorized_user_ids: Optional[Set[str]] = None
+    authorized_library_ids: Optional[Set[str]] = None
+    allowed_classifications: Optional[Set[DataClassification]] = None
+    require_explicit_approval: Optional[bool] = None
+    dlp_mode: Optional[Literal["block", "alert", "require_approval", "mask"]] = None
+    emergency_kill_switch: Optional[bool] = None
+
+
+class RegisterCredentialRequest(BaseModel):
+    name: str
+    provider: str
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    is_local: bool = False
+    enabled: bool = False
+    models: List[str] = Field(default_factory=list)
+
+
+class CreateServiceTokenRequest(BaseModel):
+    name: str
+    scopes: Set[str]
+    library_ids: Set[str] = Field(default_factory=set)
+    expires_days: int = Field(default=90, ge=1, le=365)
+
+
+class EmergencyToggleRequest(BaseModel):
+    maintenance_mode: Optional[bool] = None
+    uploads_blocked: Optional[bool] = None
+    external_ai_kill_switch: Optional[bool] = None
+
+
+@router.get("/users")
+async def list_users(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_READ)
+    return [
+        {
+            "id": u.id,
+            "username": u.username,
+            "full_name": u.full_name,
+            "email": u.email,
+            "status": u.status.value,
+            "mfa_enabled": u.mfa_enabled,
+            "created_at": u.created_at.isoformat(),
+            "last_login_at": u.last_login_at.isoformat() if u.last_login_at else None,
+        }
+        for u in rt.auth.users.values()
+    ]
+
+
+@router.post("/users", status_code=201)
+async def create_user(
+    payload: AdminCreateUserRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_CREATE)
+    try:
+        user = rt.auth.create_user(
+            username=payload.username,
+            full_name=payload.full_name,
+            password=payload.password,
+            email=payload.email,
+            actor_id=actor.actor_id,
+        )
+    except (PasswordPolicyError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    actor_is_super = rt.pdp.is_superadmin(actor.actor_id)
+    actor_perms = rt.pdp.get_system_permissions(actor.actor_id)
+    for role_id in payload.role_ids:
+        try:
+            rt.pdp.assign_role(
+                RoleAssignment(
+                    subject_type="user",
+                    subject_id=user.id,
+                    role_id=role_id,
+                    scope_type=ScopeType.SYSTEM,
+                    scope_id="system",
+                    granted_by=actor.actor_id,
+                ),
+                actor_is_superadmin=actor_is_super,
+                actor_permissions=actor_perms,
+            )
+        except (PermissionError, ValueError) as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    return {"id": user.id, "username": user.username, "status": user.status.value}
+
+
+@router.patch("/users/{user_id}/status")
+async def update_user_status(
+    user_id: str,
+    payload: UserStatusUpdateRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_DISABLE)
+    try:
+        user = rt.auth.set_user_status(user_id, payload.status, actor_id=actor.actor_id)
+        return {"id": user.id, "status": user.status.value}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/users/{user_id}/revoke-sessions")
+async def admin_revoke_user_sessions(
+    user_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_REVOKE_SESSIONS)
+    count = rt.auth.revoke_all_user_sessions(
+        user_id, reason="admin_revoke", actor_id=actor.actor_id
+    )
+    return {"revoked_count": count}
+
+
+@router.post("/users/{user_id}/recovery-token")
+async def admin_create_recovery_token(
+    user_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_RESET_PASSWORD)
+    try:
+        token = rt.auth.create_recovery_token(
+            target_user_id=user_id, created_by=actor.actor_id
+        )
+        return {"recovery_token": token, "expires_in_minutes": 30}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.get("/roles")
+async def list_roles(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_READ)
+    return [
+        {
+            "id": r.id,
+            "name": r.name,
+            "description": r.description,
+            "is_system_role": r.is_system_role,
+            "is_protected": r.is_protected,
+            "permissions": sorted(r.permissions),
+            "version": r.version,
+        }
+        for r in rt.pdp.roles.values()
+    ]
+
+
+@router.post("/roles", status_code=201)
+async def create_custom_role(
+    payload: CreateCustomRoleRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_CREATE)
+    from uuid import uuid4
+
+    actor_perms = (
+        None if rt.pdp.is_superadmin(actor.actor_id) else rt.pdp.get_system_permissions(actor.actor_id)
+    )
+    role = Role(
+        id=f"role:custom_{uuid4().hex[:12]}",
+        name=payload.name,
+        description=payload.description,
+        permissions=payload.permissions,
+        applicable_scopes=payload.applicable_scopes,
+        created_by=actor.actor_id,
+    )
+    try:
+        rt.pdp.add_role(role, actor_permissions=actor_perms)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {"id": role.id, "name": role.name}
+
+
+@router.post("/roles/assign", status_code=201)
+async def assign_role(
+    payload: AssignRoleRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+    try:
+        assn = rt.pdp.assign_role(
+            RoleAssignment(
+                subject_type=payload.subject_type,
+                subject_id=payload.subject_id,
+                role_id=payload.role_id,
+                scope_type=payload.scope_type,
+                scope_id=payload.scope_id,
+                granted_by=actor.actor_id,
+            ),
+            actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+            actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
+        )
+        rt.rag.invalidate_cache()
+        rt.audit.record(
+            action="roles.assign",
+            resource_type=payload.scope_type.value,
+            resource_id=payload.scope_id,
+            outcome="success",
+            actor_id=actor.actor_id,
+            details={"subject": payload.subject_id, "role": payload.role_id},
+        )
+        return assn.model_dump(mode="json")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/permissions/rules", status_code=201)
+async def add_permission_rule(
+    payload: PermissionRuleRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
+    rule = rt.pdp.add_rule(
+        ResourcePermissionRule(
+            subject_type=payload.subject_type,
+            subject_id=payload.subject_id,
+            scope_type=payload.scope_type,
+            scope_id=payload.scope_id,
+            permission=payload.permission,
+            effect=payload.effect,
+            granted_by=actor.actor_id,
+        )
+    )
+    rt.rag.invalidate_cache()
+    rt.audit.record(
+        action="permissions.rule.add",
+        resource_type=payload.scope_type.value,
+        resource_id=payload.scope_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"permission": payload.permission, "effect": payload.effect},
+    )
+    return rule.model_dump(mode="json")
+
+
+@router.get("/access/simulate")
+async def simulate_access(
+    user_id: str = Query(...),
+    permission: str = Query(...),
+    scope_type: ScopeType = Query(default=ScopeType.SYSTEM),
+    scope_id: str = Query(default="system"),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Simulador administrativo de permissões efetivas sem impersonar o usuário (Seção 24)."""
+    require_permission(rt, actor, PermissionCatalog.USERS_READ)
+    node = None
+    if scope_type == ScopeType.LIBRARY and scope_id in rt.library.libraries:
+        node = rt.library.library_node(scope_id)
+    elif scope_type == ScopeType.FOLDER and scope_id in rt.library.folders:
+        node = rt.library.folder_node(scope_id)
+    elif scope_type == ScopeType.DOCUMENT and scope_id in rt.library.documents:
+        node = rt.library.document_node(scope_id)
+
+    decision = rt.pdp.evaluate(user_id, permission, node)
+    return {
+        "user_id": user_id,
+        "permission": permission,
+        "scope_type": scope_type.value,
+        "scope_id": scope_id,
+        "allowed": decision.allowed,
+        "state": decision.state,
+        "reason": decision.reason,
+        "matched_rule": decision.matched_rule,
+    }
+
+
+@router.post("/groups", status_code=201)
+async def create_group(
+    payload: CreateGroupRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+    grp = Group(
+        name=payload.name,
+        description=payload.description,
+        member_user_ids=payload.member_user_ids,
+    )
+    rt.pdp.groups[grp.id] = grp
+    return grp.model_dump(mode="json")
+
+
+@router.get("/egress")
+async def get_egress_policy(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
+    return rt.egress_guard.config.model_dump(mode="json")
+
+
+@router.put("/egress")
+async def update_egress_policy(
+    payload: EgressPolicyUpdateRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_UPDATE)
+    cfg = rt.egress_guard.config
+    for field_name, val in payload.model_dump(exclude_none=True).items():
+        setattr(cfg, field_name, val)
+    rt.audit.record(
+        action="egress.policy.update",
+        resource_type="system",
+        outcome="success",
+        actor_id=actor.actor_id,
+    )
+    return cfg.model_dump(mode="json")
+
+
+@router.get("/providers/credentials")
+async def list_provider_credentials(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.AI_PROVIDERS_READ)
+    return [
+        {
+            "id": c.id,
+            "name": c.name,
+            "provider": c.provider,
+            "is_local": c.is_local,
+            "base_url": c.base_url,
+            "has_api_key": bool(c.api_key_encrypted),
+            "enabled": c.enabled,
+            "models": c.models,
+        }
+        for c in rt.ai_client.credentials.values()
+    ]
+
+
+@router.post("/providers/credentials", status_code=201)
+async def register_provider_credential(
+    payload: RegisterCredentialRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.AI_CREDENTIALS_MANAGE)
+    rec = rt.ai_client.register_credential(
+        name=payload.name,
+        provider=payload.provider,
+        api_key=payload.api_key,
+        base_url=payload.base_url,
+        is_local=payload.is_local,
+        enabled=payload.enabled,
+        models=payload.models,
+        actor_id=actor.actor_id,
+    )
+    return {
+        "id": rec.id,
+        "name": rec.name,
+        "provider": rec.provider,
+        "has_api_key": bool(rec.api_key_encrypted),
+        "enabled": rec.enabled,
+    }
+
+
+@router.get("/audit")
+async def list_audit_events(
+    action: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
+    return {
+        "chain_valid": rt.audit.verify_chain(),
+        "events": [e.model_dump(mode="json") for e in rt.audit.query(action=action, limit=limit)],
+    }
+
+
+@router.get("/security-center")
+async def security_center(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Central de Segurança (Seção 69) — sem expor credenciais ou conteúdo privado."""
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
+    disk = rt.storage.check_disk_status()
+    quarantined = sum(
+        1 for d in rt.library.documents.values() if d.status.value == "quarantined"
+    )
+    return {
+        "auth_mode": rt.auth.google_settings.mode.value,
+        "public_registration": False,
+        "active_users_count": sum(
+            1 for u in rt.auth.users.values() if u.status == UserStatus.ACTIVE
+        ),
+        "active_sessions_count": sum(
+            1 for s in rt.auth.sessions_by_hash.values() if not s.revoked
+        ),
+        "quarantined_documents": quarantined,
+        "external_ai_enabled": rt.egress_guard.config.allow_external_ai,
+        "emergency_kill_switch": rt.egress_guard.config.emergency_kill_switch,
+        "uploads_blocked": rt.uploads_blocked,
+        "maintenance_mode": rt.maintenance_mode,
+        "audit_chain_valid": rt.audit.verify_chain(),
+        "disk": {
+            "used_percent": disk.used_percent,
+            "level": disk.level,
+            "free_bytes": disk.free_bytes,
+        },
+        "last_tested_restore_at": (
+            rt.backup.last_tested_restore_at.isoformat()
+            if rt.backup.last_tested_restore_at
+            else None
+        ),
+        "security_events": [e.model_dump(mode="json") for e in rt.audit.security_events[-50:]],
+    }
+
+
+@router.post("/security-center/emergency")
+async def emergency_controls(
+    payload: EmergencyToggleRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_MAINTENANCE_EXECUTE)
+    if payload.maintenance_mode is not None:
+        rt.maintenance_mode = payload.maintenance_mode
+    if payload.uploads_blocked is not None:
+        rt.uploads_blocked = payload.uploads_blocked
+    if payload.external_ai_kill_switch is not None:
+        rt.egress_guard.config.emergency_kill_switch = payload.external_ai_kill_switch
+    rt.audit.record(
+        action="security.emergency.toggle",
+        resource_type="system",
+        outcome="success",
+        actor_id=actor.actor_id,
+        details=payload.model_dump(exclude_none=True),
+    )
+    return {
+        "maintenance_mode": rt.maintenance_mode,
+        "uploads_blocked": rt.uploads_blocked,
+        "external_ai_kill_switch": rt.egress_guard.config.emergency_kill_switch,
+    }
+
+
+@router.post("/tokens", status_code=201)
+async def create_service_token(
+    payload: CreateServiceTokenRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
+    svc, raw_tok, tok = rt.auth.create_service_token(
+        name=payload.name,
+        scopes=payload.scopes,
+        library_ids=payload.library_ids,
+        created_by=actor.actor_id,
+        expires_days=payload.expires_days,
+    )
+    return {
+        "service_account_id": svc.id,
+        "token_id": tok.id,
+        "prefix": tok.prefix,
+        "token_once": raw_tok,
+    }
+
+
+@router.get("/system/health")
+async def system_health(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
+    disk = rt.storage.check_disk_status()
+    return {
+        "status": "healthy",
+        "libraries_count": len(rt.library.libraries),
+        "documents_count": len(rt.library.documents),
+        "jobs_pending": len(rt.queue.list_jobs()),
+        "gpu_active_task": rt.gpu.active_task_label,
+        "disk_used_percent": disk.used_percent,
+        "disk_level": disk.level,
+    }
+
+
+@router.get("/backup/status")
+async def backup_status(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.BACKUP_READ)
+    return {
+        "manifests": [m.model_dump(mode="json") for m in rt.backup.manifests.values()],
+        "restores": [r.model_dump(mode="json") for r in rt.backup.restores],
+        "last_tested_restore_at": (
+            rt.backup.last_tested_restore_at.isoformat()
+            if rt.backup.last_tested_restore_at
+            else None
+        ),
+    }

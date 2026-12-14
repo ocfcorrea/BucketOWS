@@ -1,0 +1,165 @@
+# BucketOWS — Ambiente de Desenvolvimento Local Isolado (Docker Desktop / Perfil CPU por padrão)
+services:
+  bucketows-db:
+    image: surrealdb/surrealdb:v2.7.0
+    user: "0:0" # Necessário apenas em volumes Docker locais do Desktop; em produção, pre-chown UID 65532 em database/
+    command: ["start", "--log", "info", "--user", "dev_root", "--pass", "dev_root_password_change", "rocksdb:/mydata/dev.db"]
+    ports:
+      - "127.0.0.1:${SURREAL_PORT:-8000}:8000"
+    volumes:
+      - dev_db_data:/mydata
+    networks:
+      - dev-db-net
+
+  bucketows-ollama:
+    image: ollama/ollama:0.13.5
+    ports:
+      - "127.0.0.1:${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - dev_ollama_data:/root/.ollama
+    networks:
+      - dev-ai-net
+
+  bucketows-clamav:
+    image: clamav/clamav:1.4.2
+    volumes:
+      - dev_clamav_data:/var/lib/clamav
+    networks:
+      - dev-scan-net
+
+  bucketows-egress:
+    build:
+      context: ..
+      dockerfile: docker/egress.Dockerfile
+    environment:
+      - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
+    networks:
+      - dev-egress-net
+
+  bucketows-api:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment:
+      - APP_ENV=development
+      - APP_LOCALE=pt-BR
+      - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows
+      - SURREAL_DATABASE=bucketows
+      - SURREAL_USER=dev_root
+      - SURREAL_PASSWORD=dev_root_password_change
+      - APP_SECRET=dev-only-app-secret-not-for-production-32bytes
+      - SESSION_SECRET=dev-only-session-secret-not-for-prod-32bytes
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY=dev-only-encryption-key-not-for-production
+      - STORAGE_ROOT=/data/vault
+      - OLLAMA_BASE_URL=http://bucketows-ollama:11434
+      - OLLAMA_API_BASE=http://bucketows-ollama:11434
+      - CLAMAV_HOST=bucketows-clamav
+      - CLAMAV_PORT=3310
+      - CLAMAV_REQUIRED=${CLAMAV_REQUIRED:-false}
+      - GPU_CONCURRENCY=1
+      - ALLOW_EXTERNAL_AI=false
+      - ALLOW_PUBLIC_REGISTRATION=false
+      - ALLOW_EXTERNAL_TELEMETRY=false
+      - EGRESS_PROXY_URL=http://bucketows-egress:8080
+    ports:
+      - "127.0.0.1:${API_PORT:-5055}:5055"
+    volumes:
+      - dev_vault_data:/data/vault
+    networks:
+      - dev-edge-net
+      - dev-db-net
+      - dev-ai-net
+      - dev-scan-net
+      - dev-egress-net
+    depends_on:
+      - bucketows-db
+
+  bucketows-worker:
+    build:
+      context: ..
+      dockerfile: docker/worker.Dockerfile
+    environment:
+      - APP_ENV=development
+      - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows
+      - SURREAL_DATABASE=bucketows
+      - SURREAL_USER=dev_root
+      - SURREAL_PASSWORD=dev_root_password_change
+      - STORAGE_ROOT=/data/vault
+      - OLLAMA_BASE_URL=http://bucketows-ollama:11434
+      - CLAMAV_HOST=bucketows-clamav
+      - CLAMAV_PORT=3310
+      - WORKER_CONCURRENCY=1
+      - GPU_CONCURRENCY=1
+      - ALLOW_EXTERNAL_AI=false
+      - ALLOW_EXTERNAL_TELEMETRY=false
+    volumes:
+      - dev_vault_data:/data/vault
+    networks:
+      - dev-db-net
+      - dev-ai-net
+      - dev-scan-net
+    depends_on:
+      - bucketows-db
+
+  bucketows-transcriber:
+    build:
+      context: ..
+      dockerfile: docker/transcriber.Dockerfile
+    environment:
+      - APP_ENV=development
+      - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows
+      - SURREAL_DATABASE=bucketows
+      - SURREAL_USER=dev_root
+      - SURREAL_PASSWORD=dev_root_password_change
+      - STORAGE_ROOT=/data/vault
+      - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - WHISPER_DEVICE=cpu
+      - WHISPER_COMPUTE_TYPE=int8
+    volumes:
+      - dev_vault_data:/data/vault
+      - dev_whisper_models:/models/whisper
+    networks:
+      - dev-db-net
+    depends_on:
+      - bucketows-db
+
+  bucketows-web:
+    build:
+      context: ..
+      dockerfile: docker/web.Dockerfile
+      args:
+        - INTERNAL_API_URL=http://bucketows-api:5055
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - API_URL=/api
+      - INTERNAL_API_URL=http://bucketows-api:5055
+      - APP_LOCALE=pt-BR
+      - NEXT_TELEMETRY_DISABLED=1
+    ports:
+      - "127.0.0.1:${WEB_PORT:-3000}:3000"
+    networks:
+      - dev-edge-net
+    depends_on:
+      - bucketows-api
+
+volumes:
+  dev_db_data:
+  dev_ollama_data:
+  dev_clamav_data:
+  dev_vault_data:
+  dev_whisper_models:
+
+networks:
+  dev-edge-net:
+  dev-db-net:
+    internal: true
+  dev-ai-net:
+    internal: true
+  dev-scan-net:
+    internal: true
+  dev-egress-net:
+    internal: true

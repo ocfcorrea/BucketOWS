@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 280 64" fill="none" role="img" aria-label="BucketOWS Light Logo">
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#0F172A"/>
+  <path d="M18 20C18 16.6863 24.268 14 32 14C39.732 14 46 16.6863 46 20V42C46 45.3137 39.732 48 32 48C24.268 48 18 45.3137 18 42V20Z" stroke="#2563EB" stroke-width="3"/>
+  <ellipse cx="32" cy="20" rx="14" ry="5" stroke="#06B6D4" stroke-width="2.5"/>
+  <circle cx="26" cy="28" r="2.5" fill="#10B981"/>
+  <circle cx="38" cy="28" r="2.5" fill="#06B6D4"/>
+  <circle cx="32" cy="41" r="2.5" fill="#F8FAFC"/>
+  <path d="M26 28L38 28M26 28L32 41M38 28L32 41" stroke="#F8FAFC" stroke-opacity="0.7" stroke-width="1.6"/>
+  <text x="76" y="39" fill="#0F172A" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="28" font-weight="800" letter-spacing="-0.5">Bucket<tspan fill="#2563EB">OWS</tspan></text>
+  <text x="77" y="53" fill="#475569" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="10.5" font-weight="600" letter-spacing="1.4">BASE DE CONHECIMENTO PRIVADA</text>
+</svg>

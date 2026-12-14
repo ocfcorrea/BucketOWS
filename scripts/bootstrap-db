@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bootstrap idempotente do namespace, database e usuários dedicados no SurrealDB v2
+exec python3 -m open_notebook.cli.db bootstrap "$@"

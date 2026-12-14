@@ -1,0 +1,28 @@
+-- Rollback da Migration 30 (apenas para ambientes de desenvolvimento/teste)
+REMOVE FUNCTION IF EXISTS fn::bucketows_text_search;
+REMOVE FUNCTION IF EXISTS fn::bucketows_vector_search;
+REMOVE TABLE IF EXISTS backup_record;
+REMOVE TABLE IF EXISTS deletion_tombstone;
+REMOVE TABLE IF EXISTS security_event;
+REMOVE TABLE IF EXISTS audit_event;
+REMOVE TABLE IF EXISTS bucket_chat_message;
+REMOVE TABLE IF EXISTS bucket_chat_session;
+REMOVE TABLE IF NOT EXISTS transcript_segment;
+REMOVE TABLE IF EXISTS transcript;
+REMOVE TABLE IF EXISTS extracted_chunk;
+REMOVE TABLE IF EXISTS document_version;
+REMOVE TABLE IF EXISTS document;
+REMOVE TABLE IF EXISTS file_object;
+REMOVE TABLE IF EXISTS folder;
+REMOVE TABLE IF EXISTS library;
+REMOVE TABLE IF EXISTS api_token;
+REMOVE TABLE IF EXISTS service_account;
+REMOVE TABLE IF EXISTS permission_rule;
+REMOVE TABLE IF EXISTS role_assignment;
+REMOVE TABLE IF EXISTS user_group;
+REMOVE TABLE IF EXISTS role;
+REMOVE TABLE IF EXISTS recovery_token;
+REMOVE TABLE IF EXISTS user_session;
+REMOVE TABLE IF EXISTS user_credential;
+REMOVE TABLE IF EXISTS user_identity;
+REMOVE TABLE IF EXISTS user;

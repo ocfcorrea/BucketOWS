@@ -1,0 +1,13 @@
+# BucketOWS — Override para Execução Exclusiva em CPU (Docker Desktop / Sem GPU NVIDIA)
+# Uso: docker compose -p bucketows-dev -f deploy/compose.development.yml -f deploy/compose.cpu.yml up -d
+services:
+  bucketows-ollama:
+    environment:
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_MAX_LOADED_MODELS=1
+
+  bucketows-transcriber:
+    environment:
+      - WHISPER_DEVICE=cpu
+      - WHISPER_COMPUTE_TYPE=int8
+      - WHISPER_MODEL=${WHISPER_MODEL:-tiny}

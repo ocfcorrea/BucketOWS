@@ -1,0 +1,189 @@
+# BucketOWS — Produção no Coolify (conecta-se a bucketows-db, bucketows-ollama e bucketows-clamav existentes)
+# IMPORTANTE: Publicar exclusivamente bucketows-web (porta 3000) no proxy do Coolify.
+# NÃO habilitar "Connect to Predefined Network" nos serviços internos.
+
+services:
+  bucketows-web:
+    build:
+      context: ..
+      dockerfile: docker/web.Dockerfile
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - API_URL=/api
+      - INTERNAL_API_URL=http://bucketows-api:5055
+      - APP_LOCALE=${APP_LOCALE:-pt-BR}
+      - NEXT_TELEMETRY_DISABLED=1
+    networks:
+      - bucketows-edge-net
+    depends_on:
+      bucketows-api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    restart: unless-stopped
+
+  bucketows-api:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment:
+      - APP_NAME=${APP_NAME:-BucketOWS}
+      - APP_ENV=production
+      - APP_LOCALE=${APP_LOCALE:-pt-BR}
+      - APP_TIMEZONE=${APP_TIMEZONE:-America/Sao_Paulo}
+      - APP_BASE_URL=${APP_BASE_URL:?Defina APP_BASE_URL}
+      - SURREAL_URL=${SURREAL_URL:-ws://bucketows-db:8000/rpc}
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_USER:?Defina SURREAL_USER}
+      - SURREAL_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
+      - APP_SECRET=${APP_SECRET:?Defina APP_SECRET}
+      - SESSION_SECRET=${SESSION_SECRET:?Defina SESSION_SECRET}
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY=${OPEN_NOTEBOOK_ENCRYPTION_KEY:?Defina OPEN_NOTEBOOK_ENCRYPTION_KEY}
+      - STORAGE_ROOT=/data/vault
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://bucketows-ollama:11434}
+      - OLLAMA_API_BASE=${OLLAMA_API_BASE:-http://bucketows-ollama:11434}
+      - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
+      - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
+      - CLAMAV_HOST=${CLAMAV_HOST:-bucketows-clamav}
+      - CLAMAV_PORT=${CLAMAV_PORT:-3310}
+      - CLAMAV_REQUIRED=${CLAMAV_REQUIRED:-true}
+      - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-500}
+      - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
+      - ALLOW_PUBLIC_REGISTRATION=false
+      - ALLOW_EXTERNAL_TELEMETRY=false
+      - EGRESS_PROXY_URL=http://bucketows-egress:8080
+      - GOOGLE_AUTH_ENABLED=${GOOGLE_AUTH_ENABLED:-false}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - SECRET_PROVIDER=${SECRET_PROVIDER:-environment}
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/originals:/data/vault/originals
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/quarantine:/data/vault/quarantine
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/derivatives:/data/vault/derivatives:ro
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/extracted:/data/vault/extracted:ro
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/transcripts:/data/vault/transcripts:ro
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/previews:/data/vault/previews:ro
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/logs:/app/logs
+    networks:
+      - bucketows-edge-net
+      - bucketows-db-net
+      - bucketows-ai-net
+      - bucketows-scan-net
+      - bucketows-egress-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  bucketows-worker:
+    build:
+      context: ..
+      dockerfile: docker/worker.Dockerfile
+    environment:
+      - APP_ENV=production
+      - SURREAL_URL=${SURREAL_URL:-ws://bucketows-db:8000/rpc}
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_USER:?Defina SURREAL_USER}
+      - SURREAL_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY=${OPEN_NOTEBOOK_ENCRYPTION_KEY:?Defina OPEN_NOTEBOOK_ENCRYPTION_KEY}
+      - STORAGE_ROOT=/data/vault
+      - OLLAMA_BASE_URL=${OLLAMA_BASE_URL:-http://bucketows-ollama:11434}
+      - OLLAMA_API_BASE=${OLLAMA_API_BASE:-http://bucketows-ollama:11434}
+      - CLAMAV_HOST=${CLAMAV_HOST:-bucketows-clamav}
+      - CLAMAV_PORT=${CLAMAV_PORT:-3310}
+      - CLAMAV_REQUIRED=${CLAMAV_REQUIRED:-true}
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-1}
+      - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
+      - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
+      - ALLOW_EXTERNAL_TELEMETRY=false
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/originals:/data/vault/originals
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/quarantine:/data/vault/quarantine
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/derivatives:/data/vault/derivatives
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/extracted:/data/vault/extracted
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/previews:/data/vault/previews
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/tmp:/data/vault/tmp
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/embeddings:/models/embeddings
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ocr:/models/ocr
+    networks:
+      - bucketows-db-net
+      - bucketows-ai-net
+      - bucketows-scan-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  bucketows-transcriber:
+    build:
+      context: ..
+      dockerfile: docker/transcriber.Dockerfile
+    environment:
+      - APP_ENV=production
+      - SURREAL_URL=${SURREAL_URL:-ws://bucketows-db:8000/rpc}
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_USER:?Defina SURREAL_USER}
+      - SURREAL_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
+      - STORAGE_ROOT=/data/vault
+      - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
+      - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-int8}
+      - WHISPER_MODEL_PATH=/models/whisper
+      - WORKER_CONCURRENCY=1
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/originals:/data/vault/originals:ro
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/transcripts:/data/vault/transcripts
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/tmp:/data/vault/tmp
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
+    networks:
+      - bucketows-db-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+  bucketows-egress:
+    build:
+      context: ..
+      dockerfile: docker/egress.Dockerfile
+    environment:
+      - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
+      - EGRESS_SHARED_TOKEN=${APP_SECRET:?Defina APP_SECRET}
+    networks:
+      - bucketows-egress-net
+      - bucketows-outbound-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    restart: unless-stopped
+
+networks:
+  bucketows-edge-net:
+    internal: false
+  bucketows-egress-net:
+    internal: true
+  bucketows-outbound-net:
+    internal: false
+  bucketows-db-net:
+    external: true
+  bucketows-ai-net:
+    external: true
+  bucketows-scan-net:
+    external: true

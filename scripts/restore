@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Restauração controlada em diretório isolado (nunca sobrescreve produção automaticamente)
+SNAPSHOT_ID="${1:-latest}"
+TARGET_DIR="${2:-/backup/restore-isolated-$(date -u +%Y%m%dT%H%M%SZ)}"
+
+: "${RESTIC_REPOSITORY:?Defina RESTIC_REPOSITORY}"
+: "${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}"
+
+echo "[BucketOWS Restore] Restaurando snapshot '${SNAPSHOT_ID}' em ambiente isolado: ${TARGET_DIR}"
+mkdir -p "$TARGET_DIR"
+restic restore "$SNAPSHOT_ID" --target "$TARGET_DIR"
+
+echo "[BucketOWS Restore] Validando arquivos restaurados..."
+find "$TARGET_DIR" -maxdepth 4 -type f | head -n 30
+echo "[BucketOWS Restore] Restauração isolada concluída. Revise manifestos, reaplique tombstones e promova somente após validação."

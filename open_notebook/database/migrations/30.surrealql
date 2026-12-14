@@ -1,0 +1,382 @@
+-- Migration 30: BucketOWS multi-tenant schema, RBAC, Vault, Transcripts, Audit, Egress & Scoped RAG
+
+-- =============================================================================
+-- IDENTIDADE, AUTENTICAÇÃO E SESSÕES
+-- =============================================================================
+DEFINE TABLE IF NOT EXISTS user SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS username ON TABLE user TYPE string;
+DEFINE FIELD IF NOT EXISTS full_name ON TABLE user TYPE string;
+DEFINE FIELD IF NOT EXISTS email ON TABLE user TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS email_verified ON TABLE user TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS status ON TABLE user TYPE string DEFAULT 'active';
+DEFINE FIELD IF NOT EXISTS is_emergency_admin ON TABLE user TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS mfa_enabled ON TABLE user TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS totp_secret_encrypted ON TABLE user TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS recovery_code_hashes ON TABLE user TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS preferences ON TABLE user FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS permission_epoch ON TABLE user TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE user TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS last_login_at ON TABLE user TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS password_changed_at ON TABLE user TYPE option<datetime>;
+DEFINE INDEX IF NOT EXISTS idx_user_username ON TABLE user FIELDS username UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS user_identity SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS user_id ON TABLE user_identity TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS provider ON TABLE user_identity TYPE string;
+DEFINE FIELD IF NOT EXISTS subject ON TABLE user_identity TYPE string;
+DEFINE FIELD IF NOT EXISTS email_at_link ON TABLE user_identity TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS verified ON TABLE user_identity TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS active ON TABLE user_identity TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE user_identity TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS last_used_at ON TABLE user_identity TYPE option<datetime>;
+DEFINE INDEX IF NOT EXISTS idx_identity_provider_sub ON TABLE user_identity FIELDS provider, subject UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS user_credential SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS user_id ON TABLE user_credential TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS password_hash ON TABLE user_credential TYPE string;
+DEFINE FIELD IF NOT EXISTS algorithm ON TABLE user_credential TYPE string DEFAULT 'argon2id';
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE user_credential TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE user_credential TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_user_cred_user ON TABLE user_credential FIELDS user_id UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS user_session SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS user_id ON TABLE user_session TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS token_hash ON TABLE user_session TYPE string;
+DEFINE FIELD IF NOT EXISTS csrf_token ON TABLE user_session TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE user_session TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS last_activity_at ON TABLE user_session TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE user_session TYPE datetime;
+DEFINE FIELD IF NOT EXISTS idle_timeout_minutes ON TABLE user_session TYPE int DEFAULT 60;
+DEFINE FIELD IF NOT EXISTS ip_address ON TABLE user_session TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS user_agent ON TABLE user_session TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS revoked ON TABLE user_session TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS revoked_reason ON TABLE user_session TYPE option<string>;
+DEFINE INDEX IF NOT EXISTS idx_session_hash ON TABLE user_session FIELDS token_hash UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_session_user ON TABLE user_session FIELDS user_id;
+
+DEFINE TABLE IF NOT EXISTS recovery_token SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS user_id ON TABLE recovery_token TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS token_hash ON TABLE recovery_token TYPE string;
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE recovery_token TYPE datetime;
+DEFINE FIELD IF NOT EXISTS used ON TABLE recovery_token TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS created_by ON TABLE recovery_token TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE recovery_token TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_recovery_hash ON TABLE recovery_token FIELDS token_hash UNIQUE;
+
+-- =============================================================================
+-- AUTORIZAÇÃO (PAPÉIS, GRUPOS, ESCOPOS E CONTAS DE SERVIÇO)
+-- =============================================================================
+DEFINE TABLE IF NOT EXISTS role SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS name ON TABLE role TYPE string;
+DEFINE FIELD IF NOT EXISTS description ON TABLE role TYPE string;
+DEFINE FIELD IF NOT EXISTS is_system_role ON TABLE role TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS is_protected ON TABLE role TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS active ON TABLE role TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS permissions ON TABLE role TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS applicable_scopes ON TABLE role TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS version ON TABLE role TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS created_by ON TABLE role TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE role TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE role TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS user_group SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS name ON TABLE user_group TYPE string;
+DEFINE FIELD IF NOT EXISTS description ON TABLE user_group TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS member_user_ids ON TABLE user_group TYPE array<record<user>> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE user_group TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_group_name ON TABLE user_group FIELDS name UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS role_assignment SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS subject_type ON TABLE role_assignment TYPE string;
+DEFINE FIELD IF NOT EXISTS subject_id ON TABLE role_assignment TYPE string;
+DEFINE FIELD IF NOT EXISTS role_id ON TABLE role_assignment TYPE string;
+DEFINE FIELD IF NOT EXISTS scope_type ON TABLE role_assignment TYPE string;
+DEFINE FIELD IF NOT EXISTS scope_id ON TABLE role_assignment TYPE string;
+DEFINE FIELD IF NOT EXISTS granted_by ON TABLE role_assignment TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE role_assignment TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_role_assign_scope ON TABLE role_assignment FIELDS scope_type, scope_id;
+
+DEFINE TABLE IF NOT EXISTS permission_rule SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS subject_type ON TABLE permission_rule TYPE string;
+DEFINE FIELD IF NOT EXISTS subject_id ON TABLE permission_rule TYPE string;
+DEFINE FIELD IF NOT EXISTS scope_type ON TABLE permission_rule TYPE string;
+DEFINE FIELD IF NOT EXISTS scope_id ON TABLE permission_rule TYPE string;
+DEFINE FIELD IF NOT EXISTS permission ON TABLE permission_rule TYPE string;
+DEFINE FIELD IF NOT EXISTS effect ON TABLE permission_rule TYPE string;
+DEFINE FIELD IF NOT EXISTS granted_by ON TABLE permission_rule TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE permission_rule TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_perm_rule_scope ON TABLE permission_rule FIELDS scope_type, scope_id;
+
+DEFINE TABLE IF NOT EXISTS service_account SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS name ON TABLE service_account TYPE string;
+DEFINE FIELD IF NOT EXISTS description ON TABLE service_account TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS scopes ON TABLE service_account TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS library_ids ON TABLE service_account TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS active ON TABLE service_account TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS created_by ON TABLE service_account TYPE string;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE service_account TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS api_token SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS service_account_id ON TABLE api_token TYPE record<service_account>;
+DEFINE FIELD IF NOT EXISTS name ON TABLE api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS token_hash ON TABLE api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS prefix ON TABLE api_token TYPE string;
+DEFINE FIELD IF NOT EXISTS scopes ON TABLE api_token TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE api_token TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS revoked ON TABLE api_token TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS last_used_at ON TABLE api_token TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE api_token TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_api_token_hash ON TABLE api_token FIELDS token_hash UNIQUE;
+
+-- =============================================================================
+-- BIBLIOTECAS, DIRETÓRIOS, DOCUMENTOS, VAULT E TRANSCRIÇÕES
+-- =============================================================================
+DEFINE TABLE IF NOT EXISTS library SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS name ON TABLE library TYPE string;
+DEFINE FIELD IF NOT EXISTS description ON TABLE library TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS kind ON TABLE library TYPE string DEFAULT 'private';
+DEFINE FIELD IF NOT EXISTS owner_id ON TABLE library TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS classification ON TABLE library TYPE string DEFAULT 'internal';
+DEFINE FIELD IF NOT EXISTS privacy_policy ON TABLE library FLEXIBLE TYPE object;
+DEFINE FIELD IF NOT EXISTS deleted_at ON TABLE library TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE library TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE library TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS folder SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS library_id ON TABLE folder TYPE record<library>;
+DEFINE FIELD IF NOT EXISTS parent_id ON TABLE folder TYPE option<record<folder>>;
+DEFINE FIELD IF NOT EXISTS name ON TABLE folder TYPE string;
+DEFINE FIELD IF NOT EXISTS owner_id ON TABLE folder TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS inherit_permissions ON TABLE folder TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS classification ON TABLE folder TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS privacy_policy ON TABLE folder FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS deleted_at ON TABLE folder TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE folder TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE folder TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_folder_library ON TABLE folder FIELDS library_id;
+
+DEFINE TABLE IF NOT EXISTS file_object SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS sha256 ON TABLE file_object TYPE string;
+DEFINE FIELD IF NOT EXISTS storage_key ON TABLE file_object TYPE string;
+DEFINE FIELD IF NOT EXISTS size_bytes ON TABLE file_object TYPE int;
+DEFINE FIELD IF NOT EXISTS mime_type ON TABLE file_object TYPE string;
+DEFINE FIELD IF NOT EXISTS quarantine_status ON TABLE file_object TYPE string DEFAULT 'received';
+DEFINE FIELD IF NOT EXISTS av_scan_engine ON TABLE file_object TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS av_scanned_at ON TABLE file_object TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS ref_count ON TABLE file_object TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE file_object TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_file_object_sha ON TABLE file_object FIELDS sha256 UNIQUE;
+
+DEFINE TABLE IF NOT EXISTS document SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS library_id ON TABLE document TYPE record<library>;
+DEFINE FIELD IF NOT EXISTS folder_id ON TABLE document TYPE option<record<folder>>;
+DEFINE FIELD IF NOT EXISTS title ON TABLE document TYPE string;
+DEFINE FIELD IF NOT EXISTS original_filename ON TABLE document TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS format ON TABLE document TYPE string;
+DEFINE FIELD IF NOT EXISTS owner_id ON TABLE document TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS classification ON TABLE document TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS privacy_policy ON TABLE document FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS inherit_permissions ON TABLE document TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS current_version_id ON TABLE document TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS tags ON TABLE document TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS is_favorite ON TABLE document TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS status ON TABLE document TYPE string DEFAULT 'quarantined';
+DEFINE FIELD IF NOT EXISTS deleted_at ON TABLE document TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS purge_after ON TABLE document TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE document TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE document TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_document_library ON TABLE document FIELDS library_id;
+DEFINE INDEX IF NOT EXISTS idx_document_folder ON TABLE document FIELDS folder_id;
+
+DEFINE TABLE IF NOT EXISTS document_version SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS document_id ON TABLE document_version TYPE record<document>;
+DEFINE FIELD IF NOT EXISTS version_number ON TABLE document_version TYPE int;
+DEFINE FIELD IF NOT EXISTS file_object_id ON TABLE document_version TYPE record<file_object>;
+DEFINE FIELD IF NOT EXISTS sha256 ON TABLE document_version TYPE string;
+DEFINE FIELD IF NOT EXISTS extracted_text ON TABLE document_version TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS created_by ON TABLE document_version TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE document_version TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS extracted_chunk SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS document_id ON TABLE extracted_chunk TYPE record<document>;
+DEFINE FIELD IF NOT EXISTS document_version_id ON TABLE extracted_chunk TYPE string;
+DEFINE FIELD IF NOT EXISTS library_id ON TABLE extracted_chunk TYPE record<library>;
+DEFINE FIELD IF NOT EXISTS chunk_index ON TABLE extracted_chunk TYPE int;
+DEFINE FIELD IF NOT EXISTS content ON TABLE extracted_chunk TYPE string;
+DEFINE FIELD IF NOT EXISTS page_number ON TABLE extracted_chunk TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS chapter ON TABLE extracted_chunk TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS section ON TABLE extracted_chunk TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS start_ms ON TABLE extracted_chunk TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS end_ms ON TABLE extracted_chunk TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS embedding ON TABLE extracted_chunk TYPE option<array<float>>;
+DEFINE FIELD IF NOT EXISTS embedding_model ON TABLE extracted_chunk TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS embedding_dim ON TABLE extracted_chunk TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE extracted_chunk TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_chunk_doc ON TABLE extracted_chunk FIELDS document_id;
+
+DEFINE TABLE IF NOT EXISTS transcript SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS document_id ON TABLE transcript TYPE record<document>;
+DEFINE FIELD IF NOT EXISTS document_version_id ON TABLE transcript TYPE string;
+DEFINE FIELD IF NOT EXISTS language ON TABLE transcript TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS model_name ON TABLE transcript TYPE string;
+DEFINE FIELD IF NOT EXISTS version ON TABLE transcript TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE transcript TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE transcript TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_transcript_doc ON TABLE transcript FIELDS document_id;
+
+DEFINE TABLE IF NOT EXISTS transcript_segment SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS transcript_id ON TABLE transcript_segment TYPE record<transcript>;
+DEFINE FIELD IF NOT EXISTS document_id ON TABLE transcript_segment TYPE record<document>;
+DEFINE FIELD IF NOT EXISTS segment_index ON TABLE transcript_segment TYPE int;
+DEFINE FIELD IF NOT EXISTS start_ms ON TABLE transcript_segment TYPE int;
+DEFINE FIELD IF NOT EXISTS end_ms ON TABLE transcript_segment TYPE int;
+DEFINE FIELD IF NOT EXISTS text ON TABLE transcript_segment TYPE string;
+DEFINE FIELD IF NOT EXISTS embedding ON TABLE transcript_segment TYPE option<array<float>>;
+
+-- =============================================================================
+-- CONVERSAS ISOLADAS NO SURREALDB (SUBSTITUI SQLITE GLOBAL - DEC-032)
+-- =============================================================================
+DEFINE TABLE IF NOT EXISTS bucket_chat_session SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS owner_id ON TABLE bucket_chat_session TYPE record<user>;
+DEFINE FIELD IF NOT EXISTS title ON TABLE bucket_chat_session TYPE string;
+DEFINE FIELD IF NOT EXISTS scope_library_ids ON TABLE bucket_chat_session TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS scope_folder_ids ON TABLE bucket_chat_session TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS scope_document_ids ON TABLE bucket_chat_session TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS model_id ON TABLE bucket_chat_session TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS mode ON TABLE bucket_chat_session TYPE string DEFAULT 'library_only';
+DEFINE FIELD IF NOT EXISTS shared_with_user_ids ON TABLE bucket_chat_session TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE bucket_chat_session TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE bucket_chat_session TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_bchat_owner ON TABLE bucket_chat_session FIELDS owner_id;
+
+DEFINE TABLE IF NOT EXISTS bucket_chat_message SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS session_id ON TABLE bucket_chat_message TYPE record<bucket_chat_session>;
+DEFINE FIELD IF NOT EXISTS role ON TABLE bucket_chat_message TYPE string;
+DEFINE FIELD IF NOT EXISTS content ON TABLE bucket_chat_message TYPE string;
+DEFINE FIELD IF NOT EXISTS citations ON TABLE bucket_chat_message FLEXIBLE TYPE array<object> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS source_document_ids ON TABLE bucket_chat_message TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS provider_used ON TABLE bucket_chat_message TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS model_used ON TABLE bucket_chat_message TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE bucket_chat_message TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_bchat_msg_sess ON TABLE bucket_chat_message FIELDS session_id;
+
+-- =============================================================================
+-- AUDITORIA, TOMBSTONES, BACKUP E CONFIGURAÇÕES
+-- =============================================================================
+DEFINE TABLE IF NOT EXISTS audit_event SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS timestamp_utc ON TABLE audit_event TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS actor_id ON TABLE audit_event TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS actor_username ON TABLE audit_event TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS action ON TABLE audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS resource_type ON TABLE audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS resource_id ON TABLE audit_event TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS outcome ON TABLE audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS source_ip ON TABLE audit_event TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS correlation_id ON TABLE audit_event TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS reason ON TABLE audit_event TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS details ON TABLE audit_event FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS previous_hash ON TABLE audit_event TYPE string;
+DEFINE FIELD IF NOT EXISTS event_hash ON TABLE audit_event TYPE string;
+
+DEFINE TABLE IF NOT EXISTS security_event SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS timestamp_utc ON TABLE security_event TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS severity ON TABLE security_event TYPE string;
+DEFINE FIELD IF NOT EXISTS category ON TABLE security_event TYPE string;
+DEFINE FIELD IF NOT EXISTS message ON TABLE security_event TYPE string;
+DEFINE FIELD IF NOT EXISTS actor_id ON TABLE security_event TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS source_ip ON TABLE security_event TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS metadata ON TABLE security_event FLEXIBLE TYPE option<object>;
+
+DEFINE TABLE IF NOT EXISTS deletion_tombstone SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS target_type ON TABLE deletion_tombstone TYPE string;
+DEFINE FIELD IF NOT EXISTS target_id ON TABLE deletion_tombstone TYPE string;
+DEFINE FIELD IF NOT EXISTS deleted_by ON TABLE deletion_tombstone TYPE string;
+DEFINE FIELD IF NOT EXISTS deleted_at ON TABLE deletion_tombstone TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS reason ON TABLE deletion_tombstone TYPE option<string>;
+
+DEFINE TABLE IF NOT EXISTS backup_record SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS snapshot_id ON TABLE backup_record TYPE string;
+DEFINE FIELD IF NOT EXISTS manifest_sha256 ON TABLE backup_record TYPE string;
+DEFINE FIELD IF NOT EXISTS status ON TABLE backup_record TYPE string;
+DEFINE FIELD IF NOT EXISTS size_bytes ON TABLE backup_record TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE backup_record TYPE datetime DEFAULT time::now();
+
+-- =============================================================================
+-- BUSCA TEXTUAL PT-BR / MULTILÍNGUE E BUSCA VETORIAL ESTRITAMENTE ESCOPADA
+-- =============================================================================
+DEFINE ANALYZER IF NOT EXISTS bucketows_pt_analyzer
+    TOKENIZERS blank, class, camel, punct
+    FILTERS ascii, lowercase;
+
+DEFINE INDEX IF NOT EXISTS idx_chunk_content_ft ON TABLE extracted_chunk
+    COLUMNS content SEARCH ANALYZER bucketows_pt_analyzer BM25 HIGHLIGHTS;
+
+DEFINE INDEX IF NOT EXISTS idx_doc_title_ft ON TABLE document
+    COLUMNS title SEARCH ANALYZER bucketows_pt_analyzer BM25 HIGHLIGHTS;
+
+-- REGRA CRÍTICA (Seção 47): Se $allowed_document_ids estiver vazio, retorna [].
+-- Nunca executa pesquisa global.
+DEFINE FUNCTION IF NOT EXISTS fn::bucketows_vector_search(
+    $query_embedding: array<float>,
+    $match_count: int,
+    $min_similarity: float,
+    $allowed_document_ids: array<record<document>>
+) {
+    IF array::len($allowed_document_ids) == 0 {
+        RETURN [];
+    };
+
+    RETURN (
+        SELECT
+            id,
+            document_id,
+            document_version_id,
+            library_id,
+            chunk_index,
+            content,
+            page_number,
+            chapter,
+            section,
+            start_ms,
+            end_ms,
+            vector::similarity::cosine(embedding, $query_embedding) AS similarity
+        FROM extracted_chunk
+        WHERE document_id IN $allowed_document_ids
+            AND embedding != NONE
+            AND array::len(embedding) == array::len($query_embedding)
+            AND vector::similarity::cosine(embedding, $query_embedding) >= $min_similarity
+        ORDER BY similarity DESC
+        LIMIT $match_count
+    );
+};
+
+DEFINE FUNCTION IF NOT EXISTS fn::bucketows_text_search(
+    $query_text: string,
+    $match_count: int,
+    $allowed_document_ids: array<record<document>>
+) {
+    IF array::len($allowed_document_ids) == 0 {
+        RETURN [];
+    };
+
+    RETURN (
+        SELECT
+            id,
+            document_id,
+            document_version_id,
+            library_id,
+            chunk_index,
+            content,
+            page_number,
+            chapter,
+            section,
+            start_ms,
+            end_ms,
+            search::score(1) AS relevance
+        FROM extracted_chunk WITH INDEX idx_chunk_content_ft
+        WHERE content @1@ $query_text
+            AND document_id IN $allowed_document_ids
+        ORDER BY relevance DESC
+        LIMIT $match_count
+    );
+};

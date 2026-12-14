@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verificação de postura de segurança antes de disponibilização
+echo "[BucketOWS] Executando verificação estática e suíte de segurança..."
+uv run pytest tests/security/ -v
+uv run python -m open_notebook.cli.security verify-config
+echo "[BucketOWS] Validação de segurança concluída."

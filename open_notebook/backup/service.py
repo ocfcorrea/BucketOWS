@@ -1,0 +1,171 @@
+"""Coordenação de Backup 3-2-1, Manifestos SHA-256 e Restauração Segura (Módulo L)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Literal, Optional
+from uuid import uuid4
+
+from pydantic import BaseModel, Field
+
+from open_notebook.auth.service import AuthService
+from open_notebook.security.audit import AuditLogger
+from open_notebook.vault.library import DeletionTombstone, LibraryService
+
+
+class BackupManifest(BaseModel):
+    backup_id: str = Field(default_factory=lambda: f"bkp:{uuid4().hex}")
+    timestamp_utc: str = Field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    app_version: str = "1.0.0-bucketows"
+    schema_version: int = 30
+    key_id: str = "k1"
+    database_dump_sha256: str
+    file_hashes: Dict[str, str] = Field(default_factory=dict)
+    document_count: int = 0
+    user_count: int = 0
+    encrypted: bool = True
+    manifest_sha256: str = ""
+
+    def compute_manifest_hash(self) -> str:
+        payload = self.model_dump(exclude={"manifest_sha256"})
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class RestoreExecution(BaseModel):
+    id: str = Field(default_factory=lambda: f"restore:{uuid4().hex}")
+    backup_id: str
+    status: Literal["verified_isolated", "promoted", "failed"]
+    sessions_invalidated: int = 0
+    tombstones_reapplied: int = 0
+    integrity_ok: bool = False
+    executed_by: str
+    executed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class BackupService:
+    """Gerencia criação de manifestos consistentes, verificação e pós-restauração segura."""
+
+    def __init__(
+        self,
+        *,
+        library_service: LibraryService,
+        auth_service: AuthService,
+        audit: AuditLogger,
+    ) -> None:
+        self.library_service = library_service
+        self.auth_service = auth_service
+        self.audit = audit
+        self.manifests: Dict[str, BackupManifest] = {}
+        self.restores: List[RestoreExecution] = []
+        self.last_tested_restore_at: Optional[datetime] = None
+
+    def create_consistent_manifest(
+        self,
+        *,
+        actor_id: str,
+        database_snapshot_bytes: bytes,
+    ) -> BackupManifest:
+        db_sha = hashlib.sha256(database_snapshot_bytes).hexdigest()
+        file_hashes: Dict[str, str] = {}
+        for fobj in self.library_service.file_objects_by_id.values():
+            self.library_service.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
+            file_hashes[fobj.storage_key] = fobj.sha256
+
+        manifest = BackupManifest(
+            database_dump_sha256=db_sha,
+            file_hashes=file_hashes,
+            document_count=len(self.library_service.documents),
+            user_count=len(self.auth_service.users),
+        )
+        manifest.manifest_sha256 = manifest.compute_manifest_hash()
+        self.manifests[manifest.backup_id] = manifest
+        self.audit.record(
+            action="backup.manifest.create",
+            resource_type="backup",
+            resource_id=manifest.backup_id,
+            outcome="success",
+            actor_id=actor_id,
+            details={"files": len(file_hashes), "docs": manifest.document_count},
+        )
+        return manifest
+
+    def verify_manifest(self, manifest: BackupManifest, restored_root: Optional[Path] = None) -> bool:
+        if manifest.manifest_sha256 != manifest.compute_manifest_hash():
+            return False
+        if restored_root is not None:
+            for rel_key, expected_sha in manifest.file_hashes.items():
+                candidate = (restored_root / rel_key).resolve()
+                if not candidate.exists():
+                    return False
+                digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
+                if digest != expected_sha:
+                    return False
+        return True
+
+    def execute_post_restore_hardening(
+        self,
+        *,
+        actor_id: str,
+        backup_id: str,
+        manifest: BackupManifest,
+        tombstones: List[DeletionTombstone],
+        isolated_test: bool = True,
+    ) -> RestoreExecution:
+        """Valida integridade, invalida sessões restauradas e reaplica tombstones (Seção 77 & 80)."""
+        ok = self.verify_manifest(manifest)
+        if not ok:
+            exec_rec = RestoreExecution(
+                backup_id=backup_id,
+                status="failed",
+                integrity_ok=False,
+                executed_by=actor_id,
+            )
+            self.restores.append(exec_rec)
+            raise ValueError("Falha na verificação de integridade do manifesto de backup.")
+
+        # Invalida todas as sessões restauradas para evitar reutilização pós-rollback
+        invalidated = 0
+        for uid in list(self.auth_service.users.keys()):
+            invalidated += self.auth_service.revoke_all_user_sessions(
+                uid, reason="backup_restore", actor_id=actor_id
+            )
+
+        # Reaplica exclusões definitivas registradas após o snapshot
+        reapplied = 0
+        for tomb in tombstones:
+            if tomb.target_type == "document" and tomb.target_id in self.library_service.documents:
+                self.library_service.documents.pop(tomb.target_id, None)
+                reapplied += 1
+
+        now = datetime.now(timezone.utc)
+        if isolated_test:
+            self.last_tested_restore_at = now
+        exec_rec = RestoreExecution(
+            backup_id=backup_id,
+            status="verified_isolated" if isolated_test else "promoted",
+            sessions_invalidated=invalidated,
+            tombstones_reapplied=reapplied,
+            integrity_ok=True,
+            executed_by=actor_id,
+            executed_at=now,
+        )
+        self.restores.append(exec_rec)
+        self.audit.record(
+            action="backup.restore",
+            resource_type="backup",
+            resource_id=backup_id,
+            outcome="success",
+            actor_id=actor_id,
+            details={
+                "isolated_test": isolated_test,
+                "sessions_invalidated": invalidated,
+                "tombstones_reapplied": reapplied,
+            },
+        )
+        return exec_rec

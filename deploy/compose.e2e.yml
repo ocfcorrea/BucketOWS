@@ -1,0 +1,71 @@
+# BucketOWS — Ambiente Ponta a Ponta (E2E Web + API + SurrealDB / Projeto: bucketows-e2e)
+services:
+  bucketows-e2e-db:
+    image: surrealdb/surrealdb:v2.7.0
+    user: "0:0"
+    command: ["start", "--log", "warn", "--user", "e2e_root", "--pass", "e2e_root_password_change", "rocksdb:/mydata/e2e.db"]
+    ports:
+      - "127.0.0.1:${E2E_SURREAL_PORT:-28000}:8000"
+    volumes:
+      - e2e_db_data:/mydata
+    networks:
+      - e2e-internal-net
+
+  bucketows-e2e-api:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment:
+      - APP_ENV=test
+      - APP_LOCALE=pt-BR
+      - SURREAL_URL=ws://bucketows-e2e-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows_e2e
+      - SURREAL_DATABASE=bucketows_e2e
+      - SURREAL_USER=e2e_root
+      - SURREAL_PASSWORD=e2e_root_password_change
+      - APP_SECRET=e2e-only-app-secret-0123456789abcdef
+      - SESSION_SECRET=e2e-only-session-secret-0123456789ab
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY=e2e-only-enc-key-0123456789abcdef
+      - STORAGE_ROOT=/data/vault
+      - CLAMAV_REQUIRED=false
+      - ALLOW_EXTERNAL_AI=false
+      - ALLOW_PUBLIC_REGISTRATION=false
+      - ALLOW_EXTERNAL_TELEMETRY=false
+    ports:
+      - "127.0.0.1:${E2E_API_PORT:-25055}:5055"
+    volumes:
+      - e2e_vault_data:/data/vault
+    networks:
+      - e2e-internal-net
+      - e2e-edge-net
+    depends_on:
+      - bucketows-e2e-db
+
+  bucketows-e2e-web:
+    build:
+      context: ..
+      dockerfile: docker/web.Dockerfile
+      args:
+        - INTERNAL_API_URL=http://bucketows-e2e-api:5055
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - API_URL=/api
+      - INTERNAL_API_URL=http://bucketows-e2e-api:5055
+      - APP_LOCALE=pt-BR
+      - NEXT_TELEMETRY_DISABLED=1
+    ports:
+      - "127.0.0.1:${E2E_WEB_PORT:-23000}:3000"
+    networks:
+      - e2e-edge-net
+    depends_on:
+      - bucketows-e2e-api
+
+volumes:
+  e2e_db_data:
+  e2e_vault_data:
+
+networks:
+  e2e-internal-net:
+    internal: true
+  e2e-edge-net:

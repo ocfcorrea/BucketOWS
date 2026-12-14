@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none" role="img" aria-label="BucketOWS Icon">
+  <defs>
+    <linearGradient id="bkGrad" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14" fill="#0F172A"/>
+  <path d="M18 20C18 16.6863 24.268 14 32 14C39.732 14 46 16.6863 46 20V42C46 45.3137 39.732 48 32 48C24.268 48 18 45.3137 18 42V20Z" stroke="url(#bkGrad)" stroke-width="3"/>
+  <ellipse cx="32" cy="20" rx="14" ry="5" stroke="#06B6D4" stroke-width="2.5"/>
+  <path d="M18 31C18 34.3137 24.268 37 32 37C39.732 37 46 34.3137 46 31" stroke="#2563EB" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="26" cy="28" r="2.5" fill="#10B981"/>
+  <circle cx="38" cy="28" r="2.5" fill="#06B6D4"/>
+  <circle cx="32" cy="41" r="2.5" fill="#F8FAFC"/>
+  <path d="M26 28L38 28M26 28L32 41M38 28L32 41" stroke="#F8FAFC" stroke-opacity="0.7" stroke-width="1.6" stroke-linecap="round"/>
+</svg>

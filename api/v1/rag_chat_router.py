@@ -1,0 +1,230 @@
+"""Router `/api/v1/search`, `/api/v1/chats` e `/api/v1/mcp` (RAG isolado + chat servidor + MCP read-only)."""
+
+from __future__ import annotations
+
+from typing import List, Literal, Optional
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from api.v1.runtime import (
+    AuthenticatedActor,
+    BucketOWSRuntime,
+    get_current_actor,
+    get_runtime,
+    require_permission,
+)
+from open_notebook.auth.models import PermissionCatalog
+
+router = APIRouter(tags=["v1-rag-chat"])
+
+
+class SearchV1Request(BaseModel):
+    query: str = Field(..., min_length=1, max_length=2000)
+    library_ids: Optional[List[str]] = None
+    folder_id: Optional[str] = None
+    include_subfolders: bool = True
+    document_ids: Optional[List[str]] = None
+    tags: Optional[List[str]] = None
+    limit: int = Field(default=10, ge=1, le=50)
+    require_external_compatible: bool = False
+
+
+class CreateChatV1Request(BaseModel):
+    title: str = Field(default="Nova conversa", max_length=200)
+    library_ids: Optional[List[str]] = None
+    folder_id: Optional[str] = None
+    document_ids: Optional[List[str]] = None
+    mode: Literal["library_only", "extended_knowledge"] = "library_only"
+
+
+class ExecuteChatV1Request(BaseModel):
+    session_id: str
+    question: str = Field(..., min_length=1, max_length=8000)
+    credential_id: Optional[str] = None
+    model: str = "gemma4:e2b-it-qat"
+    user_approved_external: bool = False
+
+
+@router.post("/search")
+async def search_v1(
+    payload: SearchV1Request,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.AI_SEARCH)
+    epoch = actor.user.permission_epoch if actor.user else 1
+    hits = rt.rag.search(
+        user_id=actor.actor_id,
+        permission_epoch=epoch,
+        query=payload.query,
+        library_ids=payload.library_ids,
+        folder_id=payload.folder_id,
+        include_subfolders=payload.include_subfolders,
+        document_ids=payload.document_ids,
+        tags=payload.tags,
+        limit=payload.limit,
+        require_external_compatible=payload.require_external_compatible,
+    )
+    return {
+        "total": len(hits),
+        "hits": [h.model_dump(mode="json") for h in hits],
+    }
+
+
+@router.post("/chats", status_code=201)
+async def create_chat_v1(
+    payload: CreateChatV1Request,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    try:
+        sess = rt.chat.create_session(
+            actor_id=actor.actor_id,
+            title=payload.title,
+            library_ids=payload.library_ids,
+            folder_id=payload.folder_id,
+            document_ids=payload.document_ids,
+            mode=payload.mode,
+        )
+        return sess.model_dump(mode="json")
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.get("/chats")
+async def list_chats_v1(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.CHATS_READ_OWN)
+    return [
+        s.model_dump(mode="json")
+        for s in rt.chat.sessions.values()
+        if s.owner_id == actor.actor_id or actor.actor_id in s.shared_with_user_ids
+    ]
+
+
+@router.get("/chats/{session_id}/messages")
+async def get_chat_messages_v1(
+    session_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    try:
+        msgs = rt.chat.get_session_messages(actor_id=actor.actor_id, session_id=session_id)
+        return [m.model_dump(mode="json") for m in msgs]
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+
+@router.post("/chats/execute")
+async def execute_chat_v1(
+    payload: ExecuteChatV1Request,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Monta contexto exclusivamente no servidor e aplica EgressPolicyGuard antes de chamar IA."""
+    require_permission(rt, actor, PermissionCatalog.AI_CHAT_LOCAL)
+    epoch = actor.user.permission_epoch if actor.user else 1
+    try:
+        hits, grounded_prompt = rt.chat.build_server_context(
+            actor_id=actor.actor_id,
+            permission_epoch=epoch,
+            session_id=payload.session_id,
+            question=payload.question,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    if payload.credential_id:
+        cred = rt.ai_client.credentials.get(payload.credential_id)
+        if not cred:
+            raise HTTPException(status_code=404, detail="Credencial de IA não encontrada.")
+        if not cred.is_local:
+            require_permission(rt, actor, PermissionCatalog.AI_CHAT_EXTERNAL)
+        classes = [h.classification for h in hits]
+        ext_allowed = all(
+            rt.library.effective_privacy_policy(h.document_id).external_query_allowed
+            for h in hits
+        )
+        try:
+            cfg, _dlp = rt.ai_client.resolve_isolated_config(
+                credential_id=payload.credential_id,
+                model=payload.model,
+                user_id=actor.actor_id,
+                library_ids=sorted({h.library_id for h in hits}),
+                classifications=classes,
+                resource_external_allowed=ext_allowed,
+                user_approved_transfer=payload.user_approved_external,
+                payload_text=grounded_prompt,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        provider_used = cfg.provider
+        model_used = cfg.model
+        base_url = cfg.base_url or "http://bucketows-ollama:11434"
+    else:
+        provider_used = "ollama"
+        model_used = payload.model
+        base_url = "http://bucketows-ollama:11434"
+
+    if not hits and rt.chat.sessions[payload.session_id].mode == "library_only":
+        answer_text = (
+            "As fontes autorizadas selecionadas não contêm evidências suficientes para "
+            "responder a esta pergunta."
+        )
+    else:
+        if provider_used == "ollama":
+            try:
+                answer_text = await rt.ai_client.call_ollama_chat(
+                    base_url=base_url, model=model_used, prompt=grounded_prompt
+                )
+            except Exception as exc:
+                # Nunca realiza fallback silencioso para provedor externo
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"Serviço local Ollama indisponível ({type(exc).__name__}). "
+                    "Nenhum fallback externo automático foi executado.",
+                ) from exc
+        else:
+            raise HTTPException(
+                status_code=501,
+                detail="Execução direta externa deve transitar pelo gateway bucketows-egress.",
+            )
+
+    u_msg, a_msg = rt.chat.record_turn(
+        actor_id=actor.actor_id,
+        session_id=payload.session_id,
+        question=payload.question,
+        answer=answer_text,
+        hits=hits,
+        provider_used=provider_used,
+        model_used=model_used,
+    )
+    return {
+        "user_message": u_msg.model_dump(mode="json"),
+        "assistant_message": a_msg.model_dump(mode="json"),
+    }
+
+
+@router.get("/mcp/tools")
+async def list_mcp_readonly_tools(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Lista ferramentas MCP somente leitura autorizadas ao ator (Seção 88)."""
+    require_permission(rt, actor, PermissionCatalog.MCP_ACCESS)
+    return {
+        "mode": "read_only",
+        "tools": [
+            {"name": "list_authorized_libraries", "description": "Lista bibliotecas autorizadas ao usuário."},
+            {"name": "search_documents", "description": "Pesquisa híbrida em documentos autorizados."},
+            {"name": "get_document_metadata", "description": "Consulta metadados de documento autorizado."},
+            {"name": "get_transcript", "description": "Consulta transcrição com timestamps."},
+        ],
+    }

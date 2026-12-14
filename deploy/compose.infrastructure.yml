@@ -1,0 +1,88 @@
+# Infraestrutura persistente compartilhada do BucketOWS (implantar como recurso independente no Coolify)
+# Pré-requisito: criar redes externas internas:
+#   docker network create --internal bucketows-db-net
+#   docker network create --internal bucketows-ai-net
+#   docker network create --internal bucketows-scan-net
+
+services:
+  bucketows-db:
+    image: surrealdb/surrealdb:v2.7.0
+    container_name: bucketows-db
+    command:
+      - start
+      - --log
+      - info
+      - --user
+      - ${SURREAL_ROOT_USER:?Defina SURREAL_ROOT_USER}
+      - --pass
+      - ${SURREAL_ROOT_PASSWORD:?Defina SURREAL_ROOT_PASSWORD}
+      - rocksdb:/mydata/bucketows.db
+    user: "10001:10001"
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/database:/mydata
+    networks:
+      - bucketows-db-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/surreal", "isready", "--conn", "http://127.0.0.1:8000"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  bucketows-ollama:
+    image: ollama/ollama:0.13.5
+    container_name: bucketows-ollama
+    environment:
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_KEEP_ALIVE=5m
+      - OLLAMA_FLASH_ATTENTION=1
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ollama:/root/.ollama
+    networks:
+      - bucketows-ai-net
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  bucketows-clamav:
+    image: clamav/clamav:1.4.2
+    container_name: bucketows-clamav
+    environment:
+      - CLAMAV_NO_FRESHCLAM=false
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/clamav:/var/lib/clamav
+    networks:
+      - bucketows-scan-net
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/clamdcheck.sh"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+
+networks:
+  bucketows-db-net:
+    external: true
+  bucketows-ai-net:
+    external: true
+  bucketows-scan-net:
+    external: true

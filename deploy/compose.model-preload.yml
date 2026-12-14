@@ -1,0 +1,23 @@
+# BucketOWS — Pré-carregamento Controlado de Modelos Locais (execução pontual sob demanda)
+services:
+  ollama-preload:
+    image: ollama/ollama:0.13.5
+    environment:
+      - OLLAMA_HOST=http://bucketows-ollama:11434
+      - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
+      - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        ollama pull "$${DEFAULT_CHAT_MODEL}" && \
+        ollama pull "$${DEFAULT_EMBEDDING_MODEL}" && \
+        ollama list
+    networks:
+      - bucketows-ai-net
+      - preload-net
+
+networks:
+  bucketows-ai-net:
+    external: true
+  preload-net:
+    internal: false

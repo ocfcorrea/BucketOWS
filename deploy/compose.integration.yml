@@ -1,0 +1,48 @@
+# BucketOWS — Ambiente de Testes de Integração Reais (Docker Desktop / Projeto: bucketows-integration)
+services:
+  bucketows-int-db:
+    image: surrealdb/surrealdb:v2.7.0
+    user: "0:0"
+    command: ["start", "--log", "warn", "--user", "int_root", "--pass", "int_root_password_change", "rocksdb:/mydata/int.db"]
+    ports:
+      - "127.0.0.1:${INT_SURREAL_PORT:-18000}:8000"
+    volumes:
+      - int_db_data:/mydata
+    networks:
+      - int-net
+
+  bucketows-int-api:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment:
+      - APP_ENV=test
+      - APP_LOCALE=pt-BR
+      - SURREAL_URL=ws://bucketows-int-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows_int
+      - SURREAL_DATABASE=bucketows_int
+      - SURREAL_USER=int_root
+      - SURREAL_PASSWORD=int_root_password_change
+      - APP_SECRET=integration-only-app-secret-0123456789abcdef
+      - SESSION_SECRET=integration-only-session-secret-0123456789ab
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY=integration-only-enc-key-0123456789abcdef
+      - STORAGE_ROOT=/data/vault
+      - CLAMAV_REQUIRED=false
+      - ALLOW_EXTERNAL_AI=false
+      - ALLOW_PUBLIC_REGISTRATION=false
+      - ALLOW_EXTERNAL_TELEMETRY=false
+    ports:
+      - "127.0.0.1:${INT_API_PORT:-15055}:5055"
+    volumes:
+      - int_vault_data:/data/vault
+    networks:
+      - int-net
+    depends_on:
+      - bucketows-int-db
+
+volumes:
+  int_db_data:
+  int_vault_data:
+
+networks:
+  int-net:

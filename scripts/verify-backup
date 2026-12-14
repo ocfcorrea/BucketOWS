@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Verificação de integridade do repositório e snapshots Restic
+: "${RESTIC_REPOSITORY:?Defina RESTIC_REPOSITORY}"
+: "${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}"
+
+echo "[BucketOWS Verify] Verificando integridade criptográfica do repositório Restic..."
+restic check --read-data-subset=10%
+restic snapshots --last
+echo "[BucketOWS Verify] Verificação concluída."

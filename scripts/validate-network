@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Inspeção somente leitura das redes Docker efetivamente associadas aos containers BucketOWS
+echo "[BucketOWS] Inspecionando isolamento de redes internas..."
+
+for net in bucketows-db-net bucketows-ai-net bucketows-scan-net; do
+  if docker network inspect "$net" >/dev/null 2>&1; then
+    internal=$(docker network inspect "$net" --format '{{.Internal}}')
+    echo "Rede $net -> Internal=$internal"
+    if [[ "$internal" != "true" ]]; then
+      echo "ALERTA DE SEGURANÇA: $net deve ser criada com --internal!" >&2
+      exit 1
+    fi
+  else
+    echo "AVISO: Rede $net não encontrada neste host."
+  fi
+done
+
+for svc in bucketows-db bucketows-ollama bucketows-clamav bucketows-worker bucketows-transcriber; do
+  if docker ps --format '{{.Names}}' | grep -qx "$svc"; then
+    nets=$(docker inspect "$svc" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')
+    echo "Container $svc conectado em: $nets"
+  fi
+done

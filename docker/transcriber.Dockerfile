@@ -1,0 +1,39 @@
+# BucketOWS Transcriber (FFmpeg + Faster Whisper CPU/Opcional GPU)
+FROM python:3.12-slim-trixie
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 bucketows \
+    && useradd --uid 10001 --gid 10001 --shell /bin/false --create-home bucketows
+
+RUN python -m venv /app/.venv \
+    && /app/.venv/bin/pip install --no-cache-dir \
+    faster-whisper==1.2.1 \
+    pydantic==2.12.5 \
+    surrealdb==1.0.8 \
+    surreal-commands==1.3.1 \
+    loguru==0.7.3
+
+COPY --chown=10001:10001 open_notebook ./open_notebook
+COPY --chown=10001:10001 commands ./commands
+COPY --chown=10001:10001 pyproject.toml ./
+
+RUN mkdir -p /data/vault/originals /data/vault/transcripts /data/vault/tmp /models/whisper \
+    && chown -R 10001:10001 /data/vault /models/whisper
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    VIRTUAL_ENV=/app/.venv \
+    WHISPER_MODEL=small \
+    WHISPER_DEVICE=cpu \
+    WHISPER_COMPUTE_TYPE=int8 \
+    WHISPER_MODEL_PATH=/models/whisper
+
+USER 10001:10001
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD ffmpeg -version >/dev/null 2>&1 || exit 1
+
+CMD ["python", "-m", "commands.transcriber_worker"]

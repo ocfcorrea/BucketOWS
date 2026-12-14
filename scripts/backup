@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Backup consistente SurrealDB + Vault com manifesto SHA-256 e Restic criptografado
+STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+STAGING="/backup/staging/${STAMP}"
+MANIFEST="/backup/manifests/manifest-${STAMP}.json"
+
+: "${SURREAL_HTTP_URL:?Defina SURREAL_HTTP_URL}"
+: "${SURREAL_NAMESPACE:?Defina SURREAL_NAMESPACE}"
+: "${SURREAL_DATABASE:?Defina SURREAL_DATABASE}"
+: "${SURREAL_USER:?Defina SURREAL_USER}"
+: "${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}"
+: "${RESTIC_REPOSITORY:?Defina RESTIC_REPOSITORY}"
+: "${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}"
+
+mkdir -p "$STAGING" /backup/manifests
+trap 'rm -rf "$STAGING"' EXIT
+
+echo "[BucketOWS Backup] Exportando banco SurrealDB (${SURREAL_NAMESPACE}/${SURREAL_DATABASE})..."
+surreal export \
+  --conn "$SURREAL_HTTP_URL" \
+  --user "$SURREAL_USER" \
+  --pass "$SURREAL_PASSWORD" \
+  --ns "$SURREAL_NAMESPACE" \
+  --db "$SURREAL_DATABASE" \
+  "$STAGING/database.surql"
+
+if [[ ! -s "$STAGING/database.surql" ]]; then
+  echo "ERRO: Exportação do banco resultou em arquivo vazio." >&2
+  exit 1
+fi
+
+DB_SHA256="$(sha256sum "$STAGING/database.surql" | awk '{print $1}')"
+VAULT_COUNT="$(find /data/vault/originals -type f 2>/dev/null | wc -l | tr -d ' ')"
+
+cat > "$MANIFEST" <<EOF
+{
+  "timestamp_utc": "${STAMP}",
+  "app": "BucketOWS",
+  "surreal_namespace": "${SURREAL_NAMESPACE}",
+  "surreal_database": "${SURREAL_DATABASE}",
+  "database_dump_sha256": "${DB_SHA256}",
+  "vault_originals_count": ${VAULT_COUNT}
+}
+EOF
+
+echo "[BucketOWS Backup] Inicializando/enviando snapshot criptografado Restic..."
+restic snapshots >/dev/null 2>&1 || restic init
+restic backup \
+  --tag "bucketows" \
+  --tag "stamp:${STAMP}" \
+  "$STAGING/database.surql" \
+  "$MANIFEST" \
+  /data/vault/originals \
+  /data/vault/extracted \
+  /data/vault/transcripts
+
+echo "[BucketOWS Backup] Aplicando política de retenção (14d / 8w / 12m)..."
+restic forget \
+  --keep-daily "${BACKUP_RETENTION_DAILY:-14}" \
+  --keep-weekly "${BACKUP_RETENTION_WEEKLY:-8}" \
+  --keep-monthly "${BACKUP_RETENTION_MONTHLY:-12}" \
+  --prune
+
+echo "[BucketOWS Backup] Backup concluído com sucesso (${STAMP})."

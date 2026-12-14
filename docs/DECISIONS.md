@@ -1,0 +1,125 @@
+# Registro de Decisões Arquiteturais — BucketOWS
+
+Todas as decisões aprovadas no Master Blueprint (DEC-001 a DEC-030) e na Ordem Definitiva de Desenvolvimento (DEC-031 a DEC-048), além de decisões técnicas adicionais de implementação.
+
+## Decisões Fundamentais e de Arquitetura
+
+| ID | Título | Status | Resumo |
+|---|---|---|---|
+| DEC-001 | Projeto-base Open Notebook | Aprovada | Aproveitar UI, LangGraph, `content-core`, `esperanto` e base SurrealDB de `lfnovo/open-notebook`. |
+| DEC-002 | Identidade BucketOWS | Aprovada | Plataforma própria em português brasileiro com identidade visual e marca BucketOWS. |
+| DEC-003 | Frontend Next.js e TypeScript | Aprovada | Manter Next.js + TypeScript + Tailwind no `bucketows-web`. |
+| DEC-004 | Backend Python e FastAPI | Aprovada | Manter Python 3.12 + FastAPI no `bucketows-api`. |
+| DEC-005 | Banco SurrealDB inicial | Aprovada | Manter SurrealDB v2 inicialmente, avaliando limites sob carga antes da produção. |
+| DEC-006 | Volumes persistentes | Aprovada | Dados críticos e arquivos persistidos fora de volumes anônimos. |
+| DEC-007 | Coolify e Docker Compose | Aprovada | Implantação exclusiva com Docker Compose compatível com Coolify. |
+| DEC-008 | Ollama para IA local | Aprovada | Execução prioritária via `bucketows-ollama`. |
+| DEC-009 | Gemma 4 E2B QAT candidato | Aprovada | Avaliar `gemma4:e2b-it-qat` como primeiro modelo local. |
+| DEC-010 | EmbeddingGemma candidato | Aprovada | Avaliar `embeddinggemma` como primeiro modelo de indexação. |
+| DEC-011 | Faster Whisper | Aprovada | Transcrição local via Faster Whisper (Whisper Small multilíngue). |
+| DEC-012 | FFmpeg | Aprovada | Processamento multimídia isolado com FFmpeg. |
+| DEC-013 | Autenticação individual | Aprovada | Login individual com usuário e senha (Argon2id). |
+| DEC-014 | Preparação Google OIDC | Aprovada | Entidades desacopladas (`user` / `user_identity`) e tela admin preparada para OIDC. |
+| DEC-015 | Permissões granulares | Aprovada | RBAC + escopos por sistema, biblioteca, diretório, subdiretório e documento. |
+| DEC-016 | Sem cadastro público | Aprovada | `ALLOW_PUBLIC_REGISTRATION=false`; criação somente por administrador autorizado. |
+| DEC-017 | Bloqueio de saída não autorizada | Aprovada | Redes internas + `EgressPolicyGuard` + provedores externos desligados por padrão. |
+| DEC-018 | Backup 3-2-1 | Aprovada | Restic criptografado com manifestos SHA-256 e testes de restauração. |
+| DEC-019 | OWASP ASVS 5.0 nível 2 | Aprovada | Referência principal de segurança da aplicação. |
+| DEC-020 | API REST `/api/v1` e MCP | Aprovada | Endpoints versionados com OpenAPI e preparação MCP read-only. |
+| DEC-021 | Preservação de originais | Aprovada | Arquivos originais imutáveis e preservados com SHA-256. |
+| DEC-022 | Auditoria de segurança | Aprovada | Trilha append-only encadeada por hash para eventos críticos. |
+| DEC-023 | Prioridade local e privacidade | Aprovada | Classificação padrão `Interna` com processamento estritamente local. |
+| DEC-024 | Processamento assíncrono | Aprovada | Fila persistente no SurrealDB com idempotência e recuperação após reinício. |
+| DEC-025 | Controle de GPU | Aprovada | Semáforo e fila para `NVIDIA T1000` (4 GB VRAM). |
+| DEC-026 | Preparação OpenBao | Aprovada | Interface `SecretProvider` preparada para OpenBao. |
+| DEC-027 | Segregação de privilégios | Aprovada | Administradores técnicos não recebem acesso automático ao conteúdo privado. |
+| DEC-028 | Isolamento multi-tenant | Aprovada | Isolamento estrito entre usuários e bibliotecas em banco, disco, RAG e cache. |
+| DEC-029 | Preparação MFA | Aprovada | Arquitetura preparada para TOTP e WebAuthn/Passkeys. |
+| DEC-030 | Autonomia offline básica | Aprovada | Funcionamento básico sem dependência de serviços externos. |
+
+## Decisões Complementares (Ordem Definitiva de Desenvolvimento)
+
+| ID | Título | Status | Resumo |
+|---|---|---|---|
+| DEC-031 | Separação dos containers | Aprovada | Decomposição em `web`, `api`, `worker`, `transcriber`, `db`, `ollama`, `clamav`, `backup`, `egress`. |
+| DEC-032 | Histórico de conversas no DB | Aprovada | Eliminação do SQLite global; persistência isolada e autorizada no SurrealDB. |
+| DEC-033 | Credenciais de IA isoladas | Aprovada | Remoção da mutação de `os.environ` em runtime; injeção isolada por requisição/tarefa. |
+| DEC-034 | Transcriber dedicado | Aprovada | Serviço/worker dedicado com FFmpeg + Faster Whisper (CPU inicial, GPU opcional). |
+| DEC-035 | Comunicação externa controlada | Aprovada | Redes internas dedicadas + serviço `bucketows-egress` sem proxy aberto. |
+| DEC-036 | Suporte a MOBI sem DRM | Aprovada | Conversão isolada via `ebook-convert`/Calibre sem remoção de DRM. |
+| DEC-037 | Backup com Restic | Aprovada | Restic como ferramenta padrão de backup criptografado 3-2-1. |
+| DEC-038 | Commit upstream congelado | Aprovada | `214788ab66734d9e17d30a3a6c851472eaf0b382` em `upstream-sync`. |
+| DEC-039 | SurrealDB v2.7.0 | Aprovada | Fixar linha v2 (`v2.7.0` candidata), usuário de runtime sem root, sem migração automática para v3/v4. |
+| DEC-040 | ClamAV obrigatório | Aprovada | Quarentena retém arquivos se ClamAV estiver indisponível ou falhar. |
+| DEC-041 | Segredos via SecretProvider | Aprovada | Coolify/env secrets iniciais por trás de `SecretProvider` abstrato. |
+| DEC-042 | Ambiente privado por padrão | Aprovada | Sem acesso anônimo, sem cadastro público, sem compartilhamento público inicial. |
+| DEC-043 | Caminho persistente host | Aprovada | Raiz física obrigatória `/mnt/storage-dockers/SISTEMAS/bucketows`. |
+| DEC-044 | Autenticação e Google OIDC | Aprovada | Usuário/senha inicial + OIDC Google preparado + conta local de emergência. |
+| DEC-045 | Idioma pt-BR | Aprovada | Interface, mensagens, erros e documentação em português brasileiro com base i18n. |
+| DEC-046 | Execução autônoma | Aprovada | Registro contínuo de decisões técnicas rotineiras neste arquivo. |
+| DEC-047 | Caminhos opacos no vault | Aprovada | Storage endereçado por UUID/SHA-256, nunca por nome enviado pelo usuário. |
+| DEC-048 | Modelos locais iniciais | Aprovada | Ollama com `gemma4:e2b-it-qat`, `qwen3:1.7b`/`4b`, `embeddinggemma` e controle `GPU_CONCURRENCY=1`. |
+
+## Decisões Técnicas Adicionais de Implementação
+
+| ID | Título | Data | Justificativa |
+|---|---|---|---|
+| DEC-049 | Criptografia de aplicação AES-256-GCM versionada | 2026-12-14 | Substituir Fernet legado em novas gravações por AES-256-GCM com `key_id` versionado (mantendo leitor compatível para tokens `pbkdf2v1:` durante migração), atendendo rotação de chaves e ASVS 5.0 L2. |
+| DEC-050 | Prefixação versionada `/api/v1` + compatibilidade interna controlada | 2026-12-14 | Expor a nova API autenticada/autorizada em `/api/v1/*`, mantendo apenas rotas de saúde (`/health`) e remoção/substituição explícita dos endpoints legados inseguros. |
+| DEC-051 | Preservação de localização em `extracted_chunk` | 2026-12-14 | Estender metadados dos chunks no SurrealDB para registrar `page_number`, `chapter`, `section`, `start_ms`, `end_ms` e `document_version_id`, garantindo referências clicáveis verificáveis. |
+
+## Padrão de Documentação e Apresentação (`DEC-DOC-001` a `DEC-DOC-010`)
+
+| ID | Decisão | Estado | Justificativa |
+|---|---|---|---|
+| DEC-DOC-001 | Identidade visual própria em azul petróleo/tecnológico/ciano (`#0F172A`, `#2563EB`, `#06B6D4`) | Aprovada | Estabelecer identidade própria BucketOWS em SVG vetorial, banner, social preview e PWA sem dependência externa ou cópia de identidade de terceiros. |
+| DEC-DOC-002 | Documentação bilíngue inicial (`README.md` em `pt-BR` e `README.en.md` em inglês) | Aprovada | Manter `pt-BR` como idioma oficial do produto e oferecer porta de entrada clara em inglês para colaboração open source. |
+| DEC-DOC-003 | Documentação modular em Markdown compatível com GitHub e MkDocs | Aprovada | Organizar guias por perfil (início rápido, instalação, guia do usuário, administração, arquitetura, segurança, desenvolvimento, API, operações e referência) sem dependência obrigatória de portal estático. |
+| DEC-DOC-004 | Diagramas técnicos em Mermaid versionados | Aprovada | Renderizar arquitetura, fluxos de autenticação/OIDC, RBAC, RAG, quarentena e backup diretamente no GitHub. |
+| DEC-DOC-005 | Catálogo de variáveis de ambiente sincronizado com `.env.example` | Aprovada | Impedir deriva entre código, Compose e documentação por meio de verificação automatizada (`scripts/validate-docs`). |
+| DEC-DOC-006 | Registros ADR em `docs/architecture/decisions/` | Aprovada | Consolidar histórico técnico resumido e rastreável por tema arquitetural. |
+| DEC-DOC-007 | Screenshots e demonstrações somente com dados sintéticos e UI real | Aprovada | Proibir capturas simuladas, credenciais reais ou dados privados na documentação pública. |
+| DEC-DOC-008 | Badges rigorosamente fiéis ao estado verificado | Aprovada | Exibir apenas badges de versões, licenças e tecnologias reais, sem reivindicar certificações ou coberturas fictícias. |
+| DEC-DOC-009 | Preservação integral de avisos MIT e `THIRD-PARTY-NOTICES.md` | Aprovada | Garantir conformidade com a licença MIT do Open Notebook e licenças de dependências. |
+| DEC-DOC-010 | Separação estrita entre documentação pública e instruções/relatórios locais | Aprovada | Ignorar `.ai-local/` e `reports/` no Git para evitar vazamento de contexto privado ou artefatos temporários. |
+
+## Estratégia de Qualidade e Testes (`DEC-TEST-001` a `DEC-TEST-014`)
+
+| ID | Decisão | Estado | Justificativa |
+|---|---|---|---|
+| DEC-TEST-001 | Docker Desktop local (`desktop-linux`) como ambiente principal de pré-validação | Aprovada | Validar builds, containers, SurrealDB, processamento e E2E antes da implantação no servidor Coolify. |
+| DEC-TEST-002 | Isolamento rigoroso por projetos Compose (`bucketows-dev`, `bucketows-test`, `bucketows-integration`, `bucketows-e2e`) | Aprovada | Evitar interferência com outros projetos Docker no host e proibir comandos globais como `docker system prune`. |
+| DEC-TEST-003 | Separação de perfis CPU e GPU (`compose.cpu.yml`) | Aprovada | Garantir execução completa dos testes funcionais sem depender da presença da NVIDIA T1000 na estação local. |
+| DEC-TEST-004 | Prioridade de serviços reais nos testes de integração | Aprovada | Validar SurrealDB v2.7.0, migrations, RAG e fluxos HTTP/sessão contra instâncias reais em containers isolados. |
+| DEC-TEST-005 | Pirâmide de testes em camadas (unitários, segurança, integração, contrato e E2E) | Aprovada | Cobrir regras de domínio, regressões de autorização/isolamento e jornadas completas. |
+| DEC-TEST-006 | Fixtures 100% sintéticas e determinísticas | Aprovada | Proibir uso de documentos pessoais ou dados de produção em testes e fixtures. |
+| DEC-TEST-007 | Suíte automatizada de segurança (21+ cenários de ataque e abuso) | Aprovada | Verificar continuamente bloqueio de cross-tenant, SSRF, CSRF, força bruta, DRM, quarentena e vazamento de credenciais. |
+| DEC-TEST-008 | Testes reais de backup e restauração com manifestos SHA-256 | Aprovada | Assegurar integridade, invalidação de sessões restauradas e preservação de tombstones de exclusão. |
+| DEC-TEST-009 | Testes de compatibilidade de upgrade e migrations (`1..30`) | Aprovada | Confirmar migração idempotente e preservação de dados existentes ao evoluir o schema. |
+| DEC-TEST-010 | Automação padronizada de desenvolvimento e CI com permissões mínimas | Aprovada | Padronizar comandos via `scripts/bucketows.ps1`, `Makefile` e `.github/workflows/ci.yml` sem publicação/deploy automático. |
+| DEC-TEST-011 | Auditoria estática e higiene de código (`ruff`, `mypy`, `eslint`, `tsc`) | Aprovada | Capturar regressões de tipagem e linting antes dos builds de container. |
+| DEC-TEST-012 | Transparência sobre escopo de hardware local vs. produção | Aprovada | Registrar explicitamente que métricas locais em CPU não representam benchmarks da NVIDIA T1000. |
+| DEC-TEST-013 | Validação automatizada de integridade documental | Aprovada | Verificar links internos, referências de imagens, blocos Mermaid e paridade de variáveis de ambiente em CI. |
+| DEC-TEST-014 | Critério objetivo de evidência antes da liberação | Aprovada | Nenhuma funcionalidade ou controle de segurança é marcado como validado sem execução verificável pós-edição. |
+
+## Política de Versionamento e Repositório (`DEC-GIT-001` a `DEC-GIT-017`)
+
+| ID | Decisão | Estado | Justificativa |
+|---|---|---|---|
+| DEC-GIT-001 | Repositório oficial `ocfcorrea/BucketOWS` | Aprovada | Centralizar o código-fonte do projeto no repositório oficial próprio. |
+| DEC-GIT-002 | Remote `origin` destinado ao BucketOWS | Aprovada | Apontar `origin` para `https://github.com/ocfcorrea/BucketOWS.git`. |
+| DEC-GIT-003 | Remote `upstream` destinado ao Open Notebook | Aprovada | Preservar `https://github.com/lfnovo/open-notebook.git` como referência controlada. |
+| DEC-GIT-004 | Commits locais autorizados | Aprovada | Permitir versionamento local granular e contínuo sem bloqueios intermediários. |
+| DEC-GIT-005 | Push exclusivamente pelo proprietário | Aprovada | Reter revisão e publicação no GitHub sob controle humano exclusivo. |
+| DEC-GIT-006 | Operações remotas de escrita proibidas aos agentes | Aprovada | Bloquear `git push`, releases automáticos, PRs automáticos e deploys não autorizados. |
+| DEC-GIT-007 | Arquivos de agentes exclusivamente locais | Aprovada | Manter `AGENTS.md`, `CLAUDE.md`, `.claude/`, `.codex/` e `.ai-local/` fora do Git e Docker. |
+| DEC-GIT-008 | `.gitignore` obrigatório | Aprovada | Proteger segredos, caches, dados operacionais e contexto privado de agentes. |
+| DEC-GIT-009 | `.dockerignore` obrigatório | Aprovada | Impedir inclusão de `.git`, `.env`, dados privados e arquivos de agentes nas imagens. |
+| DEC-GIT-010 | Verificação de segredos antes dos commits | Aprovada | Auditar alterações e remover ou evitar qualquer chave/token real antes de versionar. |
+| DEC-GIT-011 | Conventional Commits em português brasileiro | Aprovada | Manter histórico rastreável por tipo (`feat`, `fix`, `security`, `docs`, `build`, `test`, `chore`). |
+| DEC-GIT-012 | Semantic Versioning (`MAJOR.MINOR.PATCH`) | Aprovada | Adotar versão inicial `0.1.0` alinhada ao ciclo de evolução controlada do produto. |
+| DEC-GIT-013 | Preservação de alterações do proprietário | Aprovada | Proibir comandos destrutivos (`reset --hard`, `clean -fd`, `checkout -- .`, `branch -D`). |
+| DEC-GIT-014 | Implantação no Coolify sob controle do proprietário | Aprovada | Fluxo controlado via revisão → push manual → Coolify (`deploy/compose.coolify.yml`). |
+| DEC-GIT-015 | Dados operacionais nunca versionados | Aprovada | Manter conteúdo de `/mnt/storage-dockers/SISTEMAS/bucketows` exclusivamente em storage/Restic. |
+| DEC-GIT-016 | Proteção dos históricos locais | Aprovada | Preservar commits e refs locais sem reescrita destrutiva não autorizada. |
+| DEC-GIT-017 | Separação entre documentação técnica e de agentes | Aprovada | Manter documentação do produto em `docs/` e acompanhamento de agentes em `.ai-local/`. |

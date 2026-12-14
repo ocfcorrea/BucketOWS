@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Criação segura (uso único) do primeiro Superadministrador sem credenciais padrão
+exec python3 -m open_notebook.cli.auth create-superadmin "$@"
