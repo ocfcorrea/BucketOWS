@@ -5,7 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — BucketOWS
+### Added
+- **Persistência integral em SurrealDB v2 (Migration `31.surrealql`):** Adicionadas tabelas `bootstrap_state`, `system_flag`, `google_auth_config`, `oidc_pending_state`, `processing_job`, `gpu_lease`, `ai_provider_credential`, `egress_policy`, `ai_usage_log`, `restore_execution` e sequência monotônica `audit_event.seq` com índice único (`open_notebook/database/state_store.py`).
+- **Bootstrap único protegido por `BOOTSTRAP_TOKEN`:** Controle atômico em banco (`WHERE initialized = false`), expiração por TTL, rate-limit/bloqueio persistido contra força bruta e suporte na UI de `/login`.
+- **Workers compartilhados pela fila `processing_job`:** Implementado `commands/bucketows_worker.py` (extração multi-formato/OCR/MOBI + embeddings Ollama + indexação em `extracted_chunk`) e conectado `commands/transcriber_worker.py` (FFmpeg + Faster Whisper offline por WAV 16 kHz PCM + indexação de segmentos).
+- **Adaptadores externos e anti-DNS rebinding no `bucketows-egress`:** Implementada execução real via gateway para OpenAI, compatíveis (OpenRouter, DeepSeek, OpenCode Zen, Mistral, Groq, xAI, Together, Fireworks, Azure OpenAI), Anthropic Claude e Google Gemini (substituindo `HTTP 501` em `api/v1/rag_chat_router.py`), com fixação do IP validado em `open_notebook/security/egress_gateway.py`.
+- **Implantação integrada Coolify (`deploy/compose.coolify.yml`):** Provisionamento autossuficiente de `init` (validação de montagem real via `/proc/self/mountinfo`), `db`, `db-migrate` (papéis separados `DB:OWNER`, `DB:EDITOR`, `ROOT:VIEWER`), `ollama:0.40.22` (`OLLAMA_NO_CLOUD=1`), `clamav-updater` + `clamav:1.5.5-debian13-slim` isolado, profile `init-models`, `api`, `worker`, `transcriber`, `egress`, `backup` (Debian Trixie glibc compatível com `surreal` CLI) e `web`, com todos os serviços internos restritos a redes `internal: true`.
+
+### Security
+- Desabilitados por padrão todos os routers legados sem escopo do Open Notebook em `api/main.py` (`ENABLE_LEGACY_UNSCOPED_ROUTERS=false`), mantendo apenas `/api/v1/*`, `/api/config`, `/health` e `/`, além de inventário em `/api/v1/admin/security/routes-inventory`.
+- Removida a conectividade não interna de `bucketows-edge-net`, impedindo saída direta da API para a internet; corrigida restauração idempotente no script `scripts/restore` para importação Restic + SurrealDB em banco limpo.
+
+## [Unreleased] — BucketOWS (Base Inicial)
 
 ### Added
 - **Identidade e Governança BucketOWS:** Fork endurecido do Open Notebook congelado no commit `214788ab66734d9e17d30a3a6c851472eaf0b382`, com paleta própria, logotipos SVG (`docs/assets/branding/` e `frontend/public/`), banner bilíngue (`README.md` em `pt-BR` e `README.en.md` em inglês) e estrutura documental completa em `docs/`.
