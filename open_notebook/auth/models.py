@@ -264,7 +264,7 @@ class RoleAssignment(BaseModel):
 class ResourcePermissionRule(BaseModel):
     """Regra explícita de permissão (allow ou deny) sobre um recurso."""
 
-    id: str = Field(default_factory=lambda: f"perm_rule:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"permission_rule:{uuid4().hex}")
     subject_type: Literal["user", "group"] = "user"
     subject_id: str
     scope_type: ScopeType
@@ -276,7 +276,7 @@ class ResourcePermissionRule(BaseModel):
 
 
 class Group(BaseModel):
-    id: str = Field(default_factory=lambda: f"group:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"user_group:{uuid4().hex}")
     name: str
     description: str = ""
     member_user_ids: Set[str] = Field(default_factory=set)
@@ -284,7 +284,7 @@ class Group(BaseModel):
 
 
 class ServiceAccount(BaseModel):
-    id: str = Field(default_factory=lambda: f"svc:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"service_account:{uuid4().hex}")
     name: str
     description: str = ""
     scopes: Set[str] = Field(default_factory=set)

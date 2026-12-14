@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import os
 import secrets
+import threading
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, MutableMapping, Optional, Tuple
 from urllib.parse import urlencode
 
 import pyotp
@@ -26,10 +29,15 @@ from open_notebook.auth.models import (
     UserStatus,
 )
 from open_notebook.auth.rbac import PolicyDecisionPoint
+from open_notebook.database.state_store import PersistentIdentityMap, PersistentModelMap
 from open_notebook.security.audit import AuditLogger
 from open_notebook.security.crypto import SecretCipher, hash_token, verify_token_hash
 from open_notebook.security.headers import LoginRateLimiter
 from open_notebook.security.passwords import PasswordService
+from open_notebook.security.secrets import get_secret_provider
+
+if TYPE_CHECKING:
+    from open_notebook.database.state_store import SurrealBackend
 
 
 class AuthenticationFailure(Exception):
@@ -172,7 +180,9 @@ class AuthService:
         session_pepper: str = "",
         idle_timeout_minutes: int = 60,
         absolute_timeout_hours: int = 12,
+        backend: Optional["SurrealBackend"] = None,
     ) -> None:
+        self._backend = backend
         self.pdp = pdp
         self.audit = audit
         self.cipher = cipher
@@ -181,24 +191,233 @@ class AuthService:
         self.absolute_timeout_hours = absolute_timeout_hours
         self.passwords = PasswordService()
         self.rate_limiter = LoginRateLimiter()
+        self.bootstrap_rate_limiter = LoginRateLimiter(
+            max_attempts_per_ip=5,
+            max_attempts_per_account=5,
+            base_lockout_seconds=600,
+            max_lockout_seconds=900,
+        )
+        self._bootstrap_lock = threading.Lock()
         self.totp = TOTPManager(cipher)
-        self.google_settings = GoogleAuthSettings()
-        self.google_oidc = GoogleOIDCPreparation(self.google_settings)
 
-        self.users: Dict[str, User] = {}
-        self.users_by_username: Dict[str, str] = {}
-        self.credentials_by_user: Dict[str, UserCredential] = {}
-        self.identities: Dict[str, UserIdentity] = {}
-        self.sessions_by_hash: Dict[str, UserSession] = {}
-        self.recovery_tokens_by_hash: Dict[str, RecoveryToken] = {}
-        self.service_accounts: Dict[str, ServiceAccount] = {}
-        self.api_tokens_by_hash: Dict[str, ApiToken] = {}
-        self._bootstrap_completed = False
+        self.users: MutableMapping[str, User] = PersistentModelMap(
+            table="user", model_cls=User, backend=backend
+        )
+        self.credentials_by_user: MutableMapping[str, UserCredential] = PersistentModelMap(
+            table="user_credential",
+            model_cls=UserCredential,
+            backend=backend,
+            lookup_field="user_id",
+            lookup_target_table="user",
+            key_extractor=lambda c: c.user_id,
+        )
+        self.identities: MutableMapping[str, UserIdentity] = PersistentIdentityMap(
+            table="user_identity", model_cls=UserIdentity, backend=backend
+        )
+        self.sessions_by_hash: MutableMapping[str, UserSession] = PersistentModelMap(
+            table="user_session",
+            model_cls=UserSession,
+            backend=backend,
+            lookup_field="token_hash",
+            key_extractor=lambda s: s.token_hash,
+        )
+        self.recovery_tokens_by_hash: MutableMapping[str, RecoveryToken] = PersistentModelMap(
+            table="recovery_token",
+            model_cls=RecoveryToken,
+            backend=backend,
+            lookup_field="token_hash",
+            key_extractor=lambda r: r.token_hash,
+        )
+        self.service_accounts: MutableMapping[str, ServiceAccount] = PersistentModelMap(
+            table="service_account", model_cls=ServiceAccount, backend=backend
+        )
+        self.api_tokens_by_hash: MutableMapping[str, ApiToken] = PersistentModelMap(
+            table="api_token",
+            model_cls=ApiToken,
+            backend=backend,
+            lookup_field="token_hash",
+            key_extractor=lambda t: t.token_hash,
+        )
+        self._google_settings = self._load_google_settings()
+        self.google_oidc = GoogleOIDCPreparation(self._google_settings)
+        self._mem_bootstrap_state: Dict[str, object] = {
+            "initialized": False,
+            "token_hash": None,
+            "expires_at": None,
+            "failed_attempts": 0,
+            "locked_until": None,
+            "completed_by": None,
+            "completed_at": None,
+        }
+        self._init_env_bootstrap_state()
+
+    @property
+    def google_settings(self) -> GoogleAuthSettings:
+        if self._backend is not None:
+            self._google_settings = self._load_google_settings()
+            self.google_oidc.settings = self._google_settings
+        return self._google_settings
+
+    @google_settings.setter
+    def google_settings(self, value: GoogleAuthSettings) -> None:
+        self._google_settings = value
+        self.google_oidc.settings = value
+        self.save_google_settings(value)
+
+    def _load_google_settings(self) -> GoogleAuthSettings:
+        if self._backend is None:
+            return getattr(self, "_google_settings", GoogleAuthSettings())
+        row = self._backend.get_by_id("google_auth_config:singleton", table="google_auth_config")
+        if not row:
+            return GoogleAuthSettings()
+        return GoogleAuthSettings.model_validate(row)
+
+    def save_google_settings(self, settings: Optional[GoogleAuthSettings] = None) -> None:
+        cfg = settings or self._google_settings
+        self._google_settings = cfg
+        self.google_oidc.settings = cfg
+        if self._backend is not None:
+            self._backend.upsert_model("google_auth_config", "google_auth_config:singleton", cfg)
+
+    def _find_user_by_username(self, norm_username: str) -> Optional[User]:
+        if self._backend is not None:
+            row = self._backend.find_one("user", "username", norm_username)
+            return User.model_validate(row) if row else None
+        for u in self.users.values():
+            if u.username == norm_username:
+                return u
+        return None
+
+    def _init_env_bootstrap_state(self) -> None:
+        sec = get_secret_provider().get_secret("BOOTSTRAP_TOKEN")
+        if not sec or not sec.strip():
+            return
+        state = self._get_bootstrap_state()
+        if state.get("initialized"):
+            return
+        if not state.get("token_hash"):
+            ttl_min = int(os.environ.get("BOOTSTRAP_TOKEN_TTL_MINUTES", "60"))
+            self._save_bootstrap_state(
+                initialized=False,
+                token_hash=hash_token(sec.strip(), pepper=self.session_pepper),
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=max(1, ttl_min)),
+                failed_attempts=int(state.get("failed_attempts") or 0),  # type: ignore[arg-type]
+                locked_until=state.get("locked_until"),  # type: ignore[arg-type]
+            )
+
+    def _get_bootstrap_state(self) -> Dict[str, Any]:
+        if self._backend is None:
+            return dict(self._mem_bootstrap_state)
+        row = self._backend.get_by_id("bootstrap_state:singleton", table="bootstrap_state")
+        if not row:
+            return {
+                "initialized": False,
+                "token_hash": None,
+                "expires_at": None,
+                "failed_attempts": 0,
+                "locked_until": None,
+                "completed_by": None,
+                "completed_at": None,
+            }
+        return row
+
+    @staticmethod
+    def _parse_dt(val: Any) -> Optional[datetime]:
+        if val is None:
+            return None
+        if isinstance(val, datetime):
+            return val if val.tzinfo is not None else val.replace(tzinfo=timezone.utc)
+        dt = datetime.fromisoformat(str(val).replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+    def _save_bootstrap_state(
+        self,
+        *,
+        initialized: bool,
+        token_hash: Optional[str] = None,
+        expires_at: Optional[datetime] = None,
+        failed_attempts: int = 0,
+        locked_until: Optional[datetime] = None,
+        completed_by: Optional[str] = None,
+        completed_at: Optional[datetime] = None,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        if self._backend is None:
+            self._mem_bootstrap_state.update(
+                {
+                    "initialized": initialized,
+                    "token_hash": token_hash,
+                    "expires_at": expires_at,
+                    "failed_attempts": failed_attempts,
+                    "locked_until": locked_until,
+                    "completed_by": completed_by,
+                    "completed_at": completed_at,
+                    "updated_at": now,
+                }
+            )
+            return
+        from open_notebook.database.state_store import to_record_id
+
+        rid = to_record_id("bootstrap_state", "singleton")
+        self._backend.query(
+            """
+            UPSERT $rid CONTENT {
+                initialized: $initialized,
+                token_hash: $token_hash,
+                expires_at: $expires_at,
+                failed_attempts: $failed_attempts,
+                locked_until: $locked_until,
+                completed_by: $completed_by,
+                completed_at: $completed_at,
+                updated_at: $updated_at
+            };
+            """,
+            {
+                "rid": rid,
+                "initialized": initialized,
+                "token_hash": token_hash,
+                "expires_at": self._parse_dt(expires_at),
+                "failed_attempts": failed_attempts,
+                "locked_until": self._parse_dt(locked_until),
+                "completed_by": completed_by,
+                "completed_at": self._parse_dt(completed_at),
+                "updated_at": now,
+            },
+        )
+
+    def configure_bootstrap_token(self, raw_token: str, *, ttl_minutes: int = 30) -> None:
+        """Registra token aleatório temporário de uso único para inicialização segura."""
+        if self.is_bootstrap_completed():
+            raise BootstrapUnavailableError("Bootstrap já concluído permanentemente.")
+        cleaned = raw_token.strip()
+        if len(cleaned) < 16:
+            raise ValueError("Token de inicialização deve ter ao menos 16 caracteres.")
+        self._save_bootstrap_state(
+            initialized=False,
+            token_hash=hash_token(cleaned, pepper=self.session_pepper),
+            expires_at=datetime.now(timezone.utc) + timedelta(minutes=max(1, ttl_minutes)),
+            failed_attempts=0,
+            locked_until=None,
+        )
+
+    def is_bootstrap_completed(self) -> bool:
+        state = self._get_bootstrap_state()
+        return bool(state.get("initialized"))
+
+    def requires_bootstrap_token(self) -> bool:
+        app_env = os.environ.get("APP_ENV", "production").strip().lower()
+        if app_env in ("production", "prod", "staging"):
+            return True
+        if os.environ.get("REQUIRE_BOOTSTRAP_TOKEN", "true").strip().lower() == "false":
+            return False
+        env_tok = get_secret_provider().get_secret("BOOTSTRAP_TOKEN")
+        state = self._get_bootstrap_state()
+        return bool(env_tok or state.get("token_hash") or self._backend is not None)
 
     def has_superadmin(self) -> bool:
         return any(
-            self.pdp.is_superadmin(uid) and user.status == UserStatus.ACTIVE
-            for uid, user in self.users.items()
+            self.pdp.is_superadmin(user.id) and user.status == UserStatus.ACTIVE
+            for user in self.users.values()
         )
 
     def bootstrap_superadmin(
@@ -208,41 +427,173 @@ class AuthService:
         full_name: str,
         password: str,
         email: Optional[str] = None,
+        bootstrap_token: Optional[str] = None,
+        source_ip: str = "127.0.0.1",
+        via_cli: bool = True,
     ) -> User:
-        """Cria o primeiro superadministrador apenas uma única vez (Seção 11)."""
-        if self._bootstrap_completed or self.has_superadmin():
-            raise BootstrapUnavailableError(
-                "Inicialização já concluída: já existe um superadministrador ativo."
+        """Cria o primeiro superadministrador uma única vez (Seção 2 da Auditoria Corretiva)."""
+        with self._bootstrap_lock:
+            state = self._get_bootstrap_state()
+            if bool(state.get("initialized")) or self.has_superadmin():
+                self.audit.record(
+                    action="auth.bootstrap_superadmin",
+                    resource_type="bootstrap_state",
+                    resource_id="bootstrap_state:singleton",
+                    outcome="denied",
+                    source_ip=source_ip,
+                    reason="Inicialização já concluída",
+                )
+                raise BootstrapUnavailableError(
+                    "Inicialização já concluída: já existe um superadministrador ativo."
+                )
+
+            now = datetime.now(timezone.utc)
+            locked_until = state.get("locked_until")
+            if locked_until:
+                lock_dt = (
+                    datetime.fromisoformat(str(locked_until).replace("Z", "+00:00"))
+                    if not isinstance(locked_until, datetime)
+                    else locked_until
+                )
+                if lock_dt > now:
+                    retry_after = max(1, int((lock_dt - now).total_seconds()))
+                    raise AccountLockedError(retry_after)
+
+            allowed_rate, retry_after = self.bootstrap_rate_limiter.check_allowed(
+                "__bootstrap__", source_ip
             )
-        user = self.create_user(
-            username=username,
-            full_name=full_name,
-            password=password,
-            email=email,
-            actor_id=None,
-            is_emergency_admin=True,
-        )
-        self.pdp.assign_role(
-            RoleAssignment(
-                subject_type="user",
-                subject_id=user.id,
-                role_id="role:superadmin",
-                scope_type=ScopeType.SYSTEM,
-                scope_id="system",
-                granted_by="bootstrap",
-            ),
-            actor_is_superadmin=True,
-        )
-        self._bootstrap_completed = True
-        self.audit.record(
-            action="auth.bootstrap_superadmin",
-            resource_type="user",
-            resource_id=user.id,
-            outcome="success",
-            actor_id=user.id,
-            actor_username=user.username,
-        )
-        return user
+            if not allowed_rate:
+                raise AccountLockedError(retry_after)
+
+            env_secret = (get_secret_provider().get_secret("BOOTSTRAP_TOKEN") or "").strip()
+            expected_hash = str(state.get("token_hash") or "").strip()
+            if env_secret and not expected_hash:
+                expected_hash = hash_token(env_secret, pepper=self.session_pepper)
+
+            must_check_token = (not via_cli and self.requires_bootstrap_token()) or bool(
+                expected_hash
+            )
+            if must_check_token:
+                exp_raw = state.get("expires_at")
+                if exp_raw:
+                    exp_dt = (
+                        datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+                        if not isinstance(exp_raw, datetime)
+                        else exp_raw
+                    )
+                    if now >= exp_dt:
+                        self.audit.record(
+                            action="auth.bootstrap_superadmin",
+                            resource_type="bootstrap_state",
+                            resource_id="bootstrap_state:singleton",
+                            outcome="failure",
+                            source_ip=source_ip,
+                            reason="Token de bootstrap expirado",
+                        )
+                        raise BootstrapUnavailableError("Token de inicialização expirado.")
+
+                provided = (bootstrap_token or "").strip()
+                provided_hash = hash_token(provided, pepper=self.session_pepper) if provided else ""
+                valid_hash = bool(expected_hash) and bool(provided_hash) and hmac.compare_digest(
+                    provided_hash, expected_hash
+                )
+                valid_env = bool(env_secret) and bool(provided) and hmac.compare_digest(
+                    provided, env_secret
+                )
+                if not (valid_hash or valid_env):
+                    self.bootstrap_rate_limiter.record_failure("__bootstrap__", source_ip)
+                    fails = int(state.get("failed_attempts") or 0) + 1  # type: ignore[arg-type]
+                    new_lock = now + timedelta(minutes=15) if fails >= 5 else None
+                    self._save_bootstrap_state(
+                        initialized=False,
+                        token_hash=state.get("token_hash"),  # type: ignore[arg-type]
+                        expires_at=state.get("expires_at"),  # type: ignore[arg-type]
+                        failed_attempts=fails,
+                        locked_until=new_lock,
+                    )
+                    self.audit.record(
+                        action="auth.bootstrap_superadmin",
+                        resource_type="bootstrap_state",
+                        resource_id="bootstrap_state:singleton",
+                        outcome="denied",
+                        source_ip=source_ip,
+                        reason="BOOTSTRAP_TOKEN ausente ou inválido",
+                    )
+                    raise BootstrapUnavailableError(
+                        "Token de inicialização (BOOTSTRAP_TOKEN) inválido ou ausente."
+                    )
+
+            # Transição concorrente atômica no SurrealDB antes de criar o superadmin
+            if self._backend is not None:
+                from open_notebook.database.state_store import to_record_id
+
+                rid = to_record_id("bootstrap_state", "singleton")
+                existing = self._backend.get_by_id("bootstrap_state:singleton", table="bootstrap_state")
+                if not existing:
+                    self._save_bootstrap_state(initialized=False)
+                claimed = self._backend.query(
+                    """
+                    UPDATE $rid SET initialized = true, token_hash = NONE, completed_at = $now, updated_at = $now
+                    WHERE initialized = false
+                    RETURN AFTER;
+                    """,
+                    {"rid": rid, "now": now},
+                )
+                if not claimed:
+                    raise BootstrapUnavailableError(
+                        "Inicialização já reivindicada concorrentemente."
+                    )
+
+            try:
+                user = self.create_user(
+                    username=username,
+                    full_name=full_name,
+                    password=password,
+                    email=email,
+                    actor_id=None,
+                    is_emergency_admin=True,
+                )
+            except Exception:
+                # Reverte estado se validação de senha ou criação do usuário falhar
+                self._save_bootstrap_state(
+                    initialized=False,
+                    token_hash=state.get("token_hash"),  # type: ignore[arg-type]
+                    expires_at=state.get("expires_at"),  # type: ignore[arg-type]
+                    failed_attempts=int(state.get("failed_attempts") or 0),  # type: ignore[arg-type]
+                )
+                raise
+
+            self.pdp.assign_role(
+                RoleAssignment(
+                    subject_type="user",
+                    subject_id=user.id,
+                    role_id="role:superadmin",
+                    scope_type=ScopeType.SYSTEM,
+                    scope_id="system",
+                    granted_by="bootstrap",
+                ),
+                actor_is_superadmin=True,
+            )
+            self._save_bootstrap_state(
+                initialized=True,
+                token_hash=None,
+                expires_at=None,
+                failed_attempts=0,
+                locked_until=None,
+                completed_by=user.id,
+                completed_at=now,
+            )
+            self.bootstrap_rate_limiter.record_success("__bootstrap__", source_ip)
+            self.audit.record(
+                action="auth.bootstrap_superadmin",
+                resource_type="user",
+                resource_id=user.id,
+                outcome="success",
+                actor_id=user.id,
+                actor_username=user.username,
+                source_ip=source_ip,
+            )
+            return user
 
     def create_user(
         self,
@@ -257,7 +608,7 @@ class AuthService:
         norm_username = username.strip().lower()
         if not norm_username or len(norm_username) < 3:
             raise ValueError("Nome de usuário deve ter ao menos 3 caracteres.")
-        if norm_username in self.users_by_username:
+        if self._find_user_by_username(norm_username) is not None:
             raise ValueError("Nome de usuário já está em uso.")
 
         self.passwords.validate_policy(
@@ -280,7 +631,6 @@ class AuthService:
             verified=True,
         )
         self.users[user.id] = user
-        self.users_by_username[norm_username] = user.id
         self.credentials_by_user[user.id] = cred
         self.identities[ident.id] = ident
 
@@ -315,8 +665,7 @@ class AuthService:
             )
             raise AccountLockedError(retry_after)
 
-        user_id = self.users_by_username.get(norm_username)
-        user = self.users.get(user_id) if user_id else None
+        user = self._find_user_by_username(norm_username)
         cred = self.credentials_by_user.get(user.id) if user else None
 
         if not user or not cred:
@@ -367,12 +716,14 @@ class AuthService:
         if self.passwords.needs_rehash(cred.password_hash):
             cred.password_hash = self.passwords.hash_password(password)
             cred.updated_at = datetime.now(timezone.utc)
+            self.credentials_by_user[user.id] = cred
 
         self.rate_limiter.record_success(norm_username, source_ip)
         raw_token, session = self._create_session(
             user=user, source_ip=source_ip, user_agent=user_agent
         )
         user.last_login_at = datetime.now(timezone.utc)
+        self.users[user.id] = user
         self.audit.record(
             action="auth.login",
             resource_type="session",
@@ -416,21 +767,25 @@ class AuthService:
         if now >= session.expires_at:
             session.revoked = True
             session.revoked_reason = "absolute_expiration"
+            self.sessions_by_hash[t_hash] = session
             raise AuthenticationFailure("Sessão expirada.")
 
         idle_limit = timedelta(minutes=session.idle_timeout_minutes)
         if now - session.last_activity_at >= idle_limit:
             session.revoked = True
             session.revoked_reason = "idle_timeout"
+            self.sessions_by_hash[t_hash] = session
             raise AuthenticationFailure("Sessão expirada por inatividade.")
 
         user = self.users.get(session.user_id)
         if not user or user.status != UserStatus.ACTIVE:
             session.revoked = True
             session.revoked_reason = "user_inactive"
+            self.sessions_by_hash[t_hash] = session
             raise AuthenticationFailure("Conta indisponível.")
 
         session.last_activity_at = now
+        self.sessions_by_hash[t_hash] = session
         return user, session
 
     def rotate_session(
@@ -439,6 +794,7 @@ class AuthService:
         user, old = self.authenticate_session(raw_token)
         old.revoked = True
         old.revoked_reason = "rotated"
+        self.sessions_by_hash[old.token_hash] = old
         return self._create_session(user=user, source_ip=source_ip, user_agent=user_agent)
 
     def revoke_session_by_id(self, user_id: str, session_id: str, actor_id: str) -> bool:
@@ -446,6 +802,7 @@ class AuthService:
             if sess.id == session_id and sess.user_id == user_id:
                 sess.revoked = True
                 sess.revoked_reason = "manual_revoke"
+                self.sessions_by_hash[sess.token_hash] = sess
                 self.audit.record(
                     action="auth.session.revoke",
                     resource_type="session",
@@ -464,6 +821,7 @@ class AuthService:
             if sess.user_id == user_id and not sess.revoked:
                 sess.revoked = True
                 sess.revoked_reason = reason
+                self.sessions_by_hash[sess.token_hash] = sess
                 count += 1
         self.audit.record(
             action="auth.sessions.revoke_all",
@@ -503,6 +861,7 @@ class AuthService:
                 )
 
         user.status = new_status
+        self.users[user.id] = user
         if new_status != UserStatus.ACTIVE:
             self.revoke_all_user_sessions(
                 target_user_id, reason=f"status_{new_status.value}", actor_id=actor_id
@@ -545,6 +904,8 @@ class AuthService:
         cred.password_hash = self.passwords.hash_password(new_password)
         cred.updated_at = datetime.now(timezone.utc)
         user.password_changed_at = datetime.now(timezone.utc)
+        self.credentials_by_user[user_id] = cred
+        self.users[user_id] = user
         self.revoke_all_user_sessions(user_id, reason="password_changed", actor_id=actor_id)
         self.audit.record(
             action="users.password.change",
@@ -585,6 +946,7 @@ class AuthService:
         if not rec or rec.used or now >= rec.expires_at:
             raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
         rec.used = True
+        self.recovery_tokens_by_hash[t_hash] = rec
         self.change_password(
             user_id=rec.user_id,
             new_password=new_password,
@@ -654,6 +1016,7 @@ class AuthService:
         if not user or user.status != UserStatus.ACTIVE:
             raise AuthenticationFailure("Conta indisponível.")
         matched.last_used_at = datetime.now(timezone.utc)
+        self.identities[matched.id] = matched
         raw_token, session = self._create_session(
             user=user, source_ip=source_ip, user_agent=user_agent
         )
@@ -708,4 +1071,5 @@ class AuthService:
         if not verify_token_hash(raw_token, tok.token_hash, pepper=self.session_pepper):
             raise AuthenticationFailure("Token inválido.")
         tok.last_used_at = datetime.now(timezone.utc)
+        self.api_tokens_by_hash[t_hash] = tok
         return svc, tok

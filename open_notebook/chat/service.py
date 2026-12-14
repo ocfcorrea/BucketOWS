@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, MutableMapping, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from open_notebook.auth.models import PermissionCatalog
 from open_notebook.auth.rbac import PolicyDecisionPoint
+from open_notebook.database.state_store import (
+    PersistentModelMap,
+    SurrealBackend,
+    to_record_id,
+)
 from open_notebook.rag.engine import IsolatedRAGEngine, SearchHit
 from open_notebook.security.audit import AuditLogger
 from open_notebook.vault.library import LibraryService
@@ -27,7 +32,7 @@ class ChatCitationRecord(BaseModel):
 
 
 class ChatMessageRecord(BaseModel):
-    id: str = Field(default_factory=lambda: f"cmsg:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"bucket_chat_message:{uuid4().hex}")
     session_id: str
     role: Literal["user", "assistant"]
     content: str
@@ -39,7 +44,7 @@ class ChatMessageRecord(BaseModel):
 
 
 class ChatSessionRecord(BaseModel):
-    id: str = Field(default_factory=lambda: f"csess:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"bucket_chat_session:{uuid4().hex}")
     owner_id: str
     title: str
     scope_library_ids: List[str] = Field(default_factory=list)
@@ -61,12 +66,16 @@ class IsolatedChatService:
         library_service: LibraryService,
         rag: IsolatedRAGEngine,
         audit: AuditLogger,
+        backend: Optional[SurrealBackend] = None,
     ) -> None:
         self.pdp = pdp
         self.library_service = library_service
         self.rag = rag
         self.audit = audit
-        self.sessions: Dict[str, ChatSessionRecord] = {}
+        self.backend = backend
+        self.sessions: MutableMapping[str, ChatSessionRecord] = PersistentModelMap(
+            table="bucket_chat_session", model_cls=ChatSessionRecord, backend=backend
+        )
         self.messages: Dict[str, List[ChatMessageRecord]] = {}
 
     def create_session(
@@ -90,7 +99,8 @@ class IsolatedChatService:
             mode=mode,
         )
         self.sessions[sess.id] = sess
-        self.messages[sess.id] = []
+        if self.backend is None:
+            self.messages[sess.id] = []
         return sess
 
     def _can_read_session(self, actor_id: str, sess: ChatSessionRecord) -> bool:
@@ -111,8 +121,17 @@ class IsolatedChatService:
         allowed_now = set(
             self.library_service.authorized_document_ids(user_id=actor_id, require_indexable=False)
         )
+        if self.backend is not None:
+            rows = self.backend.query(
+                "SELECT * FROM bucket_chat_message WHERE session_id = $sid ORDER BY created_at ASC;",
+                {"sid": to_record_id("bucket_chat_session", session_id)},
+            )
+            raw_messages = [ChatMessageRecord.model_validate(r) for r in rows]
+        else:
+            raw_messages = self.messages.get(session_id, [])
+
         filtered: List[ChatMessageRecord] = []
-        for msg in self.messages.get(session_id, []):
+        for msg in raw_messages:
             if msg.role == "assistant" and msg.source_document_ids:
                 if not set(msg.source_document_ids).issubset(allowed_now):
                     # Impede contorno de revogação através de histórico antigo
@@ -199,6 +218,11 @@ class IsolatedChatService:
             provider_used=provider_used,
             model_used=model_used,
         )
-        self.messages[session_id].extend([u_msg, a_msg])
+        if self.backend is not None:
+            self.backend.upsert_model("bucket_chat_message", u_msg.id, u_msg)
+            self.backend.upsert_model("bucket_chat_message", a_msg.id, a_msg)
+        else:
+            self.messages.setdefault(session_id, []).extend([u_msg, a_msg])
         sess.updated_at = datetime.now(timezone.utc)
+        self.sessions[sess.id] = sess
         return u_msg, a_msg

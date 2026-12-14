@@ -87,7 +87,11 @@ class ClamAVClient:
         self.timeout_seconds = timeout_seconds
 
     def scan_bytes(self, data: bytes) -> Tuple[bool, str]:
-        """Retorna (is_clean, detalhe). Lança OSError se ClamAV estiver inacessível."""
+        """Retorna (is_clean, detalhe). Lança OSError se ClamAV estiver inacessível ou falhar."""
+        max_stream = int(os.environ.get("CLAMAV_MAX_STREAM_BYTES", str(500 * 1024 * 1024)))
+        if len(data) > max_stream:
+            raise OSError("Tamanho do arquivo excede stream máximo configurado para ClamAV.")
+
         with socket.create_connection((self.host, self.port), timeout=self.timeout_seconds) as sock:
             sock.settimeout(self.timeout_seconds)
             sock.sendall(b"zINSTREAM\0")
@@ -96,11 +100,30 @@ class ClamAVClient:
                 chunk = data[offset : offset + chunk_size]
                 sock.sendall(struct.pack("!I", len(chunk)) + chunk)
             sock.sendall(struct.pack("!I", 0))
-            response = sock.recv(4096).decode("utf-8", errors="replace").strip("\x00\r\n ")
+            chunks = []
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                chunks.append(part)
+                if b"\0" in part or b"\n" in part:
+                    break
+            response = b"".join(chunks).decode("utf-8", errors="replace").strip("\x00\r\n ")
 
-        if response.endswith("OK"):
+        if response.endswith("OK") and "ERROR" not in response and "LIMIT EXCEEDED" not in response.upper():
             return True, response
-        return False, response
+        if "FOUND" in response:
+            return False, response
+        # Resposta ambígua, erro interno ou limite excedido no clamd: nunca considerar aprovado
+        raise OSError(f"Análise incompleta ou recusada pelo ClamAV: {response or 'sem resposta'}")
+
+    def ping_and_version(self) -> Tuple[bool, str]:
+        """Verifica disponibilidade do clamd e versão das assinaturas."""
+        with socket.create_connection((self.host, self.port), timeout=min(5.0, self.timeout_seconds)) as sock:
+            sock.settimeout(min(5.0, self.timeout_seconds))
+            sock.sendall(b"zVERSION\0")
+            raw = sock.recv(4096).decode("utf-8", errors="replace").strip("\x00\r\n ")
+        return bool(raw), raw
 
 
 def inspect_magic_and_mime(ext: str, header: bytes, content: bytes) -> str:

@@ -31,7 +31,7 @@ class DiskStatus:
 
 
 class StoredFileMetadata(BaseModel):
-    id: str = Field(default_factory=lambda: f"file:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"file_object:{uuid4().hex}")
     sha256: str
     storage_key: str
     size_bytes: int
