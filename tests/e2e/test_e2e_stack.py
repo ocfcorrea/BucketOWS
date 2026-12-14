@@ -68,6 +68,18 @@ def test_e2e_web_proxy_auth_csrf_upload_and_isolation() -> None:
     with httpx.Client(base_url=BASE_URL, timeout=15.0) as admin:
         status_data = admin.get("/api/v1/auth/status").json()
         if status_data.get("bootstrap_required"):
+            # Sem token válido deve falhar
+            bad_boot = admin.post(
+                "/api/v1/auth/bootstrap",
+                json={
+                    "username": admin_user,
+                    "full_name": "Superadmin E2E",
+                    "password": admin_pass,
+                    "bootstrap_token": "token-invalido",
+                },
+            )
+            assert bad_boot.status_code == 403
+
             boot = admin.post(
                 "/api/v1/auth/bootstrap",
                 json={
@@ -75,6 +87,9 @@ def test_e2e_web_proxy_auth_csrf_upload_and_isolation() -> None:
                     "full_name": "Superadmin E2E",
                     "password": admin_pass,
                     "email": "superadmin.e2e@example.local",
+                    "bootstrap_token": os.environ.get(
+                        "E2E_BOOTSTRAP_TOKEN", "e2e-bootstrap-token-secure-2026"
+                    ),
                 },
             )
             assert boot.status_code == 201
