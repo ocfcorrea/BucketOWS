@@ -1,18 +1,20 @@
 # BucketOWS Backup (Restic + SurrealDB Export CLI + Manifestos SHA-256)
 FROM surrealdb/surrealdb:v2.7.0 AS surreal-cli
 
-FROM alpine:3.21
+FROM debian:trixie-slim
 
-RUN apk add --no-cache \
+RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
     coreutils \
+    curl \
     jq \
     restic \
     tar \
     tzdata \
-    && addgroup -g 10001 bucketows \
-    && adduser -u 10001 -G bucketows -D -H bucketows
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 10001 bucketows \
+    && useradd --uid 10001 --gid 10001 --shell /bin/false --create-home bucketows
 
 COPY --from=surreal-cli /surreal /usr/local/bin/surreal
 COPY --chown=10001:10001 scripts/backup /usr/local/bin/bucketows-backup

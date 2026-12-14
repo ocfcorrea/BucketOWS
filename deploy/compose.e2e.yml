@@ -1,4 +1,5 @@
-# BucketOWS — Ambiente Ponta a Ponta (E2E Web + API + SurrealDB / Projeto: bucketows-e2e)
+# BucketOWS — Ambiente Ponta a Ponta Completo (Docker Desktop / Projeto: bucketows-e2e)
+# Inclui Web, API, DB, Init/Migrate, Worker, Transcriber, ClamAV (scanner + updater), Egress e Backup.
 services:
   bucketows-e2e-db:
     image: surrealdb/surrealdb:v2.7.0
@@ -9,37 +10,246 @@ services:
     volumes:
       - e2e_db_data:/mydata
     networks:
-      - e2e-internal-net
+      - e2e-db-net
+    healthcheck:
+      test: ["CMD", "/surreal", "isready", "--conn", "http://127.0.0.1:8000"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  bucketows-e2e-db-migrate:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment:
+      - APP_ENV=test
+      - SURREAL_URL=ws://bucketows-e2e-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows_e2e
+      - SURREAL_DATABASE=bucketows_e2e
+      - SURREAL_USER=e2e_root
+      - SURREAL_PASSWORD=e2e_root_password_change
+      - SURREAL_MIGRATION_USER=bucketows_migrator
+      - SURREAL_MIGRATION_PASSWORD=e2e_migrator_password_change
+      - SURREAL_APP_USER=bucketows_app
+      - SURREAL_APP_PASSWORD=e2e_app_password_change
+      - SURREAL_BACKUP_USER=bucketows_backup
+      - SURREAL_BACKUP_PASSWORD=e2e_backup_password_change
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        python -m open_notebook.cli.db bootstrap && \
+        SURREAL_USER=bucketows_migrator SURREAL_PASSWORD=e2e_migrator_password_change \
+        python -m open_notebook.cli.db migrate
+    networks:
+      - e2e-db-net
+    depends_on:
+      bucketows-e2e-db:
+        condition: service_healthy
+    restart: "no"
+
+  bucketows-e2e-clamav-updater:
+    image: clamav/clamav:1.5.5-debian13-slim
+    environment:
+      - CLAMAV_NO_CLAMD=true
+      - CLAMAV_NO_FRESHCLAMD=false
+      - FRESHCLAM_CHECKS=2
+    volumes:
+      - e2e_clamav_data:/var/lib/clamav
+    networks:
+      - e2e-outbound-net
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /var/lib/clamav/main.cvd -o -f /var/lib/clamav/main.cld"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+
+  bucketows-e2e-clamav:
+    image: clamav/clamav:1.5.5-debian13-slim
+    environment:
+      - CLAMAV_NO_FRESHCLAMD=true
+      - CLAMAV_NO_CLAMD=false
+      - CLAMD_CONF_MaxFileSize=524288000
+      - CLAMD_CONF_MaxScanSize=524288000
+      - CLAMD_CONF_StreamMaxLength=524288000
+      - CLAMD_CONF_TCPSocket=3310
+      - CLAMD_CONF_TCPAddr=0.0.0.0
+    volumes:
+      - e2e_clamav_data:/var/lib/clamav
+    networks:
+      - e2e-scan-net
+    depends_on:
+      bucketows-e2e-clamav-updater:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/clamdcheck.sh"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
 
   bucketows-e2e-api:
     build:
       context: ..
       dockerfile: docker/api.Dockerfile
+    user: "0:0"
     environment:
       - APP_ENV=test
       - APP_LOCALE=pt-BR
       - SURREAL_URL=ws://bucketows-e2e-db:8000/rpc
       - SURREAL_NAMESPACE=bucketows_e2e
       - SURREAL_DATABASE=bucketows_e2e
-      - SURREAL_USER=e2e_root
-      - SURREAL_PASSWORD=e2e_root_password_change
+      - SURREAL_USER=bucketows_app
+      - SURREAL_PASSWORD=e2e_app_password_change
+      - SURREAL_AUTH_SCOPE=database
+      - RUN_MIGRATIONS_ON_API_STARTUP=false
+      - ENABLE_LEGACY_UNSCOPED_ROUTERS=false
+      - BOOTSTRAP_TOKEN=${E2E_BOOTSTRAP_TOKEN:-e2e-bootstrap-token-secure-2026}
+      - BOOTSTRAP_TOKEN_TTL_HOURS=24
       - APP_SECRET=e2e-only-app-secret-0123456789abcdef
       - SESSION_SECRET=e2e-only-session-secret-0123456789ab
       - OPEN_NOTEBOOK_ENCRYPTION_KEY=e2e-only-enc-key-0123456789abcdef
       - STORAGE_ROOT=/data/vault
-      - CLAMAV_REQUIRED=false
-      - ALLOW_EXTERNAL_AI=false
+      - CLAMAV_HOST=bucketows-e2e-clamav
+      - CLAMAV_PORT=3310
+      - CLAMAV_REQUIRED=${E2E_CLAMAV_REQUIRED:-true}
+      - ALLOW_EXTERNAL_AI=${E2E_ALLOW_EXTERNAL_AI:-false}
       - ALLOW_PUBLIC_REGISTRATION=false
       - ALLOW_EXTERNAL_TELEMETRY=false
+      - EGRESS_GATEWAY_URL=http://bucketows-e2e-egress:8080
+      - EGRESS_SHARED_TOKEN=e2e-egress-token-0123456789abcdef
     ports:
       - "127.0.0.1:${E2E_API_PORT:-25055}:5055"
     volumes:
       - e2e_vault_data:/data/vault
     networks:
-      - e2e-internal-net
       - e2e-edge-net
+      - e2e-db-net
+      - e2e-scan-net
+      - e2e-egress-net
     depends_on:
-      - bucketows-e2e-db
+      bucketows-e2e-db-migrate:
+        condition: service_completed_successfully
+      bucketows-e2e-clamav:
+        condition: service_healthy
+
+  bucketows-e2e-worker:
+    build:
+      context: ..
+      dockerfile: docker/worker.Dockerfile
+    user: "0:0"
+    environment:
+      - APP_ENV=test
+      - SURREAL_URL=ws://bucketows-e2e-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows_e2e
+      - SURREAL_DATABASE=bucketows_e2e
+      - SURREAL_USER=bucketows_app
+      - SURREAL_PASSWORD=e2e_app_password_change
+      - SURREAL_AUTH_SCOPE=database
+      - STORAGE_ROOT=/data/vault
+      - CLAMAV_HOST=bucketows-e2e-clamav
+      - CLAMAV_PORT=3310
+      - CLAMAV_REQUIRED=${E2E_CLAMAV_REQUIRED:-true}
+      - OLLAMA_URL=
+      - WORKER_CONCURRENCY=1
+      - GPU_CONCURRENCY=1
+    volumes:
+      - e2e_vault_data:/data/vault
+    networks:
+      - e2e-db-net
+      - e2e-scan-net
+    depends_on:
+      bucketows-e2e-db-migrate:
+        condition: service_completed_successfully
+      bucketows-e2e-clamav:
+        condition: service_healthy
+
+  bucketows-e2e-whisper-preload:
+    build:
+      context: ..
+      dockerfile: docker/transcriber.Dockerfile
+    user: "0:0"
+    environment:
+      - WHISPER_MODEL=tiny
+      - WHISPER_MODEL_PATH=/models/whisper
+    volumes:
+      - e2e_models_whisper:/models/whisper
+    entrypoint:
+      - python
+      - -c
+      - |
+        import os, faster_whisper
+        faster_whisper.download_model(
+            os.environ.get("WHISPER_MODEL", "tiny"),
+            cache_dir=os.environ.get("WHISPER_MODEL_PATH", "/models/whisper"),
+        )
+        print("Whisper preload OK")
+    networks:
+      - e2e-outbound-net
+    restart: "no"
+
+  bucketows-e2e-transcriber:
+    build:
+      context: ..
+      dockerfile: docker/transcriber.Dockerfile
+    user: "0:0"
+    environment:
+      - APP_ENV=test
+      - SURREAL_URL=ws://bucketows-e2e-db:8000/rpc
+      - SURREAL_NAMESPACE=bucketows_e2e
+      - SURREAL_DATABASE=bucketows_e2e
+      - SURREAL_USER=bucketows_app
+      - SURREAL_PASSWORD=e2e_app_password_change
+      - SURREAL_AUTH_SCOPE=database
+      - STORAGE_ROOT=/data/vault
+      - WHISPER_MODEL=tiny
+      - WHISPER_DEVICE=cpu
+      - WHISPER_COMPUTE_TYPE=int8
+      - WHISPER_MODEL_PATH=/models/whisper
+      - WHISPER_LOCAL_FILES_ONLY=true
+      - OLLAMA_URL=
+    volumes:
+      - e2e_vault_data:/data/vault
+      - e2e_models_whisper:/models/whisper
+    networks:
+      - e2e-db-net
+    depends_on:
+      bucketows-e2e-db-migrate:
+        condition: service_completed_successfully
+      bucketows-e2e-whisper-preload:
+        condition: service_completed_successfully
+
+  bucketows-e2e-egress:
+    build:
+      context: ..
+      dockerfile: docker/egress.Dockerfile
+    environment:
+      - ALLOW_EXTERNAL_AI=${E2E_ALLOW_EXTERNAL_AI:-true}
+      - EGRESS_SHARED_TOKEN=e2e-egress-token-0123456789abcdef
+    networks:
+      - e2e-egress-net
+      - e2e-outbound-net
+
+  bucketows-e2e-backup:
+    build:
+      context: ..
+      dockerfile: docker/backup.Dockerfile
+    user: "0:0"
+    environment:
+      - SURREAL_HTTP_URL=http://bucketows-e2e-db:8000
+      - SURREAL_NAMESPACE=bucketows_e2e
+      - SURREAL_DATABASE=bucketows_e2e
+      - SURREAL_USER=bucketows_backup
+      - SURREAL_PASSWORD=e2e_backup_password_change
+      - RESTIC_REPOSITORY=/backup/restic-repo
+      - RESTIC_PASSWORD=e2e-restic-backup-password-2026
+    volumes:
+      - e2e_vault_data:/data/vault
+      - e2e_backup_data:/backup
+    networks:
+      - e2e-db-net
+    depends_on:
+      bucketows-e2e-db-migrate:
+        condition: service_completed_successfully
 
   bucketows-e2e-web:
     build:
@@ -58,14 +268,28 @@ services:
       - "127.0.0.1:${E2E_WEB_PORT:-23000}:3000"
     networks:
       - e2e-edge-net
+      - e2e-public-net
     depends_on:
-      - bucketows-e2e-api
+      bucketows-e2e-api:
+        condition: service_healthy
 
 volumes:
   e2e_db_data:
   e2e_vault_data:
+  e2e_clamav_data:
+  e2e_models_whisper:
+  e2e_backup_data:
 
 networks:
-  e2e-internal-net:
-    internal: true
+  e2e-public-net:
+    internal: false
   e2e-edge-net:
+    internal: true
+  e2e-db-net:
+    internal: true
+  e2e-scan-net:
+    internal: true
+  e2e-egress-net:
+    internal: true
+  e2e-outbound-net:
+    internal: false

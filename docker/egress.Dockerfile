@@ -14,7 +14,11 @@ RUN python -m venv /app/.venv \
     pydantic==2.12.5 \
     loguru==0.7.3
 
-COPY --chown=10001:10001 open_notebook/security/egress_gateway.py ./egress_gateway.py
+COPY --chown=10001:10001 open_notebook/security/egress.py ./open_notebook/security/egress.py
+COPY --chown=10001:10001 open_notebook/security/egress_gateway.py ./open_notebook/security/egress_gateway.py
+
+RUN touch ./open_notebook/__init__.py ./open_notebook/security/__init__.py \
+    && chown -R 10001:10001 ./open_notebook
 
 ENV PATH="/app/.venv/bin:$PATH" \
     VIRTUAL_ENV=/app/.venv \
@@ -26,4 +30,4 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')" || exit 1
 
-CMD ["uvicorn", "egress_gateway:app", "--host", "0.0.0.0", "--port", "8080"]
+CMD ["uvicorn", "open_notebook.security.egress_gateway:app", "--host", "0.0.0.0", "--port", "8080"]
