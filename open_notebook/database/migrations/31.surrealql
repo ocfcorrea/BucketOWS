@@ -1,0 +1,160 @@
+-- Migration 31: BucketOWS full SurrealDB persistence (bootstrap_state, processing_job, gpu_lease, OIDC, AI policy, audit seq, missing fields)
+
+-- =============================================================================
+-- ESTADO DE BOOTSTRAP E CONFIGURAÇÕES PERSISTENTES DO SISTEMA
+-- =============================================================================
+DEFINE TABLE IF NOT EXISTS bootstrap_state SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS initialized ON TABLE bootstrap_state TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS token_hash ON TABLE bootstrap_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE bootstrap_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS failed_attempts ON TABLE bootstrap_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS locked_until ON TABLE bootstrap_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS completed_by ON TABLE bootstrap_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS completed_at ON TABLE bootstrap_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE bootstrap_state TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS system_flag SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS maintenance_mode ON TABLE system_flag TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS uploads_blocked ON TABLE system_flag TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS permission_epoch ON TABLE system_flag TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE system_flag TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS google_auth_config SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS local_auth_enabled ON TABLE google_auth_config TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS google_auth_enabled ON TABLE google_auth_config TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS mode ON TABLE google_auth_config TYPE string DEFAULT 'local_only';
+DEFINE FIELD IF NOT EXISTS client_id ON TABLE google_auth_config TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS client_secret_encrypted ON TABLE google_auth_config TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS allowed_domains ON TABLE google_auth_config TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS allowed_emails ON TABLE google_auth_config TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS require_admin_approval_for_new_links ON TABLE google_auth_config TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS mfa_required_for_admins ON TABLE google_auth_config TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE google_auth_config TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS oidc_pending_state SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS nonce ON TABLE oidc_pending_state TYPE string;
+DEFINE FIELD IF NOT EXISTS code_verifier ON TABLE oidc_pending_state TYPE string;
+DEFINE FIELD IF NOT EXISTS redirect_uri ON TABLE oidc_pending_state TYPE string;
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE oidc_pending_state TYPE datetime;
+
+-- =============================================================================
+-- COMPLEMENTOS DE AUDITORIA ENCADEADA (ORDEM MONOTÔNICA CONCORRENTE)
+-- =============================================================================
+DEFINE FIELD IF NOT EXISTS seq ON TABLE audit_event TYPE int DEFAULT 0;
+DEFINE INDEX IF NOT EXISTS idx_audit_seq ON TABLE audit_event FIELDS seq UNIQUE;
+
+-- =============================================================================
+-- COMPLEMENTOS DE DOCUMENTOS, VERSÕES, CHUNKS, TRANSCRIÇÕES E CONVERSAS
+-- =============================================================================
+DEFINE FIELD IF NOT EXISTS sha256 ON TABLE document TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS size_bytes ON TABLE document TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS mime_type ON TABLE document TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS quarantine_status ON TABLE document TYPE string DEFAULT 'approved';
+DEFINE FIELD IF NOT EXISTS quarantine_reason ON TABLE document TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS version_ids ON TABLE document TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS collections ON TABLE document TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS is_favorite_by ON TABLE document TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS versions ON TABLE document FLEXIBLE TYPE array<object> DEFAULT [];
+
+DEFINE FIELD IF NOT EXISTS size_bytes ON TABLE document_version TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS mime_type ON TABLE document_version TYPE string DEFAULT 'application/octet-stream';
+DEFINE FIELD IF NOT EXISTS quarantine_status ON TABLE document_version TYPE string DEFAULT 'approved';
+
+DEFINE FIELD IF NOT EXISTS document_title ON TABLE extracted_chunk TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS classification ON TABLE extracted_chunk TYPE string DEFAULT 'internal';
+
+DEFINE FIELD IF NOT EXISTS summary ON TABLE transcript TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS note_audio_only ON TABLE transcript TYPE string DEFAULT 'Transcrição gerada exclusivamente a partir da faixa de áudio.';
+DEFINE FIELD IF NOT EXISTS segments ON TABLE transcript FLEXIBLE TYPE array<object> DEFAULT [];
+
+DEFINE FIELD IF NOT EXISTS scope_folder_id ON TABLE bucket_chat_session TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS actor_id ON TABLE audit_event TYPE option<string>;
+
+-- =============================================================================
+-- FILA PERSISTENTE COMPARTILHADA COM LEASES E CONTROLE DISTRIBUÍDO DE GPU
+-- =============================================================================
+DEFINE TABLE IF NOT EXISTS processing_job SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS job_type ON TABLE processing_job TYPE string;
+DEFINE FIELD IF NOT EXISTS document_id ON TABLE processing_job TYPE string;
+DEFINE FIELD IF NOT EXISTS document_version_id ON TABLE processing_job TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS actor_id ON TABLE processing_job TYPE string;
+DEFINE FIELD IF NOT EXISTS idempotency_key ON TABLE processing_job TYPE string;
+DEFINE FIELD IF NOT EXISTS priority ON TABLE processing_job TYPE int DEFAULT 5;
+DEFINE FIELD IF NOT EXISTS status ON TABLE processing_job TYPE string DEFAULT 'pending';
+DEFINE FIELD IF NOT EXISTS progress_pct ON TABLE processing_job TYPE float DEFAULT 0.0;
+DEFINE FIELD IF NOT EXISTS attempts ON TABLE processing_job TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS max_attempts ON TABLE processing_job TYPE int DEFAULT 3;
+DEFINE FIELD IF NOT EXISTS worker_id ON TABLE processing_job TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS lease_until ON TABLE processing_job TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS payload ON TABLE processing_job FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS result ON TABLE processing_job FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS error_message ON TABLE processing_job TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE processing_job TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE processing_job TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_job_idempotency ON TABLE processing_job FIELDS idempotency_key UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_job_status_prio ON TABLE processing_job FIELDS status, priority;
+
+DEFINE TABLE IF NOT EXISTS gpu_lease SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS holder_id ON TABLE gpu_lease TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS task_label ON TABLE gpu_lease TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS acquired_at ON TABLE gpu_lease TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE gpu_lease TYPE option<datetime>;
+
+-- =============================================================================
+-- PROVEDORES DE IA, POLÍTICA DE EGRESS E LOGS DE USO
+-- =============================================================================
+DEFINE TABLE IF NOT EXISTS ai_provider_credential SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS name ON TABLE ai_provider_credential TYPE string;
+DEFINE FIELD IF NOT EXISTS provider ON TABLE ai_provider_credential TYPE string;
+DEFINE FIELD IF NOT EXISTS is_local ON TABLE ai_provider_credential TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS base_url ON TABLE ai_provider_credential TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS api_key_encrypted ON TABLE ai_provider_credential TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS enabled ON TABLE ai_provider_credential TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS models ON TABLE ai_provider_credential TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE ai_provider_credential TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS egress_policy SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS allow_external_ai ON TABLE egress_policy TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS authorized_providers ON TABLE egress_policy TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS authorized_models ON TABLE egress_policy TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS authorized_user_ids ON TABLE egress_policy TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS authorized_library_ids ON TABLE egress_policy TYPE array<string> DEFAULT [];
+DEFINE FIELD IF NOT EXISTS allowed_classifications ON TABLE egress_policy TYPE array<string> DEFAULT ['public', 'internal'];
+DEFINE FIELD IF NOT EXISTS require_explicit_approval ON TABLE egress_policy TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS dlp_mode ON TABLE egress_policy TYPE string DEFAULT 'block';
+DEFINE FIELD IF NOT EXISTS emergency_kill_switch ON TABLE egress_policy TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE egress_policy TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS ai_usage_log SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS user_id ON TABLE ai_usage_log TYPE string;
+DEFINE FIELD IF NOT EXISTS provider ON TABLE ai_usage_log TYPE string;
+DEFINE FIELD IF NOT EXISTS model ON TABLE ai_usage_log TYPE string;
+DEFINE FIELD IF NOT EXISTS is_local ON TABLE ai_usage_log TYPE bool DEFAULT true;
+DEFINE FIELD IF NOT EXISTS status ON TABLE ai_usage_log TYPE string DEFAULT 'success';
+DEFINE FIELD IF NOT EXISTS tokens_in ON TABLE ai_usage_log TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS tokens_out ON TABLE ai_usage_log TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS latency_ms ON TABLE ai_usage_log TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE ai_usage_log TYPE datetime DEFAULT time::now();
+
+-- =============================================================================
+-- COMPLEMENTO DE MANIFESTOS DE BACKUP E HISTÓRICO DE RESTAURAÇÃO
+-- =============================================================================
+DEFINE FIELD IF NOT EXISTS backup_id ON TABLE backup_record TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS timestamp_utc ON TABLE backup_record TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS app_version ON TABLE backup_record TYPE string DEFAULT '0.1.0';
+DEFINE FIELD IF NOT EXISTS schema_version ON TABLE backup_record TYPE int DEFAULT 31;
+DEFINE FIELD IF NOT EXISTS key_id ON TABLE backup_record TYPE string DEFAULT 'k1';
+DEFINE FIELD IF NOT EXISTS database_dump_sha256 ON TABLE backup_record TYPE string DEFAULT '';
+DEFINE FIELD IF NOT EXISTS file_hashes ON TABLE backup_record FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS document_count ON TABLE backup_record TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS user_count ON TABLE backup_record TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS encrypted ON TABLE backup_record TYPE bool DEFAULT true;
+
+DEFINE TABLE IF NOT EXISTS restore_execution SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS backup_id ON TABLE restore_execution TYPE string;
+DEFINE FIELD IF NOT EXISTS status ON TABLE restore_execution TYPE string;
+DEFINE FIELD IF NOT EXISTS sessions_invalidated ON TABLE restore_execution TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS tombstones_reapplied ON TABLE restore_execution TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS integrity_ok ON TABLE restore_execution TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS executed_by ON TABLE restore_execution TYPE string;
+DEFINE FIELD IF NOT EXISTS executed_at ON TABLE restore_execution TYPE datetime DEFAULT time::now();
