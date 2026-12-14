@@ -1,23 +1,49 @@
 # BucketOWS — Pré-carregamento Controlado de Modelos Locais (execução pontual sob demanda)
+# Sobe uma instância local temporária apenas com acesso ao diretório de modelos e à internet,
+# sem acesso ao banco, vault ou credenciais. `bucketows-ollama` permanece estritamente offline.
 services:
   ollama-preload:
-    image: ollama/ollama:0.13.5
+    image: ollama/ollama:0.40.22
     environment:
-      - OLLAMA_HOST=http://bucketows-ollama:11434
+      - OLLAMA_HOST=127.0.0.1:11434
       - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
       - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ollama:/root/.ollama
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
+        ollama serve &
+        PID=$$!
+        sleep 3
         ollama pull "$${DEFAULT_CHAT_MODEL}" && \
         ollama pull "$${DEFAULT_EMBEDDING_MODEL}" && \
         ollama list
+        kill $$PID || true
     networks:
-      - bucketows-ai-net
+      - preload-net
+
+  whisper-preload:
+    build:
+      context: ..
+      dockerfile: docker/transcriber.Dockerfile
+    environment:
+      - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - WHISPER_MODEL_PATH=/models/whisper
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
+    entrypoint:
+      - python
+      - -c
+      - |
+        import os, faster_whisper
+        faster_whisper.download_model(
+            os.environ.get("WHISPER_MODEL", "small"),
+            cache_dir=os.environ.get("WHISPER_MODEL_PATH", "/models/whisper"),
+        )
+    networks:
       - preload-net
 
 networks:
-  bucketows-ai-net:
-    external: true
   preload-net:
     internal: false

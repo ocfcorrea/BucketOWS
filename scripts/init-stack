@@ -1,0 +1,81 @@
+#!/usr/bin/env sh
+set -eu
+
+STORAGE_ROOT="${1:-/storage-root}"
+REQUIRE_DEDICATED_MOUNT="${REQUIRE_DEDICATED_MOUNT:-true}"
+
+echo "[BucketOWS Init] Verificando armazenamento persistente em '${STORAGE_ROOT}'..."
+
+if [ ! -d "${STORAGE_ROOT}" ]; then
+  echo "ERRO CRÍTICO: Diretório '${STORAGE_ROOT}' não existe." >&2
+  exit 1
+fi
+
+if [ "${REQUIRE_DEDICATED_MOUNT}" = "true" ]; then
+  # Verifica em /proc/self/mountinfo se STORAGE_ROOT (ou ancestral dedicado fora de '/') está montado
+  FOUND_MOUNT="false"
+  while IFS= read -r line; do
+    # Coluna 5 em /proc/self/mountinfo é o mountpoint
+    set -- $line
+    mp="$5"
+    if [ "${mp}" = "${STORAGE_ROOT}" ]; then
+      FOUND_MOUNT="true"
+      break
+    fi
+  done < /proc/self/mountinfo
+
+  if [ "${FOUND_MOUNT}" != "true" ] && [ ! -f "${STORAGE_ROOT}/.bucketows-storage-verified" ]; then
+    echo "ERRO CRÍTICO: Armazenamento dedicado não confirmado em '${STORAGE_ROOT}'." >&2
+    echo "Monte o volume físico esperado (/mnt/storage-dockers/SISTEMAS/bucketows) ou crie .bucketows-storage-verified no disco montado antes de iniciar." >&2
+    exit 1
+  fi
+fi
+
+mkdir -p \
+  "${STORAGE_ROOT}/database" \
+  "${STORAGE_ROOT}/vault/originals" \
+  "${STORAGE_ROOT}/vault/quarantine" \
+  "${STORAGE_ROOT}/vault/derivatives" \
+  "${STORAGE_ROOT}/vault/extracted" \
+  "${STORAGE_ROOT}/vault/transcripts" \
+  "${STORAGE_ROOT}/vault/previews" \
+  "${STORAGE_ROOT}/vault/exports" \
+  "${STORAGE_ROOT}/vault/tmp" \
+  "${STORAGE_ROOT}/models/ollama" \
+  "${STORAGE_ROOT}/models/whisper" \
+  "${STORAGE_ROOT}/models/embeddings" \
+  "${STORAGE_ROOT}/models/ocr" \
+  "${STORAGE_ROOT}/clamav" \
+  "${STORAGE_ROOT}/backups/staging" \
+  "${STORAGE_ROOT}/backups/manifests" \
+  "${STORAGE_ROOT}/backups/restic-repo" \
+  "${STORAGE_ROOT}/config" \
+  "${STORAGE_ROOT}/logs"
+
+chown -R 10001:10001 \
+  "${STORAGE_ROOT}/database" \
+  "${STORAGE_ROOT}/vault" \
+  "${STORAGE_ROOT}/backups" \
+  "${STORAGE_ROOT}/config" \
+  "${STORAGE_ROOT}/logs" \
+  "${STORAGE_ROOT}/models/whisper" \
+  "${STORAGE_ROOT}/models/embeddings" \
+  "${STORAGE_ROOT}/models/ocr"
+
+chown -R 1000:1000 "${STORAGE_ROOT}/clamav"
+
+chmod 750 \
+  "${STORAGE_ROOT}/database" \
+  "${STORAGE_ROOT}/vault" \
+  "${STORAGE_ROOT}/vault/originals" \
+  "${STORAGE_ROOT}/vault/quarantine" \
+  "${STORAGE_ROOT}/backups" \
+  "${STORAGE_ROOT}/clamav" \
+  "${STORAGE_ROOT}/config" \
+  "${STORAGE_ROOT}/logs"
+
+# Sentinel de escrita verificada (sem chmod 777)
+touch "${STORAGE_ROOT}/vault/.bucketows-write-check"
+rm -f "${STORAGE_ROOT}/vault/.bucketows-write-check"
+
+echo "[BucketOWS Init] Diretórios e permissões validados com sucesso."
