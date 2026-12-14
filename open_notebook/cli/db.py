@@ -24,21 +24,43 @@ def _safe_ident(value: str, label: str) -> str:
 async def _bootstrap() -> int:
     ns = _safe_ident(os.environ.get("SURREAL_NAMESPACE", "bucketows"), "SURREAL_NAMESPACE")
     db = _safe_ident(os.environ.get("SURREAL_DATABASE", "bucketows"), "SURREAL_DATABASE")
+
+    mig_user = _safe_ident(
+        os.environ.get("SURREAL_MIGRATION_USER", "bucketows_migrator"), "SURREAL_MIGRATION_USER"
+    )
+    mig_pass = os.environ.get("SURREAL_MIGRATION_PASSWORD") or os.environ.get("SURREAL_PASSWORD")
+
     app_user = _safe_ident(os.environ.get("SURREAL_APP_USER", "bucketows_app"), "SURREAL_APP_USER")
     app_pass = os.environ.get("SURREAL_APP_PASSWORD")
     if not app_pass:
         print("ERRO: Defina SURREAL_APP_PASSWORD antes do bootstrap.", file=sys.stderr)
         return 1
 
-    # SurrealQL v2 DEFINE USER exige string literal para PASSWORD (não aceita $param).
-    # json.dumps gera literal escapado com aspas duplas de forma determinística.
-    quoted_pass = json.dumps(app_pass)
+    bkp_user = _safe_ident(
+        os.environ.get("SURREAL_BACKUP_USER", "bucketows_backup"), "SURREAL_BACKUP_USER"
+    )
+    bkp_pass = os.environ.get("SURREAL_BACKUP_PASSWORD") or app_pass
+
+    # Separação estrita de identidades no banco (Seção 7):
+    # - migrator: OWNER (aplica schema DDL em bucketows-init)
+    # - app: EDITOR (leitura/escrita DML em runtime, sem alteração de schema)
+    # - backup: VIEWER (exportação consistente somente leitura)
     await repo_query(f"DEFINE NAMESPACE IF NOT EXISTS {ns};")
     await repo_query(f"USE NS {ns}; DEFINE DATABASE IF NOT EXISTS {db};")
+    if mig_pass:
+        await repo_query(
+            f"DEFINE USER IF NOT EXISTS {mig_user} ON DATABASE PASSWORD {json.dumps(mig_pass)} ROLES OWNER;"
+        )
     await repo_query(
-        f"DEFINE USER IF NOT EXISTS {app_user} ON DATABASE PASSWORD {quoted_pass} ROLES OWNER;"
+        f"DEFINE USER IF NOT EXISTS {app_user} ON DATABASE PASSWORD {json.dumps(app_pass)} ROLES EDITOR;"
     )
-    print(f"[BucketOWS DB] Bootstrap concluído para {ns}/{db} (usuário {app_user}).")
+    await repo_query(
+        f"DEFINE USER IF NOT EXISTS {bkp_user} ON ROOT PASSWORD {json.dumps(bkp_pass)} ROLES VIEWER;"
+    )
+    print(
+        f"[BucketOWS DB] Bootstrap concluído para {ns}/{db} "
+        f"(migrator={mig_user}[DB:OWNER], runtime={app_user}[DB:EDITOR], backup={bkp_user}[ROOT:VIEWER])."
+    )
     return 0
 
 
