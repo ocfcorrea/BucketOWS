@@ -8,10 +8,16 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import List, Literal, MutableMapping, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+from open_notebook.database.state_store import (
+    PersistentModelMap,
+    SurrealBackend,
+    to_record_id,
+)
 
 
 class TranscriptionError(RuntimeError):
@@ -42,7 +48,7 @@ def format_timestamp_vtt(ms: int) -> str:
 
 
 class TranscriptSegment(BaseModel):
-    id: str = Field(default_factory=lambda: f"tseg:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"transcript_segment:{uuid4().hex}")
     segment_index: int
     start_ms: int
     end_ms: int
@@ -110,13 +116,59 @@ class TranscriberService:
         device: Optional[str] = None,
         compute_type: Optional[str] = None,
         model_path: Optional[str] = None,
+        local_files_only: Optional[bool] = None,
+        backend: Optional[SurrealBackend] = None,
     ) -> None:
         self.model_size = model_size or os.environ.get("WHISPER_MODEL", "small")
         self.device = device or os.environ.get("WHISPER_DEVICE", "cpu")
         self.compute_type = compute_type or os.environ.get("WHISPER_COMPUTE_TYPE", "int8")
         self.model_path = model_path or os.environ.get("WHISPER_MODEL_PATH", "/models/whisper")
+        if local_files_only is None:
+            self.local_files_only = (
+                os.environ.get("WHISPER_LOCAL_FILES_ONLY", "true").strip().lower() == "true"
+            )
+        else:
+            self.local_files_only = local_files_only
         self._model = None
-        self.transcripts_by_doc: Dict[str, Transcript] = {}
+        self.backend = backend
+        self.transcripts_by_doc: MutableMapping[str, Transcript] = PersistentModelMap(
+            table="transcript",
+            model_cls=Transcript,
+            backend=backend,
+            lookup_field="document_id",
+            lookup_target_table="document",
+            key_extractor=lambda t: t.document_id,
+        )
+
+    def _persist_transcript(self, transcript: Transcript) -> None:
+        self.transcripts_by_doc[transcript.document_id] = transcript
+        if self.backend is not None:
+            doc_rid = to_record_id("document", transcript.document_id)
+            tr_rid = to_record_id("transcript", transcript.id)
+            self.backend.query(
+                "DELETE FROM transcript_segment WHERE document_id = $did;",
+                {"did": doc_rid},
+            )
+            for seg in transcript.segments:
+                sid = (
+                    seg.id
+                    if seg.id.startswith("transcript_segment:")
+                    else f"transcript_segment:{seg.id.split(':', 1)[-1]}"
+                )
+                self.backend.query(
+                    "UPSERT $rid CONTENT $data;",
+                    {
+                        "rid": to_record_id("transcript_segment", sid),
+                        "data": {
+                            "transcript_id": tr_rid,
+                            "document_id": doc_rid,
+                            "segment_index": seg.segment_index,
+                            "start_ms": seg.start_ms,
+                            "end_ms": seg.end_ms,
+                            "text": seg.text,
+                        },
+                    },
+                )
 
     def _get_whisper_model(self):
         if self._model is None:
@@ -131,6 +183,7 @@ class TranscriberService:
                 device=self.device,
                 compute_type=self.compute_type,
                 download_root=self.model_path,
+                local_files_only=self.local_files_only,
             )
         return self._model
 
@@ -175,9 +228,16 @@ class TranscriberService:
         with tempfile.TemporaryDirectory(prefix="bucketows_stt_") as tmpdir:
             wav_path = Path(tmpdir) / "audio_16k.wav"
             self.extract_audio_wav(media_path, wav_path)
+            import wave
+
+            import numpy as np
+
+            with wave.open(str(wav_path), "rb") as wf:
+                raw_frames = wf.readframes(wf.getnframes())
+            audio_arr = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
             model = self._get_whisper_model()
             raw_segments, info = model.transcribe(
-                str(wav_path),
+                audio_arr,
                 language=language,
                 vad_filter=True,
             )
@@ -202,7 +262,7 @@ class TranscriberService:
             model_name=f"faster-whisper-{self.model_size}",
             segments=segments,
         )
-        self.transcripts_by_doc[document_id] = transcript
+        self._persist_transcript(transcript)
         return transcript
 
     def save_manual_transcript(
@@ -223,7 +283,7 @@ class TranscriberService:
             version=next_ver,
             segments=segments,
         )
-        self.transcripts_by_doc[document_id] = transcript
+        self._persist_transcript(transcript)
         return transcript
 
     def search_segments(self, document_id: str, query: str) -> List[TranscriptSegment]:

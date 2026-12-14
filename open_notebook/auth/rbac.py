@@ -3,7 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Literal, Optional, Sequence, Set, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Dict,
+    List,
+    Literal,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 
 from pydantic import BaseModel, Field
 
@@ -15,6 +25,10 @@ from open_notebook.auth.models import (
     RoleAssignment,
     ScopeType,
 )
+from open_notebook.database.state_store import PersistentModelList, PersistentModelMap
+
+if TYPE_CHECKING:
+    from open_notebook.database.state_store import SurrealBackend
 
 P = PermissionCatalog
 
@@ -212,11 +226,24 @@ class AccessDecision:
 class PolicyDecisionPoint:
     """Resolvedor determinístico de autorização no backend (Seções 18, 22, 23 e 25)."""
 
-    def __init__(self) -> None:
-        self.roles: Dict[str, Role] = build_default_roles()
-        self.assignments: List[RoleAssignment] = []
-        self.rules: List[ResourcePermissionRule] = []
-        self.groups: Dict[str, Group] = {}
+    def __init__(self, backend: Optional["SurrealBackend"] = None) -> None:
+        self._backend = backend
+        self.roles: MutableMapping[str, Role] = PersistentModelMap(
+            table="role", model_cls=Role, backend=backend
+        )
+        defaults = build_default_roles()
+        for r_id, role in defaults.items():
+            if r_id not in self.roles:
+                self.roles[r_id] = role
+        self.assignments = PersistentModelList(
+            table="role_assignment", model_cls=RoleAssignment, backend=backend
+        )
+        self.rules = PersistentModelList(
+            table="permission_rule", model_cls=ResourcePermissionRule, backend=backend
+        )
+        self.groups: MutableMapping[str, Group] = PersistentModelMap(
+            table="user_group", model_cls=Group, backend=backend
+        )
         self.system_restrictions: Set[str] = set()
 
     def add_role(self, role: Role, actor_permissions: Optional[Set[str]] = None) -> Role:
