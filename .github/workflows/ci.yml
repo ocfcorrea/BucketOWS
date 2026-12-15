@@ -187,8 +187,10 @@ jobs:
       - name: Instalar dependências Node
         run: npm ci
 
-      - name: Auditoria de segurança de runtime (NPM)
-        run: npm audit --omit=dev --audit-level=high
+      - name: Auditoria de segurança de dependências (NPM runtime e dev)
+        run: |
+          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=high
 
       - name: Typecheck TypeScript (tsc)
         run: npx tsc --noEmit
