@@ -174,4 +174,23 @@ describe('RG05.2 contratos frontend', () => {
       postSpy.mockRestore()
     }
   })
+
+  it('proxy remove cabeçalhos internos de backup e força x-bucketows-via-web-proxy=1 em /api/*', () => {
+    const req = new NextRequest('https://app.bucketows.internal/api/v1/libraries', {
+      headers: {
+        'x-bucketows-via-web-proxy': '0',
+        'x-backup-coord-token': 'forjado',
+        'x-backup-owner-token': 'forjado',
+        'x-backup-fencing-token': '99',
+        'x-forwarded-for': '198.51.100.33',
+      },
+    })
+    const res = proxy(req)
+    expect(res.status).toBe(200)
+    expect(res.headers.get('x-middleware-request-x-bucketows-via-web-proxy')).toBe('1')
+    expect(res.headers.get('x-middleware-request-x-backup-coord-token')).toBeNull()
+    expect(res.headers.get('x-middleware-request-x-backup-owner-token')).toBeNull()
+    expect(res.headers.get('x-middleware-request-x-backup-fencing-token')).toBeNull()
+    expect(res.headers.get('x-middleware-request-x-forwarded-for')).toBe('198.51.100.33')
+  })
 })
