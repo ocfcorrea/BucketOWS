@@ -1,0 +1,215 @@
+"""Validação YAML estrita (sem chaves duplicadas) e auditoria de contratos Compose."""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+from typing import Any
+
+import yaml  # type: ignore[import-untyped]
+
+
+class StrictDuplicateKeyLoader(yaml.SafeLoader):
+    """Loader YAML que rejeita chaves duplicadas em qualquer nível do documento."""
+
+
+def _construct_mapping_no_duplicates(
+    loader: StrictDuplicateKeyLoader, node: yaml.MappingNode, deep: bool = False
+) -> dict[Any, Any]:
+    mapping: dict[Any, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in mapping:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping",
+                node.start_mark,
+                f"chave YAML duplicada detectada: {key!r}",
+                key_node.start_mark,
+            )
+        mapping[key] = loader.construct_object(value_node, deep=deep)
+    return mapping
+
+
+StrictDuplicateKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping_no_duplicates,
+)
+StrictDuplicateKeyLoader.add_constructor(
+    "!override",
+    lambda loader, node: loader.construct_object(node, deep=True)
+    if not isinstance(node, yaml.SequenceNode)
+    else loader.construct_sequence(node, deep=True),
+)
+StrictDuplicateKeyLoader.add_constructor(
+    "!reset",
+    lambda loader, node: loader.construct_mapping(node, deep=True)
+    if isinstance(node, yaml.MappingNode)
+    else (
+        loader.construct_sequence(node, deep=True)
+        if isinstance(node, yaml.SequenceNode)
+        else loader.construct_scalar(node)
+    ),
+)
+
+REQUIRED_COOLIFY_SERVICES = (
+    "bucketows-init",
+    "bucketows-db",
+    "bucketows-db-migrate",
+    "bucketows-web",
+    "bucketows-api",
+    "bucketows-worker",
+    "bucketows-transcriber",
+    "bucketows-ollama",
+    "bucketows-model-init",
+    "bucketows-whisper-init",
+    "bucketows-clamav",
+    "bucketows-clamav-updater",
+    "bucketows-egress",
+    "bucketows-backup",
+)
+
+REQUIRED_INTERNAL_NETWORKS = (
+    "bucketows-edge-net",
+    "bucketows-db-net",
+    "bucketows-ai-net",
+    "bucketows-scan-net",
+    "bucketows-egress-net",
+)
+
+REQUIRED_INDEPENDENT_CREDS = (
+    "SURREAL_ROOT_PASSWORD",
+    "SURREAL_PASSWORD",
+    "SURREAL_MIGRATION_PASSWORD",
+    "SURREAL_BACKUP_PASSWORD",
+    "APP_SECRET",
+    "SESSION_SECRET",
+    "OPEN_NOTEBOOK_ENCRYPTION_KEY",
+    "BOOTSTRAP_TOKEN",
+    "RESTIC_PASSWORD",
+)
+
+
+def parse_strict_yaml(path: pathlib.Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8")
+    data = yaml.load(raw, Loader=StrictDuplicateKeyLoader)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: raiz YAML inválida (esperado dict).")
+    return data
+
+
+def _env_to_dict(env_spec: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if isinstance(env_spec, dict):
+        return {str(k): str(v) for k, v in env_spec.items()}
+    if isinstance(env_spec, list):
+        for item in env_spec:
+            text = str(item)
+            if "=" in text:
+                k, v = text.split("=", 1)
+                out[k] = v
+    return out
+
+
+def validate_coolify_compose(path: pathlib.Path) -> list[str]:
+    errors: list[str] = []
+    data = parse_strict_yaml(path)
+    services = data.get("services") or {}
+    networks = data.get("networks") or {}
+
+    missing = [svc for svc in REQUIRED_COOLIFY_SERVICES if svc not in services]
+    if missing:
+        errors.append(f"Serviços obrigatórios ausentes em {path}: {', '.join(missing)}")
+
+    for net_name in REQUIRED_INTERNAL_NETWORKS:
+        net_cfg = networks.get(net_name)
+        if not isinstance(net_cfg, dict) or net_cfg.get("internal") is not True:
+            errors.append(f"Rede {net_name} deve estar marcada com internal: true")
+
+    web = services.get("bucketows-web", {})
+    web_build = web.get("build", {})
+    if web_build.get("dockerfile") != "docker/web.Dockerfile":
+        errors.append("bucketows-web deve utilizar exclusivamente docker/web.Dockerfile")
+    web_nets = set(web.get("networks") or [])
+    if web_nets != {"bucketows-public-net", "bucketows-edge-net"}:
+        errors.append(f"bucketows-web em redes inválidas: {sorted(web_nets)}")
+    web_deps = web.get("depends_on") or {}
+    if not isinstance(web_deps, dict) or web_deps.get("bucketows-api", {}).get("condition") != "service_healthy":
+        errors.append("bucketows-web deve depender de bucketows-api com condition: service_healthy")
+
+    init_svc = services.get("bucketows-init", {})
+    init_vols = init_svc.get("volumes") or []
+    has_no_create = any(
+        isinstance(v, dict)
+        and v.get("target") == "/storage-root"
+        and (v.get("bind") or {}).get("create_host_path") is False
+        for v in init_vols
+    )
+    if not has_no_create:
+        errors.append("bucketows-init deve montar /storage-root com bind.create_host_path: false")
+
+    # Model prep automático sem profiles manuais e isolado de vault/db/segredos
+    for prep_name in ("bucketows-model-init", "bucketows-whisper-init"):
+        prep = services.get(prep_name, {})
+        if prep.get("profiles"):
+            errors.append(f"{prep_name} não deve depender de profile manual ('profiles')")
+        prep_vols = " ".join(str(v) for v in (prep.get("volumes") or []))
+        if "/data/vault" in prep_vols or "/mydata" in prep_vols:
+            errors.append(f"{prep_name} não pode montar vault nem banco de dados")
+
+    # Serviços internos não podem ter bucketows-public-net nem bucketows-outbound-net
+    for internal_svc in ("bucketows-db", "bucketows-api", "bucketows-worker", "bucketows-transcriber", "bucketows-ollama", "bucketows-clamav"):
+        svc_nets = set((services.get(internal_svc) or {}).get("networks") or [])
+        if "bucketows-public-net" in svc_nets or "bucketows-outbound-net" in svc_nets:
+            errors.append(f"{internal_svc} não pode estar conectado a bucketows-public-net ou bucketows-outbound-net")
+
+    # Credenciais independentes obrigatórias sem fallback entre funções
+    all_envs: dict[str, list[str]] = {}
+    for svc_name, svc_cfg in services.items():
+        for k, v in _env_to_dict(svc_cfg.get("environment")).items():
+            all_envs.setdefault(k, []).append(f"{svc_name}:{v}")
+
+    raw_text = path.read_text(encoding="utf-8")
+    for cred in REQUIRED_INDEPENDENT_CREDS:
+        if f"${{{cred}:?" not in raw_text:
+            errors.append(f"Variável obrigatória {cred} deve falhar se ausente (${{{cred}:?...}})")
+    if "${SURREAL_MIGRATION_PASSWORD:-${SURREAL_PASSWORD" in raw_text or "${SURREAL_BACKUP_PASSWORD:-${SURREAL_PASSWORD" in raw_text:
+        errors.append("Proibido fallback de SURREAL_MIGRATION_PASSWORD/SURREAL_BACKUP_PASSWORD para SURREAL_PASSWORD")
+    if "${EGRESS_SHARED_TOKEN:-${APP_SECRET" in raw_text:
+        errors.append("Proibido fallback de EGRESS_SHARED_TOKEN para APP_SECRET")
+
+    return errors
+
+
+def main() -> int:
+    root = pathlib.Path(__file__).resolve().parent.parent
+    deploy_dir = root / "deploy"
+    compose_files = sorted(deploy_dir.glob("compose*.yml"))
+    if not compose_files:
+        print("ERRO: Nenhum arquivo Compose encontrado em deploy/.", file=sys.stderr)
+        return 1
+
+    all_errors: list[str] = []
+    for cfile in compose_files:
+        try:
+            parse_strict_yaml(cfile)
+        except Exception as exc:
+            all_errors.append(f"{cfile.name}: {exc}")
+
+    coolify_file = deploy_dir / "compose.coolify.yml"
+    if coolify_file.exists():
+        try:
+            all_errors.extend(validate_coolify_compose(coolify_file))
+        except Exception as exc:
+            all_errors.append(f"compose.coolify.yml: {exc}")
+
+    if all_errors:
+        for err in all_errors:
+            print(f"ERRO COMPOSE: {err}", file=sys.stderr)
+        return 1
+
+    print(f"OK: {len(compose_files)} arquivos Compose validados com YAML estrito e regras de segurança.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

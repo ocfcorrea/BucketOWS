@@ -3,32 +3,70 @@ set -eu
 
 STORAGE_ROOT="${1:-/storage-root}"
 REQUIRE_DEDICATED_MOUNT="${REQUIRE_DEDICATED_MOUNT:-true}"
+MIN_FREE_SPACE_MB="${MIN_FREE_SPACE_MB:-1024}"
+EXPECTED_STORAGE_ID="${EXPECTED_STORAGE_ID:-}"
+IDENTITY_FILE="${STORAGE_ROOT}/.bucketows-storage-identity"
+LEGACY_SENTINEL="${STORAGE_ROOT}/.bucketows-storage-verified"
 
 echo "[BucketOWS Init] Verificando armazenamento persistente em '${STORAGE_ROOT}'..."
 
 if [ ! -d "${STORAGE_ROOT}" ]; then
-  echo "ERRO CRÍTICO: Diretório '${STORAGE_ROOT}' não existe." >&2
+  echo "ERRO CRÍTICO: Diretório '${STORAGE_ROOT}' não existe no host." >&2
+  echo "Crie e monte o disco físico esperado (/mnt/storage-dockers/SISTEMAS/bucketows) antes de iniciar." >&2
+  exit 1
+fi
+
+if [ ! -w "${STORAGE_ROOT}" ]; then
+  echo "ERRO CRÍTICO: Sem permissão de escrita em '${STORAGE_ROOT}'." >&2
   exit 1
 fi
 
 if [ "${REQUIRE_DEDICATED_MOUNT}" = "true" ]; then
-  # Verifica em /proc/self/mountinfo se STORAGE_ROOT (ou ancestral dedicado fora de '/') está montado
+  # 1. Confirma entrada específica em /proc/self/mountinfo (e nunca '/')
   FOUND_MOUNT="false"
   while IFS= read -r line; do
-    # Coluna 5 em /proc/self/mountinfo é o mountpoint
     set -- $line
     mp="$5"
-    if [ "${mp}" = "${STORAGE_ROOT}" ]; then
+    if [ "${mp}" = "${STORAGE_ROOT}" ] && [ "${mp}" != "/" ]; then
       FOUND_MOUNT="true"
       break
     fi
   done < /proc/self/mountinfo
 
-  if [ "${FOUND_MOUNT}" != "true" ] && [ ! -f "${STORAGE_ROOT}/.bucketows-storage-verified" ]; then
-    echo "ERRO CRÍTICO: Armazenamento dedicado não confirmado em '${STORAGE_ROOT}'." >&2
-    echo "Monte o volume físico esperado (/mnt/storage-dockers/SISTEMAS/bucketows) ou crie .bucketows-storage-verified no disco montado antes de iniciar." >&2
+  if [ "${FOUND_MOUNT}" != "true" ]; then
+    echo "ERRO CRÍTICO: '${STORAGE_ROOT}' não consta como montagem dedicada em /proc/self/mountinfo." >&2
     exit 1
   fi
+
+  # 2. Exige arquivo sentinela de identidade criado previamente pelo proprietário no disco físico.
+  # NUNCA cria esse arquivo automaticamente durante o startup.
+  ACTUAL_ID=""
+  if [ -f "${IDENTITY_FILE}" ]; then
+    ACTUAL_ID="$(sed -n 's/^BUCKETOWS_STORAGE_ID=//p' "${IDENTITY_FILE}" | head -n 1 | tr -d '[:space:]')"
+    if [ -z "${ACTUAL_ID}" ]; then
+      echo "ERRO CRÍTICO: '${IDENTITY_FILE}' existe, mas está vazio ou sem 'BUCKETOWS_STORAGE_ID='." >&2
+      exit 1
+    fi
+  elif [ -f "${LEGACY_SENTINEL}" ] && [ -s "${LEGACY_SENTINEL}" ]; then
+    ACTUAL_ID="$(head -n 1 "${LEGACY_SENTINEL}" | tr -d '[:space:]')"
+  else
+    echo "ERRO CRÍTICO: Identidade do disco físico ausente em '${IDENTITY_FILE}'." >&2
+    echo "Procedimento obrigatório único no servidor antes do 1º deploy:" >&2
+    echo "  echo 'BUCKETOWS_STORAGE_ID=bucketows-prod-storage' > /mnt/storage-dockers/SISTEMAS/bucketows/.bucketows-storage-identity" >&2
+    exit 1
+  fi
+
+  if [ -n "${EXPECTED_STORAGE_ID}" ] && [ "${ACTUAL_ID}" != "${EXPECTED_STORAGE_ID}" ]; then
+    echo "ERRO CRÍTICO: Identidade do armazenamento divergente (esperado='${EXPECTED_STORAGE_ID}', encontrado='${ACTUAL_ID}')." >&2
+    exit 1
+  fi
+fi
+
+# 3. Valida espaço livre disponível no volume montado
+AVAIL_MB="$(df -Pm "${STORAGE_ROOT}" | awk 'NR==2 {print $4}')"
+if [ -z "${AVAIL_MB}" ] || [ "${AVAIL_MB}" -lt "${MIN_FREE_SPACE_MB}" ]; then
+  echo "ERRO CRÍTICO: Espaço disponível insuficiente em '${STORAGE_ROOT}' (${AVAIL_MB:-0} MB < ${MIN_FREE_SPACE_MB} MB)." >&2
+  exit 1
 fi
 
 mkdir -p \
@@ -74,8 +112,8 @@ chmod 750 \
   "${STORAGE_ROOT}/config" \
   "${STORAGE_ROOT}/logs"
 
-# Sentinel de escrita verificada (sem chmod 777)
+# Verificação de escrita efêmera (sem chmod 777)
 touch "${STORAGE_ROOT}/vault/.bucketows-write-check"
 rm -f "${STORAGE_ROOT}/vault/.bucketows-write-check"
 
-echo "[BucketOWS Init] Diretórios e permissões validados com sucesso."
+echo "[BucketOWS Init] Armazenamento '${STORAGE_ROOT}' validado (livre=${AVAIL_MB} MB)."

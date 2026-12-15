@@ -1,0 +1,116 @@
+# BucketOWS — Override de Testes Locais para `deploy/compose.coolify.yml` (Docker Desktop / CPU)
+# Executa a própria arquitetura oficial do Coolify com armazenamento temporário isolado,
+# modelos compactos em CPU, credenciais fictícias e portas locais exclusivas de teste.
+services:
+  bucketows-init:
+    environment:
+      - REQUIRE_DEDICATED_MOUNT=false
+      - MIN_FREE_SPACE_MB=64
+    volumes: !override
+      - type: bind
+        source: ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT para diretório temporário de teste}
+        target: /storage-root
+        bind:
+          create_host_path: false
+      - ../scripts/init-stack:/usr/local/bin/init-stack:ro
+
+  bucketows-db:
+    user: "0:0"
+    cap_add:
+      - DAC_OVERRIDE
+    volumes: !override
+      - test_db_data:/mydata
+    ports:
+      - "127.0.0.1:${COOLIFY_TEST_DB_PORT:-29000}:8000"
+
+  bucketows-clamav-updater:
+    environment:
+      - FRESHCLAM_CHECKS=2
+    volumes: !override
+      - test_clamav_data:/var/lib/clamav
+
+  bucketows-clamav:
+    volumes: !override
+      - test_clamav_data:/var/lib/clamav
+
+  bucketows-model-init:
+    environment:
+      - DEFAULT_CHAT_MODEL=${COOLIFY_TEST_CHAT_MODEL:-qwen2.5:0.5b}
+      - DEFAULT_EMBEDDING_MODEL=${COOLIFY_TEST_EMBEDDING_MODEL:-all-minilm}
+      - PREPARE_MODELS_STRICT=true
+    volumes: !override
+      - test_ollama_data:/root/.ollama
+      - ../scripts/prepare-ollama-models:/usr/local/bin/prepare-ollama-models:ro
+
+  bucketows-whisper-init:
+    user: "0:0"
+    cap_add:
+      - DAC_OVERRIDE
+    environment:
+      - WHISPER_MODEL=${COOLIFY_TEST_WHISPER_MODEL:-tiny}
+      - PREPARE_MODELS_STRICT=true
+    volumes: !override
+      - test_whisper_data:/models/whisper
+      - ../scripts/prepare-whisper-model:/usr/local/bin/prepare-whisper-model:ro
+
+  bucketows-ollama:
+    environment:
+      - OLLAMA_CONTEXT_LENGTH=2048
+    volumes: !override
+      - test_ollama_data:/root/.ollama
+    deploy: !reset {}
+
+  bucketows-api:
+    user: "0:0"
+    cap_add:
+      - DAC_OVERRIDE
+    environment:
+      - COOKIE_SECURE=false
+      - DEFAULT_CHAT_MODEL=${COOLIFY_TEST_CHAT_MODEL:-qwen2.5:0.5b}
+      - DEFAULT_EMBEDDING_MODEL=${COOLIFY_TEST_EMBEDDING_MODEL:-all-minilm}
+    volumes: !override
+      - test_vault_data:/data/vault
+    ports:
+      - "127.0.0.1:${COOLIFY_TEST_API_PORT:-26055}:5055"
+
+  bucketows-worker:
+    user: "0:0"
+    cap_add:
+      - DAC_OVERRIDE
+    environment:
+      - DEFAULT_EMBEDDING_MODEL=${COOLIFY_TEST_EMBEDDING_MODEL:-all-minilm}
+    volumes: !override
+      - test_vault_data:/data/vault
+
+  bucketows-transcriber:
+    user: "0:0"
+    cap_add:
+      - DAC_OVERRIDE
+    environment:
+      - DEFAULT_EMBEDDING_MODEL=${COOLIFY_TEST_EMBEDDING_MODEL:-all-minilm}
+      - WHISPER_MODEL=${COOLIFY_TEST_WHISPER_MODEL:-tiny}
+    volumes: !override
+      - test_vault_data:/data/vault
+      - test_whisper_data:/models/whisper
+
+  bucketows-backup:
+    user: "0:0"
+    cap_add:
+      - DAC_OVERRIDE
+      - CHOWN
+      - FOWNER
+    volumes: !override
+      - test_vault_data:/data/vault
+      - test_backup_data:/backup
+
+  bucketows-web:
+    ports:
+      - "127.0.0.1:${COOLIFY_TEST_WEB_PORT:-24000}:3000"
+
+volumes:
+  test_db_data:
+  test_vault_data:
+  test_clamav_data:
+  test_ollama_data:
+  test_whisper_data:
+  test_backup_data:

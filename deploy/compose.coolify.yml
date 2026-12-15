@@ -1,15 +1,21 @@
 # BucketOWS — Implantação Integrada Completa para Coolify
-# Provisiona automaticamente todos os serviços essenciais sem depender de redes externas manuais
+# Provisiona automaticamente todos os 14 serviços sem depender de redes externas manuais
 # ou banco externo pré-criado. Publicar EXCLUSIVAMENTE `bucketows-web` (porta 3000) no proxy do Coolify.
-# NUNCA habilitar "Connect to Predefined Network" nos serviços internos (api/db/ollama/clamav/worker/transcriber).
+# NUNCA habilitar "Connect to Predefined Network" nos serviços internos.
 
 services:
   bucketows-init:
     image: alpine:3.21
     environment:
       - REQUIRE_DEDICATED_MOUNT=${REQUIRE_DEDICATED_MOUNT:-true}
+      - MIN_FREE_SPACE_MB=${MIN_FREE_SPACE_MB:-1024}
+      - EXPECTED_STORAGE_ID=${EXPECTED_STORAGE_ID:-}
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}:/storage-root
+      - type: bind
+        source: ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}
+        target: /storage-root
+        bind:
+          create_host_path: false
       - ../scripts/init-stack:/usr/local/bin/init-stack:ro
     entrypoint: ["/bin/sh", "/usr/local/bin/init-stack", "/storage-root"]
     restart: "no"
@@ -57,12 +63,13 @@ services:
       - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
       - SURREAL_USER=${SURREAL_ROOT_USER:?Defina SURREAL_ROOT_USER}
       - SURREAL_PASSWORD=${SURREAL_ROOT_PASSWORD:?Defina SURREAL_ROOT_PASSWORD}
+      - SURREAL_ROOT_PASSWORD=${SURREAL_ROOT_PASSWORD:?Defina SURREAL_ROOT_PASSWORD}
       - SURREAL_MIGRATION_USER=${SURREAL_MIGRATION_USER:-bucketows_migrator}
-      - SURREAL_MIGRATION_PASSWORD=${SURREAL_MIGRATION_PASSWORD:-${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}}
+      - SURREAL_MIGRATION_PASSWORD=${SURREAL_MIGRATION_PASSWORD:?Defina SURREAL_MIGRATION_PASSWORD}
       - SURREAL_APP_USER=${SURREAL_USER:-bucketows_app}
       - SURREAL_APP_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
       - SURREAL_BACKUP_USER=${SURREAL_BACKUP_USER:-bucketows_backup}
-      - SURREAL_BACKUP_PASSWORD=${SURREAL_BACKUP_PASSWORD:-${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}}
+      - SURREAL_BACKUP_PASSWORD=${SURREAL_BACKUP_PASSWORD:?Defina SURREAL_BACKUP_PASSWORD}
     entrypoint:
       - /bin/sh
       - -c
@@ -126,9 +133,62 @@ services:
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/usr/local/bin/clamdcheck.sh"]
-      interval: 20s
+      interval: 15s
       timeout: 10s
-      retries: 10
+      retries: 15
+
+  # Preparação automática de modelos Ollama (sem acesso ao vault, banco ou credenciais)
+  bucketows-model-init:
+    image: ollama/ollama:0.40.22
+    environment:
+      - OLLAMA_HOST=127.0.0.1:11434
+      - OLLAMA_NO_CLOUD=1
+      - AUTO_PREPARE_MODELS=${AUTO_PREPARE_MODELS:-true}
+      - OLLAMA_ALLOW_MODEL_DOWNLOAD=${OLLAMA_ALLOW_MODEL_DOWNLOAD:-true}
+      - PREPARE_MODELS_STRICT=${PREPARE_MODELS_STRICT:-false}
+      - MODEL_PULL_RETRIES=${MODEL_PULL_RETRIES:-3}
+      - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
+      - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
+      - OLLAMA_EXTRA_MODELS=${OLLAMA_EXTRA_MODELS:-}
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ollama:/root/.ollama
+      - ../scripts/prepare-ollama-models:/usr/local/bin/prepare-ollama-models:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/prepare-ollama-models"]
+    networks:
+      - bucketows-outbound-net
+    depends_on:
+      bucketows-init:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    restart: "no"
+
+  # Preparação automática do modelo Faster Whisper (sem acesso ao vault, banco ou credenciais)
+  bucketows-whisper-init:
+    build:
+      context: ..
+      dockerfile: docker/transcriber.Dockerfile
+    environment:
+      - AUTO_PREPARE_MODELS=${AUTO_PREPARE_MODELS:-true}
+      - WHISPER_ALLOW_MODEL_DOWNLOAD=${WHISPER_ALLOW_MODEL_DOWNLOAD:-true}
+      - PREPARE_MODELS_STRICT=${PREPARE_MODELS_STRICT:-false}
+      - MODEL_PULL_RETRIES=${MODEL_PULL_RETRIES:-3}
+      - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - WHISPER_MODEL_PATH=/models/whisper
+    volumes:
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
+      - ../scripts/prepare-whisper-model:/usr/local/bin/prepare-whisper-model:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/prepare-whisper-model"]
+    networks:
+      - bucketows-outbound-net
+    depends_on:
+      bucketows-init:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: "no"
 
   bucketows-ollama:
     image: ollama/ollama:0.40.22
@@ -145,7 +205,7 @@ services:
     networks:
       - bucketows-ai-net
     depends_on:
-      bucketows-init:
+      bucketows-model-init:
         condition: service_completed_successfully
     deploy:
       resources:
@@ -159,62 +219,9 @@ services:
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "ollama", "list"]
-      interval: 30s
+      interval: 15s
       timeout: 10s
-      retries: 5
-
-  # Serviço pontual para download controlado dos modelos para o volume compartilhado (profile: init-models)
-  bucketows-model-init:
-    profiles: ["init-models"]
-    image: ollama/ollama:0.40.22
-    environment:
-      - OLLAMA_HOST=127.0.0.1:11434
-      - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
-      - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
-    volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ollama:/root/.ollama
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        ollama serve &
-        PID=$$!
-        sleep 3
-        ollama pull "$${DEFAULT_CHAT_MODEL}"
-        ollama pull "$${DEFAULT_EMBEDDING_MODEL}"
-        ollama list
-        kill $$PID || true
-    networks:
-      - bucketows-outbound-net
-    depends_on:
-      bucketows-init:
-        condition: service_completed_successfully
-    restart: "no"
-
-  bucketows-whisper-init:
-    profiles: ["init-models"]
-    build:
-      context: ..
-      dockerfile: docker/transcriber.Dockerfile
-    environment:
-      - WHISPER_MODEL=${WHISPER_MODEL:-small}
-      - WHISPER_MODEL_PATH=/models/whisper
-    volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
-    entrypoint:
-      - python
-      - -c
-      - |
-        import os, faster_whisper
-        faster_whisper.download_model(
-            os.environ.get("WHISPER_MODEL", "small"),
-            cache_dir=os.environ.get("WHISPER_MODEL_PATH", "/models/whisper"),
-        )
-    networks:
-      - bucketows-outbound-net
-    depends_on:
-      bucketows-init:
-        condition: service_completed_successfully
-    restart: "no"
+      retries: 10
 
   bucketows-api:
     build:
@@ -239,6 +246,8 @@ services:
       - APP_SECRET=${APP_SECRET:?Defina APP_SECRET}
       - SESSION_SECRET=${SESSION_SECRET:?Defina SESSION_SECRET}
       - OPEN_NOTEBOOK_ENCRYPTION_KEY=${OPEN_NOTEBOOK_ENCRYPTION_KEY:?Defina OPEN_NOTEBOOK_ENCRYPTION_KEY}
+      - RESTIC_PASSWORD=${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}
+      - BACKUP_COORD_TOKEN=${BACKUP_COORD_TOKEN:?Defina BACKUP_COORD_TOKEN}
       - STORAGE_ROOT=/data/vault
       - OLLAMA_URL=http://bucketows-ollama:11434
       - OLLAMA_BASE_URL=http://bucketows-ollama:11434
@@ -253,7 +262,7 @@ services:
       - ALLOW_PUBLIC_REGISTRATION=false
       - ALLOW_EXTERNAL_TELEMETRY=false
       - EGRESS_GATEWAY_URL=http://bucketows-egress:8080
-      - EGRESS_SHARED_TOKEN=${EGRESS_SHARED_TOKEN:-${APP_SECRET}}
+      - EGRESS_SHARED_TOKEN=${EGRESS_SHARED_TOKEN:?Defina EGRESS_SHARED_TOKEN}
       - GOOGLE_AUTH_ENABLED=${GOOGLE_AUTH_ENABLED:-false}
       - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
       - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
@@ -278,16 +287,25 @@ services:
         condition: service_completed_successfully
       bucketows-clamav:
         condition: service_healthy
+      bucketows-ollama:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5055/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
 
   bucketows-web:
     build:
       context: ..
       dockerfile: docker/web.Dockerfile
+      args:
+        - INTERNAL_API_URL=http://bucketows-api:5055
     environment:
       - NODE_ENV=production
       - PORT=3000
@@ -299,33 +317,7 @@ services:
       - bucketows-public-net
       - bucketows-edge-net
     depends_on:
-      bucketows-whisper-init:
-    profiles: ["init-models"]
-    build:
-      context: ..
-      dockerfile: docker/transcriber.Dockerfile
-    environment:
-      - WHISPER_MODEL=${WHISPER_MODEL:-small}
-      - WHISPER_MODEL_PATH=/models/whisper
-    volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
-    entrypoint:
-      - python
-      - -c
-      - |
-        import os, faster_whisper
-        faster_whisper.download_model(
-            os.environ.get("WHISPER_MODEL", "small"),
-            cache_dir=os.environ.get("WHISPER_MODEL_PATH", "/models/whisper"),
-        )
-    networks:
-      - bucketows-outbound-net
-    depends_on:
-      bucketows-init:
-        condition: service_completed_successfully
-    restart: "no"
-
-  bucketows-api:
+      bucketows-api:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
@@ -335,6 +327,11 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
 
   bucketows-worker:
     build:
@@ -379,11 +376,18 @@ services:
         condition: service_completed_successfully
       bucketows-clamav:
         condition: service_healthy
+      bucketows-ollama:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os; assert os.path.isdir('/data/vault/originals')"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
 
   bucketows-transcriber:
     build:
@@ -404,6 +408,7 @@ services:
       - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
       - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-int8}
       - WHISPER_MODEL_PATH=/models/whisper
+      - WHISPER_LOCAL_FILES_ONLY=true
       - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
       - WORKER_CONCURRENCY=1
     volumes:
@@ -417,11 +422,20 @@ services:
     depends_on:
       bucketows-db-migrate:
         condition: service_completed_successfully
+      bucketows-whisper-init:
+        condition: service_completed_successfully
+      bucketows-ollama:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ffmpeg", "-version"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
 
   bucketows-egress:
     build:
@@ -429,7 +443,7 @@ services:
       dockerfile: docker/egress.Dockerfile
     environment:
       - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
-      - EGRESS_SHARED_TOKEN=${EGRESS_SHARED_TOKEN:-${APP_SECRET:?Defina APP_SECRET}}
+      - EGRESS_SHARED_TOKEN=${EGRESS_SHARED_TOKEN:?Defina EGRESS_SHARED_TOKEN}
       - EGRESS_ALLOWED_DOMAINS=${EGRESS_ALLOWED_DOMAINS:-}
     networks:
       - bucketows-egress-net
@@ -440,6 +454,11 @@ services:
       - ALL
     read_only: true
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
 
   bucketows-backup:
     build:
@@ -450,7 +469,10 @@ services:
       - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
       - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
       - SURREAL_USER=${SURREAL_BACKUP_USER:-bucketows_backup}
-      - SURREAL_PASSWORD=${SURREAL_BACKUP_PASSWORD:-${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}}
+      - SURREAL_PASSWORD=${SURREAL_BACKUP_PASSWORD:?Defina SURREAL_BACKUP_PASSWORD}
+      - BACKUP_QUIESCE_URL=http://bucketows-api:5055
+      - BACKUP_COORD_TOKEN=${BACKUP_COORD_TOKEN:?Defina BACKUP_COORD_TOKEN}
+      - BACKUP_REQUIRE_QUIESCE=${BACKUP_REQUIRE_QUIESCE:-true}
       - RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-/backup/restic-repo}
       - RESTIC_PASSWORD=${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}
     volumes:
@@ -460,21 +482,29 @@ services:
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/backups:/backup
     networks:
       - bucketows-db-net
+      - bucketows-edge-net
       - bucketows-outbound-net
     depends_on:
       bucketows-db-migrate:
         condition: service_completed_successfully
+      bucketows-api:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "restic", "version"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
 networks:
   # Apenas `bucketows-web` conecta-se a esta rede pública/proxy do Coolify
   bucketows-public-net:
     internal: false
-  # Comunicação web <-> api estritamente interna (API não tem internet direta!)
+  # Comunicação web <-> api <-> backup-quiesce estritamente interna (API não tem internet direta!)
   bucketows-edge-net:
     internal: true
   bucketows-db-net:
@@ -485,6 +515,6 @@ networks:
     internal: true
   bucketows-egress-net:
     internal: true
-  # Saída controlada exclusiva para bucketows-egress, clamav-updater e backup remoto
+  # Saída controlada exclusiva para egress gateway, updater de assinaturas, init-models e backup remoto
   bucketows-outbound-net:
     internal: false

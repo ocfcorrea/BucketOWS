@@ -117,6 +117,7 @@ services:
       - ALLOW_EXTERNAL_TELEMETRY=false
       - EGRESS_GATEWAY_URL=http://bucketows-e2e-egress:8080
       - EGRESS_SHARED_TOKEN=e2e-egress-token-0123456789abcdef
+      - BACKUP_COORD_TOKEN=e2e-backup-coord-token-0123456789abcdef
     ports:
       - "127.0.0.1:${E2E_API_PORT:-25055}:5055"
     volumes:
@@ -240,6 +241,9 @@ services:
       - SURREAL_DATABASE=bucketows_e2e
       - SURREAL_USER=bucketows_backup
       - SURREAL_PASSWORD=e2e_backup_password_change
+      - BACKUP_QUIESCE_URL=http://bucketows-e2e-api:5055
+      - BACKUP_COORD_TOKEN=e2e-backup-coord-token-0123456789abcdef
+      - BACKUP_REQUIRE_QUIESCE=true
       - RESTIC_REPOSITORY=/backup/restic-repo
       - RESTIC_PASSWORD=e2e-restic-backup-password-2026
     volumes:
@@ -247,9 +251,12 @@ services:
       - e2e_backup_data:/backup
     networks:
       - e2e-db-net
+      - e2e-edge-net
     depends_on:
       bucketows-e2e-db-migrate:
         condition: service_completed_successfully
+      bucketows-e2e-api:
+        condition: service_healthy
 
   bucketows-e2e-web:
     build:
