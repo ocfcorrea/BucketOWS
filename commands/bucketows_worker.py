@@ -269,9 +269,10 @@ class BucketOWSWorker:
             self.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
             file_path = self.storage.resolve_safe_path("originals", fobj.storage_key)
 
-            # Revalidação antivírus no worker antes da extração quando ClamAV estiver exigido
+            # Revalidação antivírus no worker em thread separada para não bloquear heartbeat
             if self.quarantine.clamav_required:
-                verdict = self.quarantine.validate_and_scan(
+                verdict = await asyncio.to_thread(
+                    self.quarantine.validate_and_scan,
                     filename=doc.original_filename,
                     file_path=file_path,
                 )
@@ -354,9 +355,19 @@ class BucketOWSWorker:
                     )
                 )
 
-            # Barreira de fencing antes de publicar chunks ou marcar documento como pronto
+            # Barreira de fencing + extensão do lease antes de publicar chunks ou marcar documento como pronto
             if ownership_lost.is_set():
                 raise JobOwnershipError(f"Titularidade perdida antes de publicar {doc.id}.")
+            pub_lease = await asyncio.to_thread(
+                self.queue.heartbeat,
+                job.id,
+                self.worker_id,
+                max(self.lease_seconds, 120),
+                claim_token=job.claim_token,
+                fencing_token=job.fencing_token,
+            )
+            if pub_lease is None:
+                raise JobOwnershipError(f"Titularidade expirada antes de publicar {doc.id}.")
             await asyncio.to_thread(
                 self.queue.verify_ownership,
                 job.id,
@@ -368,9 +379,16 @@ class BucketOWSWorker:
             if policy.indexing_allowed:
                 await asyncio.to_thread(self.rag.index_chunks, doc.id, indexed_chunks)
 
-            doc.status = DocumentStatus.READY
-            doc.updated_at = datetime.now(timezone.utc)
-            self.library.documents[doc.id] = doc
+            # Reconfirma titularidade antes de concluir e marcar READY (reduz janela pós-indexação)
+            if ownership_lost.is_set():
+                raise JobOwnershipError(f"Titularidade perdida durante indexação de {doc.id}.")
+            await asyncio.to_thread(
+                self.queue.verify_ownership,
+                job.id,
+                self.worker_id,
+                claim_token=job.claim_token,
+                fencing_token=job.fencing_token,
+            )
 
             self.queue.complete(
                 job.id,
@@ -384,6 +402,9 @@ class BucketOWSWorker:
                 claim_token=job.claim_token,
                 fencing_token=job.fencing_token,
             )
+            doc.status = DocumentStatus.READY
+            doc.updated_at = datetime.now(timezone.utc)
+            self.library.documents[doc.id] = doc
             self.audit.record(
                 action="worker.document.indexed",
                 resource_type="document",

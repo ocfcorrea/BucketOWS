@@ -229,9 +229,19 @@ class BucketOWSTranscriberWorker:
                     warnings = True
                     logger.warning("Transcrição sem embeddings vetoriais para {}: {}", doc.id, exc)
 
-            # Barreira de fencing antes de persistir transcrição/chunks ou concluir o documento
+            # Barreira de fencing + extensão do lease antes de persistir transcrição/chunks ou concluir
             if ownership_lost.is_set():
                 raise JobOwnershipError(f"Titularidade perdida antes de publicar transcrição de {doc.id}.")
+            pub_lease = await asyncio.to_thread(
+                self.queue.heartbeat,
+                job.id,
+                self.worker_id,
+                max(self.lease_seconds, 120),
+                claim_token=job.claim_token,
+                fencing_token=job.fencing_token,
+            )
+            if pub_lease is None:
+                raise JobOwnershipError(f"Titularidade expirada antes de publicar transcrição de {doc.id}.")
             await asyncio.to_thread(
                 self.queue.verify_ownership,
                 job.id,
@@ -260,9 +270,15 @@ class BucketOWSTranscriberWorker:
                 ]
                 await asyncio.to_thread(self.rag.index_chunks, doc.id, indexed)
 
-            doc.status = DocumentStatus.READY
-            doc.updated_at = datetime.now(timezone.utc)
-            self.library.documents[doc.id] = doc
+            if ownership_lost.is_set():
+                raise JobOwnershipError(f"Titularidade perdida durante publicação de transcrição de {doc.id}.")
+            await asyncio.to_thread(
+                self.queue.verify_ownership,
+                job.id,
+                self.worker_id,
+                claim_token=job.claim_token,
+                fencing_token=job.fencing_token,
+            )
 
             self.queue.complete(
                 job.id,
@@ -276,6 +292,9 @@ class BucketOWSTranscriberWorker:
                 claim_token=job.claim_token,
                 fencing_token=job.fencing_token,
             )
+            doc.status = DocumentStatus.READY
+            doc.updated_at = datetime.now(timezone.utc)
+            self.library.documents[doc.id] = doc
             self.audit.record(
                 action="transcriber.completed",
                 resource_type="document",

@@ -516,10 +516,8 @@ class AuthService:
                 valid_hash = bool(expected_hash) and bool(provided_hash) and hmac.compare_digest(
                     provided_hash, expected_hash
                 )
-                valid_env = bool(env_secret) and bool(provided) and hmac.compare_digest(
-                    provided, env_secret
-                )
-                if not (valid_hash or valid_env):
+                # Nunca aceitar segredo antigo do ambiente quando token_hash já está persistido/rotacionado
+                if not valid_hash:
                     self.bootstrap_rate_limiter.record_failure("__bootstrap__", source_ip)
                     fails = int(state.get("failed_attempts") or 0) + 1  # type: ignore[arg-type]
                     new_lock = now + timedelta(minutes=15) if fails >= 5 else None
