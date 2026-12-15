@@ -3,11 +3,21 @@ Async migration system for SurrealDB using the official Python client.
 Based on patterns from sblpy migration system.
 """
 
-from typing import List
+from typing import FrozenSet, List
 
 from loguru import logger
 
 from .repository import db_connection, repo_query
+
+# Migrations não reversíveis automaticamente sem risco de perda de dados ou quebra de funções de busca (FIX-07).
+# A migration 35 introduziu fencing_token, gerações isoladas (extracted_chunk/transcript/document) e last_step_up_at
+# acoplados às funções fn::bucketows_text_search e fn::bucketows_vector_search; retornar para v34 exige restauração
+# de backup consistente anterior à v35 (alterações posteriores ao snapshot não são preservadas).
+NON_REVERSIBLE_MIGRATIONS: FrozenSet[int] = frozenset({35})
+
+
+class IrreversibleMigrationError(RuntimeError):
+    """Levantada ao tentar reverter automaticamente uma migration declarada não reversível."""
 
 
 class AsyncMigration:
@@ -33,11 +43,32 @@ class AsyncMigration:
             sql = " ".join(lines)
             return cls(sql)
 
-    async def run(self, bump: bool = True) -> None:
-        """Run the migration."""
+    async def run(self, bump: bool = True, *, strict: bool = False) -> None:
+        """Run the migration.
+
+        Para migrations próprias do BucketOWS (`strict=True`), inspeciona todos os
+        statements via `query_raw` para impedir que erros ou `THROW` sejam silenciados
+        por statements posteriores ou pelo wrapper `query()`.
+        """
         try:
             async with db_connection() as connection:
-                await connection.query(self.sql)
+                if strict and hasattr(connection, "query_raw"):
+                    raw = await connection.query_raw(self.sql)
+                    if isinstance(raw, dict) and isinstance(raw.get("result"), list):
+                        entries = raw["result"]
+                    elif isinstance(raw, list):
+                        entries = raw
+                    else:
+                        entries = []
+                    for entry in entries:
+                        if isinstance(entry, dict) and str(entry.get("status") or "").upper() != "OK":
+                            raise RuntimeError(f"Erro na execução da migration SQL: {entry.get('result')}")
+                    if isinstance(raw, str):
+                        raise RuntimeError(raw)
+                else:
+                    res = await connection.query(self.sql)
+                    if strict and isinstance(res, str):
+                        raise RuntimeError(res)
 
             if bump:
                 await bump_version()
@@ -68,24 +99,35 @@ class AsyncMigrationRunner:
         current_version = await get_latest_version()
 
         for i in range(current_version, len(self.up_migrations)):
-            logger.info(f"Running migration {i + 1}")
-            await self.up_migrations[i].run(bump=True)
+            version_num = i + 1
+            logger.info(f"Running migration {version_num}")
+            await self.up_migrations[i].run(bump=True, strict=(version_num >= 30))
 
     async def run_one_up(self) -> None:
         """Run one up migration."""
         current_version = await get_latest_version()
 
         if current_version < len(self.up_migrations):
-            logger.info(f"Running migration {current_version + 1}")
-            await self.up_migrations[current_version].run(bump=True)
+            version_num = current_version + 1
+            logger.info(f"Running migration {version_num}")
+            await self.up_migrations[current_version].run(bump=True, strict=(version_num >= 30))
 
     async def run_one_down(self) -> None:
-        """Run one down migration."""
+        """Run one down migration, refusing automatic rollback for irreversible schema versions."""
         current_version = await get_latest_version()
+
+        if current_version in NON_REVERSIBLE_MIGRATIONS:
+            raise IrreversibleMigrationError(
+                f"Rollback automático da migration {current_version} é bloqueado por segurança: "
+                "reverter campos de fencing/geração pode causar perda de dados ou inconsistência "
+                "nas funções de busca. Para retornar à versão anterior, restaure um backup "
+                "consistente pré-migração via `scripts/restore` (ciente de que alterações "
+                "posteriores ao snapshot não serão preservadas)."
+            )
 
         if current_version > 0:
             logger.info(f"Rolling back migration {current_version}")
-            await self.down_migrations[current_version - 1].run(bump=False)
+            await self.down_migrations[current_version - 1].run(bump=False, strict=(current_version >= 30))
 
 
 class AsyncMigrationManager:
@@ -131,6 +173,7 @@ class AsyncMigrationManager:
             AsyncMigration.from_file("open_notebook/database/migrations/33.surrealql"),
             AsyncMigration.from_file("open_notebook/database/migrations/34.surrealql"),
             AsyncMigration.from_file("open_notebook/database/migrations/35.surrealql"),
+            AsyncMigration.from_file("open_notebook/database/migrations/36.surrealql"),
         ]
         self.down_migrations = [
             AsyncMigration.from_file(
@@ -237,6 +280,9 @@ class AsyncMigrationManager:
             ),
             AsyncMigration.from_file(
                 "open_notebook/database/migrations/35_down.surrealql"
+            ),
+            AsyncMigration.from_file(
+                "open_notebook/database/migrations/36_down.surrealql"
             ),
         ]
         self.runner = AsyncMigrationRunner(

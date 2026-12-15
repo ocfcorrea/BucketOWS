@@ -1,0 +1,92 @@
+-- Migration 36: Coordenação persistente de exclusão física em file_object (FIX-02)
+-- e compatibilidade idempotente de gerações/fencing/funções de busca (FIX-07).
+
+-- 1. Campos de exclusividade distribuída e controle otimista de versão em file_object
+DEFINE FIELD IF NOT EXISTS delete_claim_token ON TABLE file_object TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS delete_claim_expires_at ON TABLE file_object TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS version ON TABLE file_object TYPE int DEFAULT 1;
+UPDATE file_object SET version = 1 WHERE version IS NONE;
+
+-- 2. Backfill idempotente para bases atualizadas a partir da v34/v35 sem perda de dados
+UPDATE processing_job SET fencing_token = 0 WHERE fencing_token IS NONE;
+UPDATE document SET last_fencing_token = 0 WHERE last_fencing_token IS NONE;
+UPDATE extracted_chunk SET fencing_token = 0 WHERE fencing_token IS NONE;
+UPDATE transcript SET fencing_token = 0 WHERE fencing_token IS NONE;
+UPDATE transcript_segment SET fencing_token = 0 WHERE fencing_token IS NONE;
+
+-- 3. Remove somente artefatos órfãos de gerações interrompidas quando já existe geração ativa publicada.
+-- Chunks e segmentos legados (generation_id == NONE em documento com active_generation_id == NONE) são preservados.
+DELETE FROM extracted_chunk WHERE document_id.active_generation_id != NONE AND generation_id != document_id.active_generation_id;
+DELETE FROM transcript_segment WHERE document_id.active_generation_id != NONE AND generation_id != document_id.active_generation_id;
+
+-- 4. Reafirma funções de busca escopadas compatíveis com registros legados e geracionais
+DEFINE FUNCTION OVERWRITE fn::bucketows_vector_search(
+    $query_embedding: array<float>,
+    $match_count: int,
+    $min_similarity: float,
+    $allowed_document_ids: array<record<document>>
+) {
+    IF array::len($allowed_document_ids) == 0 {
+        RETURN [];
+    };
+
+    RETURN (
+        SELECT
+            id,
+            document_id,
+            document_version_id,
+            library_id,
+            chunk_index,
+            content,
+            page_number,
+            chapter,
+            section,
+            start_ms,
+            end_ms,
+            generation_id,
+            fencing_token,
+            vector::similarity::cosine(embedding, $query_embedding) AS similarity
+        FROM extracted_chunk
+        WHERE document_id IN $allowed_document_ids
+            AND ((document_id.active_generation_id == NONE AND generation_id == NONE) OR generation_id == document_id.active_generation_id)
+            AND embedding != NONE
+            AND array::len(embedding) == array::len($query_embedding)
+            AND vector::similarity::cosine(embedding, $query_embedding) >= $min_similarity
+        ORDER BY similarity DESC
+        LIMIT $match_count
+    );
+};
+
+DEFINE FUNCTION OVERWRITE fn::bucketows_text_search(
+    $query_text: string,
+    $match_count: int,
+    $allowed_document_ids: array<record<document>>
+) {
+    IF array::len($allowed_document_ids) == 0 {
+        RETURN [];
+    };
+
+    RETURN (
+        SELECT
+            id,
+            document_id,
+            document_version_id,
+            library_id,
+            chunk_index,
+            content,
+            page_number,
+            chapter,
+            section,
+            start_ms,
+            end_ms,
+            generation_id,
+            fencing_token,
+            search::score(1) AS relevance
+        FROM extracted_chunk WITH INDEX idx_chunk_content_ft
+        WHERE content @1@ $query_text
+            AND document_id IN $allowed_document_ids
+            AND ((document_id.active_generation_id == NONE AND generation_id == NONE) OR generation_id == document_id.active_generation_id)
+        ORDER BY relevance DESC
+        LIMIT $match_count
+    );
+};

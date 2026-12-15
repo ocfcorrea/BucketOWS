@@ -1,0 +1,17 @@
+-- Rollback Migration 36 -> 35 (seguro apenas sem reivindicações de exclusão física ativas).
+-- Preserva integralmente o schema v35, gerações ativas e funções de busca.
+BEGIN TRANSACTION;
+LET $active_claims = (
+    SELECT id FROM file_object
+    WHERE quarantine_status = 'deleting'
+      AND delete_claim_token != NONE
+      AND (delete_claim_expires_at == NONE OR delete_claim_expires_at > time::now())
+);
+IF array::len($active_claims) > 0 {
+    THROW "ROLLBACK_36_BLOCKED_ACTIVE_DELETE_CLAIM";
+};
+UPDATE file_object SET quarantine_status = 'pending_delete', delete_claim_token = NONE, delete_claim_expires_at = NONE WHERE quarantine_status = 'deleting';
+REMOVE FIELD IF EXISTS delete_claim_token ON TABLE file_object;
+REMOVE FIELD IF EXISTS delete_claim_expires_at ON TABLE file_object;
+REMOVE FIELD IF EXISTS version ON TABLE file_object;
+COMMIT TRANSACTION;
