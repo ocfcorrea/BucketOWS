@@ -225,6 +225,10 @@ async def list_sessions(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    if actor.is_service_account:
+        raise HTTPException(
+            status_code=403, detail="Operação de sessões indisponível para contas de serviço."
+        )
     sessions = rt.auth.list_active_sessions(actor.actor_id)
     return [
         {
@@ -246,6 +250,10 @@ async def revoke_session(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    if actor.is_service_account:
+        raise HTTPException(
+            status_code=403, detail="Operação de sessões indisponível para contas de serviço."
+        )
     ok = rt.auth.revoke_session_by_id(actor.actor_id, session_id, actor.actor_id)
     if not ok:
         raise HTTPException(status_code=404, detail="Sessão não encontrada.")
@@ -258,6 +266,10 @@ async def revoke_all_sessions(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    if actor.is_service_account:
+        raise HTTPException(
+            status_code=403, detail="Operação de sessões indisponível para contas de serviço."
+        )
     count = rt.auth.revoke_all_user_sessions(
         actor.actor_id, reason="user_requested", actor_id=actor.actor_id
     )
@@ -273,6 +285,10 @@ async def change_password(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    if actor.is_service_account:
+        raise HTTPException(
+            status_code=403, detail="Alteração de senha indisponível para contas de serviço."
+        )
     try:
         rt.auth.change_password(
             user_id=actor.actor_id,

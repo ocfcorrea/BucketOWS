@@ -87,8 +87,11 @@ class IsolatedChatService:
         folder_id: Optional[str] = None,
         document_ids: Optional[List[str]] = None,
         mode: Literal["library_only", "extended_knowledge"] = "library_only",
+        token_scopes: Optional[Set[str]] = None,
     ) -> ChatSessionRecord:
-        if not self.pdp.evaluate(actor_id, PermissionCatalog.CHATS_CREATE).allowed:
+        if not self.pdp.evaluate(
+            actor_id, PermissionCatalog.CHATS_CREATE, token_scopes=token_scopes
+        ).allowed:
             raise PermissionError("Sem permissão para criar conversas.")
         sess = ChatSessionRecord(
             owner_id=actor_id,
@@ -103,23 +106,43 @@ class IsolatedChatService:
             self.messages[sess.id] = []
         return sess
 
-    def _can_read_session(self, actor_id: str, sess: ChatSessionRecord) -> bool:
+    def _can_read_session(
+        self,
+        actor_id: str,
+        sess: ChatSessionRecord,
+        *,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> bool:
         if sess.owner_id == actor_id:
-            return self.pdp.evaluate(actor_id, PermissionCatalog.CHATS_READ_OWN).allowed
+            return self.pdp.evaluate(
+                actor_id, PermissionCatalog.CHATS_READ_OWN, token_scopes=token_scopes
+            ).allowed
         if actor_id in sess.shared_with_user_ids:
-            return self.pdp.evaluate(actor_id, PermissionCatalog.CHATS_READ_SHARED).allowed
+            return self.pdp.evaluate(
+                actor_id, PermissionCatalog.CHATS_READ_SHARED, token_scopes=token_scopes
+            ).allowed
         return False
 
-    def get_session_messages(self, *, actor_id: str, session_id: str) -> List[ChatMessageRecord]:
+    def get_session_messages(
+        self,
+        *,
+        actor_id: str,
+        session_id: str,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> List[ChatMessageRecord]:
         """Retorna mensagens aplicando revalidação contra revogação posterior de documentos (Seção 47)."""
         sess = self.sessions.get(session_id)
         if not sess:
             raise KeyError("Conversa não encontrada.")
-        if not self._can_read_session(actor_id, sess):
+        if not self._can_read_session(actor_id, sess, token_scopes=token_scopes):
             raise PermissionError("Acesso negado à conversa.")
 
         allowed_now = set(
-            self.library_service.authorized_document_ids(user_id=actor_id, require_indexable=False)
+            self.library_service.authorized_document_ids(
+                user_id=actor_id,
+                require_indexable=False,
+                token_scopes=token_scopes,
+            )
         )
         if self.backend is not None:
             rows = self.backend.query(
@@ -188,10 +211,15 @@ class IsolatedChatService:
         hits: List[SearchHit],
         provider_used: str = "ollama",
         model_used: str = "gemma4:e2b-it-qat",
+        token_scopes: Optional[Set[str]] = None,
     ) -> tuple[ChatMessageRecord, ChatMessageRecord]:
         sess = self.sessions[session_id]
         if sess.owner_id != actor_id:
             raise PermissionError("Sem permissão nesta conversa.")
+        if actor_id.startswith("service_account:") and not self.pdp.evaluate(
+            actor_id, PermissionCatalog.AI_CHAT_LOCAL, token_scopes=token_scopes
+        ).allowed:
+            raise PermissionError("Token de serviço sem escopo de chat autorizado.")
 
         validation = self.rag.verify_citations(answer, hits)
         hits_by_id = {h.chunk_id: h for h in hits}

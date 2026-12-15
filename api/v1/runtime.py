@@ -74,8 +74,8 @@ class AuthenticatedActor:
 
     @property
     def token_scopes(self) -> Optional[Set[str]]:
-        if self.is_service_account and self.api_token:
-            return set(self.api_token.scopes)
+        if self.is_service_account:
+            return set(self.api_token.scopes) if self.api_token else set()
         return None
 
 
@@ -116,7 +116,11 @@ class BucketOWSRuntime:
             session_secret = "dev-local-session-secret-16"
 
         self.audit = AuditLogger(backend=self.backend)
-        self.keyring = KeyRing.from_env(active_secret=enc_key)
+        prev_enc_keys = sec_provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")
+        self.keyring = KeyRing.from_env(
+            active_secret=enc_key,
+            previous_raw=prev_enc_keys,
+        )
         self.cipher = SecretCipher(self.keyring)
         self.pdp = PolicyDecisionPoint(backend=self.backend)
         self.auth = AuthService(
