@@ -244,18 +244,35 @@ class TranscriberService:
 
     def _get_whisper_model(self):
         if self._model is None:
+            from open_notebook.transcriber.model_store import (
+                WhisperModelIntegrityError,
+                resolve_expected_revision,
+                validate_local_model_dir,
+            )
+
             try:
                 from faster_whisper import WhisperModel
             except ImportError as exc:
                 raise TranscriptionError(
                     "faster-whisper não está instalado neste container."
                 ) from exc
-            local_fallback = Path(self.model_path) / f"local-{self.model_size}"
-            target_model = (
-                str(local_fallback)
-                if (local_fallback / "model.bin").exists()
-                else self.model_size
-            )
+
+            local_dir = Path(self.model_path) / f"local-{self.model_size}"
+            expected_rev = resolve_expected_revision(self.model_size)
+            if local_dir.exists():
+                try:
+                    validate_local_model_dir(
+                        local_dir,
+                        expected_model_name=self.model_size,
+                        expected_revision=expected_rev or None,
+                    )
+                except WhisperModelIntegrityError as exc:
+                    raise TranscriptionError(
+                        f"Modelo Whisper local inválido, incompleto ou corrompido em '{local_dir}': {exc}"
+                    ) from exc
+                target_model = str(local_dir)
+            else:
+                target_model = self.model_size
             self._model = WhisperModel(
                 target_model,
                 device=self.device,

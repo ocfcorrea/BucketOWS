@@ -9,185 +9,103 @@ WHISPER_MODEL="${WHISPER_MODEL:-small}"
 WHISPER_MODEL_PATH="${WHISPER_MODEL_PATH:-/models/whisper}"
 WHISPER_MODEL_REVISION="${WHISPER_MODEL_REVISION:-}"
 
+export AUTO_PREPARE_MODELS
+export WHISPER_ALLOW_MODEL_DOWNLOAD
+export PREPARE_MODELS_STRICT
+export MODEL_PULL_RETRIES
+export WHISPER_MODEL
+export WHISPER_MODEL_PATH
+export WHISPER_MODEL_REVISION
+export PYTHONPATH="/app:${PYTHONPATH:-}"
+
 echo "[BucketOWS Whisper Init] Verificando modelo Faster Whisper '${WHISPER_MODEL}' em '${WHISPER_MODEL_PATH}'..."
 
-if [ "${AUTO_PREPARE_MODELS}" != "true" ] || [ "${WHISPER_ALLOW_MODEL_DOWNLOAD}" != "true" ]; then
-  echo "[BucketOWS Whisper Init] Download automático desabilitado."
-  exit 0
-fi
-
 python - <<'PY'
-import hashlib
 import os
 import pathlib
 import sys
 import time
-import urllib.request
-import faster_whisper
 
-PINNED_REVISIONS = {
-    "tiny": "d90ca5fe260221311c53c58e660288d3deb8d356",
-    "base": "ebe41f70d5b6dfa9166e2c581c45c9c0cfc57b66",
-    "small": "536b0662742c02347bc0e980a01041f333bce120",
-}
+from open_notebook.transcriber.model_store import (
+    WhisperModelIntegrityError,
+    prepare_whisper_model,
+    resolve_expected_revision,
+    validate_local_model_dir,
+)
 
-model_name = os.environ.get("WHISPER_MODEL", "small")
-model_dir = os.environ.get("WHISPER_MODEL_PATH", "/models/whisper")
-revision = os.environ.get("WHISPER_MODEL_REVISION", "").strip() or PINNED_REVISIONS.get(model_name, "")
-strict = os.environ.get("PREPARE_MODELS_STRICT", "false").lower() == "true"
+auto_prepare = os.environ.get("AUTO_PREPARE_MODELS", "true").strip().lower() == "true"
+allow_download = os.environ.get("WHISPER_ALLOW_MODEL_DOWNLOAD", "true").strip().lower() == "true"
+strict = os.environ.get("PREPARE_MODELS_STRICT", "false").strip().lower() == "true"
 retries = max(1, int(os.environ.get("MODEL_PULL_RETRIES", "3")))
+model_name = os.environ.get("WHISPER_MODEL", "small").strip()
+model_dir = pathlib.Path(os.environ.get("WHISPER_MODEL_PATH", "/models/whisper"))
+revision = os.environ.get("WHISPER_MODEL_REVISION", "").strip()
+expected_rev = resolve_expected_revision(model_name, revision)
 
-os.makedirs(model_dir, exist_ok=True)
-local_fallback_dir = pathlib.Path(model_dir) / f"local-{model_name}"
-MODEL_FILES = ("config.json", "model.bin", "tokenizer.json", "vocabulary.txt")
 
+def _verify_load(target_dir: pathlib.Path) -> None:
+    import faster_whisper
 
-def _record_local_metadata(target_dir: pathlib.Path, ref: str) -> None:
-    hashes: dict[str, str] = {}
-    for fname in MODEL_FILES:
-        fpath = target_dir / fname
-        if fpath.is_file():
-            h = hashlib.sha256()
-            with open(fpath, "rb") as fh:
-                while True:
-                    chunk = fh.read(1024 * 256)
-                    if not chunk:
-                        break
-                    h.update(chunk)
-            hashes[fname] = h.hexdigest()
-    (target_dir / ".revision").write_text(f"{ref}\n", encoding="utf-8")
-    (target_dir / "SHA256SUMS").write_text(
-        "".join(f"{digest}  {name}\n" for name, digest in sorted(hashes.items())),
-        encoding="utf-8",
+    faster_whisper.WhisperModel(
+        str(target_dir),
+        device="cpu",
+        compute_type="int8",
+        local_files_only=True,
     )
 
 
-def _already_present_offline() -> str | None:
-    if (local_fallback_dir / "model.bin").exists():
-        stored_rev = ""
-        rev_file = local_fallback_dir / ".revision"
-        if rev_file.exists():
-            stored_rev = rev_file.read_text(encoding="utf-8").strip()
-        if revision and stored_rev != revision:
-            raise RuntimeError(
-                f"Revisão em cache ({stored_rev or 'desconhecida'}) diverge da revisão solicitada ({revision})."
-            )
-        faster_whisper.WhisperModel(
-            str(local_fallback_dir),
-            device="cpu",
-            compute_type="int8",
-            local_files_only=True,
-        )
-        return str(local_fallback_dir)
-    if not revision:
-        faster_whisper.WhisperModel(
-            model_name,
-            device="cpu",
-            compute_type="int8",
-            download_root=model_dir,
-            local_files_only=True,
-        )
-        return model_name
-    return None
-
-
-try:
-    found = _already_present_offline()
-    if found:
-        print(f"[BucketOWS Whisper Init] Modelo '{model_name}' já presente e íntegro offline ({found}); pulando download.")
-        sys.exit(0)
-except Exception:
-    pass
-
-
-def _resolve_target_ref() -> str:
-    ref = revision or "main"
-    if ref == "main" and strict:
-        raise RuntimeError(f"WHISPER_MODEL='{model_name}' exige revisão HF fixada (sem ref mutável 'main').")
-    return ref
-
-
-def _primary_hf_hub_download() -> str:
-    ref = _resolve_target_ref()
+if not auto_prepare or not allow_download:
+    active_dir = model_dir / f"local-{model_name}"
     try:
-        from huggingface_hub import snapshot_download
-    except ImportError as exc:
-        if revision:
-            raise RuntimeError("huggingface_hub indisponível para baixar revisão fixada.") from exc
-        downloaded_path = faster_whisper.download_model(model_name, cache_dir=model_dir)
-        faster_whisper.WhisperModel(
-            model_name,
-            device="cpu",
-            compute_type="int8",
-            download_root=model_dir,
-            local_files_only=True,
+        validate_local_model_dir(
+            active_dir,
+            expected_model_name=model_name,
+            expected_revision=expected_rev or None,
+            verify_load=_verify_load,
         )
-        return str(downloaded_path)
-
-    local_fallback_dir.mkdir(parents=True, exist_ok=True)
-    downloaded = snapshot_download(
-        repo_id=f"Systran/faster-whisper-{model_name}",
-        revision=ref,
-        local_dir=str(local_fallback_dir),
-        allow_patterns=list(MODEL_FILES),
-    )
-    target = pathlib.Path(downloaded)
-    _record_local_metadata(target, ref)
-    faster_whisper.WhisperModel(
-        str(target),
-        device="cpu",
-        compute_type="int8",
-        local_files_only=True,
-    )
-    return str(target)
-
-
-def _direct_hf_cdn_download() -> str:
-    ref = _resolve_target_ref()
-    base_url = f"https://huggingface.co/Systran/faster-whisper-{model_name}/resolve/{ref}"
-    local_fallback_dir.mkdir(parents=True, exist_ok=True)
-    for fname in MODEL_FILES:
-        dest = local_fallback_dir / fname
-        tmp = local_fallback_dir / f".{fname}.part"
-        req = urllib.request.Request(f"{base_url}/{fname}", headers={"User-Agent": "BucketOWS/0.1"})
-        total = 0
-        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as fh:
-            while True:
-                chunk = resp.read(1024 * 256)
-                if not chunk:
-                    break
-                total += len(chunk)
-                fh.write(chunk)
-        if total == 0:
-            raise RuntimeError(f"Arquivo vazio baixado do HF: {fname}")
-        os.replace(tmp, dest)
-    _record_local_metadata(local_fallback_dir, ref)
-    faster_whisper.WhisperModel(
-        str(local_fallback_dir),
-        device="cpu",
-        compute_type="int8",
-        local_files_only=True,
-    )
-    return str(local_fallback_dir)
-
+        print(
+            f"[BucketOWS Whisper Init] Download desabilitado; modelo offline '{model_name}' "
+            f"validado com sucesso em {active_dir}."
+        )
+        sys.exit(0)
+    except WhisperModelIntegrityError as exc:
+        if strict:
+            print(f"ERRO: Modelo Whisper offline inválido/ausente em modo estrito: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(
+            f"[BucketOWS Whisper Init] Download desabilitado e modelo local não disponível ({exc}).",
+            file=sys.stderr,
+        )
+        sys.exit(0)
 
 last_err = None
 for attempt in range(1, retries + 1):
     try:
-        print(f"[BucketOWS Whisper Init] Baixando '{model_name}' (tentativa {attempt}/{retries})...")
-        try:
-            downloaded_path = _primary_hf_hub_download()
-        except Exception:
-            downloaded_path = _direct_hf_cdn_download()
-        print(f"[BucketOWS Whisper Init] Modelo '{model_name}' validado offline em {downloaded_path}.")
+        print(
+            f"[BucketOWS Whisper Init] Preparando '{model_name}' "
+            f"(revisão={expected_rev or 'main'}, tentativa {attempt}/{retries})..."
+        )
+        active = prepare_whisper_model(
+            model_name=model_name,
+            model_dir=model_dir,
+            revision=revision or None,
+            allow_download=True,
+            strict=strict,
+            verify_load=_verify_load,
+        )
+        print(f"[BucketOWS Whisper Init] Modelo '{model_name}' validado offline e ativo em {active}.")
         sys.exit(0)
     except Exception as exc:
         last_err = exc
-        time.sleep(attempt * 3)
+        if attempt < retries:
+            time.sleep(attempt * 3)
 
 print(f"ERRO: Falha ao preparar Faster Whisper '{model_name}': {last_err}", file=sys.stderr)
 if strict:
     sys.exit(1)
-print("[BucketOWS Whisper Init] AVISO: Inicialização degradada autorizada sem modelo Whisper local.", file=sys.stderr)
+print(
+    "[BucketOWS Whisper Init] AVISO: Inicialização degradada autorizada sem atualizar o modelo Whisper local.",
+    file=sys.stderr,
+)
 sys.exit(0)
 PY

@@ -90,6 +90,16 @@ class BucketOWSTranscriberWorker:
             backend=self.backend,
         )
         self.transcriber = TranscriberService(backend=self.backend)
+        if (
+            self.transcriber.device.lower() != "cpu"
+            and os.environ.get("WHISPER_ALLOW_EXPERIMENTAL_GPU", "false").strip().lower() != "true"
+        ):
+            raise RuntimeError(
+                "Transcrição Whisper em GPU é experimental e permanece desabilitada por padrão "
+                "(perfil aprovado: WHISPER_DEVICE=cpu e WHISPER_COMPUTE_TYPE=int8). "
+                "Defina WHISPER_ALLOW_EXPERIMENTAL_GPU=true somente após homologação explícita "
+                "(consulte docs/RISKS.md)."
+            )
         self.rag = IsolatedRAGEngine(self.library, backend=self.backend)
         self.ollama_url = (
             os.environ.get("OLLAMA_URL")
@@ -262,17 +272,31 @@ class BucketOWSTranscriberWorker:
                     daemon=True,
                 )
                 proc.start()
+                result_item = None
                 try:
-                    while proc.is_alive():
+                    # Drena out_q enquanto o filho está vivo para evitar deadlock no buffer do pipe
+                    while True:
                         if ownership_lost.is_set():
                             raise JobOwnershipError(
                                 f"Titularidade perdida durante transcrição GPU de {doc_id}."
                             )
-                        await asyncio.sleep(0.1)
+                        try:
+                            result_item = out_q.get_nowait()
+                            break
+                        except Exception:
+                            pass
+                        if not proc.is_alive():
+                            break
+                        await asyncio.sleep(0.05)
                     proc.join(timeout=2.0)
-                    if out_q.empty():
-                        raise RuntimeError("Processo filho de transcrição GPU encerrou sem resultado.")
-                    status, payload = out_q.get_nowait()
+                    if result_item is None:
+                        try:
+                            result_item = out_q.get_nowait()
+                        except Exception as exc:
+                            raise RuntimeError(
+                                "Processo filho de transcrição GPU encerrou sem resultado."
+                            ) from exc
+                    status, payload = result_item
                     if status != "ok":
                         raise RuntimeError(f"Erro na transcrição GPU: {payload}")
                     return Transcript.model_validate(payload)
