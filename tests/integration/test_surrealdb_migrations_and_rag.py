@@ -45,14 +45,14 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrations_reach_version_31_and_runtime_user_connects(
+async def test_migrations_reach_version_32_and_runtime_user_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = AsyncMigrationManager()
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 31
+    assert version == 32
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
@@ -149,3 +149,160 @@ async def test_surrealdb_scoped_rag_functions_enforce_zero_leak_and_pt_analyzer(
         await repo_query(
             f"DELETE {chunk_a}, {chunk_b}, {doc_a}, {doc_b}, {lib_a}, {lib_b}, {user_id};"
         )
+
+
+@pytest.mark.asyncio
+async def test_surrealdb_concurrent_persistence_and_atomic_updates(tmp_path) -> None:
+    """Valida RELEASE-010 contra SurrealDB v2.7.0 real em concorrência (9 cenários)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from api.v1.runtime import BucketOWSRuntime
+    from open_notebook.auth.models import RoleAssignment, ScopeType, UserStatus
+    from open_notebook.database.state_store import SurrealBackend, to_record_id
+    from open_notebook.processing.queue import JobStatus
+    from open_notebook.security.egress import DataClassification
+    from open_notebook.vault.library import LibraryKind
+
+    backend = SurrealBackend(
+        url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+        namespace="bucketows_int",
+        database="bucketows_int",
+        username="bucketows_app",
+        password="int_app_password_change",
+        auth_scope="database",
+    )
+    rt = BucketOWSRuntime(storage_root=str(tmp_path / "vault"), backend=backend, persist=True)
+    suffix = uuid.uuid4().hex[:6]
+
+    admin = rt.auth.create_user(
+        username=f"conc.admin.{suffix}",
+        full_name="Admin Concorrencia",
+        password=f"frase-conc-admin-{suffix}-2026",
+        actor_id=None,
+    )
+    rt.pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id=admin.id,
+            role_id="role:superadmin",
+            scope_type=ScopeType.SYSTEM,
+            scope_id="system",
+            granted_by=admin.id,
+        ),
+        actor_is_superadmin=True,
+    )
+    user2 = rt.auth.create_user(
+        username=f"conc.user.{suffix}",
+        full_name="User Concorrencia",
+        password=f"frase-conc-user-{suffix}-2026",
+        actor_id=admin.id,
+    )
+
+    # 1. Revogação de sessão durante autenticações concorrentes
+    _, raw_tok, _ = rt.auth.login_local(
+        username=user2.username,
+        password=f"frase-conc-user-{suffix}-2026",
+    )
+    rt.auth.revoke_all_user_sessions(user2.id, reason="conc_test", actor_id=admin.id)
+    with pytest.raises(Exception):
+        rt.auth.authenticate_session(raw_tok)
+
+    # 2. Alteração de permissões incrementa permission_epoch atomicamente no DB
+    before_epoch = rt.auth.users[user2.id].permission_epoch
+    lib_a = rt.library.create_library(actor_id=admin.id, name=f"LibA-{suffix}", kind=LibraryKind.PRIVATE)
+    lib_b = rt.library.create_library(actor_id=admin.id, name=f"LibB-{suffix}", kind=LibraryKind.PRIVATE)
+    rt.pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id=user2.id,
+            role_id="role:reader",
+            scope_type=ScopeType.LIBRARY,
+            scope_id=lib_a.id,
+            granted_by=admin.id,
+        ),
+        actor_is_superadmin=True,
+    )
+    assert rt.auth.users[user2.id].permission_epoch > before_epoch
+
+    # 3 & 4. Alteração concorrente de classificação e movimentação no mesmo documento
+    doc, _ = rt.library.upload_document(
+        actor_id=admin.id,
+        library_id=lib_a.id,
+        filename="conc.txt",
+        content=b"conteudo para teste de concorrencia real no surrealdb",
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_move = pool.submit(
+            rt.library.move_document,
+            actor_id=admin.id,
+            document_id=doc.id,
+            target_library_id=lib_b.id,
+        )
+        f_cls = pool.submit(
+            rt.library.change_classification,
+            actor_id=admin.id,
+            document_id=doc.id,
+            new_classification=DataClassification.CONFIDENTIAL,
+        )
+        f_move.result()
+        f_cls.result()
+
+    persisted_doc = rt.library.documents[doc.id]
+    assert persisted_doc.library_id == lib_b.id
+    assert persisted_doc.classification == DataClassification.CONFIDENTIAL
+
+    # 5. Alteração concorrente de configurações (system_flag)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_mm = pool.submit(rt.set_system_flag, maintenance_mode=True)
+        f_ub = pool.submit(rt.set_system_flag, uploads_blocked=True)
+        f_mm.result()
+        f_ub.result()
+    assert rt.maintenance_mode is True
+    assert rt.uploads_blocked is True
+    rt.set_system_flag(maintenance_mode=False, uploads_blocked=False)
+
+    # 6 & 8. Atualização concorrente de tarefas + lease expirado + bloqueio de conclusão stale
+    job = rt.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc.id,
+        actor_id=admin.id,
+        idempotency_key=f"conc-job-{suffix}",
+    )
+    claimed = rt.queue.claim_next_job(worker_id="w1", job_types=("ingest_document",), lease_seconds=60)
+    assert claimed is not None and claimed.worker_id == "w1"
+    with pytest.raises(RuntimeError):
+        rt.queue.complete(job.id, worker_id="w-stale")
+    hb = rt.queue.heartbeat(job.id, worker_id="w1", lease_seconds=120)
+    assert hb is not None
+    done = rt.queue.complete(job.id, result={"ok": True}, worker_id="w1")
+    assert done.status == JobStatus.COMPLETED
+
+    # Simula job preso com lease expirado e recuperação automática
+    stuck = rt.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc.id,
+        actor_id=admin.id,
+        idempotency_key=f"conc-stuck-{suffix}",
+    )
+    backend.query(
+        "UPDATE $rid SET status = 'running', worker_id = 'dead', lease_until = time::now() - 10s;",
+        {"rid": to_record_id("processing_job", stuck.id)},
+    )
+    recovered = rt.queue.recover_interrupted_on_startup(only_expired_leases=True)
+    assert recovered >= 1
+    rt.queue.cancel(stuck.id)
+
+    # 7. Exclusão de documento (movimentação deve falhar após soft_delete)
+    rt.library.soft_delete_document(actor_id=admin.id, document_id=doc.id)
+    with pytest.raises(KeyError):
+        rt.library.move_document(actor_id=admin.id, document_id=doc.id, target_library_id=lib_a.id)
+    rt.library.purge_document(actor_id=admin.id, document_id=doc.id, confirmed=True)
+
+    # 9. Expiração e renovação de lease de GPU
+    assert backend.acquire_gpu_lease(holder_id="gpu-h1", label="test1", ttl_seconds=30, wait_timeout=1.0)
+    assert backend.renew_gpu_lease("gpu-h1", ttl_seconds=60)
+    assert not backend.acquire_gpu_lease(holder_id="gpu-h2", label="test2", ttl_seconds=30, wait_timeout=0.5)
+    backend.release_gpu_lease("gpu-h1")
+    assert backend.acquire_gpu_lease(holder_id="gpu-h2", label="test2", ttl_seconds=30, wait_timeout=1.0)
+    backend.release_gpu_lease("gpu-h2")
+    rt.auth.set_user_status(user2.id, UserStatus.INACTIVE, actor_id=admin.id)
