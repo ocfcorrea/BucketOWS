@@ -1,0 +1,5 @@
+-- Migration 32: Coordenacao de backup consistente (quiesce) e controle otimista de versao
+DEFINE FIELD IF NOT EXISTS backup_quiesce_until ON TABLE system_flag TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS backup_quiesce_holder ON TABLE system_flag TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS version ON TABLE document TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS version ON TABLE role TYPE int DEFAULT 1;

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hmac
+import os
 from typing import List, Literal, Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from api.v1.runtime import (
@@ -280,7 +282,7 @@ async def assign_role(
             actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
             actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
         )
-        rt.rag.invalidate_cache()
+        rt.rag.invalidate_cache(bump_epoch=True)
         rt.audit.record(
             action="roles.assign",
             resource_type=payload.scope_type.value,
@@ -619,9 +621,65 @@ async def backup_status(
     return {
         "manifests": [m.model_dump(mode="json") for m in rt.backup.manifests.values()],
         "restores": [r.model_dump(mode="json") for r in rt.backup.restores],
+        "backup_quiesce_active": rt.is_backup_quiesce_active(),
         "last_tested_restore_at": (
             rt.backup.last_tested_restore_at.isoformat()
             if rt.backup.last_tested_restore_at
             else None
         ),
     }
+
+
+internal_backup_router = APIRouter(prefix="/internal/backup", tags=["v1-internal-backup"])
+
+
+def _verify_backup_coord_token(token: Optional[str]) -> None:
+    expected = os.environ.get("BACKUP_COORD_TOKEN", "").strip()
+    provided = (token or "").strip()
+    if not expected or not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Token de coordenação de backup inválido ou ausente.",
+        )
+
+
+@internal_backup_router.post("/quiesce")
+async def backup_quiesce_acquire(
+    x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    ttl_seconds: int = Query(default=180, ge=15, le=900),
+    holder: str = Query(default="bucketows-backup"),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    _verify_backup_coord_token(x_backup_coord_token)
+    until = rt.set_backup_quiesce(active=True, holder=holder, ttl_seconds=ttl_seconds)
+    rt.audit.record(
+        action="backup.quiesce.acquire",
+        resource_type="system_flag",
+        resource_id="system_flag:singleton",
+        outcome="success",
+        actor_id=holder,
+        details={"ttl_seconds": ttl_seconds},
+    )
+    return {
+        "quiesce_active": True,
+        "holder": holder,
+        "until": until.isoformat() if until else None,
+    }
+
+
+@internal_backup_router.post("/resume")
+async def backup_quiesce_release(
+    x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    holder: str = Query(default="bucketows-backup"),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    _verify_backup_coord_token(x_backup_coord_token)
+    rt.set_backup_quiesce(active=False, holder=holder)
+    rt.audit.record(
+        action="backup.quiesce.release",
+        resource_type="system_flag",
+        resource_id="system_flag:singleton",
+        outcome="success",
+        actor_id=holder,
+    )
+    return {"quiesce_active": False}

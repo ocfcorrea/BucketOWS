@@ -28,18 +28,50 @@ async def _bootstrap() -> int:
     mig_user = _safe_ident(
         os.environ.get("SURREAL_MIGRATION_USER", "bucketows_migrator"), "SURREAL_MIGRATION_USER"
     )
-    mig_pass = os.environ.get("SURREAL_MIGRATION_PASSWORD") or os.environ.get("SURREAL_PASSWORD")
+    mig_pass = (os.environ.get("SURREAL_MIGRATION_PASSWORD") or "").strip()
+    if not mig_pass:
+        print("ERRO: Defina SURREAL_MIGRATION_PASSWORD independente antes do bootstrap.", file=sys.stderr)
+        return 1
 
     app_user = _safe_ident(os.environ.get("SURREAL_APP_USER", "bucketows_app"), "SURREAL_APP_USER")
-    app_pass = os.environ.get("SURREAL_APP_PASSWORD")
+    app_pass = (os.environ.get("SURREAL_APP_PASSWORD") or "").strip()
     if not app_pass:
-        print("ERRO: Defina SURREAL_APP_PASSWORD antes do bootstrap.", file=sys.stderr)
+        print("ERRO: Defina SURREAL_APP_PASSWORD independente antes do bootstrap.", file=sys.stderr)
         return 1
 
     bkp_user = _safe_ident(
         os.environ.get("SURREAL_BACKUP_USER", "bucketows_backup"), "SURREAL_BACKUP_USER"
     )
-    bkp_pass = os.environ.get("SURREAL_BACKUP_PASSWORD") or app_pass
+    bkp_pass = (os.environ.get("SURREAL_BACKUP_PASSWORD") or "").strip()
+    if not bkp_pass:
+        print("ERRO: Defina SURREAL_BACKUP_PASSWORD independente antes do bootstrap.", file=sys.stderr)
+        return 1
+
+    root_pass = (
+        os.environ.get("SURREAL_ROOT_PASSWORD")
+        or os.environ.get("SURREAL_PASSWORD")
+        or ""
+    ).strip()
+    seen_passwords: dict[str, str] = {}
+    for label, secret in (
+        ("SURREAL_ROOT_PASSWORD", root_pass),
+        ("SURREAL_MIGRATION_PASSWORD", mig_pass),
+        ("SURREAL_APP_PASSWORD", app_pass),
+        ("SURREAL_BACKUP_PASSWORD", bkp_pass),
+    ):
+        if not secret:
+            continue
+        if len(secret) < 16:
+            print(f"ERRO: {label} deve ter ao menos 16 caracteres.", file=sys.stderr)
+            return 1
+        if secret in seen_passwords:
+            other = seen_passwords[secret]
+            print(
+                f"ERRO: {label} não pode reutilizar o mesmo segredo de {other}.",
+                file=sys.stderr,
+            )
+            return 1
+        seen_passwords[secret] = label
 
     # Separação estrita de identidades no banco (Seção 7):
     # - migrator: OWNER (aplica schema DDL em bucketows-init)

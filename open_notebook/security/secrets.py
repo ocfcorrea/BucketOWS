@@ -166,6 +166,59 @@ def get_secret_provider() -> SecretProvider:
     raise SecretConfigurationError(f"SECRET_PROVIDER desconhecido: {provider_name}")
 
 
+INDEPENDENT_CREDENTIAL_NAMES = (
+    "SURREAL_ROOT_PASSWORD",
+    "SURREAL_PASSWORD",
+    "SURREAL_MIGRATION_PASSWORD",
+    "SURREAL_BACKUP_PASSWORD",
+    "APP_SECRET",
+    "SESSION_SECRET",
+    "OPEN_NOTEBOOK_ENCRYPTION_KEY",
+    "BOOTSTRAP_TOKEN",
+    "RESTIC_PASSWORD",
+    "EGRESS_SHARED_TOKEN",
+    "BACKUP_COORD_TOKEN",
+)
+
+
+def validate_independent_credentials(
+    provider: Optional[SecretProvider] = None,
+    *,
+    require_all_role_secrets: bool = False,
+    min_length: int = 16,
+) -> Dict[str, str]:
+    """Garante que credenciais de funções de segurança distintas nunca compartilhem o mesmo valor."""
+    sec_provider = provider or get_secret_provider()
+    values: Dict[str, str] = {}
+    seen: Dict[str, str] = {}
+
+    for name in INDEPENDENT_CREDENTIAL_NAMES:
+        raw = sec_provider.get_secret(name)
+        if raw is None or not raw.strip():
+            if require_all_role_secrets:
+                raise SecretConfigurationError(
+                    f"Credencial independente obrigatória '{name}' não configurada."
+                )
+            continue
+        cleaned = raw.strip()
+        if cleaned.lower() in INSECURE_PLACEHOLDERS:
+            raise SecretConfigurationError(
+                f"Credencial '{name}' utiliza valor padrão inseguro."
+            )
+        if len(cleaned) < min_length:
+            raise SecretConfigurationError(
+                f"Credencial '{name}' deve possuir ao menos {min_length} caracteres."
+            )
+        if cleaned in seen:
+            other = seen[cleaned]
+            raise SecretConfigurationError(
+                f"Credencial '{name}' não pode reutilizar o mesmo valor de '{other}'."
+            )
+        seen[cleaned] = name
+        values[name] = cleaned
+    return values
+
+
 def validate_startup_secrets(
     provider: Optional[SecretProvider] = None,
     app_env: Optional[str] = None,
@@ -180,10 +233,11 @@ def validate_startup_secrets(
         for name in required:
             resolved[name] = sec_provider.require_secret(name, min_length=16)
         surreal_pass = sec_provider.get_secret("SURREAL_PASSWORD") or ""
-        if surreal_pass.strip().lower() in INSECURE_PLACEHOLDERS:
+        if surreal_pass.strip().lower() in INSECURE_PLACEHOLDERS or len(surreal_pass.strip()) < 16:
             raise SecretConfigurationError(
-                "SURREAL_PASSWORD ausente ou com valor padrão inseguro em produção."
+                "SURREAL_PASSWORD ausente, curto ou com valor padrão inseguro em produção."
             )
+        resolved.update(validate_independent_credentials(sec_provider, min_length=16))
     else:
         for name in required:
             val = sec_provider.get_secret(name)
@@ -193,4 +247,5 @@ def validate_startup_secrets(
                 )
             if val:
                 resolved[name] = val.strip()
+        validate_independent_credentials(sec_provider, min_length=8)
     return resolved

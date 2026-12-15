@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Backup consistente SurrealDB + Vault com manifesto SHA-256 e Restic criptografado
+# Backup consistente SurrealDB + Vault com quiesce coordenado, manifesto SHA-256 completo e Restic
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 STAGING="/backup/staging/${STAMP}"
 MANIFEST="/backup/manifests/manifest-${STAMP}.json"
@@ -14,9 +14,77 @@ MANIFEST="/backup/manifests/manifest-${STAMP}.json"
 : "${RESTIC_REPOSITORY:?Defina RESTIC_REPOSITORY}"
 : "${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}"
 
-mkdir -p "$STAGING" /backup/manifests
-trap 'rm -rf "$STAGING"' EXIT
+BACKUP_QUIESCE_URL="${BACKUP_QUIESCE_URL:-}"
+BACKUP_COORD_TOKEN="${BACKUP_COORD_TOKEN:-}"
+BACKUP_REQUIRE_QUIESCE="${BACKUP_REQUIRE_QUIESCE:-true}"
+BACKUP_QUIESCE_WAIT_SECONDS="${BACKUP_QUIESCE_WAIT_SECONDS:-15}"
+BACKUP_FAIL_ON_BUSY="${BACKUP_FAIL_ON_BUSY:-true}"
 
+QUIESCE_HELD="false"
+
+cleanup() {
+  local exit_code=$?
+  if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
+    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=bucketows-backup" \
+      -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "$STAGING"
+  exit "$exit_code"
+}
+trap cleanup EXIT INT TERM
+
+mkdir -p "$STAGING" /backup/manifests
+
+# 1. Coordenação de gravações (quiesce) antes da captura do snapshot
+if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
+  if [[ -z "$BACKUP_COORD_TOKEN" ]]; then
+    echo "ERRO CRÍTICO: BACKUP_QUIESCE_URL definido sem BACKUP_COORD_TOKEN." >&2
+    exit 1
+  fi
+  echo "[BucketOWS Backup] Ativando janela de quiesce consistente na API..."
+  if curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/quiesce?ttl_seconds=300&holder=bucketows-backup" \
+    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" >/dev/null; then
+    QUIESCE_HELD="true"
+  elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
+    echo "ERRO CRÍTICO: Falha ao obter quiesce consistente na API (BACKUP_REQUIRE_QUIESCE=true)." >&2
+    exit 1
+  fi
+elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
+  echo "ERRO CRÍTICO: BACKUP_QUIESCE_URL ausente com BACKUP_REQUIRE_QUIESCE=true." >&2
+  exit 1
+fi
+
+run_surreal_sql() {
+  local query="$1"
+  printf '%s\n' "$query" | surreal sql \
+    --conn "$SURREAL_HTTP_URL" \
+    --user "$SURREAL_USER" \
+    --pass "$SURREAL_PASSWORD" \
+    --ns "$SURREAL_NAMESPACE" \
+    --db "$SURREAL_DATABASE" \
+    --json 2>/dev/null
+}
+
+# 2. Aguarda tarefas ativas encerrarem gravações antes do export
+WAIT_ELAPSED=0
+while true; do
+  ACTIVE_JSON="$(run_surreal_sql "SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;" || echo '[[]]')"
+  ACTIVE_JOBS="$(printf '%s' "$ACTIVE_JSON" | jq -r '((.[0] | if type == "object" and has("result") then .result else . end) // []) | map(.total // 0) | add // 0' 2>/dev/null || echo '0')"
+  if [[ "${ACTIVE_JOBS}" == "0" ]]; then
+    break
+  fi
+  if [[ "$WAIT_ELAPSED" -ge "$BACKUP_QUIESCE_WAIT_SECONDS" ]]; then
+    if [[ "$BACKUP_FAIL_ON_BUSY" == "true" ]]; then
+      echo "ERRO CRÍTICO: Existem ${ACTIVE_JOBS} tarefa(s) em execução após ${BACKUP_QUIESCE_WAIT_SECONDS}s; snapshot abortado por segurança." >&2
+      exit 1
+    fi
+    break
+  fi
+  sleep 1
+  WAIT_ELAPSED=$((WAIT_ELAPSED + 1))
+done
+
+# 3. Exporta banco SurrealDB
 echo "[BucketOWS Backup] Exportando banco SurrealDB (${SURREAL_NAMESPACE}/${SURREAL_DATABASE})..."
 surreal export \
   --conn "$SURREAL_HTTP_URL" \
@@ -27,23 +95,79 @@ surreal export \
   "$STAGING/database.surql"
 
 if [[ ! -s "$STAGING/database.surql" ]]; then
-  echo "ERRO: Exportação do banco resultou em arquivo vazio." >&2
+  echo "ERRO CRÍTICO: Exportação do banco resultou em arquivo vazio." >&2
   exit 1
 fi
-
 DB_SHA256="$(sha256sum "$STAGING/database.surql" | awk '{print $1}')"
-VAULT_COUNT="$(find /data/vault/originals -type f 2>/dev/null | wc -l | tr -d ' ')"
 
-cat > "$MANIFEST" <<EOF
-{
-  "timestamp_utc": "${STAMP}",
-  "app": "BucketOWS",
-  "surreal_namespace": "${SURREAL_NAMESPACE}",
-  "surreal_database": "${SURREAL_DATABASE}",
-  "database_dump_sha256": "${DB_SHA256}",
-  "vault_originals_count": ${VAULT_COUNT}
-}
-EOF
+# 4. Copia consistente de vault para staging e reconcilia SHA-256 com file_object no SurrealDB
+mkdir -p "$STAGING/vault"
+for sub in originals extracted transcripts; do
+  if [[ -d "/data/vault/${sub}" ]]; then
+    cp -r "/data/vault/${sub}" "$STAGING/vault/${sub}"
+  else
+    mkdir -p "$STAGING/vault/${sub}"
+  fi
+done
+
+FILE_HASHES_FILE="$STAGING/file_hashes.json"
+printf '{}\n' > "$FILE_HASHES_FILE"
+if [[ -d "$STAGING/vault/originals" ]]; then
+  while IFS= read -r -d '' fpath; do
+    rel_key="${fpath#${STAGING}/vault/originals/}"
+    fsha="$(sha256sum "$fpath" | awk '{print $1}')"
+    jq --arg k "$rel_key" --arg v "$fsha" '. + {($k): $v}' "$FILE_HASHES_FILE" > "${FILE_HASHES_FILE}.tmp"
+    mv "${FILE_HASHES_FILE}.tmp" "$FILE_HASHES_FILE"
+  done < <(find "$STAGING/vault/originals" -type f -print0 | sort -z)
+fi
+
+FILE_OBJECTS_JSON="$(run_surreal_sql "SELECT storage_key, sha256, quarantine_status FROM file_object WHERE quarantine_status != 'quarantined';")"
+while IFS=$'\t' read -r key expected_sha; do
+  [[ -z "$key" ]] && continue
+  actual_sha="$(jq -r --arg k "$key" '.[$k] // empty' "$FILE_HASHES_FILE")"
+  if [[ -z "$actual_sha" ]]; then
+    echo "ERRO CRÍTICO: Arquivo '${key}' referenciado em file_object está ausente do Vault durante backup." >&2
+    exit 1
+  fi
+  if [[ -n "$expected_sha" && "$actual_sha" != "$expected_sha" ]]; then
+    echo "ERRO CRÍTICO: SHA-256 divergente para '${key}' (esperado=${expected_sha}, obtido=${actual_sha})." >&2
+    exit 1
+  fi
+done < <(printf '%s' "$FILE_OBJECTS_JSON" | jq -r '((.[0] | if type == "object" and has("result") then .result else . end) // [])[]? | "\(.storage_key // "")\t\(.sha256 // "")"')
+
+# 5. Coleta contagens críticas do banco para auditoria e verificação pós-restauração
+COUNTS_SQL="RETURN { users: (SELECT count() AS c FROM user GROUP ALL)[0].c ?? 0, roles: (SELECT count() AS c FROM role GROUP ALL)[0].c ?? 0, libraries: (SELECT count() AS c FROM library GROUP ALL)[0].c ?? 0, folders: (SELECT count() AS c FROM folder GROUP ALL)[0].c ?? 0, documents: (SELECT count() AS c FROM document GROUP ALL)[0].c ?? 0, document_versions: (SELECT count() AS c FROM document_version GROUP ALL)[0].c ?? 0, transcripts: (SELECT count() AS c FROM transcript GROUP ALL)[0].c ?? 0, chat_sessions: (SELECT count() AS c FROM bucket_chat_session GROUP ALL)[0].c ?? 0, chat_messages: (SELECT count() AS c FROM bucket_chat_message GROUP ALL)[0].c ?? 0, audit_events: (SELECT count() AS c FROM audit_event GROUP ALL)[0].c ?? 0, ai_credentials: (SELECT count() AS c FROM ai_provider_credential GROUP ALL)[0].c ?? 0, egress_policies: (SELECT count() AS c FROM egress_policy GROUP ALL)[0].c ?? 0 };"
+COUNTS_RAW="$(run_surreal_sql "$COUNTS_SQL" | jq -c '(.[0] | if type == "array" then .[0] elif type == "object" and has("result") then .result[0] else . end) // {}' || echo '{}')"
+if [[ -z "${COUNTS_RAW}" ]]; then
+  COUNTS_RAW="{}"
+fi
+VAULT_COUNT="$(jq 'length' "$FILE_HASHES_FILE")"
+
+jq -n \
+  --arg stamp "$STAMP" \
+  --arg ns "$SURREAL_NAMESPACE" \
+  --arg db "$SURREAL_DATABASE" \
+  --arg db_sha "$DB_SHA256" \
+  --arg quiesce "$QUIESCE_HELD" \
+  --argjson vcount "$VAULT_COUNT" \
+  --argjson hashes "$(cat "$FILE_HASHES_FILE")" \
+  --argjson counts "$COUNTS_RAW" \
+  '{
+    timestamp_utc: $stamp,
+    app: "BucketOWS",
+    consistent: true,
+    quiesce_coordinated: ($quiesce == "true"),
+    surreal_namespace: $ns,
+    surreal_database: $db,
+    database_dump_sha256: $db_sha,
+    vault_originals_count: $vcount,
+    file_hashes: $hashes,
+    entity_counts: $counts
+  }' > "$MANIFEST"
+
+MAN_SHA="$(sha256sum "$MANIFEST" | awk '{print $1}')"
+jq --arg msha "$MAN_SHA" '. + {manifest_file_sha256: $msha}' "$MANIFEST" > "${MANIFEST}.tmp"
+mv "${MANIFEST}.tmp" "$MANIFEST"
 
 echo "[BucketOWS Backup] Inicializando/enviando snapshot criptografado Restic..."
 restic snapshots >/dev/null 2>&1 || restic init
@@ -52,9 +176,12 @@ restic backup \
   --tag "stamp:${STAMP}" \
   "$STAGING/database.surql" \
   "$MANIFEST" \
-  /data/vault/originals \
-  /data/vault/extracted \
-  /data/vault/transcripts
+  "$STAGING/vault/originals" \
+  "$STAGING/vault/extracted" \
+  "$STAGING/vault/transcripts"
+
+echo "[BucketOWS Backup] Validando integridade imediata do repositório Restic..."
+restic check --read-data-subset=5%
 
 echo "[BucketOWS Backup] Aplicando política de retenção (14d / 8w / 12m)..."
 restic forget \
@@ -63,4 +190,4 @@ restic forget \
   --keep-monthly "${BACKUP_RETENTION_MONTHLY:-12}" \
   --prune
 
-echo "[BucketOWS Backup] Backup concluído com sucesso (${STAMP})."
+echo "[BucketOWS Backup] Backup consistente concluído com sucesso (${STAMP})."

@@ -65,6 +65,9 @@ class GoogleConfigUpdateRequest(BaseModel):
 
 
 def _is_secure_cookie() -> bool:
+    override = os.environ.get("COOKIE_SECURE", "").strip().lower()
+    if override in ("true", "false"):
+        return override == "true"
     return os.environ.get("APP_ENV", "production").strip().lower() == "production"
 
 

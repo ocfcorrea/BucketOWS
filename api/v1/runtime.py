@@ -21,7 +21,7 @@ from open_notebook.rag.engine import IsolatedRAGEngine
 from open_notebook.security.audit import AuditLogger
 from open_notebook.security.crypto import KeyRing, SecretCipher
 from open_notebook.security.egress import EgressPolicyGuard
-from open_notebook.security.secrets import get_secret_provider
+from open_notebook.security.secrets import get_secret_provider, validate_startup_secrets
 from open_notebook.transcriber.service import TranscriberService
 from open_notebook.vault.library import LibraryService
 from open_notebook.vault.quarantine import QuarantinePipeline
@@ -56,6 +56,9 @@ class BucketOWSRuntime:
         app_env = os.environ.get("APP_ENV", "production").strip().lower()
         in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         should_persist = (not in_pytest) if persist is None else persist
+
+        if not in_pytest:
+            validate_startup_secrets(sec_provider, app_env=app_env)
 
         if backend is not None:
             self.backend: Optional[SurrealBackend] = backend
@@ -166,19 +169,104 @@ class BucketOWSRuntime:
         if uploads_blocked is not None:
             self._uploads_blocked = uploads_blocked
         if self.backend is not None:
+            now = datetime.now(timezone.utc)
+            existing = self.backend.get_by_id("system_flag:singleton")
+            if not existing:
+                self.backend.query(
+                    """
+                    CREATE system_flag:singleton SET
+                        maintenance_mode = $mm,
+                        uploads_blocked = $ub,
+                        updated_at = $now;
+                    """,
+                    {
+                        "mm": bool(maintenance_mode) if maintenance_mode is not None else False,
+                        "ub": bool(uploads_blocked) if uploads_blocked is not None else False,
+                        "now": now,
+                    },
+                )
+                return
+            updates: dict[str, object] = {"updated_at": now}
+            if maintenance_mode is not None:
+                updates["maintenance_mode"] = maintenance_mode
+            if uploads_blocked is not None:
+                updates["uploads_blocked"] = uploads_blocked
+            self.backend.patch_fields("system_flag", "system_flag:singleton", updates)
+
+    def set_backup_quiesce(
+        self,
+        *,
+        active: bool,
+        holder: str = "backup",
+        ttl_seconds: int = 180,
+    ) -> Optional[datetime]:
+        """Coordena janela de quiesce consistente entre banco SurrealDB e Vault."""
+        now = datetime.now(timezone.utc)
+        if active:
+            from datetime import timedelta
+
+            until = now + timedelta(seconds=max(10, ttl_seconds))
+            if self.backend is not None:
+                existing = self.backend.get_by_id("system_flag:singleton")
+                if not existing:
+                    self.backend.query(
+                        """
+                        CREATE system_flag:singleton SET
+                            maintenance_mode = false,
+                            uploads_blocked = false,
+                            backup_quiesce_until = $until,
+                            backup_quiesce_holder = $holder,
+                            updated_at = $now;
+                        """,
+                        {"until": until, "holder": holder, "now": now},
+                    )
+                else:
+                    self.backend.patch_fields(
+                        "system_flag",
+                        "system_flag:singleton",
+                        {
+                            "backup_quiesce_until": until,
+                            "backup_quiesce_holder": holder,
+                            "updated_at": now,
+                        },
+                    )
+            else:
+                self._backup_quiesce_until: Optional[datetime] = until
+            return until
+
+        if self.backend is not None:
             self.backend.query(
                 """
-                UPSERT system_flag:singleton SET
-                    maintenance_mode = $mm,
-                    uploads_blocked = $ub,
+                UPDATE system_flag:singleton SET
+                    backup_quiesce_until = NONE,
+                    backup_quiesce_holder = NONE,
                     updated_at = $now;
                 """,
-                {
-                    "mm": self._maintenance_mode,
-                    "ub": self._uploads_blocked,
-                    "now": datetime.now(timezone.utc),
-                },
+                {"now": now},
             )
+        else:
+            self._backup_quiesce_until = None
+        return None
+
+    def is_backup_quiesce_active(self) -> bool:
+        now = datetime.now(timezone.utc)
+        if self.backend is not None:
+            row = self.backend.get_by_id("system_flag:singleton")
+            if not row:
+                return False
+            raw_until = row.get("backup_quiesce_until")
+            if not raw_until:
+                return False
+            until = (
+                datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+                if not isinstance(raw_until, datetime)
+                else raw_until
+            )
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=timezone.utc)
+            return until > now
+        until_mem = getattr(self, "_backup_quiesce_until", None)
+        return bool(until_mem and until_mem > now)
 
 
 _runtime_instance: Optional[BucketOWSRuntime] = None

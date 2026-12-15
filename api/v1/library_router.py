@@ -25,6 +25,15 @@ from open_notebook.vault.storage import StorageQuotaError
 router = APIRouter(tags=["v1-library"])
 
 
+def _ensure_writable(rt: BucketOWSRuntime) -> None:
+    if rt.is_backup_quiesce_active():
+        raise HTTPException(
+            status_code=503,
+            detail="Sistema temporariamente em janela de backup consistente.",
+            headers={"Retry-After": "5"},
+        )
+
+
 class LibraryCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     description: str = ""
@@ -75,6 +84,7 @@ async def create_library(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         lib = rt.library.create_library(
             actor_id=actor.actor_id,
@@ -94,6 +104,7 @@ async def create_folder(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         folder = rt.library.create_folder(
             actor_id=actor.actor_id,
@@ -147,6 +158,7 @@ async def upload_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     if not rt.uploads_blocked:
         raw = await file.read()
     else:
@@ -251,6 +263,7 @@ async def move_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         doc = rt.library.move_document(
             actor_id=actor.actor_id,
@@ -274,6 +287,7 @@ async def update_classification(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         doc = rt.library.change_classification(
             actor_id=actor.actor_id,
@@ -293,6 +307,7 @@ async def trash_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         doc = rt.library.soft_delete_document(actor_id=actor.actor_id, document_id=document_id)
         rt.rag.invalidate_cache(bump_epoch=True)
@@ -309,6 +324,7 @@ async def restore_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         doc = rt.library.restore_document(actor_id=actor.actor_id, document_id=document_id)
         rt.rag.invalidate_cache(bump_epoch=True)
@@ -326,6 +342,7 @@ async def purge_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         rt.library.purge_document(
             actor_id=actor.actor_id, document_id=document_id, confirmed=confirmed
@@ -367,6 +384,7 @@ async def update_transcript(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     doc = rt.library.documents.get(document_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Documento não encontrado.")

@@ -29,7 +29,7 @@ class BackupManifest(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     app_version: str = "1.0.0-bucketows"
-    schema_version: int = 31
+    schema_version: int = 32
     key_id: str = "k1"
     database_dump_sha256: str
     file_hashes: Dict[str, str] = Field(default_factory=dict)

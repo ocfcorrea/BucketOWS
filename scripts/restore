@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Restauração controlada e validação real em pilha isolada (nunca sobrescreve produção sem autorização)
+# Restauração controlada e verificação real em pilha isolada (nunca sobrescreve produção sem autorização)
 SNAPSHOT_ID="${1:-latest}"
 TARGET_DIR="${2:-/backup/restore-isolated-$(date -u +%Y%m%dT%H%M%SZ)}"
 MODE="${3:-isolated}"
@@ -19,10 +19,19 @@ STAMP_FROM_MANIFEST=""
 if [[ -n "$MANIFEST_FILE" && -f "$MANIFEST_FILE" ]]; then
   STAMP_FROM_MANIFEST="$(jq -r '.timestamp_utc // empty' "$MANIFEST_FILE")"
 fi
+
 if [[ -n "$STAMP_FROM_MANIFEST" && -f "${TARGET_DIR}/backup/staging/${STAMP_FROM_MANIFEST}/database.surql" ]]; then
   DUMP_FILE="${TARGET_DIR}/backup/staging/${STAMP_FROM_MANIFEST}/database.surql"
 else
   DUMP_FILE="$(find "$TARGET_DIR" -name 'database.surql' -type f | sort | tail -n 1 || true)"
+fi
+
+if [[ -n "$STAMP_FROM_MANIFEST" && -d "${TARGET_DIR}/backup/staging/${STAMP_FROM_MANIFEST}/vault" ]]; then
+  VAULT_SRC_DIR="${TARGET_DIR}/backup/staging/${STAMP_FROM_MANIFEST}/vault"
+elif [[ -d "${TARGET_DIR}/data/vault" ]]; then
+  VAULT_SRC_DIR="${TARGET_DIR}/data/vault"
+else
+  VAULT_SRC_DIR=""
 fi
 
 if [[ -z "$DUMP_FILE" || ! -s "$DUMP_FILE" ]]; then
@@ -37,7 +46,24 @@ if [[ -n "$MANIFEST_FILE" && -f "$MANIFEST_FILE" ]]; then
     echo "ERRO CRÍTICO: SHA-256 do dump (${ACTUAL_SHA}) diverge do manifesto (${EXPECTED_SHA})." >&2
     exit 1
   fi
-  echo "[BucketOWS Restore] Manifesto verificado com sucesso (SHA-256=${ACTUAL_SHA})."
+
+  # Verifica integridade SHA-256 de todos os arquivos originais listados no manifesto
+  if [[ -n "$VAULT_SRC_DIR" && -d "${VAULT_SRC_DIR}/originals" ]]; then
+    while IFS=$'\t' read -r rel_key expected_fsha; do
+      [[ -z "$rel_key" ]] && continue
+      cand="${VAULT_SRC_DIR}/originals/${rel_key}"
+      if [[ ! -f "$cand" ]]; then
+        echo "ERRO CRÍTICO: Arquivo '${rel_key}' ausente no snapshot restaurado." >&2
+        exit 1
+      fi
+      got_fsha="$(sha256sum "$cand" | awk '{print $1}')"
+      if [[ "$got_fsha" != "$expected_fsha" ]]; then
+        echo "ERRO CRÍTICO: SHA-256 de '${rel_key}' diverge do manifesto (${got_fsha} != ${expected_fsha})." >&2
+        exit 1
+      fi
+    done < <(jq -r '.file_hashes // {} | to_entries[] | "\(.key)\t\(.value)"' "$MANIFEST_FILE")
+  fi
+  echo "[BucketOWS Restore] Manifesto verificado com sucesso (DB SHA-256=${ACTUAL_SHA})."
 fi
 
 if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
@@ -77,15 +103,30 @@ if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
     --db "$SURREAL_DATABASE" \
     "$CLEAN_DUMP"
 
-  for subdir in originals extracted transcripts; do
-    if [[ -d "${TARGET_DIR}/data/vault/${subdir}" ]]; then
-      mkdir -p "/data/vault/${subdir}"
-      cp -a "${TARGET_DIR}/data/vault/${subdir}/." "/data/vault/${subdir}/"
-    fi
-  done
-  echo "[BucketOWS Restore] Banco e arquivos restaurados na stack isolada."
+  if [[ -n "$VAULT_SRC_DIR" ]]; then
+    for subdir in originals extracted transcripts; do
+      if [[ -d "${VAULT_SRC_DIR}/${subdir}" ]]; then
+        mkdir -p "/data/vault/${subdir}"
+        cp -r "${VAULT_SRC_DIR}/${subdir}/." "/data/vault/${subdir}/"
+      fi
+    done
+  fi
+
+  # Pós-restauração segura: invalida sessões anteriores, limpa lock de quiesce capturado no dump e reaplica tombstones
+  printf "%s\n" \
+    "UPDATE user_session SET revoked = true, revoked_reason = 'backup_restore' WHERE revoked = false;" \
+    "UPDATE system_flag:singleton SET backup_quiesce_until = NONE, backup_quiesce_holder = NONE;" \
+    "DELETE FROM document WHERE id IN (SELECT VALUE target_id FROM deletion_tombstone WHERE target_type = 'document');" | \
+    surreal sql \
+      --conn "$SURREAL_HTTP_URL" \
+      --user "$SURREAL_USER" \
+      --pass "$SURREAL_PASSWORD" \
+      --ns "$SURREAL_NAMESPACE" \
+      --db "$SURREAL_DATABASE" >/dev/null
+
+  echo "[BucketOWS Restore] Banco, arquivos e endurecimento pós-restauração aplicados na stack isolada."
 else
   echo "[BucketOWS Restore] Arquivos validados no diretório isolado:"
-  find "$TARGET_DIR" -maxdepth 4 -type f | head -n 30
+  find "$TARGET_DIR" -maxdepth 5 -type f | head -n 30
   echo "[BucketOWS Restore] Use '--apply-to-clean-stack' apenas em ambiente de recuperação isolado."
 fi
