@@ -43,12 +43,13 @@
 | `BOOTSTRAP_TOKEN_TTL_HOURS` | int | Não | `24` | Segurança | Validade máxima do token de bootstrap em horas |
 | `APP_SECRET` | hex 64+ | Sim | *(vazio)* | Confidencial | Segredo mestre de aplicação |
 | `SESSION_SECRET` | hex 64+ | Sim | *(vazio)* | Confidencial | Segredo para assinatura/derivação de sessões |
-| `OPEN_NOTEBOOK_ENCRYPTION_KEY` | hex/string | Sim | *(vazio)* | Confidencial | Chave para AES-256-GCM de credenciais em repouso |
-| `OPEN_NOTEBOOK_ENCRYPTION_KEY_ID` | string | Não | `k1` | Segurança | Identificador ativo da chave primária no `KeyRing` AES-256-GCM |
-| `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS` | lista | Não | *(vazio)* | Confidencial | Chaves anteriores (`kid=segredo,...` ou `kid:segredo,...`; entradas inválidas ou IDs com `:`/`=` são rejeitados) apenas para decriptação durante rotação |
+| `OPEN_NOTEBOOK_ENCRYPTION_KEY` | hex/string | Sim | *(vazio)* | Confidencial | Chave para AES-256-GCM de credenciais em repouso (preserva bytes exatos, inclusive espaços iniciais/finais e caracteres especiais) |
+| `OPEN_NOTEBOOK_ENCRYPTION_KEY_ID` | string | Não | `k1` | Segurança | Identificador ativo da chave primária no `KeyRing` AES-256-GCM (proibido conter `:`, `=`, `,` ou espaços) |
+| `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS` | JSON/lista | Não | *(vazio)* | Confidencial | Chaves anteriores apenas para decriptação durante rotação. Formato canônico recomendado: objeto JSON (`{"k0":"segredo exato"}`), preservando espaços e caracteres especiais; também aceita `kid=segredo,...` ou `kid:segredo,...` (rejeita duplicatas, vazios ou IDs inválidos) |
 | `BACKUP_COORD_TOKEN` | segredo | Produção | *(vazio)* | Confidencial | Token interno para coordenação de quiesce entre `bucketows-backup` e `bucketows-api` |
 | `COOKIE_SECURE` | bool | Sim | `true` | Segurança | Exige TLS (`Secure=true`) no cookie de sessão em produção (`false` apenas em HTTP local de teste) |
-| `TRUSTED_PROXY_IPS` | CIDRs | Não | `127.0.0.1/32` | Segurança | Sub-redes explícitas de proxies confiáveis autorizados a informar `X-Forwarded-*` (nunca aceita `*`) |
+| `TRUSTED_PROXY_IPS` | CIDRs | Não | `127.0.0.1/32` | Segurança | Sub-redes/IPs explícitos do proxy reverso externo (Coolify/Traefik) autorizados a informar `X-Forwarded-*` (nunca aceita `*` nem RFC1918 amplo por padrão) |
+| `TRUSTED_PROXY_HOSTS` | hosts | Não | `bucketows-web` | Segurança | Nomes DNS internos na rede `bucketows-edge-net` resolvidos dinamicamente (`/32`/`/128` com cache curto) para a cadeia `Coolify/Traefik -> Next.js -> FastAPI` (nunca aceita `*`) |
 | `SECRET_PROVIDER` | enum | Não | `environment` | Operacional | `environment`, `docker_secrets` ou `openbao` |
 | `OPENBAO_ADDR` | URL | Se OpenBao | *(vazio)* | Restrita | Endereço do servidor OpenBao |
 | `OPENBAO_ROLE_ID` | string | Se OpenBao | *(vazio)* | Confidencial | AppRole ID no OpenBao |
@@ -81,8 +82,10 @@
 | `DEFAULT_EMBEDDING_MODEL` | string | Não | `embeddinggemma` | Operacional | Modelo padrão de embeddings |
 | `PREPARE_MODELS_STRICT` | bool | Não | `false` | Operacional | Se `true`, aborta startup se download automático falhar após retries |
 | `MODEL_PREP_RETRIES` | int | Não | `3` | Operacional | Número de tentativas em `bucketows-model-init` e `bucketows-whisper-init` |
-| `WHISPER_MODEL` | string | Não | `small` | Operacional | Modelo Faster Whisper |
-| `WHISPER_DEVICE` | enum | Não | `cpu` | Operacional | `cpu` ou `cuda` (CPU por padrão) |
+| `WHISPER_MODEL` | string | Não | `small` | Operacional | Modelo Faster Whisper (preparado por staging atômico com `.model_meta.json` e `SHA256SUMS` local pós-download) |
+| `WHISPER_MODEL_REVISION` | string | Não | *(fixado por modelo)* | Segurança | Revisão HuggingFace opcional para sobrescrever o commit fixado (`tiny`, `base`, `small`) em `prepare-whisper-model` |
+| `WHISPER_DEVICE` | enum | Não | `cpu` | Operacional | `cpu` (padrão homologado) ou `cuda` (experimental — exige `WHISPER_ALLOW_EXPERIMENTAL_GPU=true`) |
+| `WHISPER_ALLOW_EXPERIMENTAL_GPU` | bool | Não | `false` | Operacional | Opt-in explícito para transcrição Whisper em GPU (`cuda`); desabilitado por padrão até validação em hardware NVIDIA T1000 |
 | `WHISPER_COMPUTE_TYPE` | string | Não | `int8` | Operacional | Precisão numérica do Faster Whisper |
 | `WHISPER_MODEL_PATH` | caminho | Não | `/models/whisper` | Interna | Diretório persistente dos pesos Whisper |
 
