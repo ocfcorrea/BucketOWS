@@ -290,7 +290,7 @@ class PolicyDecisionPoint:
         if self._backend is not None and assignment.subject_type == "user":
             from open_notebook.database.state_store import to_record_id
 
-            self._backend.query(
+            self._backend.query_with_retry(
                 "UPDATE $uid SET permission_epoch += 1;",
                 {"uid": to_record_id("user", assignment.subject_id)},
             )

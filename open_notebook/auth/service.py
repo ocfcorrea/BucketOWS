@@ -525,13 +525,30 @@ class AuthService:
 
             # Transição concorrente atômica no SurrealDB antes de criar o superadmin
             if self._backend is not None:
-                from open_notebook.database.state_store import to_record_id
+                from open_notebook.database.state_store import (
+                    to_record_id,
+                    validate_single_record,
+                )
 
                 rid = to_record_id("bootstrap_state", "singleton")
                 existing = self._backend.get_by_id("bootstrap_state:singleton", table="bootstrap_state")
                 if not existing:
-                    self._save_bootstrap_state(initialized=False)
-                claimed = self._backend.query(
+                    try:
+                        self._backend.query_with_retry(
+                            """
+                            UPSERT $rid SET
+                                initialized = initialized ?? false,
+                                failed_attempts = failed_attempts ?? 0,
+                                updated_at = updated_at ?? $now
+                            RETURN AFTER;
+                            """,
+                            {"rid": rid, "now": now},
+                            retry_already_exists=True,
+                            idempotent=True,
+                        )
+                    except Exception:
+                        pass
+                claimed = self._backend.query_with_retry(
                     """
                     UPDATE $rid SET initialized = true, token_hash = NONE, completed_at = $now, updated_at = $now
                     WHERE initialized = false
@@ -539,7 +556,11 @@ class AuthService:
                     """,
                     {"rid": rid, "now": now},
                 )
-                if not claimed:
+                if validate_single_record(
+                    claimed,
+                    expected_id="bootstrap_state:singleton",
+                    required_fields={"initialized": True},
+                ) is None:
                     raise BootstrapUnavailableError(
                         "Inicialização já reivindicada concorrentemente."
                     )
@@ -814,7 +835,7 @@ class AuthService:
         if self._backend is not None:
             from open_notebook.database.state_store import to_record_id
 
-            rows = self._backend.query(
+            rows = self._backend.query_with_retry(
                 """
                 UPDATE $sid SET revoked = true, revoked_reason = 'manual_revoke'
                 WHERE user_id = $uid AND revoked = false

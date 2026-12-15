@@ -1,0 +1,3 @@
+-- Rollback Migration 34: Remove tabelas auxiliares novas preservando schema anterior
+REMOVE TABLE IF EXISTS backup_lock;
+REMOVE TABLE IF EXISTS system_setting;

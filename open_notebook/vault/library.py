@@ -415,9 +415,25 @@ class LibraryService:
         existing_obj = self.file_objects_by_sha.get(sha256)
         if existing_obj is not None:
             q_path.unlink(missing_ok=True)
-            existing_obj.ref_count += 1
-            self.file_objects_by_id[existing_obj.id] = existing_obj
-            file_obj = existing_obj
+            if self.backend is not None:
+                from open_notebook.database.state_store import (
+                    _normalize_from_surreal,
+                    to_record_id,
+                )
+
+                rows = self.backend.query_with_retry(
+                    "UPDATE $rid SET ref_count += 1 RETURN AFTER;",
+                    {"rid": to_record_id("file_object", existing_obj.id)},
+                )
+                if rows and isinstance(rows[0], dict):
+                    file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(rows[0]))
+                else:
+                    existing_obj.ref_count += 1
+                    file_obj = existing_obj
+            else:
+                existing_obj.ref_count += 1
+                self.file_objects_by_id[existing_obj.id] = existing_obj
+                file_obj = existing_obj
         else:
             storage_key, _ = self.storage.promote_to_original(q_path, sha256)
             file_obj = StoredFileMetadata(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, Iterable, List, MutableMapping, Optional
@@ -15,6 +16,7 @@ from open_notebook.database.state_store import (
     PersistentModelMap,
     SurrealBackend,
     to_record_id,
+    validate_single_record,
 )
 
 
@@ -42,6 +44,7 @@ class ProcessingJob(BaseModel):
     attempts: int = 0
     max_attempts: int = 3
     worker_id: Optional[str] = None
+    claim_token: Optional[str] = None
     lease_until: Optional[datetime] = None
     payload: Dict[str, Any] = Field(default_factory=dict)
     result: Optional[Dict[str, Any]] = None
@@ -182,26 +185,48 @@ class ProcessingQueue:
                 jid = str(row.get("id", ""))
                 if not jid:
                     continue
-                updated = self.backend.query(
-                    """
-                    UPDATE $rid SET
-                        status = 'running',
-                        worker_id = $wid,
-                        lease_until = $lease,
-                        attempts += 1,
-                        updated_at = $now
-                    WHERE status = 'pending'
-                    RETURN AFTER;
-                    """,
-                    {
-                        "rid": to_record_id("processing_job", jid),
-                        "wid": worker_id,
-                        "lease": lease_until,
-                        "now": now,
-                    },
+                ctok = uuid4().hex
+                try:
+                    updated = self.backend.query_with_retry(
+                        """
+                        UPDATE $rid SET
+                            status = 'running',
+                            worker_id = $wid,
+                            claim_token = $ctok,
+                            lease_until = $lease,
+                            attempts += 1,
+                            updated_at = $now
+                        WHERE status = 'pending'
+                        RETURN AFTER;
+                        """,
+                        {
+                            "rid": to_record_id("processing_job", jid),
+                            "wid": worker_id,
+                            "ctok": ctok,
+                            "lease": lease_until,
+                            "now": now,
+                        },
+                        max_retries=6,
+                    )
+                except Exception:
+                    continue
+                claimed = validate_single_record(
+                    updated,
+                    expected_id=jid if ":" in jid else f"processing_job:{jid}",
+                    required_fields={"status": "running", "worker_id": worker_id, "claim_token": ctok},
                 )
-                if updated:
-                    return ProcessingJob.model_validate(updated[0])
+                if claimed is None:
+                    continue
+                # Confirma titularidade exclusiva após estabilização curta (evita double-claim em engines sem abort)
+                time.sleep(0.012)
+                verified = self.backend.get_by_id(jid, table="processing_job")
+                if (
+                    verified
+                    and verified.get("status") == "running"
+                    and verified.get("worker_id") == worker_id
+                    and verified.get("claim_token") == ctok
+                ):
+                    return ProcessingJob.model_validate(verified)
             return None
 
         candidates = [
@@ -229,7 +254,7 @@ class ProcessingQueue:
         now = datetime.now(timezone.utc)
         lease_until = now + timedelta(seconds=lease_seconds)
         if self.backend is not None:
-            rows = self.backend.query(
+            rows = self.backend.query_with_retry(
                 """
                 UPDATE $rid SET lease_until = $lease, updated_at = $now
                 WHERE status = 'running' AND worker_id = $wid
@@ -274,13 +299,14 @@ class ProcessingQueue:
             }
             if worker_id:
                 params["wid"] = worker_id
-            rows = self.backend.query(
+            rows = self.backend.query_with_retry(
                 f"""
                 UPDATE $rid SET
                     status = $st,
                     progress_pct = 100.0,
                     result = $res,
                     worker_id = NONE,
+                    claim_token = NONE,
                     lease_until = NONE,
                     updated_at = $now
                 WHERE status IN ['pending', 'running']{where_extra}
@@ -306,12 +332,13 @@ class ProcessingQueue:
         now = datetime.now(timezone.utc)
         err = error_message[:500]
         if self.backend is not None:
-            rows = self.backend.query(
+            rows = self.backend.query_with_retry(
                 """
                 UPDATE $rid SET
                     error_message = $err,
                     status = IF $sec THEN 'blocked_by_security' ELSE IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
                     worker_id = NONE,
+                    claim_token = NONE,
                     lease_until = NONE,
                     updated_at = $now
                 WHERE status IN ['pending', 'running']
@@ -340,11 +367,12 @@ class ProcessingQueue:
     def cancel(self, job_id: str) -> ProcessingJob:
         now = datetime.now(timezone.utc)
         if self.backend is not None:
-            rows = self.backend.query(
+            rows = self.backend.query_with_retry(
                 """
                 UPDATE $rid SET
                     status = 'cancelled',
                     worker_id = NONE,
+                    claim_token = NONE,
                     lease_until = NONE,
                     updated_at = $now
                 WHERE status NOT IN ['completed', 'completed_with_warnings']
@@ -371,11 +399,12 @@ class ProcessingQueue:
         now = datetime.now(timezone.utc)
         if self.backend is not None:
             if only_expired_leases:
-                rows = self.backend.query(
+                rows = self.backend.query_with_retry(
                     """
                     UPDATE processing_job SET
                         status = 'pending',
                         worker_id = NONE,
+                        claim_token = NONE,
                         lease_until = NONE,
                         updated_at = $now
                     WHERE status = 'running' AND (lease_until = NONE OR lease_until <= $now)
@@ -384,11 +413,12 @@ class ProcessingQueue:
                     {"now": now},
                 )
             else:
-                rows = self.backend.query(
+                rows = self.backend.query_with_retry(
                     """
                     UPDATE processing_job SET
                         status = 'pending',
                         worker_id = NONE,
+                        claim_token = NONE,
                         lease_until = NONE,
                         updated_at = $now
                     WHERE status = 'running' AND (lease_until = NONE OR lease_until <= $now OR worker_id = NONE)

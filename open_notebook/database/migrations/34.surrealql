@@ -1,0 +1,49 @@
+-- Migration 34: Configuracoes independentes em system_setting, trava distribuida backup_lock e fences de lease/fila
+DEFINE TABLE IF NOT EXISTS system_setting SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS key ON TABLE system_setting TYPE string;
+DEFINE FIELD IF NOT EXISTS bool_value ON TABLE system_setting TYPE option<bool>;
+DEFINE FIELD IF NOT EXISTS int_value ON TABLE system_setting TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS version ON TABLE system_setting TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE system_setting TYPE datetime DEFAULT time::now();
+
+DEFINE TABLE IF NOT EXISTS backup_lock SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS holder ON TABLE backup_lock TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS owner_token ON TABLE backup_lock TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE backup_lock TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS lock_state ON TABLE backup_lock TYPE string DEFAULT 'released';
+DEFINE FIELD IF NOT EXISTS version ON TABLE backup_lock TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS acquired_at ON TABLE backup_lock TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE backup_lock TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE backup_lock TYPE datetime DEFAULT time::now();
+
+DEFINE FIELD IF NOT EXISTS owner_token ON TABLE gpu_lease TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE gpu_lease TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS lock_state ON TABLE gpu_lease TYPE string DEFAULT 'released';
+DEFINE FIELD IF NOT EXISTS version ON TABLE gpu_lease TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE gpu_lease TYPE datetime DEFAULT time::now();
+
+DEFINE FIELD IF NOT EXISTS claim_token ON TABLE processing_job TYPE option<string>;
+
+UPSERT system_setting:maintenance_mode SET
+    key = 'maintenance_mode',
+    bool_value = bool_value ?? ((SELECT VALUE maintenance_mode FROM system_flag:singleton)[0] ?? false),
+    version = version ?? 1,
+    updated_at = updated_at ?? time::now();
+
+UPSERT system_setting:uploads_blocked SET
+    key = 'uploads_blocked',
+    bool_value = bool_value ?? ((SELECT VALUE uploads_blocked FROM system_flag:singleton)[0] ?? false),
+    version = version ?? 1,
+    updated_at = updated_at ?? time::now();
+
+UPSERT system_setting:permission_epoch SET
+    key = 'permission_epoch',
+    int_value = int_value ?? ((SELECT VALUE permission_epoch FROM system_flag:singleton)[0] ?? 1),
+    version = version ?? 1,
+    updated_at = updated_at ?? time::now();
+
+UPSERT backup_lock:singleton SET
+    lock_state = lock_state ?? 'released',
+    fencing_token = fencing_token ?? 0,
+    version = version ?? 0,
+    updated_at = updated_at ?? time::now();

@@ -124,9 +124,16 @@ class IsolatedRAGEngine:
             return
         try:
             self.backend.query_with_retry(
-                "UPSERT system_flag:singleton SET permission_epoch = (permission_epoch ?? 0) + 1, updated_at = $now;",
+                """
+                UPSERT system_setting:permission_epoch SET
+                    key = 'permission_epoch',
+                    int_value = (int_value ?? 0) + 1,
+                    version = (version ?? 0) + 1,
+                    updated_at = $now;
+                """,
                 {"now": datetime.now(timezone.utc)},
                 retry_already_exists=True,
+                idempotent=True,
             )
         except Exception:
             pass
@@ -134,9 +141,12 @@ class IsolatedRAGEngine:
     def get_permission_epoch(self, fallback_epoch: int = 1) -> int:
         if self.backend is None:
             return fallback_epoch
-        row = self.backend.get_by_id("system_flag:singleton")
-        if row and row.get("permission_epoch"):
-            return int(row["permission_epoch"])
+        row = self.backend.get_by_id("system_setting:permission_epoch", table="system_setting")
+        if row and row.get("int_value") is not None:
+            return int(row["int_value"])
+        legacy = self.backend.get_by_id("system_flag:singleton")
+        if legacy and legacy.get("permission_epoch"):
+            return int(legacy["permission_epoch"])
         return fallback_epoch
 
     @staticmethod

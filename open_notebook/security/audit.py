@@ -177,8 +177,8 @@ class AuditLogger:
             from open_notebook.database.state_store import _prepare_payload
 
             last_exc: Optional[Exception] = None
-            for _ in range(8):
-                tail = self._backend.query(
+            for attempt in range(16):
+                tail = self._backend.query_with_retry(
                     "SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1;"
                 )
                 prev_hash = str(tail[0]["event_hash"]) if tail else "GENESIS"
@@ -205,7 +205,17 @@ class AuditLogger:
                     return event
                 except Exception as exc:
                     last_exc = exc
-                    if "idx_audit_seq" in str(exc).lower() or "already contains" in str(exc).lower():
+                    msg = str(exc).lower()
+                    if (
+                        "idx_audit_seq" in msg
+                        or "already contains" in msg
+                        or "conflict" in msg
+                        or "can be retried" in msg
+                    ):
+                        import random
+                        import time
+
+                        time.sleep(min(0.03, 0.002 * (attempt + 1)) + random.uniform(0.0, 0.006))
                         continue
                     raise
             raise RuntimeError(f"Falha ao gravar auditoria após múltiplas colisões de sequência: {last_exc}")

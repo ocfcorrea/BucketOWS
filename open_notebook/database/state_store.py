@@ -11,6 +11,7 @@ import os
 import random
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import (
@@ -27,6 +28,7 @@ from typing import (
     Type,
     TypeVar,
 )
+from uuid import uuid4
 
 from loguru import logger
 from pydantic import BaseModel
@@ -314,6 +316,57 @@ def _is_retryable_db_conflict(exc: Exception, *, retry_already_exists: bool = Fa
     return any(tok in msg for tok in tokens)
 
 
+class DistributedLockConflictError(RuntimeError):
+    """Indica conflito, expiração ou perda de exclusividade em trava distribuída."""
+
+
+class DistributedLockOwnershipError(PermissionError):
+    """Indica tentativa de operação de trava por proprietário ou fence inválido."""
+
+
+@dataclass(frozen=True)
+class DistributedLockResult:
+    holder: str
+    owner_token: str
+    fencing_token: int
+    version: int
+    expires_at: datetime
+
+
+def validate_single_record(
+    rows: Any,
+    *,
+    expected_id: Optional[str] = None,
+    required_fields: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Valida estritamente retorno de consulta singleton (nunca aceita lista vazia, múltipla ou nula)."""
+    if not isinstance(rows, list) or len(rows) != 1:
+        return None
+    row = rows[0]
+    if not isinstance(row, dict):
+        return None
+    if expected_id is not None and str(row.get("id", "")) != expected_id:
+        return None
+    if required_fields:
+        for k, v in required_fields.items():
+            if row.get(k) != v:
+                return None
+    return row
+
+
+def _parse_utc_dt(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    dt = (
+        datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if not isinstance(raw, datetime)
+        else raw
+    )
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 class SurrealBackend:
     """Cliente síncrono seguro para SurrealDB v2 com coerção SCHEMAFULL e operações atômicas."""
 
@@ -382,24 +435,48 @@ class SurrealBackend:
                     pass
                 self._conn = None
 
-    def query(self, sql: str, params: Optional[Dict[str, Any]] = None) -> List[Any]:
+    def query(
+        self,
+        sql: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        idempotent: bool = False,
+    ) -> List[Any]:
+        is_read_only = sql.lstrip().upper().startswith(("SELECT", "RETURN", "INFO"))
         with self._lock:
             for attempt in range(2):
                 try:
                     conn = self._get_conn()
                     res = conn.query(sql, params or {})
+                    if res is None:
+                        return []
                     if isinstance(res, str):
                         raise RuntimeError(res)
                     normalized = _normalize_from_surreal(_parse_record_ids(res))
-                    return normalized if isinstance(normalized, list) else [normalized]
+                    if isinstance(normalized, dict):
+                        if normalized.get("status") == "ERR":
+                            raise RuntimeError(str(normalized.get("result") or normalized))
+                        return [normalized]
+                    if isinstance(normalized, list):
+                        clean_rows: List[Any] = []
+                        for item in normalized:
+                            if item is None:
+                                continue
+                            if isinstance(item, dict) and item.get("status") == "ERR":
+                                raise RuntimeError(str(item.get("result") or item))
+                            clean_rows.append(item)
+                        return clean_rows
+                    return [normalized]
                 except Exception as exc:
-                    if attempt == 0 and any(
+                    is_conn_err = any(
                         tok in str(exc).lower()
                         for tok in ("closed", "broken pipe", "connection", "eof", "timeout")
-                    ):
-                        logger.warning("Reconectando ao SurrealDB após erro transitório: {}", exc)
+                    )
+                    if is_conn_err:
                         self.reset_connection()
-                        continue
+                        if attempt == 0 and (is_read_only or idempotent):
+                            logger.warning("Reconectando ao SurrealDB após erro transitório: {}", exc)
+                            continue
                     raise
             return []
 
@@ -410,13 +487,14 @@ class SurrealBackend:
         *,
         max_retries: int = 12,
         retry_already_exists: bool = False,
+        idempotent: bool = False,
     ) -> List[Any]:
-        """Executa consulta com retentativas limitadas para conflitos transitórios de transação."""
+        """Executa consulta com retentativas limitadas para conflitos abortados antes do commit."""
         last_exc: Optional[Exception] = None
         attempts = max(1, max_retries)
         for attempt in range(attempts):
             try:
-                return self.query(sql, params)
+                return self.query(sql, params, idempotent=idempotent)
             except Exception as exc:
                 last_exc = exc
                 if attempt + 1 < attempts and _is_retryable_db_conflict(
@@ -532,6 +610,14 @@ class SurrealBackend:
         )
         return len(rows)
 
+    def _gpu_lock(self) -> "DistributedLeaseLock":
+        return DistributedLeaseLock(
+            backend=self,
+            table="gpu_lease",
+            record_key="t1000",
+            holder_field="holder_id",
+        )
+
     def acquire_gpu_lease(
         self,
         *,
@@ -540,75 +626,431 @@ class SurrealBackend:
         ttl_seconds: int = 180,
         wait_timeout: float = 30.0,
     ) -> bool:
-        """Adquire exclusividade distribuída da GPU via registro `gpu_lease:t1000` no SurrealDB."""
+        """Adquire exclusividade distribuída da GPU via protocolo fenced `gpu_lease:t1000`."""
         deadline = time.monotonic() + wait_timeout
-        rid = RecordID("gpu_lease", "t1000")
+        lock = self._gpu_lock()
         while True:
-            now = datetime.now(timezone.utc)
-            expires = now + timedelta(seconds=ttl_seconds)
-            existing = self.get_by_id("gpu_lease:t1000")
-            free = False
-            if not existing or not existing.get("holder_id"):
-                free = True
-            else:
-                exp_raw = existing.get("expires_at")
-                if exp_raw:
-                    exp_dt = (
-                        datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
-                        if not isinstance(exp_raw, datetime)
-                        else exp_raw
-                    )
-                    if exp_dt <= now:
-                        free = True
-            if free:
-                if not existing:
-                    try:
-                        self.query(
-                            "CREATE $rid SET holder_id = $h, task_label = $l, acquired_at = $a, expires_at = $e;",
-                            {"rid": rid, "h": holder_id, "l": label, "a": now, "e": expires},
-                        )
-                        return True
-                    except Exception:
-                        pass
-                else:
-                    updated = self.query(
-                        """
-                        UPDATE $rid SET holder_id = $h, task_label = $l, acquired_at = $a, expires_at = $e
-                        WHERE holder_id = NONE OR holder_id = $prev OR expires_at <= $a
-                        RETURN AFTER;
-                        """,
-                        {
-                            "rid": rid,
-                            "h": holder_id,
-                            "l": label,
-                            "a": now,
-                            "e": expires,
-                            "prev": existing.get("holder_id"),
-                        },
-                    )
-                    if updated and updated[0].get("holder_id") == holder_id:
-                        return True
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.2)
+            try:
+                lock.acquire(
+                    holder=holder_id,
+                    ttl_seconds=ttl_seconds,
+                    extra_fields={"task_label": label},
+                )
+                return True
+            except DistributedLockConflictError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(min(0.15, max(0.01, (deadline - time.monotonic()) / 3.0)))
 
     def renew_gpu_lease(self, holder_id: str, *, ttl_seconds: int = 180) -> bool:
         """Renova atomicamente o lease de GPU somente se ainda pertencer a `holder_id`."""
-        rid = RecordID("gpu_lease", "t1000")
-        now = datetime.now(timezone.utc)
-        expires = now + timedelta(seconds=ttl_seconds)
-        rows = self.query(
-            "UPDATE $rid SET expires_at = $e WHERE holder_id = $h AND expires_at > $now RETURN AFTER;",
-            {"rid": rid, "h": holder_id, "e": expires, "now": now},
-        )
-        return bool(rows)
+        try:
+            self._gpu_lock().renew(holder=holder_id, ttl_seconds=ttl_seconds)
+            return True
+        except DistributedLockConflictError:
+            return False
 
     def release_gpu_lease(self, holder_id: str) -> None:
-        rid = RecordID("gpu_lease", "t1000")
-        self.query(
-            "UPDATE $rid SET holder_id = NONE, task_label = NONE, expires_at = NONE WHERE holder_id = $h;",
-            {"rid": rid, "h": holder_id},
+        try:
+            self._gpu_lock().release(holder=holder_id, clear_extra_fields=("task_label",))
+        except DistributedLockOwnershipError:
+            return
+
+
+class DistributedLeaseLock:
+    """Trava distribuída exclusiva com confirmação em 2 fases, CAS por versão e fencing token."""
+
+    def __init__(
+        self,
+        *,
+        backend: SurrealBackend,
+        table: str,
+        record_key: str,
+        holder_field: str = "holder",
+        settle_seconds: float = 0.02,
+        verify_seconds: float = 0.008,
+    ) -> None:
+        self.backend = backend
+        self.table = table
+        self.record_key = record_key
+        self.holder_field = holder_field
+        self.full_id = f"{table}:{record_key}"
+        self.rid = RecordID(table, record_key)
+        self.settle_seconds = settle_seconds
+        self.verify_seconds = verify_seconds
+
+    def _ensure_exists(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.backend.query_with_retry(
+            """
+            UPSERT $rid SET
+                lock_state = lock_state ?? 'released',
+                fencing_token = fencing_token ?? 0,
+                version = version ?? 0,
+                updated_at = updated_at ?? $now
+            RETURN AFTER;
+            """,
+            {"rid": self.rid, "now": now},
+            retry_already_exists=True,
+            idempotent=True,
         )
+
+    def acquire(
+        self,
+        *,
+        holder: str,
+        ttl_seconds: int = 180,
+        owner_token: Optional[str] = None,
+        extra_fields: Optional[Dict[str, Any]] = None,
+    ) -> DistributedLockResult:
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava é obrigatório.")
+        ttl = max(1, int(ttl_seconds))
+        tok = owner_token or f"{clean_holder}:{uuid4().hex}"
+
+        self._ensure_exists()
+        cur = self.backend.get_by_id(self.full_id, table=self.table)
+        if not cur:
+            raise DistributedLockConflictError(f"Registro de trava '{self.full_id}' indisponível.")
+
+        now = datetime.now(timezone.utc)
+        cur_state = str(cur.get("lock_state") or "released")
+        cur_exp = _parse_utc_dt(cur.get("expires_at"))
+        cur_holder = cur.get(self.holder_field)
+        if cur_state in ("active", "pending") and cur_exp is not None and cur_exp > now:
+            raise DistributedLockConflictError(
+                f"Trava '{self.full_id}' já ativa para '{cur_holder}' até {cur_exp.isoformat()}."
+            )
+
+        prev_ver = int(cur.get("version") or 0)
+        prev_fence = int(cur.get("fencing_token") or 0)
+        next_fence = prev_fence + 1
+        pending_ver = prev_ver + 1
+        confirm_ver = prev_ver + 2
+
+        pending_until = now + timedelta(seconds=min(ttl, 5))
+        confirm_until = now + timedelta(seconds=ttl)
+
+        extra_sql = ""
+        params: Dict[str, Any] = {
+            "rid": self.rid,
+            "h": clean_holder,
+            "tok": tok,
+            "fence": next_fence,
+            "v0": prev_ver,
+            "v1": pending_ver,
+            "now": now,
+            "pend_until": pending_until,
+        }
+        if extra_fields:
+            for idx, (ek, ev) in enumerate(extra_fields.items()):
+                extra_sql += f", {ek} = $ex_{idx}"
+                params[f"ex_{idx}"] = ev
+
+        # Fase 1: reinvindicação condicional 'pending' por CAS de versão
+        try:
+            phase1 = self.backend.query(
+                f"""
+                UPDATE $rid SET
+                    {self.holder_field} = $h,
+                    owner_token = $tok,
+                    fencing_token = $fence,
+                    lock_state = 'pending',
+                    version = $v1,
+                    acquired_at = $now,
+                    expires_at = $pend_until,
+                    updated_at = $now{extra_sql}
+                WHERE version == $v0
+                  AND (lock_state == 'released' OR lock_state == NONE OR expires_at == NONE OR expires_at <= $now)
+                RETURN AFTER;
+                """,
+                params,
+            )
+        except Exception as exc:
+            if _is_retryable_db_conflict(exc):
+                raise DistributedLockConflictError(
+                    f"Conflito transacional na disputa por '{self.full_id}'."
+                ) from exc
+            raise
+
+        p1_row = validate_single_record(
+            phase1,
+            expected_id=self.full_id,
+            required_fields={
+                self.holder_field: clean_holder,
+                "owner_token": tok,
+                "lock_state": "pending",
+                "fencing_token": next_fence,
+                "version": pending_ver,
+            },
+        )
+        if p1_row is None:
+            raise DistributedLockConflictError(
+                f"Disputa perdida na fase inicial de aquisição de '{self.full_id}'."
+            )
+
+        # Janela curta de estabilização para detectar commits sobrepostos em engines sem abort (ex.: memory)
+        if self.settle_seconds > 0:
+            time.sleep(self.settle_seconds)
+
+        # Fase 2: promoção atômica para 'active' somente se ainda somos o único titular pendente
+        now2 = datetime.now(timezone.utc)
+        try:
+            phase2 = self.backend.query(
+                f"""
+                UPDATE $rid SET
+                    lock_state = 'active',
+                    version = $v2,
+                    expires_at = $conf_until,
+                    updated_at = $now2
+                WHERE lock_state == 'pending'
+                  AND {self.holder_field} == $h
+                  AND owner_token == $tok
+                  AND fencing_token == $fence
+                  AND version == $v1
+                  AND expires_at > $now2
+                RETURN AFTER;
+                """,
+                {
+                    "rid": self.rid,
+                    "h": clean_holder,
+                    "tok": tok,
+                    "fence": next_fence,
+                    "v1": pending_ver,
+                    "v2": confirm_ver,
+                    "conf_until": confirm_until,
+                    "now2": now2,
+                },
+            )
+        except Exception as exc:
+            if _is_retryable_db_conflict(exc):
+                raise DistributedLockConflictError(
+                    f"Conflito transacional na confirmação de '{self.full_id}'."
+                ) from exc
+            raise
+
+        p2_row = validate_single_record(
+            phase2,
+            expected_id=self.full_id,
+            required_fields={
+                self.holder_field: clean_holder,
+                "owner_token": tok,
+                "lock_state": "active",
+                "fencing_token": next_fence,
+                "version": confirm_ver,
+            },
+        )
+        if p2_row is None:
+            raise DistributedLockConflictError(
+                f"Disputa perdida na confirmação da trava '{self.full_id}'."
+            )
+
+        # Fase 3: releitura independente pós-confirmação antes de liberar o chamador
+        if self.verify_seconds > 0:
+            time.sleep(self.verify_seconds)
+        verified = self.backend.get_by_id(self.full_id, table=self.table)
+        now3 = datetime.now(timezone.utc)
+        ver_exp = _parse_utc_dt(verified.get("expires_at")) if verified else None
+        if (
+            not verified
+            or str(verified.get("id")) != self.full_id
+            or verified.get("lock_state") != "active"
+            or verified.get(self.holder_field) != clean_holder
+            or verified.get("owner_token") != tok
+            or int(verified.get("fencing_token") or -1) != next_fence
+            or int(verified.get("version") or -1) != confirm_ver
+            or ver_exp is None
+            or ver_exp <= now3
+        ):
+            raise DistributedLockConflictError(
+                f"Verificação independente pós-commit falhou para '{self.full_id}'."
+            )
+
+        return DistributedLockResult(
+            holder=clean_holder,
+            owner_token=tok,
+            fencing_token=next_fence,
+            version=confirm_ver,
+            expires_at=ver_exp,
+        )
+
+    def renew(
+        self,
+        *,
+        holder: str,
+        ttl_seconds: int = 180,
+        owner_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> DistributedLockResult:
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava é obrigatório.")
+        ttl = max(1, int(ttl_seconds))
+
+        cur = self.backend.get_by_id(self.full_id, table=self.table)
+        now = datetime.now(timezone.utc)
+        if not cur or str(cur.get("lock_state") or "") != "active":
+            raise DistributedLockConflictError("Trava inexistente ou inativa para renovação.")
+        cur_exp = _parse_utc_dt(cur.get("expires_at"))
+        if cur_exp is None or cur_exp <= now:
+            raise DistributedLockConflictError("Trava expirada; não é possível renovar.")
+        if cur.get(self.holder_field) != clean_holder:
+            raise DistributedLockConflictError("Trava pertence a outro operador.")
+        if owner_token is not None and cur.get("owner_token") != owner_token:
+            raise DistributedLockConflictError("Token de propriedade divergente na renovação.")
+        cur_fence = int(cur.get("fencing_token") or 0)
+        if fencing_token is not None and cur_fence != fencing_token:
+            raise DistributedLockConflictError("Fencing token antigo ou inválido na renovação.")
+
+        cur_ver = int(cur.get("version") or 0)
+        next_ver = cur_ver + 1
+        new_exp = now + timedelta(seconds=ttl)
+        tok = str(cur.get("owner_token") or "")
+
+        try:
+            rows = self.backend.query(
+                f"""
+                UPDATE $rid SET
+                    expires_at = $exp,
+                    version = $v_next,
+                    updated_at = $now
+                WHERE version == $v_cur
+                  AND lock_state == 'active'
+                  AND {self.holder_field} == $h
+                  AND owner_token == $tok
+                  AND fencing_token == $fence
+                  AND expires_at > $now
+                RETURN AFTER;
+                """,
+                {
+                    "rid": self.rid,
+                    "exp": new_exp,
+                    "v_next": next_ver,
+                    "v_cur": cur_ver,
+                    "h": clean_holder,
+                    "tok": tok,
+                    "fence": cur_fence,
+                    "now": now,
+                },
+            )
+        except Exception as exc:
+            if _is_retryable_db_conflict(exc):
+                raise DistributedLockConflictError("Conflito concorrente durante renovação da trava.") from exc
+            raise
+
+        renewed = validate_single_record(
+            rows,
+            expected_id=self.full_id,
+            required_fields={
+                self.holder_field: clean_holder,
+                "owner_token": tok,
+                "lock_state": "active",
+                "fencing_token": cur_fence,
+                "version": next_ver,
+            },
+        )
+        if renewed is None:
+            raise DistributedLockConflictError("Falha ao confirmar renovação exclusiva da trava.")
+        verified = self.backend.get_by_id(self.full_id, table=self.table)
+        ver_exp = _parse_utc_dt(verified.get("expires_at")) if verified else None
+        if (
+            not verified
+            or verified.get("owner_token") != tok
+            or int(verified.get("version") or -1) != next_ver
+            or ver_exp is None
+            or ver_exp <= datetime.now(timezone.utc)
+        ):
+            raise DistributedLockConflictError("Leitura pós-renovação não confirmou exclusividade.")
+        return DistributedLockResult(
+            holder=clean_holder,
+            owner_token=tok,
+            fencing_token=cur_fence,
+            version=next_ver,
+            expires_at=ver_exp,
+        )
+
+    def release(
+        self,
+        *,
+        holder: str,
+        owner_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+        clear_extra_fields: Tuple[str, ...] = (),
+    ) -> bool:
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava é obrigatório.")
+
+        cur = self.backend.get_by_id(self.full_id, table=self.table)
+        if not cur:
+            return False
+        now = datetime.now(timezone.utc)
+        cur_state = str(cur.get("lock_state") or "released")
+        cur_exp = _parse_utc_dt(cur.get("expires_at"))
+        cur_holder = cur.get(self.holder_field)
+        cur_tok = cur.get("owner_token")
+        cur_fence = int(cur.get("fencing_token") or 0)
+        cur_ver = int(cur.get("version") or 0)
+        is_live = cur_state in ("active", "pending") and cur_exp is not None and cur_exp > now
+
+        if is_live:
+            if cur_holder != clean_holder:
+                raise DistributedLockOwnershipError(
+                    f"Trava pertence a '{cur_holder}' e não pode ser liberada por '{clean_holder}'."
+                )
+            if owner_token is not None and cur_tok != owner_token:
+                raise DistributedLockOwnershipError(
+                    "Token de propriedade inválido/antigo ao tentar liberar trava ativa."
+                )
+            if fencing_token is not None and cur_fence != fencing_token:
+                raise DistributedLockOwnershipError(
+                    "Fencing token inválido/antigo ao tentar liberar trava ativa."
+                )
+        else:
+            if fencing_token is not None and fencing_token < cur_fence:
+                return False
+            if cur_state == "released":
+                return False
+
+        extra_clear = "".join(f", {fld} = NONE" for fld in clear_extra_fields)
+        next_ver = cur_ver + 1
+        try:
+            rows = self.backend.query(
+                f"""
+                UPDATE $rid SET
+                    {self.holder_field} = NONE,
+                    owner_token = NONE,
+                    lock_state = 'released',
+                    version = $v_next,
+                    acquired_at = NONE,
+                    expires_at = NONE,
+                    updated_at = $now{extra_clear}
+                WHERE version == $v_cur
+                  AND lock_state IN ['active', 'pending']
+                  AND {self.holder_field} == $h
+                  AND fencing_token == $fence
+                RETURN AFTER;
+                """,
+                {
+                    "rid": self.rid,
+                    "v_next": next_ver,
+                    "v_cur": cur_ver,
+                    "h": clean_holder,
+                    "fence": cur_fence,
+                    "now": now,
+                },
+            )
+        except Exception as exc:
+            if _is_retryable_db_conflict(exc):
+                raise DistributedLockConflictError("Conflito concorrente ao liberar trava.") from exc
+            raise
+        rel = validate_single_record(
+            rows,
+            expected_id=self.full_id,
+            required_fields={"lock_state": "released", "version": next_ver},
+        )
+        return rel is not None
 
 
 class PersistentModelMap(MutableMapping[str, M], Generic[M]):
