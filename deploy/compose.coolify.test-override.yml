@@ -12,7 +12,6 @@ services:
         target: /storage-root
         bind:
           create_host_path: false
-      - ../scripts/init-stack:/usr/local/bin/init-stack:ro
 
   bucketows-db:
     user: "0:0"
@@ -40,7 +39,6 @@ services:
       - PREPARE_MODELS_STRICT=true
     volumes: !override
       - test_ollama_data:/root/.ollama
-      - ../scripts/prepare-ollama-models:/usr/local/bin/prepare-ollama-models:ro
 
   bucketows-whisper-init:
     user: "0:0"
@@ -51,7 +49,6 @@ services:
       - PREPARE_MODELS_STRICT=true
     volumes: !override
       - test_whisper_data:/models/whisper
-      - ../scripts/prepare-whisper-model:/usr/local/bin/prepare-whisper-model:ro
 
   bucketows-ollama:
     environment:

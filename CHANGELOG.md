@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-15 (Coolify Deployment Fix 01 + Porta Web 3010)
+
+### Fixed & Security
+- **Inicializadores autocontidos sem bind mounts de scripts (`FIX-01`–`FIX-06`):** Eliminados todos os bind mounts relativos `../scripts/*` dos arquivos `deploy/compose.coolify.yml`, `deploy/compose.coolify.test-override.yml` e `deploy/compose.model-preload.yml` (causa raiz da criação de diretórios vazios `root:root` no Coolify e encerramento silencioso com `ExitCode=0` via `/bin/sh <dir>`).
+  - Adicionados [`docker/init.Dockerfile`](docker/init.Dockerfile) (base `alpine:3.21`, capabilities restritas `CHOWN`/`DAC_OVERRIDE`/`DAC_READ_SEARCH`/`FOWNER`/`SETUID`/`SETGID`) e [`docker/model-init.Dockerfile`](docker/model-init.Dockerfile) (`ollama/ollama:0.40.22`, `cap_drop: ALL`), e incorporado `scripts/prepare-whisper-model` em [`docker/transcriber.Dockerfile`](docker/transcriber.Dockerfile) (`USER 10001:10001`).
+  - Pós-condições obrigatórias nos scripts inicializadores: validação de existência/propriedade/permissões (`10001:10001` e `1000:1000` em `clamav`, modo `750`, pai `models/` `755` para travessia) e escrita efetiva via troca real para UID `10001` e UID `1000` em `scripts/init-stack`; verificação obrigatória de `ollama show` e `validate_local_model_dir(..., require_checksums=True)` com erro explícito em modo estrito (`PREPARE_MODELS_STRICT=true`) e detecção imediata de diretório `/models/whisper` não gravável.
+  - `scripts/validate_compose.py` passou a rejeitar qualquer volume apontando para `../scripts` ou código-fonte do checkout nos arquivos Compose.
+- **Porta configurável do frontend (`WEB_PORT=3010`):** Alterada a porta interna padrão do `bucketows-web` de `3000` para `3010` (`PORT=${WEB_PORT:-3010}`, `docker/web.Dockerfile`, `frontend/start-server.js`, healthchecks dinâmicos e documentação).
+- **Documentação e riscos operacionais:** Atualizados `docs/DEPLOYMENT-COOLIFY.md` (primeiro deploy, redeploy, recuperação de deploy interrompido, runtime-only secrets, verificação de permissões/modelos e critérios de prontidão) e `docs/RISKS.md` (`R-09` RAM/disco/RocksDB ~6,64 GiB em `OWS-SERVER-03`; `R-10` cópia de backup independente pendente).
+
 ## [0.1.1-alpha] — 2026-12-15 (Release Gate 05.3 — Estabilização final direcionada)
 
 ### Security

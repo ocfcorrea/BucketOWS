@@ -5,7 +5,9 @@
 
 services:
   bucketows-init:
-    image: alpine:3.21
+    build:
+      context: ..
+      dockerfile: docker/init.Dockerfile
     environment:
       - REQUIRE_DEDICATED_MOUNT=${REQUIRE_DEDICATED_MOUNT:-true}
       - MIN_FREE_SPACE_MB=${MIN_FREE_SPACE_MB:-1024}
@@ -16,9 +18,16 @@ services:
         target: /storage-root
         bind:
           create_host_path: false
-      - ../scripts/init-stack:/usr/local/bin/init-stack:ro
-    entrypoint: ["/bin/sh", "/usr/local/bin/init-stack", "/storage-root"]
     restart: "no"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - DAC_READ_SEARCH
+      - FOWNER
+      - SETUID
+      - SETGID
     security_opt:
       - no-new-privileges:true
 
@@ -138,9 +147,11 @@ services:
       timeout: 10s
       retries: 15
 
-  # Preparação automática de modelos Ollama (sem acesso ao vault, banco ou credenciais)
+  # Preparação automática de modelos Ollama (imagem autocontida; sem acesso ao vault, banco ou credenciais)
   bucketows-model-init:
-    image: ollama/ollama:0.40.22
+    build:
+      context: ..
+      dockerfile: docker/model-init.Dockerfile
     environment:
       - OLLAMA_HOST=127.0.0.1:11434
       - OLLAMA_NO_CLOUD=1
@@ -153,8 +164,6 @@ services:
       - OLLAMA_EXTRA_MODELS=${OLLAMA_EXTRA_MODELS:-}
     volumes:
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ollama:/root/.ollama
-      - ../scripts/prepare-ollama-models:/usr/local/bin/prepare-ollama-models:ro
-    entrypoint: ["/bin/sh", "/usr/local/bin/prepare-ollama-models"]
     networks:
       - bucketows-outbound-net
     depends_on:
@@ -162,9 +171,11 @@ services:
         condition: service_completed_successfully
     security_opt:
       - no-new-privileges:true
+    cap_drop:
+      - ALL
     restart: "no"
 
-  # Preparação automática do modelo Faster Whisper (sem acesso ao vault, banco ou credenciais)
+  # Preparação automática do modelo Faster Whisper (imagem autocontida não-root; sem acesso ao vault, banco ou credenciais)
   bucketows-whisper-init:
     build:
       context: ..
@@ -179,7 +190,6 @@ services:
       - WHISPER_MODEL_PATH=/models/whisper
     volumes:
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
-      - ../scripts/prepare-whisper-model:/usr/local/bin/prepare-whisper-model:ro
     entrypoint: ["/bin/sh", "/usr/local/bin/prepare-whisper-model"]
     networks:
       - bucketows-outbound-net

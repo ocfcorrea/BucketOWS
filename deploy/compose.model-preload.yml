@@ -37,7 +37,6 @@ services:
       - WHISPER_MODEL_PATH=/models/whisper
     volumes:
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
-      - ../scripts/prepare-whisper-model:/usr/local/bin/prepare-whisper-model:ro
     entrypoint: ["/bin/sh", "/usr/local/bin/prepare-whisper-model"]
     networks:
       - preload-net
