@@ -4,6 +4,7 @@
  */
 
 import { AppConfig, BackendConfigResponse } from '@/lib/types/config'
+import { setRuntimeMaxUploadMb } from '@/lib/upload-proxy'
 
 // Build timestamp for debugging - set at build time
 const BUILD_TIME = new Date().toISOString()
@@ -68,6 +69,7 @@ async function fetchConfig(): Promise<AppConfig> {
   // This allows API_URL to be set at runtime (not baked into build)
   // Note: Endpoint is at /config (not /api/config) to avoid reverse proxy conflicts
   let runtimeApiUrl: string | null = null
+  let runtimeMaxUploadMb: number | undefined
   try {
     if (isDev) console.log('🔧 [Config] Attempting to fetch runtime config from /config endpoint...')
     const runtimeResponse = await fetch('/config', {
@@ -76,6 +78,11 @@ async function fetchConfig(): Promise<AppConfig> {
     if (runtimeResponse.ok) {
       const runtimeData = await runtimeResponse.json()
       runtimeApiUrl = runtimeData.apiUrl
+      const parsedMb = Number(runtimeData?.maxUploadMb)
+      if (Number.isFinite(parsedMb) && parsedMb > 0) {
+        runtimeMaxUploadMb = parsedMb
+        setRuntimeMaxUploadMb(parsedMb)
+      }
       // Treat empty string as "not set" to allow fallback to env var or default
       if (runtimeApiUrl === '') {
         runtimeApiUrl = null
@@ -124,6 +131,7 @@ async function fetchConfig(): Promise<AppConfig> {
       const data: BackendConfigResponse = await response.json()
       config = {
         apiUrl: baseUrl, // Use baseUrl from runtime-config (Python no longer returns this)
+        maxUploadMb: runtimeMaxUploadMb,
         version: data.version || 'unknown',
         buildTime: BUILD_TIME,
         latestVersion: data.latestVersion || null,

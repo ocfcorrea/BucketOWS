@@ -141,10 +141,17 @@ export function useSourceChat(sourceId: string) {
       }
       setMessages(prev => [...prev, userMessage])
 
-      const response = await sourceChatApi.sendMessage(sourceId, sessionId, {
-        message,
-        model_override: modelOverride
-      })
+      const controller = new AbortController()
+      abortControllerRef.current = controller
+      const response = await sourceChatApi.sendMessage(
+        sourceId,
+        sessionId,
+        {
+          message,
+          model_override: modelOverride
+        },
+        controller.signal,
+      )
 
       if (!response) {
         throw new Error('No response body')
@@ -154,6 +161,7 @@ export function useSourceChat(sourceId: string) {
       const decoder = new TextDecoder()
       let aiMessage: SourceChatMessage | null = null
       let buffer = ''
+      let terminalConfirmed = false
 
       while (true) {
         const { done, value } = await reader.read()
@@ -173,29 +181,56 @@ export function useSourceChat(sourceId: string) {
 
               const data = JSON.parse(jsonStr)
               
-              if (data.type === 'ai_message') {
-                // Create AI message on first content chunk to avoid empty bubble
-                if (!aiMessage) {
-                  aiMessage = {
-                    id: `ai-${Date.now()}`,
-                    type: 'ai',
-                    content: data.content || '',
-                    timestamp: new Date().toISOString()
-                  }
-                  setMessages(prev => [...prev, aiMessage!])
-                } else {
-                  aiMessage.content += data.content || ''
-                  setMessages(prev =>
-                    prev.map(msg => msg.id === aiMessage!.id
-                      ? { ...msg, content: aiMessage!.content }
-                      : msg
+              if (data.type === 'ai_message' || data.type === 'token') {
+                const chunk = typeof data.delta === 'string' ? data.delta : (data.content || '')
+                if (data.type === 'ai_message') {
+                  terminalConfirmed = true
+                }
+                if (chunk) {
+                  if (!aiMessage) {
+                    aiMessage = {
+                      id: `ai-${Date.now()}`,
+                      type: 'ai',
+                      content: chunk,
+                      timestamp: new Date().toISOString()
+                    }
+                    setMessages(prev => [...prev, aiMessage!])
+                  } else {
+                    aiMessage.content += chunk
+                    setMessages(prev =>
+                      prev.map(msg => msg.id === aiMessage!.id
+                        ? { ...msg, content: aiMessage!.content }
+                        : msg
+                      )
                     )
-                  )
+                  }
+                }
+              } else if (data.type === 'done' || data.type === 'complete') {
+                terminalConfirmed = true
+                const finalText = data.assistant_message?.content
+                if (typeof finalText === 'string' && finalText) {
+                  if (!aiMessage) {
+                    aiMessage = {
+                      id: `ai-${Date.now()}`,
+                      type: 'ai',
+                      content: finalText,
+                      timestamp: new Date().toISOString()
+                    }
+                    setMessages(prev => [...prev, aiMessage!])
+                  } else {
+                    aiMessage.content = finalText
+                    setMessages(prev =>
+                      prev.map(msg => msg.id === aiMessage!.id
+                        ? { ...msg, content: finalText }
+                        : msg
+                      )
+                    )
+                  }
                 }
               } else if (data.type === 'context_indicators') {
                 setContextIndicators(data.data)
               } else if (data.type === 'error') {
-                throw new Error(data.message || 'Stream error')
+                throw new Error(data.detail || data.message || 'Stream error')
               }
             } catch (e) {
               if (e instanceof SyntaxError) {
@@ -206,6 +241,9 @@ export function useSourceChat(sourceId: string) {
             }
           }
         }
+      }
+      if (!terminalConfirmed) {
+        throw new Error('Stream encerrado antes da confirmação final do servidor.')
       }
       return true
     } catch (err: unknown) {

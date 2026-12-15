@@ -48,10 +48,7 @@ apiClient.interceptors.response.use(
   async (error) => {
     const status = error.response?.status
     if (status === 401 && typeof window !== 'undefined') {
-      const reqUrl = String(error.config?.url || '')
-      // Evita deslogar em loop se a falha veio de rota legada/incompatível ou da própria tela de login
-      const isV1OrMe = reqUrl.includes('/v1/') || reqUrl.includes('/auth/')
-      if (isV1OrMe && window.location.pathname !== '/login') {
+      if (window.location.pathname !== '/login') {
         try {
           const apiUrl = await getApiUrl()
           const meCheck = await fetch(`${apiUrl}/api/v1/auth/me`, {

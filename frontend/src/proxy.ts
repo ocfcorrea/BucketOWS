@@ -64,13 +64,24 @@ export function proxy(request: NextRequest) {
     ? `script-src 'self' 'nonce-${nonce}' 'unsafe-eval'`
     : `script-src 'self' 'nonce-${nonce}'`
 
+  const rawConfiguredApi = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL || ''
+  let connectSrc = "connect-src 'self'"
+  if (rawConfiguredApi && /^https?:\/\//i.test(rawConfiguredApi.trim())) {
+    try {
+      const apiOrigin = new URL(rawConfiguredApi.trim()).origin
+      connectSrc = `connect-src 'self' ${apiOrigin}`
+    } catch {
+      // ignora URL malformada
+    }
+  }
+
   const csp = [
     "default-src 'self'",
     scriptSrc,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data: blob:",
     "font-src 'self' data:",
-    "connect-src 'self'",
+    connectSrc,
     "media-src 'self' blob:",
     "frame-ancestors 'none'",
     "base-uri 'self'",

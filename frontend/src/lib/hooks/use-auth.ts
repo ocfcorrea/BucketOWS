@@ -43,13 +43,7 @@ export function useAuth() {
   useEffect(() => {
     if (typeof window === 'undefined') return
     const syncLogout = () => {
-      useAuthStore.setState({
-        isAuthenticated: false,
-        user: null,
-        permissions: [],
-        lastAuthCheck: null,
-        authInitialized: true,
-      })
+      useAuthStore.getState().invalidateAuthGeneration()
       router.push('/login')
     }
     const onStorage = (e: StorageEvent) => {

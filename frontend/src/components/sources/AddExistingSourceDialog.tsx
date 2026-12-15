@@ -103,7 +103,7 @@ export function AddExistingSourceDialog({
         type: 'text',
         search_sources: true,
         search_notes: false,
-        limit: 100,
+        limit: 50,
         minimum_score: 0.01,
       })
 

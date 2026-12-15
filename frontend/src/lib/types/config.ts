@@ -16,6 +16,7 @@ export interface BackendConfigResponse {
  */
 export interface AppConfig {
   apiUrl: string
+  maxUploadMb?: number
   version: string
   buildTime: string
   latestVersion?: string | null

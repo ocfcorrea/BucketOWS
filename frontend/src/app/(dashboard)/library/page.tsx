@@ -49,6 +49,7 @@ interface ChatMsgItem {
 
 export default function LibraryPage() {
   const [libraries, setLibraries] = useState<LibraryItem[]>([])
+  const [librariesLoaded, setLibrariesLoaded] = useState(false)
   const [selectedLibrary, setSelectedLibrary] = useState<string>('')
   const [documents, setDocuments] = useState<DocumentItem[]>([])
   const [newLibName, setNewLibName] = useState('')
@@ -59,6 +60,7 @@ export default function LibraryPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const [searchHits, setSearchHits] = useState<SearchHitItem[]>([])
   const [searching, setSearching] = useState(false)
+  const searchRequestIdRef = useRef(0)
 
   // Chat RAG com Streaming SSE real (API v1)
   const [sessions, setSessions] = useState<ChatSessionItem[]>([])
@@ -68,13 +70,17 @@ export default function LibraryPage() {
   const [streamingAnswer, setStreamingAnswer] = useState('')
   const [isStreaming, setIsStreaming] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
+  const activeSessionRef = useRef<string>('')
+  const inFlightSendRef = useRef(false)
 
   const loadLibraries = async () => {
+    setLibrariesLoaded(false)
     const resp = await apiClient.get<LibraryItem[]>('/v1/libraries')
     setLibraries(resp.data)
     if (!selectedLibrary && resp.data.length > 0) {
       setSelectedLibrary(resp.data[0].id)
     }
+    setLibrariesLoaded(true)
   }
 
   const loadDocuments = async (libId: string, trashed: boolean) => {
@@ -89,20 +95,22 @@ export default function LibraryPage() {
     try {
       const resp = await apiClient.get<ChatSessionItem[]>('/v1/chats')
       setSessions(resp.data)
-      if (!activeSessionId && resp.data.length > 0) {
-        setActiveSessionId(resp.data[0].id)
-      }
     } catch {
       // Silencioso caso usuário não possua permissão de chat
     }
   }
 
   const loadMessages = async (sessionId: string) => {
-    if (!sessionId) return
+    if (!sessionId) {
+      setChatMessages([])
+      return
+    }
     try {
       const resp = await apiClient.get<ChatMsgItem[]>(`/v1/chats/${encodeURIComponent(sessionId)}/messages`)
+      if (activeSessionRef.current !== sessionId) return
       setChatMessages(resp.data)
     } catch {
+      if (activeSessionRef.current !== sessionId) return
       setChatMessages([])
     }
   }
@@ -114,6 +122,12 @@ export default function LibraryPage() {
   }, [])
 
   useEffect(() => {
+    // Ao mudar de biblioteca: invalida pesquisa e chat anteriores para evitar vazamento visual de outro escopo
+    searchRequestIdRef.current += 1
+    setSearchHits([])
+    setSearching(false)
+    abortRef.current?.abort()
+    setStreamingAnswer('')
     if (selectedLibrary) {
       void loadDocuments(selectedLibrary, showTrash).catch(() =>
         setStatusMsg('Erro ao carregar documentos.')
@@ -121,9 +135,31 @@ export default function LibraryPage() {
     }
   }, [selectedLibrary, showTrash])
 
+  const librarySessions = sessions.filter(
+    (s) => !selectedLibrary || (Array.isArray(s.scope_library_ids) && s.scope_library_ids.includes(selectedLibrary))
+  )
+
   useEffect(() => {
+    if (!selectedLibrary) return
+    const currentStillCompatible = librarySessions.some((s) => s.id === activeSessionId)
+    if (!currentStillCompatible) {
+      const nextId = librarySessions[0]?.id || ''
+      activeSessionRef.current = nextId
+      setActiveSessionId(nextId)
+      if (!nextId) {
+        setChatMessages([])
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedLibrary, sessions])
+
+  useEffect(() => {
+    activeSessionRef.current = activeSessionId
+    setStreamingAnswer('')
     if (activeSessionId) {
       void loadMessages(activeSessionId)
+    } else {
+      setChatMessages([])
     }
   }, [activeSessionId])
 
@@ -175,6 +211,7 @@ export default function LibraryPage() {
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!searchQuery.trim() || !selectedLibrary) return
+    const reqId = ++searchRequestIdRef.current
     setSearching(true)
     try {
       const resp = await apiClient.post<{ hits: SearchHitItem[] }>('/v1/search', {
@@ -182,38 +219,69 @@ export default function LibraryPage() {
         library_ids: [selectedLibrary],
         limit: 10,
       })
+      if (reqId !== searchRequestIdRef.current) return
       setSearchHits(resp.data.hits || [])
     } catch {
+      if (reqId !== searchRequestIdRef.current) return
       setStatusMsg('Erro ao executar pesquisa semântica.')
     } finally {
-      setSearching(false)
+      if (reqId === searchRequestIdRef.current) {
+        setSearching(false)
+      }
+    }
+  }
+
+  const handleCreateSession = async () => {
+    if (!selectedLibrary || inFlightSendRef.current || isStreaming) return
+    try {
+      const libName = libraries.find((l) => l.id === selectedLibrary)?.name || 'Biblioteca'
+      const sessResp = await apiClient.post<ChatSessionItem>('/v1/chats', {
+        title: `Conversa — ${libName}`.slice(0, 80),
+        library_ids: [selectedLibrary],
+        mode: 'library_only',
+      })
+      abortRef.current?.abort()
+      setStreamingAnswer('')
+      setChatMessages([])
+      setSessions((prev) => [sessResp.data, ...prev])
+      activeSessionRef.current = sessResp.data.id
+      setActiveSessionId(sessResp.data.id)
+    } catch {
+      setStatusMsg('Não foi possível criar uma nova conversa para esta biblioteca.')
     }
   }
 
   const handleAskStream = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!chatQuestion.trim() || !selectedLibrary || isStreaming) return
+    if (!chatQuestion.trim() || !selectedLibrary || inFlightSendRef.current || isStreaming) return
 
-    let sid = activeSessionId
-    if (!sid) {
-      const sessResp = await apiClient.post<ChatSessionItem>('/v1/chats', {
-        title: `Consulta (${chatQuestion.trim().slice(0, 40)})`,
-        library_ids: [selectedLibrary],
-        mode: 'library_only',
-      })
-      sid = sessResp.data.id
-      setActiveSessionId(sid)
-      setSessions((prev) => [sessResp.data, ...prev])
-    }
-
-    const questionText = chatQuestion.trim()
-    setChatQuestion('')
+    inFlightSendRef.current = true
     setIsStreaming(true)
     setStreamingAnswer('')
+    const questionText = chatQuestion.trim()
     const controller = new AbortController()
     abortRef.current = controller
 
     try {
+      let sid = activeSessionId
+      const sidCompatible = librarySessions.some((s) => s.id === sid)
+      if (!sid || !sidCompatible) {
+        const sessResp = await apiClient.post<ChatSessionItem>(
+          '/v1/chats',
+          {
+            title: `Consulta (${questionText.slice(0, 40)})`,
+            library_ids: [selectedLibrary],
+            mode: 'library_only',
+          },
+          { signal: controller.signal },
+        )
+        sid = sessResp.data.id
+        activeSessionRef.current = sid
+        setActiveSessionId(sid)
+        setSessions((prev) => [sessResp.data, ...prev])
+      }
+
+      setChatQuestion('')
       const csrf = getCsrfToken()
       const resp = await fetch('/api/v1/chats/execute/stream', {
         method: 'POST',
@@ -228,12 +296,14 @@ export default function LibraryPage() {
       if (!resp.ok || !resp.body) {
         const err = await resp.json().catch(() => ({}))
         setStatusMsg(err.detail || `Erro no streaming de chat (${resp.status}).`)
+        setChatQuestion((prev) => prev || questionText)
         return
       }
       const reader = resp.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
       let acc = ''
+      let doneReceived = false
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
@@ -246,29 +316,44 @@ export default function LibraryPage() {
           const evt = JSON.parse(dataLine.slice(6))
           if (evt.type === 'token' && typeof evt.delta === 'string') {
             acc += evt.delta
-            setStreamingAnswer(acc)
+            if (activeSessionRef.current === sid) {
+              setStreamingAnswer(acc)
+            }
           } else if (evt.type === 'error') {
             setStatusMsg(evt.detail || 'Erro durante geração.')
           } else if (evt.type === 'done') {
+            doneReceived = true
             await loadMessages(sid)
-            setStreamingAnswer('')
+            if (activeSessionRef.current === sid) {
+              setStreamingAnswer('')
+            }
           }
         }
+      }
+      if (!doneReceived) {
+        setStatusMsg('Conexão SSE encerrada antes da confirmação do servidor.')
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') {
         setStatusMsg('Streaming cancelado pelo usuário.')
       } else {
+        setChatQuestion((prev) => prev || questionText)
         setStatusMsg('Falha na conexão de streaming SSE.')
       }
     } finally {
+      inFlightSendRef.current = false
       setIsStreaming(false)
-      abortRef.current = null
+      if (abortRef.current === controller) {
+        abortRef.current = null
+      }
     }
   }
 
   return (
-    <div className="p-4 sm:p-6 space-y-6 max-w-full overflow-x-hidden">
+    <div
+      className="p-4 sm:p-6 space-y-6 max-w-full overflow-x-hidden"
+      data-libraries-loaded={librariesLoaded ? 'true' : 'false'}
+    >
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Biblioteca de Conhecimento</h1>
@@ -443,20 +528,37 @@ export default function LibraryPage() {
                 </CardTitle>
                 <CardDescription>Sessões persistidas no SurrealDB com citações verificáveis</CardDescription>
               </div>
-              {sessions.length > 0 && (
-                <select
-                  aria-label="Sessão de chat"
-                  className="rounded-md border px-2 py-1 text-xs bg-background"
-                  value={activeSessionId}
-                  onChange={(e) => setActiveSessionId(e.target.value)}
+              <div className="flex items-center gap-2">
+                {librarySessions.length > 0 && (
+                  <select
+                    aria-label="Sessão de chat"
+                    className="rounded-md border px-2 py-1 text-xs bg-background"
+                    value={activeSessionId}
+                    onChange={(e) => {
+                      const nextSid = e.target.value
+                      abortRef.current?.abort()
+                      setStreamingAnswer('')
+                      activeSessionRef.current = nextSid
+                      setActiveSessionId(nextSid)
+                    }}
+                  >
+                    {librarySessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.title}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isStreaming}
+                  onClick={() => void handleCreateSession()}
                 >
-                  {sessions.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.title}
-                    </option>
-                  ))}
-                </select>
-              )}
+                  Nova conversa
+                </Button>
+              </div>
             </CardHeader>
             <CardContent className="space-y-3">
               <div className="space-y-2 max-h-64 overflow-y-auto border rounded-md p-2.5 bg-muted/20">

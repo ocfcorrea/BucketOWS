@@ -1,11 +1,23 @@
 import type { NextRequest } from 'next/server'
 
+function resolveMaxSseRequestBytes(): number {
+  const raw = process.env.SSE_MAX_BODY_BYTES
+  if (raw === undefined || raw.trim() === '') {
+    return 128 * 1024
+  }
+  const parsed = Number(raw.trim())
+  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+    return 128 * 1024
+  }
+  return parsed
+}
+
 const INTERNAL_API_URL = process.env.INTERNAL_API_URL || 'http://localhost:5055'
-export const MAX_SSE_REQUEST_BYTES = Number(process.env.SSE_MAX_BODY_BYTES || 128 * 1024)
+export const MAX_SSE_REQUEST_BYTES = resolveMaxSseRequestBytes()
 
 const SSE_HEADERS = {
   'Content-Type': 'text/event-stream; charset=utf-8',
-  'Cache-Control': 'no-cache, no-transform',
+  'Cache-Control': 'no-store, no-transform',
   Connection: 'keep-alive',
   'X-Accel-Buffering': 'no',
 }
@@ -95,7 +107,10 @@ export async function sseProxy(req: NextRequest, upstreamPath: string) {
   if (!upstream.ok || !upstream.body) {
     return new Response(upstream.body, {
       status: upstream.status,
-      headers: { 'Content-Type': upstream.headers.get('content-type') ?? 'application/json' },
+      headers: {
+        'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
+        'Cache-Control': 'no-store',
+      },
     })
   }
 

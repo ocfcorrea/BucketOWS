@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { PROXY_MAX_UPLOAD_MB } from '@/lib/upload-limits'
 
 // Basic hostname/IPv4 validation (letters, digits, dots, hyphens) plus a
 // bracketed-IPv6-literal form. Host and X-Forwarded-Proto are client-
@@ -67,6 +68,7 @@ export async function GET(request: NextRequest) {
   if (envApiUrl) {
     return NextResponse.json({
       apiUrl: envApiUrl,
+      maxUploadMb: PROXY_MAX_UPLOAD_MB,
     })
   }
 
@@ -78,6 +80,7 @@ export async function GET(request: NextRequest) {
   if (!allowDevPortAutodetect) {
     return NextResponse.json({
       apiUrl: '/api',
+      maxUploadMb: PROXY_MAX_UPLOAD_MB,
     })
   }
 

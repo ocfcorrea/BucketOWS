@@ -55,6 +55,7 @@ export function useAsk() {
   const streamTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const abortControllerRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(true)
+  const lastSessionRef = useRef<{ scopeKey: string; sessionId: string } | null>(null)
 
   useEffect(() => {
     // Must be re-set on every mount: React Strict Mode mounts, unmounts and
@@ -136,12 +137,22 @@ export function useAsk() {
     // Arm the idle watchdog; it is re-armed on every received chunk below.
     armStreamTimeout()
 
+    const scopeKey = JSON.stringify((options.notebookIds || []).slice().sort())
+    const reusableSessionId =
+      lastSessionRef.current && lastSessionRef.current.scopeKey === scopeKey
+        ? lastSessionRef.current.sessionId
+        : undefined
+
     try {
       const response = await searchApi.askKnowledgeBase({
         question,
         strategy_model: models.strategy,
         answer_model: models.answer,
         final_answer_model: models.finalAnswer,
+        ...(reusableSessionId ? { session_id: reusableSessionId } : {}),
+        onSessionCreated: (createdSid) => {
+          lastSessionRef.current = { scopeKey, sessionId: createdSid }
+        },
         ...(options.notebookIds && options.notebookIds.length > 0
           ? { notebook_ids: options.notebookIds }
           : {})
@@ -155,6 +166,8 @@ export function useAsk() {
       const reader = response.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
+      let accumulatedDelta = ''
+      let terminalConfirmed = false
 
       while (true) {
         const { done, value } = await reader.read()
@@ -193,13 +206,28 @@ export function useAsk() {
                   ...prev,
                   answers: [...prev.answers, data.content || '']
                 }))
+              } else if (data.type === 'token') {
+                const chunk = typeof data.delta === 'string' ? data.delta : (data.content || '')
+                if (chunk) {
+                  accumulatedDelta += chunk
+                  setState(prev => ({
+                    ...prev,
+                    finalAnswer: accumulatedDelta
+                  }))
+                }
               } else if (data.type === 'final_answer') {
+                terminalConfirmed = true
                 stopStreaming(data.content || '')
               } else if (data.type === 'complete') {
+                terminalConfirmed = true
                 stopStreaming(data.final_answer ?? undefined)
+              } else if (data.type === 'done') {
+                terminalConfirmed = true
+                const confirmedText = data.assistant_message?.content ?? accumulatedDelta
+                stopStreaming(confirmedText)
               } else if (data.type === 'error') {
                 stopStreaming()
-                throw new Error(data.message || 'Stream error occurred')
+                throw new Error(data.detail || data.message || 'Stream error occurred')
               }
             } catch (e) {
               if (e instanceof SyntaxError) {
@@ -214,8 +242,10 @@ export function useAsk() {
         }
       }
 
-      // Stream ended normally — clear the safety timeout
-      stopStreaming()
+      if (!terminalConfirmed) {
+        stopStreaming()
+        throw new Error('Resposta SSE encerrada sem confirmação final do servidor.')
+      }
 
     } catch (error) {
       // If aborted by the safety timeout, don't show an error toast
@@ -242,6 +272,7 @@ export function useAsk() {
   }, [t, stopStreaming, armStreamTimeout])
 
   const reset = useCallback(() => {
+    lastSessionRef.current = null
     clearStreamTimeout()
     if (abortControllerRef.current) {
       abortControllerRef.current.abort()

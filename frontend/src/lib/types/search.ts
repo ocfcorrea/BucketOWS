@@ -29,6 +29,9 @@ export interface SearchResponse {
   results: SearchResult[]
   total_count: number
   search_type: string
+  hits?: Array<Record<string, unknown>>
+  total?: number
+  embedding_used?: boolean
 }
 
 // Ask types
@@ -56,10 +59,13 @@ export interface StrategyData {
 }
 
 export interface AskStreamEvent {
-  type: 'strategy' | 'answer' | 'final_answer' | 'complete' | 'error'
+  type: 'strategy' | 'answer' | 'final_answer' | 'complete' | 'error' | 'metadata' | 'token' | 'done'
   reasoning?: string
   searches?: Array<{ term: string; instructions: string }>
   content?: string
+  delta?: string
   final_answer?: string
   message?: string
+  detail?: string
+  assistant_message?: { content?: string }
 }

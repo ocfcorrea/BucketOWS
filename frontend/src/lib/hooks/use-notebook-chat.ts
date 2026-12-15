@@ -347,6 +347,8 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
       const decoder = new TextDecoder()
       let buffer = ''
 
+      let terminalConfirmed = false
+
       while (true) {
         const { done, value } = await reader.read()
         if (done) break
@@ -361,7 +363,16 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
           const jsonStr = line.slice(6).trim()
           if (!jsonStr) continue
 
-          let event: { type: string, content?: string, message?: string, code?: string, suffix_code?: string }
+          let event: {
+            type: string
+            delta?: string
+            content?: string
+            message?: string
+            detail?: string
+            code?: string
+            suffix_code?: string
+            assistant_message?: { content?: string }
+          }
           try {
             event = JSON.parse(jsonStr)
           } catch {
@@ -369,22 +380,33 @@ export function useNotebookChat({ notebookId, sources, notes, contextSelections 
             continue
           }
 
-          if (event.type === 'user_message') {
-            // The server echoes only after checkpointing the question, so this
-            // is the acknowledgement an abort can rely on.
-            accepted = true
+          if (event.type === 'user_message' || event.type === 'metadata') {
+            accepted = event.type === 'user_message' ? true : accepted
           } else if (event.type === 'token') {
-            renderAnswer(answer + (event.content || ''))
+            const chunk = typeof event.delta === 'string' ? event.delta : (event.content || '')
+            if (chunk) {
+              renderAnswer(answer + chunk)
+            }
           } else if (event.type === 'complete') {
-            // The server sends the cleaned text (thinking stripped) and has
-            // persisted it — adopt it instead of the raw stream.
+            terminalConfirmed = true
+            accepted = true
             if (event.content !== undefined) {
               renderAnswer(event.content)
             }
+          } else if (event.type === 'done') {
+            terminalConfirmed = true
+            accepted = true
+            if (typeof event.assistant_message?.content === 'string') {
+              renderAnswer(event.assistant_message.content)
+            }
           } else if (event.type === 'error') {
-            throw new ChatStreamError(0, event.message, event.code, event.suffix_code)
+            throw new ChatStreamError(0, event.detail || event.message, event.code, event.suffix_code)
           }
         }
+      }
+
+      if (!terminalConfirmed) {
+        throw new ChatStreamError(0, 'Stream encerrado antes da confirmação final do servidor.')
       }
 
       // Pick up the persisted messages (server ids, cleaned content).
