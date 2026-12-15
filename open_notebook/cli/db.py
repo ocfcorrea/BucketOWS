@@ -126,9 +126,10 @@ async def _regenerate_bootstrap_token(ttl_hours: int) -> int:
             file=sys.stderr,
         )
         return 1
-    enc_key = (load_secret_env("OPEN_NOTEBOOK_ENCRYPTION_KEY") or "").strip()
+    enc_key = load_secret_env("OPEN_NOTEBOOK_ENCRYPTION_KEY") or ""
+    prev_enc_keys = load_secret_env("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")
     sess_sec = (load_secret_env("SESSION_SECRET") or "").strip()
-    if len(enc_key) < 16 or len(sess_sec) < 16:
+    if len(enc_key.strip()) < 16 or len(sess_sec) < 16:
         print(
             "ERRO: OPEN_NOTEBOOK_ENCRYPTION_KEY e SESSION_SECRET obrigatórios (>=16 chars).",
             file=sys.stderr,
@@ -136,7 +137,7 @@ async def _regenerate_bootstrap_token(ttl_hours: int) -> int:
         return 1
     audit = AuditLogger(backend=backend)
     pdp = PolicyDecisionPoint(backend=backend)
-    cipher = SecretCipher(KeyRing.from_env(active_secret=enc_key))
+    cipher = SecretCipher(KeyRing.from_env(active_secret=enc_key, previous_raw=prev_enc_keys))
     auth = AuthService(pdp=pdp, audit=audit, cipher=cipher, session_pepper=sess_sec, backend=backend)
     try:
         auth.regenerate_bootstrap_token(raw_token, ttl_hours=ttl_hours)

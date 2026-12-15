@@ -32,14 +32,40 @@ def derive_aes256_key(master_secret: str, key_id: str) -> bytes:
 
 
 def _validate_key_id(raw_id: str, label: str = "Identificador de chave") -> str:
+    if not isinstance(raw_id, str):
+        raise ValueError(f"{label} deve ser uma string válida.")
     clean = raw_id.strip()
     if not clean:
         raise ValueError(f"{label} não pode ser vazio.")
-    if ":" in clean or "=" in clean:
+    if any(ch in clean for ch in (":", "=", ",")) or any(ch.isspace() for ch in clean):
         raise ValueError(
-            f"{label} '{clean}' inválido: não pode conter ':' nem '=' devido ao formato do envelope."
+            f"{label} '{clean}' inválido: não pode conter ':', '=', ',' ou espaços devido ao formato do envelope."
         )
     return clean
+
+
+def _parse_json_object_no_dupes(raw_json: str) -> Dict[str, str]:
+    """Faz parse de objeto JSON rejeitando chaves duplicadas e preservando exatamente os valores."""
+
+    def _hook(pairs: list[tuple[str, object]]) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+        for k, v in pairs:
+            pk = _validate_key_id(k, "ID de chave anterior")
+            if pk in out:
+                raise ValueError(
+                    f"ID duplicado em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: '{pk}'."
+                )
+            if not isinstance(v, str) or not v:
+                raise ValueError(
+                    f"Segredo inválido ou vazio para chave anterior '{pk}' (esperada string não vazia)."
+                )
+            out[pk] = v
+        return out
+
+    parsed = json.loads(raw_json, object_pairs_hook=_hook)
+    if not isinstance(parsed, dict):
+        raise ValueError("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS JSON inválido: esperado objeto.")
+    return parsed
 
 
 @dataclass
@@ -56,6 +82,8 @@ class KeyRing:
         active_key_id: str = "k1",
         previous_secrets: Optional[Dict[str, str]] = None,
     ) -> "KeyRing":
+        if not isinstance(master_secret, str) or not master_secret:
+            raise ValueError("Chave mestra ativa não pode ser vazia.")
         clean_active_id = _validate_key_id(active_key_id, "OPEN_NOTEBOOK_ENCRYPTION_KEY_ID")
         ring: Dict[str, bytes] = {
             clean_active_id: derive_aes256_key(master_secret, clean_active_id)
@@ -63,6 +91,8 @@ class KeyRing:
         if previous_secrets:
             for raw_kid, secret in previous_secrets.items():
                 kid = _validate_key_id(str(raw_kid), "ID de chave anterior")
+                if not isinstance(secret, str) or not secret:
+                    raise ValueError(f"Segredo vazio para chave anterior '{kid}'.")
                 if kid == clean_active_id:
                     raise ValueError(
                         f"Colisão de identificador: chave anterior '{kid}' coincide com a chave ativa."
@@ -86,50 +116,50 @@ class KeyRing:
         active_key_id: Optional[str] = None,
         previous_raw: Optional[str] = None,
     ) -> "KeyRing":
-        """Constrói `KeyRing` a partir da chave ativa e chaves anteriores para rotação sem downtime."""
-        raw_kid = active_key_id if active_key_id is not None else os.environ.get("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID", "k1")
+        """Constrói `KeyRing` preservando exatamente os bytes das chaves ativa e anteriores."""
+        raw_kid = (
+            active_key_id
+            if active_key_id is not None
+            else os.environ.get("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID", "k1")
+        )
         kid = _validate_key_id(raw_kid or "k1", "OPEN_NOTEBOOK_ENCRYPTION_KEY_ID")
         raw_prev = (
             previous_raw
             if previous_raw is not None
             else os.environ.get("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS", "")
-        ).strip()
+        )
         prev_map: Dict[str, str] = {}
-        if raw_prev:
-            if raw_prev.startswith("{"):
-                parsed = json.loads(raw_prev)
-                if not isinstance(parsed, dict):
-                    raise ValueError("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS JSON inválido.")
-                for k, v in parsed.items():
-                    pk = _validate_key_id(str(k), "ID de chave anterior")
-                    pv = str(v).strip()
-                    if not pv:
-                        raise ValueError(f"Segredo vazio para chave anterior '{pk}'.")
-                    if pk in prev_map:
-                        raise ValueError(f"ID duplicado em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: '{pk}'.")
-                    prev_map[pk] = pv
+        if raw_prev and raw_prev.strip():
+            if raw_prev.lstrip().startswith("{"):
+                prev_map = _parse_json_object_no_dupes(raw_prev)
             else:
+                # Preserva integralmente o conteúdo após o delimitador ('=' ou ':'), inclusive espaços.
+                # Para chaves que contenham vírgula ',', utilize a representação JSON canônica.
                 for entry in raw_prev.split(","):
-                    item = entry.strip()
-                    if not item:
-                        continue
-                    eq_pos = item.find("=")
-                    col_pos = item.find(":")
+                    if not entry.strip():
+                        raise ValueError(
+                            "Entrada vazia em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: "
+                            "remova vírgulas excedentes ou utilize formato JSON."
+                        )
+                    eq_pos = entry.find("=")
+                    col_pos = entry.find(":")
                     if eq_pos != -1 and (col_pos == -1 or eq_pos < col_pos):
-                        raw_pk, raw_pv = item.split("=", 1)
+                        raw_pk, raw_pv = entry.split("=", 1)
                     elif col_pos != -1:
-                        raw_pk, raw_pv = item.split(":", 1)
+                        raw_pk, raw_pv = entry.split(":", 1)
                     else:
                         raise ValueError(
-                            "Entrada inválida em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: use 'kid=segredo' ou 'kid:segredo'."
+                            "Entrada inválida em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: "
+                            "use JSON '{\"kid\":\"segredo\"}' ou 'kid=segredo'/'kid:segredo'."
                         )
                     pk = _validate_key_id(raw_pk, "ID de chave anterior")
-                    pv = raw_pv.strip()
-                    if not pv:
+                    if not raw_pv:
                         raise ValueError(f"Segredo vazio para chave anterior '{pk}'.")
                     if pk in prev_map:
-                        raise ValueError(f"ID duplicado em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: '{pk}'.")
-                    prev_map[pk] = pv
+                        raise ValueError(
+                            f"ID duplicado em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: '{pk}'."
+                        )
+                    prev_map[pk] = raw_pv
         return cls.from_master_secret(
             master_secret=active_secret,
             active_key_id=kid,

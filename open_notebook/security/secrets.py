@@ -61,7 +61,7 @@ class DockerSecretsProvider(SecretProvider):
         if file_path:
             path = Path(file_path)
             if path.exists() and path.is_file():
-                content = path.read_text(encoding="utf-8").strip()
+                content = path.read_text(encoding="utf-8").rstrip("\r\n")
                 if content:
                     return content
                 logger.warning("Arquivo de segredo vazio para {}", name)
