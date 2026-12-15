@@ -51,14 +51,14 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrations_reach_version_35_and_runtime_user_connects(
+async def test_migrations_reach_version_36_and_runtime_user_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = AsyncMigrationManager()
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 35
+    assert version == 36
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
@@ -729,9 +729,9 @@ async def test_rg05_2_migration_34_to_35_backfills_legacy_jobs_and_recovers(
         pre_jobs = await repo_query("SELECT id FROM processing_job;")
         assert len(pre_jobs) == 3
 
-        # 3. Aplica migration 35 e confirma backfill fencing_token=0 + preservação de dados
+        # 3. Aplica migrations pendentes (35 + 36) e confirma backfill fencing_token=0 + preservação de dados
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 35
+        assert await mgr.get_current_version() == 36
 
         rows = await repo_query("SELECT * FROM processing_job;")
         by_id = {str(r["id"]): r for r in rows}
@@ -996,3 +996,466 @@ def test_rg05_2_real_surrealdb_atomic_worker_zombie_chat_turn_and_purge(tmp_path
     rt.library.soft_delete_document(actor_id=sup.id, document_id=doc2.id)
     rt.library.purge_document(actor_id=sup.id, document_id=doc2.id, confirmed=True)
     assert not phys.exists()
+
+
+def test_rg05_3_fix02_real_surrealdb_concurrent_dedup_purge_and_cleanup(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-02: Deduplicação, reserva e exclusão física concorrente entre 2 instâncias reais no SurrealDB."""
+    import threading
+
+    from api.v1.runtime import BucketOWSRuntime
+    from open_notebook.database.state_store import SurrealBackend, to_record_id
+    from open_notebook.vault.library import LibraryKind
+    from open_notebook.vault.quarantine import QuarantineStatus
+
+    suffix = uuid.uuid4().hex[:8]
+    monkeypatch.setenv("CLAMAV_REQUIRED", "false")
+    shared_vault = str(tmp_path / f"vault_fix02_{suffix}")
+
+    def _new_rt() -> BucketOWSRuntime:
+        b = SurrealBackend(
+            url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+            namespace="bucketows_int",
+            database="bucketows_int",
+            username="int_root",
+            password="int_root_password_change",
+        )
+        return BucketOWSRuntime(storage_root=shared_vault, backend=b, persist=True)
+
+    from open_notebook.auth.models import RoleAssignment
+
+    rt_a = _new_rt()
+    rt_b = _new_rt()
+    sup = rt_a.auth.create_user(
+        username=f"fix02_u_{suffix}",
+        full_name="Fix02 User",
+        password="FraseFix02IntSegura2026!",
+    )
+    rt_a.pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id=sup.id,
+            role_id="role:superadmin",
+            granted_by=sup.id,
+        ),
+        actor_is_superadmin=True,
+    )
+    lib = rt_a.library.create_library(actor_id=sup.id, name=f"LibFix02_{suffix}", kind=LibraryKind.PRIVATE)
+    payload = f"conteudo-dedup-concorrente-{suffix}-0123456789".encode("utf-8")
+
+    # 1. Dois uploads simultâneos do mesmo SHA-256 em duas instâncias independentes
+    barrier = threading.Barrier(2)
+    uploaded: List[Any] = []
+    errors: List[BaseException] = []
+    lock = threading.Lock()
+
+    def _upload_worker(rt: BucketOWSRuntime, fname: str) -> None:
+        try:
+            barrier.wait(timeout=10)
+            d, _ = rt.library.upload_document(
+                actor_id=sup.id, library_id=lib.id, filename=fname, content=payload
+            )
+            with lock:
+                uploaded.append(d)
+        except BaseException as exc:
+            with lock:
+                errors.append(exc)
+
+    t1 = threading.Thread(target=_upload_worker, args=(rt_a, f"dup1_{suffix}.txt"))
+    t2 = threading.Thread(target=_upload_worker, args=(rt_b, f"dup2_{suffix}.txt"))
+    t1.start()
+    t2.start()
+    t1.join(timeout=20)
+    t2.join(timeout=20)
+    assert errors == [], f"Erros em upload concorrente: {errors}"
+    assert len(uploaded) == 2
+
+    ver1 = rt_a.library.versions[uploaded[0].current_version_id]
+    ver2 = rt_b.library.versions[uploaded[1].current_version_id]
+    assert ver1.file_object_id == ver2.file_object_id
+    fobj_id = ver1.file_object_id
+    row_after_dedup = rt_a.backend.get_by_id(fobj_id, table="file_object")  # type: ignore[union-attr]
+    assert row_after_dedup is not None and int(row_after_dedup["ref_count"]) == 2
+    phys1 = rt_a.storage.resolve_safe_path("originals", str(row_after_dedup["storage_key"]))
+    assert phys1.exists()
+
+    # 2. Excluir 1 documento compartilhado mantém ref_count=1 e arquivo íntegro
+    rt_a.library.soft_delete_document(actor_id=sup.id, document_id=uploaded[0].id)
+    rt_a.library.purge_document(actor_id=sup.id, document_id=uploaded[0].id, confirmed=True)
+    row_shared = rt_a.backend.get_by_id(fobj_id, table="file_object")  # type: ignore[union-attr]
+    assert row_shared is not None and int(row_shared["ref_count"]) == 1
+    assert phys1.exists()
+    data_b, _ = rt_b.library.read_document_bytes(actor_id=sup.id, document_id=uploaded[1].id, for_download=True)
+    assert data_b == payload
+
+    # 3. Corrida crítica: cleanup_pending_unlinks da instância A pausado DURANTE `deleting` (antes do unlink)
+    #    enquanto instância B faz upload do mesmo SHA-256!
+    #    Primeiro removemos o 2º documento sem chamar cleanup (deixando file_object em pending_delete, ref_count=0)
+    orig_cleanup_a = rt_a.library.cleanup_pending_unlinks
+    monkeypatch.setattr(rt_a.library, "cleanup_pending_unlinks", lambda **kw: 0)
+    rt_a.library.soft_delete_document(actor_id=sup.id, document_id=uploaded[1].id)
+    rt_a.library.purge_document(actor_id=sup.id, document_id=uploaded[1].id, confirmed=True)
+    monkeypatch.setattr(rt_a.library, "cleanup_pending_unlinks", orig_cleanup_a)
+
+    pending_row = rt_a.backend.get_by_id(fobj_id, table="file_object")  # type: ignore[union-attr]
+    assert pending_row is not None
+    assert pending_row["quarantine_status"] == QuarantineStatus.PENDING_DELETE.value
+    assert int(pending_row["ref_count"]) == 0
+
+    entered_unlink = threading.Event()
+    allow_unlink_finish = threading.Event()
+    orig_del_a = rt_a.storage.delete_original_if_unreferenced
+
+    def _paused_unlink(storage_key: str, ref_count: int) -> bool:
+        entered_unlink.set()
+        assert allow_unlink_finish.wait(timeout=15)
+        return orig_del_a(storage_key, ref_count)
+
+    monkeypatch.setattr(rt_a.storage, "delete_original_if_unreferenced", _paused_unlink)
+    cleanup_result: List[int] = []
+    cleanup_errs: List[BaseException] = []
+
+    def _run_cleanup() -> None:
+        try:
+            cleanup_result.append(rt_a.library.cleanup_pending_unlinks())
+        except BaseException as exc:
+            cleanup_errs.append(exc)
+
+    th_clean = threading.Thread(target=_run_cleanup)
+    th_clean.start()
+    assert entered_unlink.wait(timeout=15), "cleanup_pending_unlinks não adquiriu claim deleting"
+
+    # Enquanto A segura `deleting`, B faz upload do mesmo SHA-256 -> B promove nova storage_key e ativa approved!
+    doc3, _ = rt_b.library.upload_document(
+        actor_id=sup.id, library_id=lib.id, filename=f"reupload_{suffix}.txt", content=payload
+    )
+    # Libera A para concluir unlink(old_key) e executar DELETE condicional (que NÃO deve remover o registro de B!)
+    allow_unlink_finish.set()
+    th_clean.join(timeout=15)
+    monkeypatch.setattr(rt_a.storage, "delete_original_if_unreferenced", orig_del_a)
+
+    assert cleanup_errs == []
+    # Valida que o arquivo de doc3 está 100% preservado no disco e íntegro no banco após reinício
+    rt_c = _new_rt()
+    read_c, _ = rt_c.library.read_document_bytes(actor_id=sup.id, document_id=doc3.id, for_download=True)
+    assert read_c == payload
+    row_c = rt_c.backend.get_by_id(rt_c.library.versions[doc3.current_version_id].file_object_id, table="file_object")  # type: ignore[union-attr]
+    assert row_c is not None
+    assert row_c["quarantine_status"] == QuarantineStatus.APPROVED.value
+    assert int(row_c["ref_count"]) == 1
+
+    # 4. Recuperação de pending_delete por novo upload quando ainda NÃO houve claim deleting
+    orig_cleanup_c = rt_c.library.cleanup_pending_unlinks
+    monkeypatch.setattr(rt_c.library, "cleanup_pending_unlinks", lambda **kw: 0)
+    rt_c.library.soft_delete_document(actor_id=sup.id, document_id=doc3.id)
+    rt_c.library.purge_document(actor_id=sup.id, document_id=doc3.id, confirmed=True)
+    monkeypatch.setattr(rt_c.library, "cleanup_pending_unlinks", orig_cleanup_c)
+
+    doc4, _ = rt_b.library.upload_document(
+        actor_id=sup.id, library_id=lib.id, filename=f"recovered_{suffix}.txt", content=payload
+    )
+    read_4, _ = rt_b.library.read_document_bytes(actor_id=sup.id, document_id=doc4.id, for_download=True)
+    assert read_4 == payload
+
+    # 5. UPDATE sem registros retornados (simulado) NUNCA simula reserva local — falha fechado!
+    orig_qwr = rt_a.backend.query_with_retry  # type: ignore[union-attr]
+    monkeypatch.setattr(
+        rt_a.backend,  # type: ignore[arg-type]
+        "query_with_retry",
+        lambda sql, params=None, **kw: [] if "UPDATE $rid SET" in sql else orig_qwr(sql, params, **kw),
+    )
+    with pytest.raises(RuntimeError, match="Falha ao confirmar reserva persistente"):
+        rt_a.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename=f"fail_reserve_{suffix}.txt", content=payload
+        )
+    monkeypatch.setattr(rt_a.backend, "query_with_retry", orig_qwr)  # type: ignore[arg-type]
+
+    # Limpeza final do último documento e confirmação de remoção física
+    f4_id = rt_b.library.versions[doc4.current_version_id].file_object_id
+    phys4 = rt_b.storage.resolve_safe_path("originals", rt_b.library.file_objects_by_id[f4_id].storage_key)
+    rt_b.library.soft_delete_document(actor_id=sup.id, document_id=doc4.id)
+    rt_b.library.purge_document(actor_id=sup.id, document_id=doc4.id, confirmed=True)
+    assert not phys4.exists()
+    assert rt_b.backend.get_by_id(f4_id, table="file_object") is None  # type: ignore[union-attr]
+    _ = to_record_id("file_object", f4_id)
+
+
+def test_rg05_3_fix03_real_surrealdb_distributed_rag_cache_invalidation(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FIX-03: Publicação atômica no worker B invalida cache distribuído da instância A sem invalidação manual."""
+    from api.v1.runtime import BucketOWSRuntime
+    from open_notebook.database.state_store import SurrealBackend
+    from open_notebook.rag.engine import IndexedChunk
+    from open_notebook.vault.library import LibraryKind
+
+    suffix = uuid.uuid4().hex[:8]
+    monkeypatch.setenv("CLAMAV_REQUIRED", "false")
+    vault_dir = str(tmp_path / f"vault_fix03_{suffix}")
+
+    def _new_rt() -> BucketOWSRuntime:
+        b = SurrealBackend(
+            url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+            namespace="bucketows_int",
+            database="bucketows_int",
+            username="int_root",
+            password="int_root_password_change",
+        )
+        return BucketOWSRuntime(storage_root=vault_dir, backend=b, persist=True)
+
+    from open_notebook.auth.models import RoleAssignment
+
+    api_a = _new_rt()
+    worker_b = _new_rt()
+    sup = api_a.auth.create_user(
+        username=f"fix03_u_{suffix}",
+        full_name="Fix03 User",
+        password="FraseFix03IntSegura2026!",
+    )
+    api_a.pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id=sup.id,
+            role_id="role:superadmin",
+            granted_by=sup.id,
+        ),
+        actor_is_superadmin=True,
+    )
+    lib = api_a.library.create_library(actor_id=sup.id, name=f"LibFix03_{suffix}", kind=LibraryKind.PRIVATE)
+
+    # 1. Cria documento ainda não indexado
+    doc, _ = api_a.library.upload_document(
+        actor_id=sup.id,
+        library_id=lib.id,
+        filename=f"guia_{suffix}.txt",
+        content=f"documento inicial {suffix}".encode("utf-8"),
+    )
+    token_v1 = f"oraculoalfa{suffix}"
+    token_v2 = f"oraculobeta{suffix}"
+
+    # 2-3. Instância A consulta e armazena resultado vazio em cache
+    before_hits = api_a.rag.search(
+        user_id=sup.id, permission_epoch=1, query=token_v1, library_ids=[lib.id]
+    )
+    assert before_hits == []
+    assert len(api_a.rag._cache) >= 1
+    epoch_before = api_a.rag.get_permission_epoch(1)
+
+    # 4. Worker B faz staging INCOMPLETO (sem publicar): época NÃO muda e instância A NÃO vê chunks staged!
+    job1 = worker_b.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc.id,
+        document_version_id=doc.current_version_id,
+        actor_id=sup.id,
+        idempotency_key=f"fix03-j1-{suffix}",
+        payload={"library_id": lib.id},
+    )
+    claim1 = worker_b.queue.claim_next_job(
+        worker_id=f"wb1-{suffix}", job_types=("ingest_document",), lease_seconds=60
+    )
+    assert claim1 is not None and claim1.id == job1.id
+    worker_b.rag.stage_chunks(
+        doc.id,
+        [
+            IndexedChunk(
+                document_id=doc.id,
+                document_version_id=doc.current_version_id or "v1",
+                library_id=lib.id,
+                document_title=doc.title,
+                chunk_index=0,
+                content=f"Trecho publicado primeira geracao {token_v1}.",
+                embedding=[0.9, 0.1, 0.0, 0.0],
+            )
+        ],
+        generation_id=f"gen1-{suffix}",
+        fencing_token=claim1.fencing_token,
+    )
+    assert api_a.rag.get_permission_epoch(1) == epoch_before
+    assert (
+        api_a.rag.search(user_id=sup.id, permission_epoch=1, query=token_v1, library_ids=[lib.id])
+        == []
+    )
+
+    # 5. Worker B publica atomicamente geração 1 -> época avança na transação; instância A percebe sem invalidate manual!
+    worker_b.queue.publish_and_complete(
+        job_id=job1.id,
+        document_id=doc.id,
+        worker_id=f"wb1-{suffix}",
+        claim_token=claim1.claim_token or "",
+        fencing_token=claim1.fencing_token,
+        generation_id=f"gen1-{suffix}",
+        library_service=worker_b.library,
+        cleanup_chunks=True,
+        rag_engine=worker_b.rag,
+    )
+    assert api_a.rag.get_permission_epoch(1) > epoch_before
+    hits_v1 = api_a.rag.search(
+        user_id=sup.id, permission_epoch=1, query=token_v1, library_ids=[lib.id]
+    )
+    assert len(hits_v1) == 1
+    assert token_v1 in hits_v1[0].content
+
+    # 6-7. Reindexação com geração 2 -> instância A vê apenas geração 2 e ZERO resultados da geração 1
+    job2 = worker_b.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc.id,
+        document_version_id=doc.current_version_id,
+        actor_id=sup.id,
+        idempotency_key=f"fix03-j2-{suffix}",
+        payload={"library_id": lib.id},
+    )
+    claim2 = worker_b.queue.claim_next_job(
+        worker_id=f"wb2-{suffix}", job_types=("ingest_document",), lease_seconds=60
+    )
+    assert claim2 is not None and claim2.id == job2.id
+    worker_b.rag.stage_chunks(
+        doc.id,
+        [
+            IndexedChunk(
+                document_id=doc.id,
+                document_version_id=doc.current_version_id or "v1",
+                library_id=lib.id,
+                document_title=doc.title,
+                chunk_index=0,
+                content=f"Trecho reindexado segunda geracao {token_v2}.",
+                embedding=[0.0, 0.9, 0.1, 0.0],
+            )
+        ],
+        generation_id=f"gen2-{suffix}",
+        fencing_token=claim2.fencing_token,
+    )
+    worker_b.queue.publish_and_complete(
+        job_id=job2.id,
+        document_id=doc.id,
+        worker_id=f"wb2-{suffix}",
+        claim_token=claim2.claim_token or "",
+        fencing_token=claim2.fencing_token,
+        generation_id=f"gen2-{suffix}",
+        library_service=worker_b.library,
+        cleanup_chunks=True,
+        rag_engine=worker_b.rag,
+    )
+    hits_old = api_a.rag.search(
+        user_id=sup.id, permission_epoch=1, query=token_v1, library_ids=[lib.id]
+    )
+    assert hits_old == []
+    hits_v2 = api_a.rag.search(
+        user_id=sup.id, permission_epoch=1, query=token_v2, library_ids=[lib.id]
+    )
+    assert len(hits_v2) == 1
+    assert token_v2 in hits_v2[0].content
+
+
+@pytest.mark.asyncio
+async def test_rg05_3_fix07_real_surrealdb_migration_34_to_36_and_rollback_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FIX-07: Valida v34 -> v35 -> v36 preservando chunks/transcrições legados e bloqueando rollback destrutivo da v35."""
+    from datetime import datetime, timedelta, timezone
+
+    from open_notebook.database.async_migrate import (
+        AsyncMigrationManager,
+        AsyncMigrationRunner,
+        IrreversibleMigrationError,
+    )
+    from open_notebook.database.repository import repo_query
+
+    test_db = f"bucketows_mig36_{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("SURREAL_DATABASE", test_db)
+
+    try:
+        mgr = AsyncMigrationManager()
+        # 1. Aplica até v34
+        runner_34 = AsyncMigrationRunner(
+            up_migrations=mgr.up_migrations[:34],
+            down_migrations=mgr.down_migrations[:34],
+        )
+        await runner_34.run_all()
+        assert await mgr.get_current_version() == 34
+
+        # 2. Popula dados legados v34 (usuário, biblioteca, documento, chunk legado sem generation_id, transcrição, job)
+        await repo_query("CREATE user:leg SET username = 'leg34', full_name = 'Legado 34';")
+        await repo_query(
+            "CREATE library:leg SET name = 'Lib34', owner_id = user:leg, privacy_policy = {local_only: true};"
+        )
+        await repo_query(
+            "CREATE file_object:leg SET sha256 = 'abc34', storage_key = 'ab/c34', size_bytes = 10, mime_type = 'text/plain', quarantine_status = 'approved', ref_count = 1;"
+        )
+        await repo_query(
+            "CREATE document:leg SET library_id = library:leg, title = 'Doc Legado', format = 'txt', owner_id = user:leg, status = 'ready';"
+        )
+        await repo_query(
+            "CREATE extracted_chunk:leg SET document_id = document:leg, document_version_id = 'v1', library_id = library:leg, chunk_index = 0, content = 'PalavraUnicaLegadaV34', embedding = [0.8, 0.2, 0.0, 0.0];"
+        )
+        await repo_query(
+            "CREATE transcript:leg SET document_id = document:leg, document_version_id = 'v1', language = 'pt', model_name = 'tiny';"
+        )
+        await repo_query(
+            "CREATE transcript_segment:leg SET transcript_id = transcript:leg, document_id = document:leg, segment_index = 0, start_ms = 0, end_ms = 1000, text = 'fala legada';"
+        )
+        expired_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        await repo_query(
+            f"CREATE processing_job:leg SET job_type = 'ingest_document', document_id = 'document:leg', actor_id = 'user:leg', status = 'running', attempts = 1, max_attempts = 3, worker_id = 'old-w', lease_until = d'{expired_iso}', idempotency_key = 'k-leg';"
+        )
+
+        # 3. Aplica v35 e depois insere chunk de geração interrompida em um documento com geração ativa
+        runner_35 = AsyncMigrationRunner(
+            up_migrations=mgr.up_migrations[:35],
+            down_migrations=mgr.down_migrations[:35],
+        )
+        await runner_35.run_all()
+        assert await mgr.get_current_version() == 35
+
+        await repo_query(
+            "CREATE document:gen SET library_id = library:leg, title = 'Doc Gen', format = 'txt', owner_id = user:leg, status = 'ready', active_generation_id = 'gen-ativa', last_fencing_token = 2;"
+        )
+        await repo_query(
+            "CREATE extracted_chunk:gen_ok SET document_id = document:gen, document_version_id = 'v1', library_id = library:leg, chunk_index = 0, content = 'TermoGeracaoAtivaV36', embedding = [0.1, 0.9, 0.0, 0.0], generation_id = 'gen-ativa', fencing_token = 2;"
+        )
+        await repo_query(
+            "CREATE extracted_chunk:gen_orphan SET document_id = document:gen, document_version_id = 'v1', library_id = library:leg, chunk_index = 0, content = 'TermoOrfaoInterrompido', embedding = [0.1, 0.9, 0.0, 0.0], generation_id = 'gen-interrompida', fencing_token = 1;"
+        )
+
+        # 4. Aplica migration corretiva 36
+        await mgr.run_migration_up()
+        assert await mgr.get_current_version() == 36
+
+        # Chunks legados e geração ativa preservados; órfão de geração interrompida limpo!
+        ft_leg = await repo_query("RETURN fn::bucketows_text_search('PalavraUnicaLegadaV34', 5, [document:leg]);")
+        assert len(ft_leg) == 1
+        vec_leg = await repo_query(
+            "RETURN fn::bucketows_vector_search([0.8, 0.2, 0.0, 0.0], 5, 0.5, [document:leg]);"
+        )
+        assert len(vec_leg) == 1
+        ft_act = await repo_query("RETURN fn::bucketows_text_search('TermoGeracaoAtivaV36', 5, [document:gen]);")
+        assert len(ft_act) == 1
+        ft_orp = await repo_query("RETURN fn::bucketows_text_search('TermoOrfaoInterrompido', 5, [document:gen]);")
+        assert ft_orp == []
+
+        # 5. Rollback 36 -> 35 é bloqueado se houver claim de exclusão ativo em file_object
+        future_iso = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
+        await repo_query(
+            f"UPDATE file_object:leg SET quarantine_status = 'deleting', ref_count = 0, delete_claim_token = 'del:ativo', delete_claim_expires_at = d'{future_iso}';"
+        )
+        with pytest.raises(Exception):
+            await mgr.runner.run_one_down()
+        assert await mgr.get_current_version() == 36
+
+        # Sem claim ativo, rollback 36 -> 35 funciona de forma segura e preserva buscas v35
+        await repo_query(
+            "UPDATE file_object:leg SET quarantine_status = 'approved', ref_count = 1, delete_claim_token = NONE, delete_claim_expires_at = NONE;"
+        )
+        await mgr.runner.run_one_down()
+        assert await mgr.get_current_version() == 35
+        ft_after_35 = await repo_query("RETURN fn::bucketows_text_search('TermoGeracaoAtivaV36', 5, [document:gen]);")
+        assert len(ft_after_35) == 1
+
+        # 6. Tentativa de rollback 35 -> 34 é recusada explicitamente (IrreversibleMigrationError) sem destruir dados!
+        with pytest.raises(IrreversibleMigrationError):
+            await mgr.runner.run_one_down()
+        assert await mgr.get_current_version() == 35
+        ft_still_ok = await repo_query("RETURN fn::bucketows_text_search('PalavraUnicaLegadaV34', 5, [document:leg]);")
+        assert len(ft_still_ok) == 1
+    finally:
+        await repo_query(f"REMOVE DATABASE IF EXISTS {test_db};")
