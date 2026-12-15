@@ -18,14 +18,24 @@ BACKUP_QUIESCE_URL="${BACKUP_QUIESCE_URL:-}"
 BACKUP_COORD_TOKEN="${BACKUP_COORD_TOKEN:-}"
 BACKUP_REQUIRE_QUIESCE="${BACKUP_REQUIRE_QUIESCE:-true}"
 BACKUP_QUIESCE_WAIT_SECONDS="${BACKUP_QUIESCE_WAIT_SECONDS:-15}"
+BACKUP_QUIESCE_TTL_SECONDS="${BACKUP_QUIESCE_TTL_SECONDS:-120}"
+BACKUP_QUIESCE_RENEW_INTERVAL="${BACKUP_QUIESCE_RENEW_INTERVAL:-40}"
 BACKUP_FAIL_ON_BUSY="${BACKUP_FAIL_ON_BUSY:-true}"
 
+RAND_SUFFIX="$(head -c 4 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' || printf '%08x' "$$")"
+HOLDER_ID="${BACKUP_LOCK_HOLDER:-bucketows-backup-${STAMP}-$$-${RAND_SUFFIX}}"
 QUIESCE_HELD="false"
+QUIESCE_RENEW_PID=""
+QUIESCE_LOST_FILE="$STAGING/.quiesce_lost"
 
 cleanup() {
   local exit_code=$?
+  if [[ -n "$QUIESCE_RENEW_PID" ]]; then
+    kill "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
+    wait "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
+  fi
   if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
-    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=bucketows-backup" \
+    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
       -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" >/dev/null 2>&1 || true
   fi
   rm -rf "$STAGING"
@@ -35,18 +45,39 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "$STAGING" /backup/manifests
 
-# 1. Coordenação de gravações (quiesce) antes da captura do snapshot
+# 1. Coordenação exclusiva de gravações (quiesce) com renovação contínua durante o snapshot
 if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
   if [[ -z "$BACKUP_COORD_TOKEN" ]]; then
     echo "ERRO CRÍTICO: BACKUP_QUIESCE_URL definido sem BACKUP_COORD_TOKEN." >&2
     exit 1
   fi
-  echo "[BucketOWS Backup] Ativando janela de quiesce consistente na API..."
-  if curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/quiesce?ttl_seconds=300&holder=bucketows-backup" \
-    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" >/dev/null; then
+  echo "[BucketOWS Backup] Adquirindo trava exclusiva de quiesce na API (holder=${HOLDER_ID}, ttl=${BACKUP_QUIESCE_TTL_SECONDS}s)..."
+  QUIESCE_HTTP_CODE="$(curl -sS -o "$STAGING/quiesce_acquire.json" -w '%{http_code}' -X POST \
+    "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/quiesce?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
+  if [[ "$QUIESCE_HTTP_CODE" == "200" ]]; then
     QUIESCE_HELD="true"
+    (
+      trap 'exit 0' TERM INT
+      while true; do
+        sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" &
+        wait $! || exit 0
+        RENEW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+          -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
+        if [[ "$RENEW_CODE" != "200" ]]; then
+          echo "ERRO CRÍTICO: Renovação da trava de backup falhou (HTTP ${RENEW_CODE}); consistência comprometida." >&2
+          touch "$QUIESCE_LOST_FILE"
+          exit 1
+        fi
+      done
+    ) &
+    QUIESCE_RENEW_PID="$!"
+  elif [[ "$QUIESCE_HTTP_CODE" == "409" ]]; then
+    echo "ERRO CRÍTICO: Outro processo já detém a trava de quiesce de backup (HTTP 409): $(cat "$STAGING/quiesce_acquire.json" 2>/dev/null || true)" >&2
+    exit 1
   elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
-    echo "ERRO CRÍTICO: Falha ao obter quiesce consistente na API (BACKUP_REQUIRE_QUIESCE=true)." >&2
+    echo "ERRO CRÍTICO: Falha ao obter quiesce consistente na API (HTTP ${QUIESCE_HTTP_CODE}, BACKUP_REQUIRE_QUIESCE=true)." >&2
     exit 1
   fi
 elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
@@ -65,11 +96,41 @@ run_surreal_sql() {
     --json 2>/dev/null
 }
 
-# 2. Aguarda tarefas ativas encerrarem gravações antes do export
+# 2. Aguarda tarefas ativas encerrarem gravações antes do export (sem mascarar falhas de consulta)
 WAIT_ELAPSED=0
 while true; do
-  ACTIVE_JSON="$(run_surreal_sql "SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;" || echo '[[]]')"
-  ACTIVE_JOBS="$(printf '%s' "$ACTIVE_JSON" | jq -r '((.[0] | if type == "object" and has("result") then .result else . end) // []) | map(.total // 0) | add // 0' 2>/dev/null || echo '0')"
+  if [[ -f "$QUIESCE_LOST_FILE" ]]; then
+    echo "ERRO CRÍTICO: Trava de quiesce perdida durante espera de tarefas." >&2
+    exit 1
+  fi
+  if ! ACTIVE_JSON="$(run_surreal_sql "SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;")"; then
+    echo "ERRO CRÍTICO: Falha ao consultar processing_job no SurrealDB; backup abortado por segurança." >&2
+    exit 1
+  fi
+  if ! ACTIVE_JOBS="$(printf '%s' "$ACTIVE_JSON" | jq -er '
+    if (type != "array" or length == 0) then error("resposta SurrealDB inesperada")
+    else
+      .[0] as $first |
+      if ($first | type) == "string" then error($first)
+      elif ($first | type) == "object" and ($first | has("result")) then
+        if ($first | has("status")) and ($first.status != "OK") then error($first.result // "erro SurrealDB")
+        else ($first.result | if (length == 0) then 0 else (.[0].total // error("campo total ausente")) end)
+        end
+      elif ($first | type) == "array" then
+        if ($first | length) == 0 then 0
+        else ($first[0].total // error("campo total ausente"))
+        end
+      else error("formato SurrealDB inválido")
+      end
+    end
+  ')"; then
+    echo "ERRO CRÍTICO: Não foi possível interpretar contagem de tarefas ativas no SurrealDB; resposta='${ACTIVE_JSON}'. Backup abortado." >&2
+    exit 1
+  fi
+  if ! [[ "$ACTIVE_JOBS" =~ ^[0-9]+$ ]]; then
+    echo "ERRO CRÍTICO: Contagem inválida de tarefas ativas ('${ACTIVE_JOBS}'); backup abortado." >&2
+    exit 1
+  fi
   if [[ "${ACTIVE_JOBS}" == "0" ]]; then
     break
   fi
@@ -121,7 +182,24 @@ if [[ -d "$STAGING/vault/originals" ]]; then
   done < <(find "$STAGING/vault/originals" -type f -print0 | sort -z)
 fi
 
-FILE_OBJECTS_JSON="$(run_surreal_sql "SELECT storage_key, sha256, quarantine_status FROM file_object WHERE quarantine_status != 'quarantined';")"
+if ! FILE_OBJECTS_JSON="$(run_surreal_sql "SELECT storage_key, sha256, quarantine_status FROM file_object WHERE quarantine_status != 'quarantined';")"; then
+  echo "ERRO CRÍTICO: Falha ao consultar file_object no SurrealDB durante reconciliação." >&2
+  exit 1
+fi
+if ! FILE_OBJECT_ROWS="$(printf '%s' "$FILE_OBJECTS_JSON" | jq -er '
+  if (type != "array" or length == 0) then error("resposta SurrealDB inesperada")
+  else
+    .[0] as $first |
+    if ($first | type) == "string" then error($first)
+    elif ($first | type) == "object" and ($first | has("result")) then $first.result[]? | "\(.storage_key // "")\t\(.sha256 // "")"
+    elif ($first | type) == "array" then $first[]? | "\(.storage_key // "")\t\(.sha256 // "")"
+    else error("formato inválido em file_object")
+    end
+  end
+')"; then
+  echo "ERRO CRÍTICO: Falha ao interpretar resposta de file_object; resposta='${FILE_OBJECTS_JSON}'." >&2
+  exit 1
+fi
 while IFS=$'\t' read -r key expected_sha; do
   [[ -z "$key" ]] && continue
   actual_sha="$(jq -r --arg k "$key" '.[$k] // empty' "$FILE_HASHES_FILE")"
@@ -133,14 +211,35 @@ while IFS=$'\t' read -r key expected_sha; do
     echo "ERRO CRÍTICO: SHA-256 divergente para '${key}' (esperado=${expected_sha}, obtido=${actual_sha})." >&2
     exit 1
   fi
-done < <(printf '%s' "$FILE_OBJECTS_JSON" | jq -r '((.[0] | if type == "object" and has("result") then .result else . end) // [])[]? | "\(.storage_key // "")\t\(.sha256 // "")"')
+done <<< "$FILE_OBJECT_ROWS"
 
 # 5. Coleta contagens críticas do banco para auditoria e verificação pós-restauração
 COUNTS_SQL="RETURN { users: (SELECT count() AS c FROM user GROUP ALL)[0].c ?? 0, roles: (SELECT count() AS c FROM role GROUP ALL)[0].c ?? 0, libraries: (SELECT count() AS c FROM library GROUP ALL)[0].c ?? 0, folders: (SELECT count() AS c FROM folder GROUP ALL)[0].c ?? 0, documents: (SELECT count() AS c FROM document GROUP ALL)[0].c ?? 0, document_versions: (SELECT count() AS c FROM document_version GROUP ALL)[0].c ?? 0, transcripts: (SELECT count() AS c FROM transcript GROUP ALL)[0].c ?? 0, chat_sessions: (SELECT count() AS c FROM bucket_chat_session GROUP ALL)[0].c ?? 0, chat_messages: (SELECT count() AS c FROM bucket_chat_message GROUP ALL)[0].c ?? 0, audit_events: (SELECT count() AS c FROM audit_event GROUP ALL)[0].c ?? 0, ai_credentials: (SELECT count() AS c FROM ai_provider_credential GROUP ALL)[0].c ?? 0, egress_policies: (SELECT count() AS c FROM egress_policy GROUP ALL)[0].c ?? 0 };"
-COUNTS_RAW="$(run_surreal_sql "$COUNTS_SQL" | jq -c '(.[0] | if type == "array" then .[0] elif type == "object" and has("result") then .result[0] else . end) // {}' || echo '{}')"
-if [[ -z "${COUNTS_RAW}" ]]; then
-  COUNTS_RAW="{}"
+if ! COUNTS_JSON="$(run_surreal_sql "$COUNTS_SQL")"; then
+  echo "ERRO CRÍTICO: Falha ao coletar contagens críticas do SurrealDB." >&2
+  exit 1
 fi
+if ! COUNTS_RAW="$(printf '%s' "$COUNTS_JSON" | jq -ec '
+  if (type != "array" or length == 0) then error("resposta SurrealDB inesperada")
+  else
+    .[0] as $first |
+    if ($first | type) == "string" then error($first)
+    elif ($first | type) == "object" and ($first | has("result")) then $first.result[0]
+    elif ($first | type) == "array" then $first[0]
+    elif ($first | type) == "object" then $first
+    else error("formato inválido para contagens")
+    end
+  end
+')"; then
+  echo "ERRO CRÍTICO: Falha ao interpretar contagens críticas do SurrealDB; resposta='${COUNTS_JSON}'." >&2
+  exit 1
+fi
+
+if [[ -f "$QUIESCE_LOST_FILE" ]]; then
+  echo "ERRO CRÍTICO: Trava de quiesce expirou ou foi perdida antes da geração do manifesto." >&2
+  exit 1
+fi
+
 VAULT_COUNT="$(jq 'length' "$FILE_HASHES_FILE")"
 
 jq -n \
@@ -149,6 +248,7 @@ jq -n \
   --arg db "$SURREAL_DATABASE" \
   --arg db_sha "$DB_SHA256" \
   --arg quiesce "$QUIESCE_HELD" \
+  --arg holder "$HOLDER_ID" \
   --argjson vcount "$VAULT_COUNT" \
   --argjson hashes "$(cat "$FILE_HASHES_FILE")" \
   --argjson counts "$COUNTS_RAW" \
@@ -157,6 +257,7 @@ jq -n \
     app: "BucketOWS",
     consistent: true,
     quiesce_coordinated: ($quiesce == "true"),
+    quiesce_holder: (if $quiesce == "true" then $holder else null end),
     surreal_namespace: $ns,
     surreal_database: $db,
     database_dump_sha256: $db_sha,
@@ -169,6 +270,12 @@ MAN_SHA="$(sha256sum "$MANIFEST" | awk '{print $1}')"
 jq --arg msha "$MAN_SHA" '. + {manifest_file_sha256: $msha}' "$MANIFEST" > "${MANIFEST}.tmp"
 mv "${MANIFEST}.tmp" "$MANIFEST"
 
+if [[ -f "$QUIESCE_LOST_FILE" ]]; then
+  rm -f "$MANIFEST"
+  echo "ERRO CRÍTICO: Trava de quiesce perdida antes do envio ao Restic; snapshot abortado." >&2
+  exit 1
+fi
+
 echo "[BucketOWS Backup] Inicializando/enviando snapshot criptografado Restic..."
 restic snapshots >/dev/null 2>&1 || restic init
 restic backup \
@@ -179,6 +286,12 @@ restic backup \
   "$STAGING/vault/originals" \
   "$STAGING/vault/extracted" \
   "$STAGING/vault/transcripts"
+
+if [[ -f "$QUIESCE_LOST_FILE" ]]; then
+  rm -f "$MANIFEST"
+  echo "ERRO CRÍTICO: Trava de quiesce expirou durante a captura Restic; snapshot marcado como inconsistente." >&2
+  exit 1
+fi
 
 echo "[BucketOWS Backup] Validando integridade imediata do repositório Restic..."
 restic check --read-data-subset=5%

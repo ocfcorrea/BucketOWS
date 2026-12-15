@@ -52,7 +52,11 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
 
         # Rotas /api/v1/* validam sessão/token nas dependências + guard global
         # Rotas legadas /api/* (quando montadas) também exigem sessão ou token válido
-        if path in ("/api/v1/internal/backup/quiesce", "/api/v1/internal/backup/resume"):
+        if path in (
+            "/api/v1/internal/backup/quiesce",
+            "/api/v1/internal/backup/renew",
+            "/api/v1/internal/backup/resume",
+        ):
             coord_tok = request.headers.get("X-Backup-Coord-Token", "").strip()
             expected_tok = os.environ.get("BACKUP_COORD_TOKEN", "").strip()
             if coord_tok and expected_tok and hmac.compare_digest(coord_tok, expected_tok):

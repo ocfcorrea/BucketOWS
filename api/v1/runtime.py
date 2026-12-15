@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request
 
@@ -29,6 +30,27 @@ from open_notebook.vault.storage import VaultStorage
 
 SESSION_COOKIE_NAME = "bucketows_session"
 CSRF_COOKIE_NAME = "bucketows_csrf"
+
+
+class BackupLockConflictError(RuntimeError):
+    """Indica conflito ou expiração na aquisição/renovação exclusiva da trava de backup."""
+
+
+class BackupLockOwnershipError(PermissionError):
+    """Indica tentativa de liberação da trava de backup por proprietário não autorizado."""
+
+
+def _parse_optional_dt(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    dt = (
+        datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if not isinstance(raw, datetime)
+        else raw
+    )
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 @dataclass
@@ -126,8 +148,11 @@ class BucketOWSRuntime:
             audit=self.audit,
             backend=self.backend,
         )
+        self._flag_lock = threading.RLock()
         self._maintenance_mode: bool = False
         self._uploads_blocked: bool = False
+        self._backup_quiesce_until: Optional[datetime] = None
+        self._backup_quiesce_holder: Optional[str] = None
         self._load_system_flags()
 
     def _load_system_flags(self) -> None:
@@ -135,8 +160,26 @@ class BucketOWSRuntime:
             return
         row = self.backend.get_by_id("system_flag:singleton")
         if row:
-            self._maintenance_mode = bool(row.get("maintenance_mode", False))
-            self._uploads_blocked = bool(row.get("uploads_blocked", False))
+            with self._flag_lock:
+                self._maintenance_mode = bool(row.get("maintenance_mode", False))
+                self._uploads_blocked = bool(row.get("uploads_blocked", False))
+                self._backup_quiesce_until = _parse_optional_dt(row.get("backup_quiesce_until"))
+                self._backup_quiesce_holder = row.get("backup_quiesce_holder")
+
+    def _ensure_system_flag_singleton(self) -> None:
+        """Inicializa `system_flag:singleton` idempotentemente sem sobrescrever campos existentes."""
+        if self.backend is None:
+            return
+        now = datetime.now(timezone.utc)
+        self.backend.query_with_retry(
+            """
+            UPSERT system_flag:singleton SET
+                updated_at = updated_at ?? $now
+            RETURN AFTER;
+            """,
+            {"now": now},
+            retry_already_exists=True,
+        )
 
     @property
     def maintenance_mode(self) -> bool:
@@ -164,109 +207,230 @@ class BucketOWSRuntime:
         maintenance_mode: Optional[bool] = None,
         uploads_blocked: Optional[bool] = None,
     ) -> None:
-        if maintenance_mode is not None:
-            self._maintenance_mode = maintenance_mode
-        if uploads_blocked is not None:
-            self._uploads_blocked = uploads_blocked
-        if self.backend is not None:
-            now = datetime.now(timezone.utc)
-            existing = self.backend.get_by_id("system_flag:singleton")
-            if not existing:
-                self.backend.query(
-                    """
-                    CREATE system_flag:singleton SET
-                        maintenance_mode = $mm,
-                        uploads_blocked = $ub,
-                        updated_at = $now;
-                    """,
-                    {
-                        "mm": bool(maintenance_mode) if maintenance_mode is not None else False,
-                        "ub": bool(uploads_blocked) if uploads_blocked is not None else False,
-                        "now": now,
-                    },
-                )
-                return
-            updates: dict[str, object] = {"updated_at": now}
+        with self._flag_lock:
             if maintenance_mode is not None:
-                updates["maintenance_mode"] = maintenance_mode
+                self._maintenance_mode = bool(maintenance_mode)
             if uploads_blocked is not None:
-                updates["uploads_blocked"] = uploads_blocked
-            self.backend.patch_fields("system_flag", "system_flag:singleton", updates)
+                self._uploads_blocked = bool(uploads_blocked)
+            if self.backend is None:
+                return
+            now = datetime.now(timezone.utc)
+            set_clauses = ["updated_at = $now"]
+            params: Dict[str, Any] = {"now": now}
+            if maintenance_mode is not None:
+                set_clauses.append("maintenance_mode = $mm")
+                params["mm"] = bool(maintenance_mode)
+            if uploads_blocked is not None:
+                set_clauses.append("uploads_blocked = $ub")
+                params["ub"] = bool(uploads_blocked)
+            sql = f"UPSERT system_flag:singleton SET {', '.join(set_clauses)} RETURN AFTER;"
+            rows = self.backend.query_with_retry(sql, params, retry_already_exists=True)
+            if rows and isinstance(rows[0], dict):
+                self._maintenance_mode = bool(rows[0].get("maintenance_mode", False))
+                self._uploads_blocked = bool(rows[0].get("uploads_blocked", False))
+
+    def acquire_backup_quiesce(
+        self,
+        *,
+        holder: str = "bucketows-backup",
+        ttl_seconds: int = 180,
+    ) -> datetime:
+        """Adquire exclusivamente a trava de quiesce sem afetar manutenção ou bloqueio de uploads."""
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
+        ttl = max(1, int(ttl_seconds))
+        with self._flag_lock:
+            now = datetime.now(timezone.utc)
+            until = now + timedelta(seconds=ttl)
+            if self.backend is None:
+                if (
+                    self._backup_quiesce_until is not None
+                    and self._backup_quiesce_until > now
+                    and self._backup_quiesce_holder != clean_holder
+                ):
+                    raise BackupLockConflictError(
+                        f"Trava de backup já ativa para '{self._backup_quiesce_holder}' até "
+                        f"{self._backup_quiesce_until.isoformat()}."
+                    )
+                self._backup_quiesce_until = until
+                self._backup_quiesce_holder = clean_holder
+                return until
+
+            for attempt in range(8):
+                self._ensure_system_flag_singleton()
+                now = datetime.now(timezone.utc)
+                until = now + timedelta(seconds=ttl)
+                rows = self.backend.query_with_retry(
+                    """
+                    UPDATE system_flag:singleton SET
+                        backup_quiesce_until = $until,
+                        backup_quiesce_holder = $holder,
+                        updated_at = $now
+                    WHERE (
+                        backup_quiesce_until == NONE
+                        OR backup_quiesce_until <= $now
+                        OR backup_quiesce_holder == $holder
+                    )
+                    RETURN AFTER;
+                    """,
+                    {"until": until, "holder": clean_holder, "now": now},
+                )
+                if rows:
+                    self._backup_quiesce_until = _parse_optional_dt(rows[0].get("backup_quiesce_until")) or until
+                    self._backup_quiesce_holder = str(rows[0].get("backup_quiesce_holder") or clean_holder)
+                    return self._backup_quiesce_until
+
+                row = self.backend.get_by_id("system_flag:singleton")
+                if row is None:
+                    continue
+                current_until = _parse_optional_dt(row.get("backup_quiesce_until"))
+                current_holder = row.get("backup_quiesce_holder")
+                check_now = datetime.now(timezone.utc)
+                if current_until is not None and current_until > check_now and current_holder != clean_holder:
+                    raise BackupLockConflictError(
+                        f"Trava de backup já ativa para '{current_holder}' até {current_until.isoformat()}."
+                    )
+                if attempt == 7:
+                    raise BackupLockConflictError("Falha ao adquirir trava exclusiva de backup.")
+            raise BackupLockConflictError("Falha ao adquirir trava exclusiva de backup.")
+
+    def renew_backup_quiesce(
+        self,
+        *,
+        holder: str,
+        ttl_seconds: int = 180,
+    ) -> datetime:
+        """Renova a validade da trava apenas se ainda estiver ativa para o mesmo proprietário."""
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
+        ttl = max(1, int(ttl_seconds))
+        with self._flag_lock:
+            now = datetime.now(timezone.utc)
+            until = now + timedelta(seconds=ttl)
+            if self.backend is None:
+                if (
+                    self._backup_quiesce_holder != clean_holder
+                    or self._backup_quiesce_until is None
+                    or self._backup_quiesce_until <= now
+                ):
+                    raise BackupLockConflictError(
+                        "Não foi possível renovar a trava de backup: inexistente, expirada ou pertencente a outro operador."
+                    )
+                self._backup_quiesce_until = until
+                return until
+
+            rows = self.backend.query_with_retry(
+                """
+                UPDATE system_flag:singleton SET
+                    backup_quiesce_until = $until,
+                    updated_at = $now
+                WHERE backup_quiesce_holder == $holder
+                  AND backup_quiesce_until != NONE
+                  AND backup_quiesce_until > $now
+                RETURN AFTER;
+                """,
+                {"until": until, "holder": clean_holder, "now": now},
+            )
+            if not rows:
+                raise BackupLockConflictError(
+                    "Não foi possível renovar a trava de backup: inexistente, expirada ou pertencente a outro operador."
+                )
+            self._backup_quiesce_until = _parse_optional_dt(rows[0].get("backup_quiesce_until")) or until
+            return self._backup_quiesce_until
+
+    def release_backup_quiesce(self, *, holder: str) -> bool:
+        """Libera a trava de backup apenas pelo proprietário autorizado."""
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
+        with self._flag_lock:
+            now = datetime.now(timezone.utc)
+            if self.backend is None:
+                if (
+                    self._backup_quiesce_until is not None
+                    and self._backup_quiesce_until > now
+                    and self._backup_quiesce_holder not in (None, clean_holder)
+                ):
+                    raise BackupLockOwnershipError(
+                        f"Trava de backup pertence a '{self._backup_quiesce_holder}' e não pode ser liberada por '{clean_holder}'."
+                    )
+                if self._backup_quiesce_holder == clean_holder:
+                    self._backup_quiesce_until = None
+                    self._backup_quiesce_holder = None
+                    return True
+                return False
+
+            rows = self.backend.query_with_retry(
+                """
+                UPDATE system_flag:singleton SET
+                    backup_quiesce_until = NONE,
+                    backup_quiesce_holder = NONE,
+                    updated_at = $now
+                WHERE backup_quiesce_holder == $holder
+                  AND backup_quiesce_until != NONE
+                RETURN AFTER;
+                """,
+                {"holder": clean_holder, "now": now},
+            )
+            if rows:
+                self._backup_quiesce_until = None
+                self._backup_quiesce_holder = None
+                return True
+
+            row = self.backend.get_by_id("system_flag:singleton")
+            if row:
+                current_until = _parse_optional_dt(row.get("backup_quiesce_until"))
+                current_holder = row.get("backup_quiesce_holder")
+                if (
+                    current_until is not None
+                    and current_until > datetime.now(timezone.utc)
+                    and current_holder not in (None, clean_holder)
+                ):
+                    raise BackupLockOwnershipError(
+                        f"Trava de backup pertence a '{current_holder}' e não pode ser liberada por '{clean_holder}'."
+                    )
+            return False
 
     def set_backup_quiesce(
         self,
         *,
         active: bool,
-        holder: str = "backup",
+        holder: str = "bucketows-backup",
         ttl_seconds: int = 180,
     ) -> Optional[datetime]:
-        """Coordena janela de quiesce consistente entre banco SurrealDB e Vault."""
-        now = datetime.now(timezone.utc)
+        """Compatibilidade para coordenação de janela de quiesce consistente."""
         if active:
-            from datetime import timedelta
-
-            until = now + timedelta(seconds=max(10, ttl_seconds))
-            if self.backend is not None:
-                existing = self.backend.get_by_id("system_flag:singleton")
-                if not existing:
-                    self.backend.query(
-                        """
-                        CREATE system_flag:singleton SET
-                            maintenance_mode = false,
-                            uploads_blocked = false,
-                            backup_quiesce_until = $until,
-                            backup_quiesce_holder = $holder,
-                            updated_at = $now;
-                        """,
-                        {"until": until, "holder": holder, "now": now},
-                    )
-                else:
-                    self.backend.patch_fields(
-                        "system_flag",
-                        "system_flag:singleton",
-                        {
-                            "backup_quiesce_until": until,
-                            "backup_quiesce_holder": holder,
-                            "updated_at": now,
-                        },
-                    )
-            else:
-                self._backup_quiesce_until: Optional[datetime] = until
-            return until
-
-        if self.backend is not None:
-            self.backend.query(
-                """
-                UPDATE system_flag:singleton SET
-                    backup_quiesce_until = NONE,
-                    backup_quiesce_holder = NONE,
-                    updated_at = $now;
-                """,
-                {"now": now},
-            )
-        else:
-            self._backup_quiesce_until = None
+            return self.acquire_backup_quiesce(holder=holder, ttl_seconds=ttl_seconds)
+        self.release_backup_quiesce(holder=holder)
         return None
 
-    def is_backup_quiesce_active(self) -> bool:
+    def get_backup_quiesce_status(self) -> Dict[str, Any]:
         now = datetime.now(timezone.utc)
         if self.backend is not None:
             row = self.backend.get_by_id("system_flag:singleton")
             if not row:
-                return False
-            raw_until = row.get("backup_quiesce_until")
-            if not raw_until:
-                return False
-            until = (
-                datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
-                if not isinstance(raw_until, datetime)
-                else raw_until
-            )
-            if until.tzinfo is None:
-                until = until.replace(tzinfo=timezone.utc)
-            return until > now
-        until_mem = getattr(self, "_backup_quiesce_until", None)
-        return bool(until_mem and until_mem > now)
+                return {"active": False, "holder": None, "until": None}
+            until = _parse_optional_dt(row.get("backup_quiesce_until"))
+            holder = row.get("backup_quiesce_holder")
+            active = bool(until and until > now)
+            return {
+                "active": active,
+                "holder": holder if active else None,
+                "until": until if active else None,
+            }
+        with self._flag_lock:
+            until_mem = self._backup_quiesce_until
+            active = bool(until_mem and until_mem > now)
+            return {
+                "active": active,
+                "holder": self._backup_quiesce_holder if active else None,
+                "until": until_mem if active else None,
+            }
+
+    def is_backup_quiesce_active(self) -> bool:
+        return bool(self.get_backup_quiesce_status()["active"])
 
 
 _runtime_instance: Optional[BucketOWSRuntime] = None

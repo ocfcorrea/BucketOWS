@@ -11,6 +11,8 @@ from pydantic import BaseModel, Field
 
 from api.v1.runtime import (
     AuthenticatedActor,
+    BackupLockConflictError,
+    BackupLockOwnershipError,
     BucketOWSRuntime,
     get_current_actor,
     get_runtime,
@@ -651,7 +653,20 @@ async def backup_quiesce_acquire(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     _verify_backup_coord_token(x_backup_coord_token)
-    until = rt.set_backup_quiesce(active=True, holder=holder, ttl_seconds=ttl_seconds)
+    try:
+        until = rt.acquire_backup_quiesce(holder=holder, ttl_seconds=ttl_seconds)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BackupLockConflictError as exc:
+        rt.audit.record(
+            action="backup.quiesce.conflict",
+            resource_type="system_flag",
+            resource_id="system_flag:singleton",
+            outcome="denied",
+            actor_id=holder,
+            reason=str(exc),
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     rt.audit.record(
         action="backup.quiesce.acquire",
         resource_type="system_flag",
@@ -663,7 +678,44 @@ async def backup_quiesce_acquire(
     return {
         "quiesce_active": True,
         "holder": holder,
-        "until": until.isoformat() if until else None,
+        "until": until.isoformat(),
+    }
+
+
+@internal_backup_router.post("/renew")
+async def backup_quiesce_renew(
+    x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    ttl_seconds: int = Query(default=180, ge=15, le=900),
+    holder: str = Query(default="bucketows-backup"),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    _verify_backup_coord_token(x_backup_coord_token)
+    try:
+        until = rt.renew_backup_quiesce(holder=holder, ttl_seconds=ttl_seconds)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BackupLockConflictError as exc:
+        rt.audit.record(
+            action="backup.quiesce.renew_failed",
+            resource_type="system_flag",
+            resource_id="system_flag:singleton",
+            outcome="denied",
+            actor_id=holder,
+            reason=str(exc),
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    rt.audit.record(
+        action="backup.quiesce.renew",
+        resource_type="system_flag",
+        resource_id="system_flag:singleton",
+        outcome="success",
+        actor_id=holder,
+        details={"ttl_seconds": ttl_seconds},
+    )
+    return {
+        "quiesce_active": True,
+        "holder": holder,
+        "until": until.isoformat(),
     }
 
 
@@ -674,12 +726,26 @@ async def backup_quiesce_release(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     _verify_backup_coord_token(x_backup_coord_token)
-    rt.set_backup_quiesce(active=False, holder=holder)
+    try:
+        released = rt.release_backup_quiesce(holder=holder)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BackupLockOwnershipError as exc:
+        rt.audit.record(
+            action="backup.quiesce.release_denied",
+            resource_type="system_flag",
+            resource_id="system_flag:singleton",
+            outcome="denied",
+            actor_id=holder,
+            reason=str(exc),
+        )
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     rt.audit.record(
         action="backup.quiesce.release",
         resource_type="system_flag",
         resource_id="system_flag:singleton",
         outcome="success",
         actor_id=holder,
+        details={"released": released},
     )
-    return {"quiesce_active": False}
+    return {"quiesce_active": False, "released": released, "holder": holder}
