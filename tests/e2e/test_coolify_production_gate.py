@@ -338,8 +338,21 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             assert b_resp.status_code == 201, b_resp.text
             l_resp = client.post("/api/v1/auth/login", json={"username": admin_user, "password": admin_pass})
             assert l_resp.status_code == 200, l_resp.text
+            assert "bucketows_session" in l_resp.cookies and "bucketows_csrf" in l_resp.cookies
             pre_backup_session_cookie = client.cookies.get("bucketows_session")
             assert pre_backup_session_cookie
+
+            # Valida páginas Next.js 16.5.1 standalone, proxy interno e proteção CSRF
+            for ui_route in ("/login", "/library", "/admin/security"):
+                ui_page = client.get(ui_route)
+                assert ui_page.status_code == 200, f"Falha UI Next.js {ui_route}: {ui_page.status_code}"
+                assert "text/html" in ui_page.headers.get("content-type", "")
+            csrf_block = client.post("/api/v1/libraries", json={"name": "SemCSRF", "kind": "private"})
+            assert csrf_block.status_code == 403
+            sec_center = client.get("/api/v1/admin/security-center")
+            assert sec_center.status_code == 200
+            routes_inv = client.get("/api/v1/admin/security/routes-inventory")
+            assert routes_inv.status_code == 200 and routes_inv.json()["total"] >= 20
 
             # Cria 2º usuário sem acesso à biblioteca restrita
             u2_resp = client.post(

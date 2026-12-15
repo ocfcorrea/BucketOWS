@@ -188,3 +188,51 @@ def test_release_010_persistence_concurrency_patches_and_backup_quiesce(tmp_path
     )
     rt.auth.set_user_status(u2.id, UserStatus.BLOCKED, actor_id=admin.id)
     assert rt.auth.users[u2.id].status == UserStatus.BLOCKED
+
+
+def test_rg03_backup_quiesce_endpoints_exclusive_lock_renew_and_script_fail_closed(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RG03-002: garante aquisição exclusiva, renovação pelo titular, proteção contra liberação indevida e fail-closed."""
+    coord_token = "coord-token-rg03-seguro-0123456789"
+    monkeypatch.setenv("BACKUP_COORD_TOKEN", coord_token)
+    rt = BucketOWSRuntime(persist=False, storage_root=tmp_path)
+    app = create_bucketows_app(runtime=rt)
+    client = TestClient(app)
+
+    hdr = {"X-Backup-Coord-Token": coord_token}
+    acq = client.post("/api/v1/internal/backup/quiesce?ttl_seconds=60&holder=bkp-1", headers=hdr)
+    assert acq.status_code == 200 and acq.json()["quiesce_active"] is True
+
+    # Segundo backup concorrente não pode roubar trava ativa
+    conflict = client.post("/api/v1/internal/backup/quiesce?ttl_seconds=60&holder=bkp-2", headers=hdr)
+    assert conflict.status_code == 409
+
+    # Renovação funciona para o titular e é negada para outro holder
+    renew_ok = client.post("/api/v1/internal/backup/renew?ttl_seconds=90&holder=bkp-1", headers=hdr)
+    assert renew_ok.status_code == 200
+    renew_bad = client.post("/api/v1/internal/backup/renew?ttl_seconds=90&holder=bkp-2", headers=hdr)
+    assert renew_bad.status_code == 409
+
+    # Operação de manutenção não libera a trava de backup ativa
+    rt.set_system_flag(maintenance_mode=True)
+    rt.set_system_flag(maintenance_mode=False)
+    assert rt.is_backup_quiesce_active() is True
+
+    # Liberação por outro holder é rejeitada com 403
+    wrong_rel = client.post("/api/v1/internal/backup/resume?holder=bkp-2", headers=hdr)
+    assert wrong_rel.status_code == 403
+    assert rt.is_backup_quiesce_active() is True
+
+    # Titular consegue liberar
+    ok_rel = client.post("/api/v1/internal/backup/resume?holder=bkp-1", headers=hdr)
+    assert ok_rel.status_code == 200 and ok_rel.json()["quiesce_active"] is False
+
+    # Confirma que scripts/backup não mascara erro em processing_job e possui loop de renovação
+    backup_script = (pathlib.Path(__file__).resolve().parent.parent.parent / "scripts" / "backup").read_text(
+        encoding="utf-8"
+    )
+    assert "/api/v1/internal/backup/renew" in backup_script
+    assert "|| echo '0'" not in backup_script
+    assert "|| echo '[[]]'" not in backup_script

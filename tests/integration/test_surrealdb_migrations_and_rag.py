@@ -45,14 +45,14 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrations_reach_version_32_and_runtime_user_connects(
+async def test_migrations_reach_version_33_and_runtime_user_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = AsyncMigrationManager()
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 32
+    assert version == 33
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
@@ -306,3 +306,156 @@ async def test_surrealdb_concurrent_persistence_and_atomic_updates(tmp_path) -> 
     assert backend.acquire_gpu_lease(holder_id="gpu-h2", label="test2", ttl_seconds=30, wait_timeout=1.0)
     backend.release_gpu_lease("gpu-h2")
     rt.auth.set_user_status(user2.id, UserStatus.INACTIVE, actor_id=admin.id)
+
+
+def test_surrealdb_system_flag_and_backup_quiesce_concurrency_regression_50x(tmp_path: Any) -> None:
+    """RG03-001, RG03-002 e RG03-003: regressão determinística de 50 rodadas no SurrealDB real."""
+    import threading
+    import time
+
+    from api.v1.runtime import (
+        BackupLockConflictError,
+        BackupLockOwnershipError,
+        BucketOWSRuntime,
+    )
+    from open_notebook.database.state_store import SurrealBackend
+
+    def _new_runtime(tag: str) -> BucketOWSRuntime:
+        storage_dir = tmp_path / f"vault_{tag}"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        backend = SurrealBackend(
+            url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+            namespace="bucketows_int",
+            database="bucketows_int",
+            username="bucketows_app",
+            password="int_app_password_change",
+        )
+        return BucketOWSRuntime(persist=True, storage_root=storage_dir, backend=backend)
+
+    # 4 clientes/runtimes completamente independentes (conexões WebSocket distintas)
+    runtimes = [_new_runtime(f"rt{i}") for i in range(4)]
+
+    # Garante fechamento de qualquer trava anterior antes das rodadas controladas
+    runtimes[0].backend.query("DELETE system_flag:singleton;")  # type: ignore[union-attr]
+
+    # 50 iterações determinísticas com threading.Barrier:
+    # - Rodadas pares: estado inicial sem system_flag:singleton (testa registro inexistente sob TOCTOU)
+    # - Rodadas ímpares: estado inicial com system_flag:singleton pré-existente
+    for iteration in range(50):
+        from_absent = iteration % 2 == 0
+        if from_absent:
+            runtimes[0].backend.query("DELETE system_flag:singleton;")  # type: ignore[union-attr]
+        else:
+            runtimes[0].set_system_flag(maintenance_mode=False, uploads_blocked=False)
+            runtimes[0].backend.query(  # type: ignore[union-attr]
+                "UPDATE system_flag:singleton SET backup_quiesce_until = NONE, backup_quiesce_holder = NONE;"
+            )
+
+        barrier = threading.Barrier(4)
+        errors: List[BaseException] = []
+        lock_winners: List[str] = []
+        lock_conflicts: List[str] = []
+        result_guard = threading.Lock()
+
+        def worker_mm(rt_idx: int) -> None:
+            try:
+                barrier.wait(timeout=10)
+                runtimes[rt_idx].set_system_flag(maintenance_mode=True)
+            except BaseException as exc:
+                with result_guard:
+                    errors.append(exc)
+
+        def worker_ub(rt_idx: int) -> None:
+            try:
+                barrier.wait(timeout=10)
+                runtimes[rt_idx].set_system_flag(uploads_blocked=True)
+            except BaseException as exc:
+                with result_guard:
+                    errors.append(exc)
+
+        def worker_lock(rt_idx: int, holder_name: str) -> None:
+            try:
+                barrier.wait(timeout=10)
+                runtimes[rt_idx].acquire_backup_quiesce(holder=holder_name, ttl_seconds=30)
+                with result_guard:
+                    lock_winners.append(holder_name)
+            except BackupLockConflictError:
+                with result_guard:
+                    lock_conflicts.append(holder_name)
+            except BaseException as exc:
+                with result_guard:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker_mm, args=(0,)),
+            threading.Thread(target=worker_ub, args=(1,)),
+            threading.Thread(target=worker_lock, args=(2, f"bkp-a-{iteration}")),
+            threading.Thread(target=worker_lock, args=(3, f"bkp-b-{iteration}")),
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=20)
+            assert not th.is_alive()
+
+        assert errors == [], f"Falha na iteração {iteration}: {errors}"
+        assert len(lock_winners) == 1, f"Esperado 1 vencedor na trava (iter {iteration}): {lock_winners}"
+        assert len(lock_conflicts) == 1, f"Esperado 1 conflito na trava (iter {iteration}): {lock_conflicts}"
+
+        winner = lock_winners[0]
+        loser = f"bkp-b-{iteration}" if winner == f"bkp-a-{iteration}" else f"bkp-a-{iteration}"
+
+        # Verifica que campos não modificados permaneceram preservados
+        reader = runtimes[0]
+        assert reader.maintenance_mode is True
+        assert reader.uploads_blocked is True
+        status = reader.get_backup_quiesce_status()
+        assert status["active"] is True
+        assert status["holder"] == winner
+
+        # Operação de manutenção NÃO pode liberar a trava de backup ativa
+        runtimes[1].set_system_flag(maintenance_mode=False)
+        status_after_mm = reader.get_backup_quiesce_status()
+        assert status_after_mm["active"] is True
+        assert status_after_mm["holder"] == winner
+        assert reader.maintenance_mode is False
+        assert reader.uploads_blocked is True
+
+        # Liberação por proprietário incorreto falha e preserva trava
+        with pytest.raises(BackupLockOwnershipError):
+            runtimes[2].release_backup_quiesce(holder=loser)
+        assert reader.get_backup_quiesce_status()["holder"] == winner
+
+        # Renovação pelo proprietário funciona e por outro operador falha
+        renewed_until = runtimes[3].renew_backup_quiesce(holder=winner, ttl_seconds=45)
+        assert renewed_until is not None
+        with pytest.raises(BackupLockConflictError):
+            runtimes[2].renew_backup_quiesce(holder=loser, ttl_seconds=45)
+
+        # Liberação autorizada pelo proprietário libera a trava preservando uploads_blocked=True
+        assert runtimes[2].release_backup_quiesce(holder=winner) is True
+        assert reader.get_backup_quiesce_status()["active"] is False
+        assert reader.uploads_blocked is True
+
+    # Testa recuperação segura de trava expirada + preservação pós-"reinicialização" (novo runtime)
+    runtimes[0].set_system_flag(maintenance_mode=True, uploads_blocked=False)
+    runtimes[1].acquire_backup_quiesce(holder="stale-holder", ttl_seconds=1)
+    with pytest.raises(BackupLockConflictError):
+        runtimes[2].acquire_backup_quiesce(holder="active-challenger", ttl_seconds=30)
+    time.sleep(1.25)
+    with pytest.raises(BackupLockConflictError):
+        runtimes[1].renew_backup_quiesce(holder="stale-holder", ttl_seconds=30)
+    recovered_until = runtimes[2].acquire_backup_quiesce(holder="recovered-holder", ttl_seconds=60)
+    assert recovered_until is not None
+
+    # Simula reinicialização lendo a partir de um 5º runtime/conexão recém-criado
+    restarted = _new_runtime("restarted")
+    assert restarted.maintenance_mode is True
+    assert restarted.uploads_blocked is False
+    restarted_status = restarted.get_backup_quiesce_status()
+    assert restarted_status["active"] is True
+    assert restarted_status["holder"] == "recovered-holder"
+
+    # Limpa trava e flags ao final do teste
+    assert restarted.release_backup_quiesce(holder="recovered-holder") is True
+    restarted.set_system_flag(maintenance_mode=False, uploads_blocked=False)
