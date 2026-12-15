@@ -31,6 +31,19 @@ OWNER_TOKEN=""
 FENCING_TOKEN=""
 QUIESCE_RENEW_PID=""
 QUIESCE_LOST_FILE="$STAGING/.quiesce_lost"
+STATUS_RECORDED_FAILURE="false"
+
+write_status() {
+  local stage="$1"
+  local status="$2"
+  mkdir -p /backup/manifests
+  jq -n --arg stamp "$STAMP" --arg stage "$stage" --arg status "$status" \
+    '{stage: $stage, status: $status, timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+  if [[ "$status" == "failed" ]]; then
+    STATUS_RECORDED_FAILURE="true"
+  fi
+}
 
 release_quiesce() {
   if [[ -n "$QUIESCE_RENEW_PID" ]]; then
@@ -50,14 +63,16 @@ release_quiesce() {
 cleanup() {
   local exit_code=$?
   release_quiesce
+  if [[ "$exit_code" -ne 0 && "$STATUS_RECORDED_FAILURE" != "true" ]]; then
+    write_status "interrupted_or_failed" "failed" || true
+  fi
   rm -rf "$STAGING"
   exit "$exit_code"
 }
 trap cleanup EXIT INT TERM
 
 mkdir -p "$STAGING" /backup/manifests
-jq -n --arg stamp "$STAMP" '{stage: "attempt_started", status: "running", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
-mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+write_status "attempt_started" "running"
 
 # 1. Coordenação exclusiva de gravações (quiesce) com fencing token e renovação contínua durante o snapshot
 if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
@@ -204,7 +219,7 @@ if [[ -d "$STAGING/vault/originals" ]]; then
   done < <(find "$STAGING/vault/originals" -type f -print0 | sort -z)
 fi
 
-if ! FILE_OBJECTS_JSON="$(run_surreal_sql "SELECT storage_key, sha256, quarantine_status FROM file_object WHERE quarantine_status != 'quarantined';")"; then
+if ! FILE_OBJECTS_JSON="$(run_surreal_sql "SELECT storage_key, sha256, quarantine_status FROM file_object WHERE quarantine_status NOT IN ['quarantined', 'pending_delete', 'deleting'] AND ref_count > 0;")"; then
   echo "ERRO CRÍTICO: Falha ao consultar file_object no SurrealDB durante reconciliação." >&2
   exit 1
 fi
@@ -278,8 +293,10 @@ jq -n \
     timestamp_utc: $stamp,
     app: "BucketOWS",
     schema_version: ($counts.schema_version // 0),
+    stage: "manifest_created",
     consistent: true,
     restic_snapshot_confirmed: false,
+    restic_snapshot_id: null,
     integrity_verified: false,
     restore_tested: false,
     quiesce_coordinated: ($quiesce == "true"),
@@ -298,16 +315,20 @@ mv "${STAGED_MANIFEST}.tmp" "$STAGED_MANIFEST"
 
 if [[ -f "$QUIESCE_LOST_FILE" ]]; then
   echo "ERRO CRÍTICO: Trava de quiesce perdida antes do envio ao Restic; snapshot abortado." >&2
-  jq -n --arg stamp "$STAMP" '{stage: "failed_quiesce_lost", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
-  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+  write_status "failed_quiesce_lost" "failed"
   exit 1
 fi
 
-jq -n --arg stamp "$STAMP" '{stage: "capture_ready", status: "running", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
-mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+write_status "manifest_created" "running"
 
 echo "[BucketOWS Backup] Inicializando/enviando snapshot criptografado Restic..."
-restic snapshots >/dev/null 2>&1 || restic init
+if ! restic snapshots >/dev/null 2>&1; then
+  if ! restic init >/dev/null 2>&1; then
+    echo "ERRO CRÍTICO: Repositório Restic indisponível ou não inicializável." >&2
+    write_status "repository_unavailable" "failed"
+    exit 1
+  fi
+fi
 if ! restic backup \
   --tag "bucketows" \
   --tag "stamp:${STAMP}" \
@@ -317,15 +338,20 @@ if ! restic backup \
   "$STAGING/vault/extracted" \
   "$STAGING/vault/transcripts"; then
   echo "ERRO CRÍTICO: restic backup falhou; manifesto definitivo não será publicado." >&2
-  jq -n --arg stamp "$STAMP" '{stage: "failed_restic_backup", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
-  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+  write_status "failed_restic_backup" "failed"
   exit 1
 fi
 
 if [[ -f "$QUIESCE_LOST_FILE" ]]; then
   echo "ERRO CRÍTICO: Trava de quiesce expirou durante a captura Restic; snapshot não confirmado." >&2
-  jq -n --arg stamp "$STAMP" '{stage: "failed_quiesce_during_restic", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
-  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+  write_status "failed_quiesce_during_restic" "failed"
+  exit 1
+fi
+
+SNAPSHOT_ID="$(restic snapshots --tag "stamp:${STAMP}" --json | jq -r 'if (type == "array" and length > 0) then (.[-1].short_id // .[-1].id // "") else "" end' || echo "")"
+if [[ -z "$SNAPSHOT_ID" ]]; then
+  echo "ERRO CRÍTICO: Snapshot Restic para stamp:${STAMP} não foi confirmado no repositório." >&2
+  write_status "failed_snapshot_verification" "failed"
   exit 1
 fi
 
@@ -333,17 +359,15 @@ fi
 release_quiesce
 
 # Publica manifesto operacional somente após confirmação efetiva do snapshot Restic
-jq '. + {restic_snapshot_confirmed: true}' "$STAGED_MANIFEST" > "${MANIFEST}.tmp"
+jq --arg sid "$SNAPSHOT_ID" '. + {restic_snapshot_confirmed: true, restic_snapshot_id: $sid, stage: "snapshot_confirmed"}' "$STAGED_MANIFEST" > "${MANIFEST}.tmp"
 mv "${MANIFEST}.tmp" "$MANIFEST"
-jq -n --arg stamp "$STAMP" '{stage: "snapshot_confirmed", status: "success", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
-mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+write_status "snapshot_confirmed" "success"
 
 echo "[BucketOWS Backup] Validando integridade imediata do repositório Restic..."
 restic check --read-data-subset=5%
-jq '. + {integrity_verified: true}' "$MANIFEST" > "${MANIFEST}.tmp"
+jq '. + {integrity_verified: true, stage: "integrity_verified"}' "$MANIFEST" > "${MANIFEST}.tmp"
 mv "${MANIFEST}.tmp" "$MANIFEST"
-jq -n --arg stamp "$STAMP" '{stage: "integrity_verified", status: "success", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
-mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+write_status "integrity_verified" "success"
 
 echo "[BucketOWS Backup] Aplicando política de retenção (14d / 8w / 12m)..."
 restic forget \
