@@ -235,7 +235,7 @@ class IsolatedRAGEngine:
         document_ids: Optional[List[str]] = None,
         tags: Optional[List[str]] = None,
         limit: int = 8,
-        min_vector_score: float = 0.15,
+        min_vector_score: float = 0.22,
         require_external_compatible: bool = False,
     ) -> List[SearchHit]:
         """Executa pesquisa híbrida somente nos documentos autorizados ao usuário (Seção 47)."""

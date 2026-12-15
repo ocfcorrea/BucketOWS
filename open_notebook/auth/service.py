@@ -200,7 +200,7 @@ class AuthService:
         self._bootstrap_lock = threading.Lock()
         self.totp = TOTPManager(cipher)
 
-        self.users: MutableMapping[str, User] = PersistentModelMap(
+        self.users: PersistentModelMap[User] = PersistentModelMap(
             table="user", model_cls=User, backend=backend
         )
         self.credentials_by_user: MutableMapping[str, UserCredential] = PersistentModelMap(
@@ -214,7 +214,7 @@ class AuthService:
         self.identities: MutableMapping[str, UserIdentity] = PersistentIdentityMap(
             table="user_identity", model_cls=UserIdentity, backend=backend
         )
-        self.sessions_by_hash: MutableMapping[str, UserSession] = PersistentModelMap(
+        self.sessions_by_hash: PersistentModelMap[UserSession] = PersistentModelMap(
             table="user_session",
             model_cls=UserSession,
             backend=backend,
@@ -722,8 +722,16 @@ class AuthService:
         raw_token, session = self._create_session(
             user=user, source_ip=source_ip, user_agent=user_agent
         )
-        user.last_login_at = datetime.now(timezone.utc)
-        self.users[user.id] = user
+        now_login = datetime.now(timezone.utc)
+        patched_user = self.users.patch(
+            user.id,
+            {"last_login_at": now_login},
+            where="status = 'active'",
+        )
+        if patched_user is None:
+            self.revoke_session_by_id(user.id, session.id, actor_id=user.id)
+            raise AuthenticationFailure("Conta indisponível.")
+        user = patched_user
         self.audit.record(
             action="auth.login",
             resource_type="session",
@@ -765,39 +773,69 @@ class AuthService:
 
         now = datetime.now(timezone.utc)
         if now >= session.expires_at:
-            session.revoked = True
-            session.revoked_reason = "absolute_expiration"
-            self.sessions_by_hash[t_hash] = session
+            self.sessions_by_hash.patch(
+                t_hash, {"revoked": True, "revoked_reason": "absolute_expiration"}
+            )
             raise AuthenticationFailure("Sessão expirada.")
 
         idle_limit = timedelta(minutes=session.idle_timeout_minutes)
         if now - session.last_activity_at >= idle_limit:
-            session.revoked = True
-            session.revoked_reason = "idle_timeout"
-            self.sessions_by_hash[t_hash] = session
+            self.sessions_by_hash.patch(
+                t_hash, {"revoked": True, "revoked_reason": "idle_timeout"}
+            )
             raise AuthenticationFailure("Sessão expirada por inatividade.")
 
         user = self.users.get(session.user_id)
         if not user or user.status != UserStatus.ACTIVE:
-            session.revoked = True
-            session.revoked_reason = "user_inactive"
-            self.sessions_by_hash[t_hash] = session
+            self.sessions_by_hash.patch(
+                t_hash, {"revoked": True, "revoked_reason": "user_inactive"}
+            )
             raise AuthenticationFailure("Conta indisponível.")
 
-        session.last_activity_at = now
-        self.sessions_by_hash[t_hash] = session
-        return user, session
+        patched_session = self.sessions_by_hash.patch(
+            t_hash,
+            {"last_activity_at": now},
+            where="revoked = false",
+        )
+        if not patched_session or patched_session.revoked:
+            raise AuthenticationFailure("Sessão revogada.")
+        return user, patched_session
 
     def rotate_session(
         self, raw_token: str, *, source_ip: str = "127.0.0.1", user_agent: str = "unknown"
     ) -> Tuple[str, UserSession]:
         user, old = self.authenticate_session(raw_token)
-        old.revoked = True
-        old.revoked_reason = "rotated"
-        self.sessions_by_hash[old.token_hash] = old
+        self.sessions_by_hash.patch(
+            old.token_hash, {"revoked": True, "revoked_reason": "rotated"}
+        )
         return self._create_session(user=user, source_ip=source_ip, user_agent=user_agent)
 
     def revoke_session_by_id(self, user_id: str, session_id: str, actor_id: str) -> bool:
+        if self._backend is not None:
+            from open_notebook.database.state_store import to_record_id
+
+            rows = self._backend.query(
+                """
+                UPDATE $sid SET revoked = true, revoked_reason = 'manual_revoke'
+                WHERE user_id = $uid AND revoked = false
+                RETURN AFTER;
+                """,
+                {
+                    "sid": to_record_id("user_session", session_id),
+                    "uid": to_record_id("user", user_id),
+                },
+            )
+            if rows:
+                self.audit.record(
+                    action="auth.session.revoke",
+                    resource_type="session",
+                    resource_id=session_id,
+                    outcome="success",
+                    actor_id=actor_id,
+                )
+                return True
+            return False
+
         for sess in self.sessions_by_hash.values():
             if sess.id == session_id and sess.user_id == user_id:
                 sess.revoked = True
@@ -816,13 +854,26 @@ class AuthService:
     def revoke_all_user_sessions(
         self, user_id: str, *, reason: str, actor_id: Optional[str] = None
     ) -> int:
-        count = 0
-        for sess in self.sessions_by_hash.values():
-            if sess.user_id == user_id and not sess.revoked:
-                sess.revoked = True
-                sess.revoked_reason = reason
-                self.sessions_by_hash[sess.token_hash] = sess
-                count += 1
+        if self._backend is not None:
+            from open_notebook.database.state_store import to_record_id
+
+            rows = self._backend.query(
+                """
+                UPDATE user_session SET revoked = true, revoked_reason = $reason
+                WHERE user_id = $uid AND revoked = false
+                RETURN AFTER;
+                """,
+                {"uid": to_record_id("user", user_id), "reason": reason},
+            )
+            count = len(rows)
+        else:
+            count = 0
+            for sess in self.sessions_by_hash.values():
+                if sess.user_id == user_id and not sess.revoked:
+                    sess.revoked = True
+                    sess.revoked_reason = reason
+                    self.sessions_by_hash[sess.token_hash] = sess
+                    count += 1
         self.audit.record(
             action="auth.sessions.revoke_all",
             resource_type="user",
@@ -860,8 +911,12 @@ class AuthService:
                     "Operação bloqueada: não é permitido desativar o último superadministrador."
                 )
 
-        user.status = new_status
-        self.users[user.id] = user
+        updated_user = self.users.patch(target_user_id, {"status": new_status.value})
+        if updated_user is not None:
+            user = updated_user
+        else:
+            user.status = new_status
+            self.users[user.id] = user
         if new_status != UserStatus.ACTIVE:
             self.revoke_all_user_sessions(
                 target_user_id, reason=f"status_{new_status.value}", actor_id=actor_id
@@ -901,11 +956,11 @@ class AuthService:
             username=user.username,
             extra_forbidden=[user.full_name, user.email or ""],
         )
+        now_pw = datetime.now(timezone.utc)
         cred.password_hash = self.passwords.hash_password(new_password)
-        cred.updated_at = datetime.now(timezone.utc)
-        user.password_changed_at = datetime.now(timezone.utc)
+        cred.updated_at = now_pw
         self.credentials_by_user[user_id] = cred
-        self.users[user_id] = user
+        self.users.patch(user_id, {"password_changed_at": now_pw})
         self.revoke_all_user_sessions(user_id, reason="password_changed", actor_id=actor_id)
         self.audit.record(
             action="users.password.change",

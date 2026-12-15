@@ -62,7 +62,27 @@ class BucketOWSTranscriberWorker:
             or "embeddinggemma"
         ).strip()
 
+    def _is_backup_quiesce_active(self) -> bool:
+        if self.backend is None:
+            return False
+        row = self.backend.get_by_id("system_flag:singleton")
+        if not row:
+            return False
+        raw_until = row.get("backup_quiesce_until")
+        if not raw_until:
+            return False
+        until = (
+            datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+            if not isinstance(raw_until, datetime)
+            else raw_until
+        )
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return until > datetime.now(timezone.utc)
+
     async def process_one_job(self) -> bool:
+        if await asyncio.to_thread(self._is_backup_quiesce_active):
+            return False
         job = await asyncio.to_thread(
             self.queue.claim_next_job,
             worker_id=self.worker_id,
@@ -173,6 +193,7 @@ class BucketOWSTranscriberWorker:
                     "language": transcript.language,
                 },
                 warnings=warnings,
+                worker_id=self.worker_id,
             )
             self.audit.record(
                 action="transcriber.completed",

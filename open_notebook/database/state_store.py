@@ -112,6 +112,7 @@ DATETIME_FIELDS: FrozenSet[str] = frozenset(
         "lease_until",
         "acquired_at",
         "executed_at",
+        "backup_quiesce_until",
     }
 )
 
@@ -145,6 +146,7 @@ TABLE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "collections": [],
         "is_favorite_by": [],
         "versions": [],
+        "version": 1,
     },
     "document_version": {
         "size_bytes": 0,
@@ -398,6 +400,42 @@ class SurrealBackend:
         rid = to_record_id(table, record_id)
         self.query("UPSERT $rid CONTENT $data;", {"rid": rid, "data": clean})
 
+    def patch_fields(
+        self,
+        table: str,
+        record_id: str,
+        updates: Dict[str, Any],
+        *,
+        where: Optional[str] = None,
+        extra_params: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Atualiza campos específicos atomicamente via MERGE sem sobrescrever o documento inteiro."""
+        rec_fields = RECORD_FIELDS_BY_TABLE.get(table, {})
+        rec_list_fields = RECORD_LIST_FIELDS_BY_TABLE.get(table, {})
+        patch_payload: Dict[str, Any] = {}
+        for k, v in updates.items():
+            if k == "id":
+                continue
+            if k in rec_fields:
+                patch_payload[k] = _to_surreal_value(v, target_table=rec_fields[k])
+            elif k in rec_list_fields and isinstance(v, (list, set, tuple)):
+                patch_payload[k] = [_to_surreal_value(item, target_table=rec_list_fields[k]) for item in v]
+            elif k in DATETIME_FIELDS:
+                patch_payload[k] = _coerce_datetime(v)
+            else:
+                patch_payload[k] = _to_surreal_value(v)
+
+        rid = to_record_id(table, record_id)
+        params: Dict[str, Any] = {"rid": rid, "patch": patch_payload}
+        if extra_params:
+            params.update(extra_params)
+        where_clause = f" WHERE {where}" if where else ""
+        rows = self.query(
+            f"UPDATE $rid MERGE $patch{where_clause} RETURN AFTER;",
+            params,
+        )
+        return rows[0] if rows else None
+
     def get_by_id(self, record_id: str, *, table: Optional[str] = None) -> Optional[Dict[str, Any]]:
         if table:
             rid = to_record_id(table, record_id)
@@ -512,6 +550,17 @@ class SurrealBackend:
                 return False
             time.sleep(0.2)
 
+    def renew_gpu_lease(self, holder_id: str, *, ttl_seconds: int = 180) -> bool:
+        """Renova atomicamente o lease de GPU somente se ainda pertencer a `holder_id`."""
+        rid = RecordID("gpu_lease", "t1000")
+        now = datetime.now(timezone.utc)
+        expires = now + timedelta(seconds=ttl_seconds)
+        rows = self.query(
+            "UPDATE $rid SET expires_at = $e WHERE holder_id = $h AND expires_at > $now RETURN AFTER;",
+            {"rid": rid, "h": holder_id, "e": expires, "now": now},
+        )
+        return bool(rows)
+
     def release_gpu_lease(self, holder_id: str) -> None:
         rid = RecordID("gpu_lease", "t1000")
         self.query(
@@ -578,6 +627,34 @@ class PersistentModelMap(MutableMapping[str, M], Generic[M]):
         if ":" not in rec_id:
             rec_id = f"{self._table}:{rec_id}"
         self._backend.upsert_model(self._table, rec_id, value)
+
+    def patch(
+        self,
+        key: str,
+        updates: Dict[str, Any],
+        *,
+        where: Optional[str] = None,
+        extra_params: Optional[Dict[str, Any]] = None,
+    ) -> Optional[M]:
+        """Aplica atualização parcial atômica no registro sem sobrescrever alterações concorrentes."""
+        if self._backend is None:
+            existing = self._mem.get(key)
+            if existing is None:
+                return None
+            updated_obj = existing.model_copy(update=updates)
+            self._mem[key] = updated_obj
+            return updated_obj
+
+        rec_id = key
+        if self._lookup_field is not None or ":" not in key:
+            existing = self.get(key)
+            if existing is None:
+                return None
+            rec_id = self._id_extractor(existing)
+        row = self._backend.patch_fields(
+            self._table, rec_id, updates, where=where, extra_params=extra_params
+        )
+        return self._hydrate(row) if row else None
 
     def __delitem__(self, key: str) -> None:
         if self._backend is None:

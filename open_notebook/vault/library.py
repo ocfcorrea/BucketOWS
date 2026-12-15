@@ -170,7 +170,7 @@ class LibraryService:
         self.folders: MutableMapping[str, Folder] = PersistentModelMap(
             table="folder", model_cls=Folder, backend=backend
         )
-        self.documents: MutableMapping[str, Document] = PersistentModelMap(
+        self.documents: PersistentModelMap[Document] = PersistentModelMap(
             table="document", model_cls=Document, backend=backend
         )
         self.versions: MutableMapping[str, DocumentVersion] = PersistentModelMap(
@@ -515,9 +515,17 @@ class LibraryService:
         doc = self.documents[document_id]
         self._require(actor_id, PermissionCatalog.DOCUMENTS_MANAGE_ACCESS, self.document_node(document_id))
         old = self.effective_classification(document_id)
-        doc.classification = new_classification
-        doc.updated_at = datetime.now(timezone.utc)
-        self.documents[doc.id] = doc
+        now = datetime.now(timezone.utc)
+        updated = self.documents.patch(
+            document_id,
+            {"classification": new_classification.value, "updated_at": now},
+        )
+        if updated is not None:
+            doc = updated
+        else:
+            doc.classification = new_classification
+            doc.updated_at = now
+            self.documents[doc.id] = doc
         self.audit.record(
             action="documents.classification.change",
             resource_type="document",
@@ -557,10 +565,19 @@ class LibraryService:
                     "Movimentação amplia o acesso a outros usuários e exige confirmação explícita."
                 )
 
-        doc.library_id = target_library_id
-        doc.folder_id = target_folder_id
-        doc.updated_at = datetime.now(timezone.utc)
-        self.documents[doc.id] = doc
+        now = datetime.now(timezone.utc)
+        updated = self.documents.patch(
+            document_id,
+            {
+                "library_id": target_library_id,
+                "folder_id": target_folder_id,
+                "updated_at": now,
+            },
+            where="deleted_at = NONE",
+        )
+        if updated is None:
+            raise KeyError("Documento foi excluído ou não está mais disponível para movimentação.")
+        doc = updated
         self.audit.record(
             action="documents.move",
             resource_type="document",
@@ -575,10 +592,23 @@ class LibraryService:
         doc = self.documents[document_id]
         self._require(actor_id, PermissionCatalog.DOCUMENTS_DELETE, self.document_node(document_id))
         now = datetime.now(timezone.utc)
-        doc.deleted_at = now
-        doc.purge_after = now + timedelta(days=self.TRASH_RETENTION_DAYS)
-        doc.status = DocumentStatus.TRASHED
-        self.documents[doc.id] = doc
+        purge_at = now + timedelta(days=self.TRASH_RETENTION_DAYS)
+        updated = self.documents.patch(
+            document_id,
+            {
+                "deleted_at": now,
+                "purge_after": purge_at,
+                "status": DocumentStatus.TRASHED.value,
+                "updated_at": now,
+            },
+        )
+        if updated is not None:
+            doc = updated
+        else:
+            doc.deleted_at = now
+            doc.purge_after = purge_at
+            doc.status = DocumentStatus.TRASHED
+            self.documents[doc.id] = doc
         self.audit.record(
             action="documents.trash",
             resource_type="document",
@@ -591,15 +621,29 @@ class LibraryService:
     def restore_document(self, *, actor_id: str, document_id: str) -> Document:
         doc = self.documents[document_id]
         self._require(actor_id, PermissionCatalog.DOCUMENTS_RESTORE, self.document_node(document_id))
-        doc.deleted_at = None
-        doc.purge_after = None
-        doc.status = (
+        restored_status = (
             DocumentStatus.READY
             if doc.quarantine_status == QuarantineStatus.APPROVED
             else DocumentStatus.QUARANTINED
         )
-        doc.updated_at = datetime.now(timezone.utc)
-        self.documents[doc.id] = doc
+        now = datetime.now(timezone.utc)
+        updated = self.documents.patch(
+            document_id,
+            {
+                "deleted_at": None,
+                "purge_after": None,
+                "status": restored_status.value,
+                "updated_at": now,
+            },
+        )
+        if updated is not None:
+            doc = updated
+        else:
+            doc.deleted_at = None
+            doc.purge_after = None
+            doc.status = restored_status
+            doc.updated_at = now
+            self.documents[doc.id] = doc
         self.audit.record(
             action="documents.restore",
             resource_type="document",
@@ -621,13 +665,23 @@ class LibraryService:
                 continue
             fobj = self.file_objects_by_id.get(ver.file_object_id)
             if fobj:
-                fobj.ref_count -= 1
-                if fobj.ref_count <= 0:
-                    self.storage.delete_original_if_unreferenced(fobj.storage_key, fobj.ref_count)
+                if self.backend is not None:
+                    from open_notebook.database.state_store import to_record_id
+
+                    rows = self.backend.query(
+                        "UPDATE $rid SET ref_count -= 1 RETURN AFTER;",
+                        {"rid": to_record_id("file_object", fobj.id)},
+                    )
+                    new_rc = int(rows[0].get("ref_count", 0)) if rows else 0
+                else:
+                    fobj.ref_count -= 1
+                    new_rc = fobj.ref_count
+                if new_rc <= 0:
+                    self.storage.delete_original_if_unreferenced(fobj.storage_key, new_rc)
                     self.file_objects_by_id.pop(fobj.id, None)
                     if self.backend is None:
                         self.file_objects_by_sha.pop(fobj.sha256, None)
-                else:
+                elif self.backend is None:
                     self.file_objects_by_id[fobj.id] = fobj
 
         self.documents.pop(document_id, None)

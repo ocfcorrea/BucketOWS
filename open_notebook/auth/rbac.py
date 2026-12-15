@@ -287,6 +287,13 @@ class PolicyDecisionPoint:
                     "Elevação de privilégios bloqueada: papel excede permissões do operador."
                 )
         self.assignments.append(assignment)
+        if self._backend is not None and assignment.subject_type == "user":
+            from open_notebook.database.state_store import to_record_id
+
+            self._backend.query(
+                "UPDATE $uid SET permission_epoch += 1;",
+                {"uid": to_record_id("user", assignment.subject_id)},
+            )
         return assignment
 
     def add_rule(self, rule: ResourcePermissionRule) -> ResourcePermissionRule:

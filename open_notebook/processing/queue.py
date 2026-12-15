@@ -251,20 +251,80 @@ class ProcessingQueue:
             return job
         return None
 
-    def complete(self, job_id: str, result: Optional[Dict[str, Any]] = None, warnings: bool = False) -> ProcessingJob:
+    def complete(
+        self,
+        job_id: str,
+        result: Optional[Dict[str, Any]] = None,
+        warnings: bool = False,
+        *,
+        worker_id: Optional[str] = None,
+    ) -> ProcessingJob:
+        now = datetime.now(timezone.utc)
+        target_status = (
+            JobStatus.COMPLETED_WITH_WARNINGS.value if warnings else JobStatus.COMPLETED.value
+        )
+        if self.backend is not None:
+            rid = to_record_id("processing_job", job_id)
+            where_extra = " AND worker_id = $wid" if worker_id else ""
+            params: Dict[str, Any] = {
+                "rid": rid,
+                "st": target_status,
+                "res": result or {},
+                "now": now,
+            }
+            if worker_id:
+                params["wid"] = worker_id
+            rows = self.backend.query(
+                f"""
+                UPDATE $rid SET
+                    status = $st,
+                    progress_pct = 100.0,
+                    result = $res,
+                    worker_id = NONE,
+                    lease_until = NONE,
+                    updated_at = $now
+                WHERE status IN ['pending', 'running']{where_extra}
+                RETURN AFTER;
+                """,
+                params,
+            )
+            if not rows:
+                raise RuntimeError(f"Conflito ao concluir tarefa {job_id}: estado ou lease alterado.")
+            return ProcessingJob.model_validate(rows[0])
+
         job = self.jobs[job_id]
         job.status = JobStatus.COMPLETED_WITH_WARNINGS if warnings else JobStatus.COMPLETED
         job.progress_pct = 100.0
         job.result = result or {}
         job.worker_id = None
         job.lease_until = None
-        job.updated_at = datetime.now(timezone.utc)
+        job.updated_at = now
         self.jobs[job.id] = job
         return job
 
     def fail(self, job_id: str, error_message: str, *, security_block: bool = False) -> ProcessingJob:
+        now = datetime.now(timezone.utc)
+        err = error_message[:500]
+        if self.backend is not None:
+            rows = self.backend.query(
+                """
+                UPDATE $rid SET
+                    error_message = $err,
+                    status = IF $sec THEN 'blocked_by_security' ELSE IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
+                    worker_id = NONE,
+                    lease_until = NONE,
+                    updated_at = $now
+                WHERE status IN ['pending', 'running']
+                RETURN AFTER;
+                """,
+                {"rid": to_record_id("processing_job", job_id), "err": err, "sec": security_block, "now": now},
+            )
+            if rows:
+                return ProcessingJob.model_validate(rows[0])
+            return self.jobs[job_id]
+
         job = self.jobs[job_id]
-        job.error_message = error_message[:500]
+        job.error_message = err
         if security_block:
             job.status = JobStatus.BLOCKED_BY_SECURITY
         elif job.attempts < job.max_attempts:
@@ -273,18 +333,36 @@ class ProcessingQueue:
             job.status = JobStatus.ERROR
         job.worker_id = None
         job.lease_until = None
-        job.updated_at = datetime.now(timezone.utc)
+        job.updated_at = now
         self.jobs[job.id] = job
         return job
 
     def cancel(self, job_id: str) -> ProcessingJob:
+        now = datetime.now(timezone.utc)
+        if self.backend is not None:
+            rows = self.backend.query(
+                """
+                UPDATE $rid SET
+                    status = 'cancelled',
+                    worker_id = NONE,
+                    lease_until = NONE,
+                    updated_at = $now
+                WHERE status NOT IN ['completed', 'completed_with_warnings']
+                RETURN AFTER;
+                """,
+                {"rid": to_record_id("processing_job", job_id), "now": now},
+            )
+            if not rows:
+                raise ValueError("Não é possível cancelar tarefa já concluída.")
+            return ProcessingJob.model_validate(rows[0])
+
         job = self.jobs[job_id]
         if job.status in (JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_WARNINGS):
             raise ValueError("Não é possível cancelar tarefa já concluída.")
         job.status = JobStatus.CANCELLED
         job.worker_id = None
         job.lease_until = None
-        job.updated_at = datetime.now(timezone.utc)
+        job.updated_at = now
         self.jobs[job.id] = job
         return job
 

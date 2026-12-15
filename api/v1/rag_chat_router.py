@@ -64,7 +64,7 @@ class ExecuteChatV1Request(BaseModel):
     session_id: str
     question: str = Field(..., min_length=1, max_length=8000)
     credential_id: Optional[str] = None
-    model: str = "gemma4:e2b-it-qat"
+    model: Optional[str] = None
     user_approved_external: bool = False
 
 
@@ -183,7 +183,12 @@ async def execute_chat_v1(
         try:
             cfg, dlp_res = rt.ai_client.resolve_isolated_config(
                 credential_id=payload.credential_id,
-                model=payload.model,
+                model=(
+                    payload.model
+                    or (cred.models[0] if cred.models else None)
+                    or os.environ.get("DEFAULT_CHAT_MODEL")
+                    or "gemma4:e2b-it-qat"
+                ),
                 user_id=actor.actor_id,
                 library_ids=sorted({h.library_id for h in hits}),
                 classifications=classes,
@@ -205,7 +210,11 @@ async def execute_chat_v1(
             grounded_prompt = dlp_res.redacted_text
     else:
         provider_used = "ollama"
-        model_used = payload.model
+        model_used = (
+            payload.model
+            or os.environ.get("DEFAULT_CHAT_MODEL")
+            or "gemma4:e2b-it-qat"
+        )
         base_url = (
             os.environ.get("OLLAMA_URL")
             or os.environ.get("OLLAMA_BASE_URL")
@@ -213,7 +222,11 @@ async def execute_chat_v1(
             or "http://bucketows-ollama:11434"
         )
 
-    if not hits and rt.chat.sessions[payload.session_id].mode == "library_only":
+    has_grounded_evidence = any(
+        h.lexical_score > 0.0 or h.vector_score >= 0.35 for h in hits
+    )
+    if (not hits or not has_grounded_evidence) and rt.chat.sessions[payload.session_id].mode == "library_only":
+        hits = []
         answer_text = (
             "As fontes autorizadas selecionadas não contêm evidências suficientes para "
             "responder a esta pergunta."

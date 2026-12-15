@@ -178,8 +178,14 @@ class TranscriberService:
                 raise TranscriptionError(
                     "faster-whisper não está instalado neste container."
                 ) from exc
+            local_fallback = Path(self.model_path) / f"local-{self.model_size}"
+            target_model = (
+                str(local_fallback)
+                if (local_fallback / "model.bin").exists()
+                else self.model_size
+            )
             self._model = WhisperModel(
-                self.model_size,
+                target_model,
                 device=self.device,
                 compute_type=self.compute_type,
                 download_root=self.model_path,

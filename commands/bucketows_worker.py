@@ -138,13 +138,41 @@ class BucketOWSWorker:
             backend=self.backend,
         )
         self.rag = IsolatedRAGEngine(self.library, backend=self.backend)
-        self.ollama_url = os.environ.get("OLLAMA_URL", "http://bucketows-ollama:11434").strip()
-        self.embedding_model = os.environ.get("OLLAMA_EMBEDDING_MODEL", "embeddinggemma").strip()
+        self.ollama_url = (
+            os.environ.get("OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or "http://bucketows-ollama:11434"
+        ).strip()
+        self.embedding_model = (
+            os.environ.get("OLLAMA_EMBEDDING_MODEL")
+            or os.environ.get("DEFAULT_EMBEDDING_MODEL")
+            or "embeddinggemma"
+        ).strip()
         self.require_embeddings = (
             os.environ.get("REQUIRE_EMBEDDINGS", "false").strip().lower() == "true"
         )
 
+    def _is_backup_quiesce_active(self) -> bool:
+        if self.backend is None:
+            return False
+        row = self.backend.get_by_id("system_flag:singleton")
+        if not row:
+            return False
+        raw_until = row.get("backup_quiesce_until")
+        if not raw_until:
+            return False
+        until = (
+            datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+            if not isinstance(raw_until, datetime)
+            else raw_until
+        )
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return until > datetime.now(timezone.utc)
+
     async def process_one_job(self) -> bool:
+        if await asyncio.to_thread(self._is_backup_quiesce_active):
+            return False
         job = await asyncio.to_thread(
             self.queue.claim_next_job,
             worker_id=self.worker_id,
@@ -263,6 +291,7 @@ class BucketOWSWorker:
                     "warnings": warnings,
                 },
                 warnings=warnings,
+                worker_id=self.worker_id,
             )
             self.audit.record(
                 action="worker.document.indexed",
