@@ -52,16 +52,16 @@ Diferente de soluções single-user ou dependentes de nuvem, o BucketOWS separa 
 ## Funcionalidades
 
 ### Biblioteca Inteligente
-- **Validada ponta a ponta (Docker Desktop):** Bibliotecas privadas, compartilhadas, por grupo e restritas; diretórios e subdiretórios aninhados; upload com caminhos físicos opacos (UUID/SHA-256); deduplicação segura; versionamento; classificação da informação (`Pública`, `Interna`, `Confidencial`, `Restrita`); persistência integral em SurrealDB v2 (migrations `1..31`) sobreviva à recriação de containers; lixeira com retenção de 30 dias e `DeletionTombstone`.
+- **Validada ponta a ponta (Docker Desktop):** Bibliotecas privadas, compartilhadas, por grupo e restritas; diretórios e subdiretórios aninhados; upload com caminhos físicos opacos (UUID/SHA-256); deduplicação segura; versionamento; classificação da informação (`Pública`, `Interna`, `Confidencial`, `Restrita`); persistência integral em SurrealDB v2 (migrations `1..32`) e consistência atômica sob concorrência (`RELEASE-010`) sobreviva à recriação de containers; lixeira com retenção de 30 dias e `DeletionTombstone`.
 - **Em desenvolvimento:** Interface avançada de arrastar/soltar em lote e upload retomável chunked na UI web.
 
 ### Inteligência Artificial e RAG Isolado
-- **Validada ponta a ponta / Testada em integração:** Fila persistente compartilhada (`processing_job` com leases e recuperação); motor RAG híbrido escopado (`fn::bucketows_text_search` + `fn::bucketows_vector_search` sem busca global vazia); proteção contra *prompt injection*; verificação de citações; persistência de chat no SurrealDB (`DEC-032`); cliente sem mutação de `os.environ` (`DEC-033`); trava distribuída de GPU (`gpu_lease:t1000`).
+- **Validada ponta a ponta (perfil CPU) / Testada em integração:** Fila persistente compartilhada (`processing_job` com leases e recuperação); inferência e embeddings reais em CPU no Docker Desktop com Ollama (`all-minilm` + `qwen2.5:0.5b`), recuperação semântica sem termos idênticos, respostas com múltiplas fontes, recusa quando não há evidência e bloqueio após revogação; persistência de chat no SurrealDB (`DEC-032`); cliente sem mutação de `os.environ` (`DEC-033`); trava distribuída de GPU (`gpu_lease:t1000`).
 - **Testada em integração (contratos HTTP simulados):** Execução de provedores externos (`OpenAI`, `Anthropic Claude`, `Google Gemini`, `OpenRouter`, `DeepSeek`, `OpenCode Zen`) via `bucketows-egress` com allowlist, DLP e proteção anti-DNS rebinding.
 - **Pendente no servidor-alvo (Coolify / NVIDIA T1000):** Benchmarks e validação conjunta com `ollama/ollama:0.40.22` (`OLLAMA_NO_CLOUD=1`), `gemma4:e2b-it-qat` e `embeddinggemma` na GPU T1000 (4 GB VRAM).
 
 ### Processamento Multimídia e Transcrição
-- **Validada ponta a ponta (perfil CPU) / Testada unitariamente:** Extração estruturada preservando página, capítulo e seção (PDF, EPUB, DOCX, XLSX, ODT, HTML, RTF, CSV, JSON, XML, TXT, Markdown); rejeição de MOBI DRM e conversão isolada via Calibre; transcrição offline via FFmpeg + Faster Whisper (`bucketows-transcriber` com modelo pré-carregado), timestamps `[HH:MM:SS – HH:MM:SS]` e exportação `TXT`/`Markdown`/`SRT`/`VTT`.
+- **Validada ponta a ponta (perfil CPU) / Testada unitariamente:** Extração estruturada preservando página, capítulo e seção (PDF, EPUB, DOCX, XLSX, ODT, HTML, RTF, CSV, JSON, XML, TXT, Markdown); rejeição de MOBI DRM e conversão isolada via Calibre; transcrição offline via FFmpeg + Faster Whisper (`bucketows-whisper-init` automático em volume compartilhado e `bucketows-transcriber` sem internet) validada com **fala inteligível em português brasileiro** e caso adicional de áudio silencioso, com timestamps `[HH:MM:SS – HH:MM:SS]` e exportação `TXT`/`Markdown`/`SRT`/`VTT`.
 
 ### Administração e Governança
 - **Validada ponta a ponta / Implementada:** Gestão de usuários, papéis padrão (`DEC-027` impedindo leitura privada por `SystemAdmin`/`Auditor`) e personalizados; matriz/simulador de permissões; bloqueio padrão dos routers legados sem escopo (`ENABLE_LEGACY_UNSCOPED_ROUTERS=false`) e inventário `/api/v1/admin/security/routes-inventory`.
@@ -132,9 +132,9 @@ Guia completo: [docs/installation/docker-desktop.md](docs/installation/docker-de
 
 ## Implantação no Coolify
 
-1. Provisione e monte o armazenamento persistente dedicado em `/mnt/storage-dockers/SISTEMAS/bucketows` (`DEC-043`).
-2. Configure os segredos obrigatórios (`.env.example`, incluindo `BOOTSTRAP_TOKEN`) e implante [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), expondo **exclusivamente** `bucketows-web` no proxy HTTPS. A stack provisiona automaticamente `init`, `db`, `db-migrate`, `ollama`, `clamav`, `clamav-updater`, `api`, `worker`, `transcriber`, `egress` e `backup` em redes `internal: true`.
-3. Pré-carregue os modelos com `--profile init-models` (`bucketows-model-init` e `bucketows-whisper-init`) e finalize o primeiro acesso via `/login` usando `BOOTSTRAP_TOKEN`.
+1. Provisione e monte o armazenamento persistente dedicado em `/mnt/storage-dockers/SISTEMAS/bucketows` (`DEC-043`) e crie o arquivo sentinela `.bucketows-storage-identity` (consulte [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md)).
+2. Configure todos os segredos independentes e obrigatórios no Coolify (`.env.example`, sem reutilização de senhas entre root, migrator, app, backup e Restic) e implante [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), expondo **exclusivamente** `bucketows-web` no proxy HTTPS. A stack provisiona automaticamente `init`, `db`, `db-migrate`, `model-init`, `whisper-init`, `ollama`, `clamav`, `clamav-updater`, `api`, `worker`, `transcriber`, `egress` e `backup` em redes `internal: true`.
+3. No primeiro deploy, `bucketows-model-init` e `bucketows-whisper-init` preparam automaticamente os modelos configurados em volumes isolados (sem acesso ao vault ou ao banco) e pulam downloads em redeploys futuros; finalize o primeiro acesso via `/login` usando `BOOTSTRAP_TOKEN`.
 
 Guia completo: [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
 

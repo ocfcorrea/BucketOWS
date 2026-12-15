@@ -43,6 +43,8 @@
 | `APP_SECRET` | hex 64+ | Sim | *(vazio)* | Confidencial | Segredo mestre de aplicação |
 | `SESSION_SECRET` | hex 64+ | Sim | *(vazio)* | Confidencial | Segredo para assinatura/derivação de sessões |
 | `OPEN_NOTEBOOK_ENCRYPTION_KEY` | hex/string | Sim | *(vazio)* | Confidencial | Chave para AES-256-GCM de credenciais em repouso |
+| `BACKUP_COORD_TOKEN` | segredo | Produção | *(vazio)* | Confidencial | Token interno para coordenação de quiesce entre `bucketows-backup` e `bucketows-api` |
+| `COOKIE_SECURE` | bool | Sim | `true` | Segurança | Exige TLS (`Secure=true`) no cookie de sessão em produção (`false` apenas em HTTP local de teste) |
 | `SECRET_PROVIDER` | enum | Não | `environment` | Operacional | `environment`, `docker_secrets` ou `openbao` |
 | `OPENBAO_ADDR` | URL | Se OpenBao | *(vazio)* | Restrita | Endereço do servidor OpenBao |
 | `OPENBAO_ROLE_ID` | string | Se OpenBao | *(vazio)* | Confidencial | AppRole ID no OpenBao |
@@ -55,6 +57,8 @@
 | `STORAGE_ROOT` | caminho | Sim | `/data/vault` | Interna | Caminho montado dentro dos containers |
 | `STORAGE_HOST_ROOT` | caminho | Produção | `/mnt/storage-dockers/SISTEMAS/bucketows` | Operacional | Raiz persistente obrigatória no servidor (`DEC-043`) |
 | `REQUIRE_DEDICATED_MOUNT` | bool | Produção | `true` | Segurança | Falha `bucketows-init` se o diretório raiz não for montagem dedicada |
+| `EXPECTED_STORAGE_ID` | string | Produção | *(vazio)* | Segurança | ID obrigatório que deve coincidir com `BUCKETOWS_STORAGE_ID` em `.bucketows-storage-identity` |
+| `MIN_FREE_SPACE_MB` | int | Não | `2048` | Segurança | Espaço livre mínimo exigido no volume persistente durante `bucketows-init` |
 | `CLAMAV_HOST` | host | Sim | `bucketows-clamav` | Interna | Host do daemon ClamAV |
 | `CLAMAV_PORT` | int | Sim | `3310` | Interna | Porta TCP do ClamAV (`INSTREAM`) |
 | `CLAMAV_REQUIRED` | bool | Sim | `true` | Segurança | Se `true`, falha/indisponibilidade mantém arquivo em quarentena |
@@ -68,8 +72,11 @@
 |---|---|---|---|---|---|
 | `OLLAMA_BASE_URL` | URL | Sim | `http://bucketows-ollama:11434` | Interna | URL do Ollama local |
 | `OLLAMA_API_BASE` | URL | Sim | `http://bucketows-ollama:11434` | Interna | Alias compatível com clientes IA |
+| `OLLAMA_CONTEXT_LENGTH` | int | Não | `4096` | Operacional | Janela de contexto padrão dos modelos locais Ollama (`4096` ou `2048` na T1000) |
 | `DEFAULT_CHAT_MODEL` | string | Não | `gemma4:e2b-it-qat` | Operacional | Modelo padrão de chat local |
 | `DEFAULT_EMBEDDING_MODEL` | string | Não | `embeddinggemma` | Operacional | Modelo padrão de embeddings |
+| `PREPARE_MODELS_STRICT` | bool | Não | `false` | Operacional | Se `true`, aborta startup se download automático falhar após retries |
+| `MODEL_PREP_RETRIES` | int | Não | `3` | Operacional | Número de tentativas em `bucketows-model-init` e `bucketows-whisper-init` |
 | `WHISPER_MODEL` | string | Não | `small` | Operacional | Modelo Faster Whisper |
 | `WHISPER_DEVICE` | enum | Não | `cpu` | Operacional | `cpu` ou `cuda` (CPU por padrão) |
 | `WHISPER_COMPUTE_TYPE` | string | Não | `int8` | Operacional | Precisão numérica do Faster Whisper |

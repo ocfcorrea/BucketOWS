@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — Release Gate 02
+
+### Added
+- **Override oficial de testes Coolify e CI endurecido:** Adicionado `deploy/compose.coolify.test-override.yml` e `scripts/validate_compose.py` com parser YAML estrito contra chaves duplicadas e tags `!override`/`!reset`; `.github/workflows/ci.yml` atualizado e workflow manual `.github/workflows/e2e-manual.yml` adicionado (`RELEASE-001`, `RELEASE-002`, `RELEASE-011`).
+- **Identidade física de armazenamento (`RELEASE-003`):** `scripts/init-stack` passa a exigir `.bucketows-storage-identity` (`BUCKETOWS_STORAGE_ID`), correspondência com `EXPECTED_STORAGE_ID`, espaço mínimo configurável (`MIN_FREE_SPACE_MB`) e `create_host_path: false` no `deploy/compose.coolify.yml`, sem nunca criar o sentinela automaticamente.
+- **Backup coordenado consistente e restauração em 2ª stack (`RELEASE-004`, `RELEASE-005`):** Adicionada migration `32.surrealql` (`backup_quiesce_until`), endpoints internos `/api/v1/internal/backup/{quiesce,resume}`, pausa cooperativa nos workers, reconciliação SHA-256 no `scripts/backup` e suíte `tests/e2e/test_coolify_production_gate.py` validando restauração completa via Restic em uma segunda stack Docker isolada.
+- **Preparação automática dos modelos e fala PT-BR real (`RELEASE-006`, `RELEASE-007`, `RELEASE-008`):** Removido o profile manual `init-models` de `deploy/compose.coolify.yml`, adicionados `scripts/prepare-ollama-models` e `scripts/prepare-whisper-model` (com verificação prévia, retries, modo degradado opcional e isolamento de volumes) além da fixture sintetizada `tests/fixtures/fala_ptbr_bucketows.wav` para validar Ollama + Faster Whisper reais em CPU no Docker Desktop.
+
+### Fixed
+- **Correção estrutural do Compose de produção (`RELEASE-001`):** Removido bloco corrompido de `bucketows-whisper-init` dentro de `bucketows-web.depends_on` e removida duplicação de `bucketows-api` em `deploy/compose.coolify.yml`, adicionando healthchecks em todos os serviços principais.
+- **Consistência atômica da persistência (`RELEASE-010`):** Adicionados `SurrealBackend.patch_fields`, `renew_gpu_lease`, `PersistentModelMap.patch`, incremento atômico de `permission_epoch`, decréscimo atômico de `ref_count`, proteção `WHERE revoked = false` / `deleted_at = NONE` / `worker_id` e correção do nome de tabela `user_session` em `open_notebook/auth/service.py`, cobertos por `tests/security/test_release_gate_controls.py`.
+
+### Security
+- **Credenciais independentes sem fallback (`RELEASE-009`):** Removidos fallbacks de senha entre `SURREAL_ROOT_PASSWORD`, `SURREAL_MIGRATION_PASSWORD`, `SURREAL_PASSWORD`, `SURREAL_BACKUP_PASSWORD`, `APP_SECRET`, `SESSION_SECRET`, `OPEN_NOTEBOOK_ENCRYPTION_KEY`, `BOOTSTRAP_TOKEN`, `RESTIC_PASSWORD`, `EGRESS_SHARED_TOKEN` e `BACKUP_COORD_TOKEN`, com validação estrita no startup (`open_notebook/security/secrets.py` e `open_notebook/cli/db.py`).
+- **Atualizações de dependências (`RELEASE-012`):** `filelock` atualizado de `4.2.9` para `4.6.0` (`pyproject.toml` / `uv.lock`), `cryptography==50.0.0` / `python-dotenv==1.2.2` / `pyotp==2.12.5` em `docker/transcriber.Dockerfile` e override `ws` atualizado para `8.23.2` em `frontend/package.json` (`0` vulnerabilidades high/críticas no `npm audit --audit-level=high` e no `pip-audit`).
+
+## [Unreleased] — Auditoria Corretiva
+
 ### Added
 - **Persistência integral em SurrealDB v2 (Migration `31.surrealql`):** Adicionadas tabelas `bootstrap_state`, `system_flag`, `google_auth_config`, `oidc_pending_state`, `processing_job`, `gpu_lease`, `ai_provider_credential`, `egress_policy`, `ai_usage_log`, `restore_execution` e sequência monotônica `audit_event.seq` com índice único (`open_notebook/database/state_store.py`).
 - **Bootstrap único protegido por `BOOTSTRAP_TOKEN`:** Controle atômico em banco (`WHERE initialized = false`), expiração por TTL, rate-limit/bloqueio persistido contra força bruta e suporte na UI de `/login`.
