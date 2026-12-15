@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-15 (Release Gate 05.3 — Estabilização final direcionada)
+
+### Security
+- **Tokens de serviço (`FIX-01`):** permissão efetiva = escopos da conta ∩ escopos do token ∩ recursos autorizados ∩ política vigente; `token_scopes` ausente para `service_account` nega (antes era tratado como escopo da conta); propagação em `library.py`, `chat/service.py` e routers; operações exclusivas de humanos negadas a contas de serviço; `DOCUMENTS_PREVIEW`/`EXPORT`/`READ_METADATA` na hierarquia de recuperação e `API_TOKENS_REVOKE` na desativação.
+- **Chaves de criptografia (`FIX-08`):** `OPEN_NOTEBOOK_ENCRYPTION_KEY` e `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS` preservam os bytes exatos (sem `.strip()`), com formato JSON canônico, rejeição de chaves duplicadas/vazias/IDs inválidos e leitura de `*_FILE` removendo apenas `\r\n` finais.
+- **Proxies e limitador (`FIX-04`):** `TRUSTED_PROXY_HOSTS` (DNS interno, `/32`/`/128`, cache de 30 s, sem `*`), cadeia `Coolify/Traefik → Next.js → FastAPI`, remoção de headers internos `X-Backup-*` na borda e `LoginRateLimiter` com memória limitada e poda periódica.
+
+### Fixed & Changed
+- **Cofre (`FIX-02`):** coordenação persistente entre deduplicação, reserva de `ref_count`, `pending_delete` e exclusão física exclusiva (`deleting` + `delete_claim_token` + lease), sem simular reserva local quando o `UPDATE` não confirma; decremento de `ref_count` agora lê e atualiza na mesma transação com `WHERE ref_count == $cur.ref_count` (o `UPDATE` com expressões de `ref_count` no `SET` abortou a transação em SurrealDB v2.7.0 real nos testes de integração e foi reescrito com leitura prévia na mesma transação); `purge_document` propaga falha de unlink e mantém o registro recuperável.
+- **Cache RAG distribuído (`FIX-03`):** `permission_epoch` incrementado dentro da transação de `publish_and_complete`; chave de cache inclui `generation_id` ativo.
+- **Backup (`FIX-05`):** manifesto só atualiza o último backup saudável com `restic_snapshot_confirmed` e `restic_snapshot_id` reais; manifestos legados ficam como não verificados até `scripts/verify-backup` conferir o Restic; estágios `attempt_started` → `manifest_created` → `snapshot_confirmed` → `integrity_verified`/`failed`; `RESTIC_PASSWORD` nunca exposto à API.
+- **Whisper (`FIX-06`):** preparação por diretório `.staging-*` com troca atômica e preservação do modelo anterior em falha, validação offline obrigatória no `TranscriberService`, `deploy/compose.model-preload.yml` e `compose.e2e.yml` alinhados, GPU somente com `WHISPER_ALLOW_EXPERIMENTAL_GPU=true`. O `SHA256SUMS` é local pós-download (`local_post_download_only`), não verificação contra assinatura upstream.
+- **Migrations (`FIX-07`):** `35.surrealql` publicada preservada; nova `36.surrealql` + `36_down.surrealql`; rollback automático da `v35` bloqueado (`IrreversibleMigrationError`). O executor de migrations passou a inspecionar o resultado de cada statement (migrations `>= 30`) em vez de ignorar erros silenciosos; as migrations legadas do upstream continuam no modo tolerante original.
+
+### Tests
+- `849` testes Python (`49` de segurança, incl. `test_rg05_3_stabilization.py`), `615` testes Vitest, `Mypy` em `54` arquivos, SurrealDB v2.7.0 `memory` (`10`) e `rocksdb` (`12` com estresse `1.200x`), E2E de persistência + Playwright Chromium e gate Coolify (`2/2`) aprovados.
+
 ## [0.1.1-alpha] — 2026-12-15 (Release Gate 05 + 05.2 — Hardening)
 
 ### Security

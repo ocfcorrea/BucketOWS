@@ -1,11 +1,64 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Verificação de integridade do repositório e snapshots Restic
+# Verificação de integridade do repositório Restic e reconciliação segura de manifestos legados (FIX-05)
 : "${RESTIC_REPOSITORY:?Defina RESTIC_REPOSITORY}"
 : "${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}"
 
-echo "[BucketOWS Verify] Verificando integridade criptográfica do repositório Restic..."
-restic check --read-data-subset=10%
+BACKUP_MANIFESTS_DIR="${BACKUP_MANIFESTS_DIR:-/backup/manifests}"
+STATUS_FILE="${BACKUP_MANIFESTS_DIR}/.backup_status.json"
+NOW_UTC="$(date -u +%Y%m%dT%H%M%SZ)"
+
+record_verify_status() {
+  local stage="$1"
+  local status="$2"
+  if [[ -d "$BACKUP_MANIFESTS_DIR" ]]; then
+    jq -n --arg stamp "$NOW_UTC" --arg stage "$stage" --arg status "$status" \
+      '{stage: $stage, status: $status, timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+    mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+  fi
+}
+
+echo "[BucketOWS Verify] Verificando disponibilidade e integridade criptográfica do repositório Restic..."
+if ! restic snapshots --json >/dev/null 2>&1; then
+  echo "ERRO CRÍTICO [BucketOWS Verify]: Repositório Restic indisponível ou inacessível." >&2
+  record_verify_status "repository_unavailable" "failed"
+  exit 1
+fi
+
+if ! restic check --read-data-subset=10%; then
+  echo "ERRO CRÍTICO [BucketOWS Verify]: Falha na verificação de integridade Restic." >&2
+  record_verify_status "failed_integrity_check" "failed"
+  exit 1
+fi
 restic snapshots --last
+
+# Reconcilia manifestos legados (sem restic_snapshot_confirmed) contra snapshots reais no Restic,
+# sem remover backups antigos válidos nem expor RESTIC_PASSWORD para a API.
+if [[ -d "$BACKUP_MANIFESTS_DIR" ]] && command -v jq >/dev/null 2>&1; then
+  for mf in "${BACKUP_MANIFESTS_DIR}"/manifest-*.json; do
+    [[ -f "$mf" ]] || continue
+    is_confirmed="$(jq -r 'if .restic_snapshot_confirmed == true then "true" else "false" end' "$mf" 2>/dev/null || echo "false")"
+    if [[ "$is_confirmed" == "true" ]]; then
+      continue
+    fi
+    stamp="$(jq -r '.timestamp_utc // empty' "$mf" 2>/dev/null || echo "")"
+    [[ -n "$stamp" ]] || continue
+    snap_id="$(restic snapshots --tag "stamp:${stamp}" --json 2>/dev/null | jq -r 'if (type == "array" and length > 0) then (.[-1].short_id // .[-1].id // "") else "" end' || echo "")"
+    if [[ -n "$snap_id" ]]; then
+      jq --arg sid "$snap_id" --arg vtime "$NOW_UTC" \
+        '. + {restic_snapshot_confirmed: true, restic_snapshot_id: $sid, integrity_verified: true, stage: "integrity_verified", verified_by: "bucketows-verify-backup", verified_at_utc: $vtime}' \
+        "$mf" > "${mf}.tmp"
+      mv "${mf}.tmp" "$mf"
+      echo "[BucketOWS Verify] Manifesto legado confirmado no Restic: $(basename "$mf") -> snapshot ${snap_id}."
+    else
+      jq --arg vtime "$NOW_UTC" \
+        '. + {restic_snapshot_confirmed: false, integrity_verified: false, stage: "unconfirmed_no_snapshot", verified_by: "bucketows-verify-backup", verified_at_utc: $vtime}' \
+        "$mf" > "${mf}.tmp"
+      mv "${mf}.tmp" "$mf"
+      echo "[BucketOWS Verify] AVISO: Manifesto sem snapshot correspondente no Restic: $(basename "$mf")." >&2
+    fi
+  done
+fi
+
 echo "[BucketOWS Verify] Verificação concluída."

@@ -95,11 +95,22 @@ describe('sseProxy', () => {
 
       const req = new NextRequest('http://localhost:3000/api/v1/chats/execute/stream', {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: {
+          'content-type': 'application/json',
+          'x-forwarded-for': '198.51.100.21, 10.99.0.10',
+          'x-real-ip': '198.51.100.21',
+          'x-forwarded-proto': 'https',
+        },
         body: '{}',
       })
       const resp = await mod.sseProxy(req, '/api/v1/chats/execute/stream')
       expect(resp.headers.get('cache-control')).toContain('no-store')
+      const upstreamCall = fetchMock.mock.calls.at(-1)
+      const upstreamHeaders = (upstreamCall?.[1]?.headers || {}) as Record<string, string>
+      expect(upstreamHeaders['x-bucketows-via-web-proxy']).toBe('1')
+      expect(upstreamHeaders['X-Forwarded-For']).toBe('198.51.100.21, 10.99.0.10')
+      expect(upstreamHeaders['X-Real-IP']).toBe('198.51.100.21')
+      expect(upstreamHeaders['X-Forwarded-Proto']).toBe('https')
     } finally {
       if (prevEnv === undefined) {
         delete process.env.SSE_MAX_BODY_BYTES

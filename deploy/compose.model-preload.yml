@@ -28,19 +28,17 @@ services:
       context: ..
       dockerfile: docker/transcriber.Dockerfile
     environment:
+      - AUTO_PREPARE_MODELS=true
+      - WHISPER_ALLOW_MODEL_DOWNLOAD=true
+      - PREPARE_MODELS_STRICT=${PREPARE_MODELS_STRICT:-true}
+      - MODEL_PULL_RETRIES=${MODEL_PREP_RETRIES:-3}
       - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - WHISPER_MODEL_REVISION=${WHISPER_MODEL_REVISION:-}
       - WHISPER_MODEL_PATH=/models/whisper
     volumes:
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
-    entrypoint:
-      - python
-      - -c
-      - |
-        import os, faster_whisper
-        faster_whisper.download_model(
-            os.environ.get("WHISPER_MODEL", "small"),
-            cache_dir=os.environ.get("WHISPER_MODEL_PATH", "/models/whisper"),
-        )
+      - ../scripts/prepare-whisper-model:/usr/local/bin/prepare-whisper-model:ro
+    entrypoint: ["/bin/sh", "/usr/local/bin/prepare-whisper-model"]
     networks:
       - preload-net
 

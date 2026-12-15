@@ -6,6 +6,7 @@ import hashlib
 import os
 import shutil
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Set
 from uuid import uuid4
@@ -42,6 +43,9 @@ class StoredFileMetadata(BaseModel):
     mime_type: str
     ref_count: int = 1
     quarantine_status: str = "approved"
+    delete_claim_token: Optional[str] = None
+    delete_claim_expires_at: Optional[datetime] = None
+    version: int = 1
 
 
 class VaultStorage:
@@ -179,6 +183,36 @@ class VaultStorage:
         except BaseException:
             tmp_path.unlink(missing_ok=True)
             final_path.unlink(missing_ok=True)
+            raise
+
+    def copy_quarantine_to_original(
+        self, quarantine_path: Path, expected_sha256: str
+    ) -> tuple[str, Path]:
+        """Copia atomicamente arquivo validado da quarentena para originals/<prefix>/<uuid> mantendo a origem."""
+        resolved_q = quarantine_path.resolve()
+        q_root = self.subdir("quarantine").resolve()
+        if not str(resolved_q).startswith(str(q_root) + os.sep):
+            raise ValueError("Arquivo fora da pasta de quarentena.")
+        if not resolved_q.exists():
+            raise FileNotFoundError("Arquivo em quarentena não encontrado.")
+
+        actual_sha = self.compute_sha256(resolved_q)
+        if actual_sha != expected_sha256:
+            raise IntegrityMismatchError("Hash SHA-256 divergiu antes da promoção para originals.")
+
+        storage_key = f"{actual_sha[:2]}/{uuid4().hex}"
+        dest = self.resolve_safe_path("originals", storage_key)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_dest = dest.parent / f".{dest.name}.part"
+        try:
+            with open(resolved_q, "rb") as src, open(tmp_dest, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+                dst.flush()
+                os.fsync(dst.fileno())
+            os.replace(tmp_dest, dest)
+            return storage_key, dest
+        except BaseException:
+            tmp_dest.unlink(missing_ok=True)
             raise
 
     def promote_to_original(self, quarantine_path: Path, expected_sha256: str) -> tuple[str, Path]:

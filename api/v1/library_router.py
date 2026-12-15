@@ -70,7 +70,7 @@ async def list_libraries(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    token_scopes = actor.api_token.scopes if (actor.is_service_account and actor.api_token) else None
+    token_scopes = actor.token_scopes
     visible = []
     for lib_id, lib in list(rt.library.libraries.items()):
         if lib.deleted_at is not None:
@@ -111,6 +111,7 @@ async def create_library(
             kind=payload.kind,
             description=payload.description,
             classification=payload.classification,
+            token_scopes=actor.token_scopes,
         )
         return lib.model_dump(mode="json")
     except PermissionError as exc:
@@ -132,6 +133,7 @@ async def create_folder(
             parent_id=payload.parent_id,
             inherit_permissions=payload.inherit_permissions,
             classification=payload.classification,
+            token_scopes=actor.token_scopes,
         )
         return folder.model_dump(mode="json")
     except KeyError as exc:
@@ -150,7 +152,7 @@ async def list_documents(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    token_scopes = actor.api_token.scopes if (actor.is_service_account and actor.api_token) else None
+    token_scopes = actor.token_scopes
     docs = []
     for doc_id, doc in list(rt.library.documents.items()):
         if not include_trashed and doc.deleted_at is not None:
@@ -355,6 +357,7 @@ async def move_document(
             target_folder_id=payload.target_folder_id,
             all_user_ids=list(rt.auth.users.keys()),
             confirm_access_expansion=payload.confirm_access_expansion,
+            token_scopes=actor.token_scopes,
         )
         rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
@@ -377,6 +380,7 @@ async def update_classification(
             actor_id=actor.actor_id,
             document_id=document_id,
             new_classification=payload.classification,
+            token_scopes=actor.token_scopes,
         )
         rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
@@ -394,7 +398,11 @@ async def trash_document(
 ):
     _ensure_writable(rt)
     try:
-        doc = rt.library.soft_delete_document(actor_id=actor.actor_id, document_id=document_id)
+        doc = rt.library.soft_delete_document(
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            token_scopes=actor.token_scopes,
+        )
         rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
     except KeyError as exc:
@@ -411,7 +419,11 @@ async def restore_document(
 ):
     _ensure_writable(rt)
     try:
-        doc = rt.library.restore_document(actor_id=actor.actor_id, document_id=document_id)
+        doc = rt.library.restore_document(
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            token_scopes=actor.token_scopes,
+        )
         rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
     except KeyError as exc:
@@ -430,7 +442,10 @@ async def purge_document(
     _ensure_writable(rt)
     try:
         rt.library.purge_document(
-            actor_id=actor.actor_id, document_id=document_id, confirmed=confirmed
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            confirmed=confirmed,
+            token_scopes=actor.token_scopes,
         )
         rt.rag.remove_document_index(document_id)
         return {"message": "Documento excluído definitivamente e tombstone registrado."}

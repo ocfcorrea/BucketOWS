@@ -79,6 +79,10 @@ export async function sseProxy(req: NextRequest, upstreamPath: string) {
   const auth = req.headers.get('authorization')
   const origin = req.headers.get('origin')
   const referer = req.headers.get('referer')
+  const xff = req.headers.get('x-forwarded-for')
+  const xRealIp = req.headers.get('x-real-ip')
+  const xfHost = req.headers.get('x-forwarded-host')
+  const xfProto = req.headers.get('x-forwarded-proto')
 
   let upstream: Response
   try {
@@ -86,11 +90,16 @@ export async function sseProxy(req: NextRequest, upstreamPath: string) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        'x-bucketows-via-web-proxy': '1',
         ...(cookie ? { Cookie: cookie } : {}),
         ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
         ...(auth ? { Authorization: auth } : {}),
         ...(origin ? { Origin: origin } : {}),
         ...(referer ? { Referer: referer } : {}),
+        ...(xff ? { 'X-Forwarded-For': xff } : {}),
+        ...(xRealIp ? { 'X-Real-IP': xRealIp } : {}),
+        ...(xfHost ? { 'X-Forwarded-Host': xfHost } : {}),
+        ...(xfProto ? { 'X-Forwarded-Proto': xfProto } : {}),
         Accept: 'text/event-stream',
       },
       body,

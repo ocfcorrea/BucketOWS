@@ -394,6 +394,7 @@ async def simulate_access(
     permission: str = Query(...),
     scope_type: ScopeType = Query(default=ScopeType.SYSTEM),
     scope_id: str = Query(default="system"),
+    token_scopes: Optional[List[str]] = Query(default=None),
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
@@ -407,7 +408,12 @@ async def simulate_access(
     elif scope_type == ScopeType.DOCUMENT and scope_id in rt.library.documents:
         node = rt.library.document_node(scope_id)
 
-    decision = rt.pdp.evaluate(user_id, permission, node)
+    decision = rt.pdp.evaluate(
+        user_id,
+        permission,
+        node,
+        token_scopes=set(token_scopes) if token_scopes is not None else None,
+    )
     return {
         "user_id": user_id,
         "permission": permission,
@@ -658,7 +664,16 @@ async def update_service_account(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
+    will_deactivate = payload.active is False
+    has_config_changes = (
+        payload.library_ids is not None
+        or payload.scopes is not None
+        or payload.active is True
+    )
+    if will_deactivate:
+        require_permission(rt, actor, PermissionCatalog.API_TOKENS_REVOKE)
+    if has_config_changes or not will_deactivate:
+        require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
     try:
         svc = rt.auth.update_service_account(
             service_account_id,
@@ -690,6 +705,8 @@ async def revoke_service_account(
         rt.rag.invalidate_cache(bump_epoch=True)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     return {"service_account_id": service_account_id, "revoked_tokens": revoked}
 
 

@@ -348,8 +348,11 @@ class LibraryService:
         kind: LibraryKind = LibraryKind.PRIVATE,
         description: str = "",
         classification: DataClassification = DataClassification.INTERNAL,
+        token_scopes: Optional[Set[str]] = None,
     ) -> Library:
-        self._require(actor_id, PermissionCatalog.LIBRARIES_CREATE)
+        if actor_id.startswith("service_account:"):
+            raise PermissionError("Contas de serviço não estão autorizadas a criar bibliotecas.")
+        self._require(actor_id, PermissionCatalog.LIBRARIES_CREATE, token_scopes=token_scopes)
         lib = Library(
             name=name.strip(),
             description=description.strip(),
@@ -377,6 +380,7 @@ class LibraryService:
         parent_id: Optional[str] = None,
         inherit_permissions: bool = True,
         classification: Optional[DataClassification] = None,
+        token_scopes: Optional[Set[str]] = None,
     ) -> Folder:
         lib = self.libraries.get(library_id)
         if not lib or lib.deleted_at is not None:
@@ -390,7 +394,9 @@ class LibraryService:
             target_node = self.folder_node(parent_id)
         else:
             target_node = self.library_node(library_id)
-        self._require(actor_id, PermissionCatalog.FOLDERS_CREATE, target_node)
+        self._require(
+            actor_id, PermissionCatalog.FOLDERS_CREATE, target_node, token_scopes=token_scopes
+        )
         folder = Folder(
             library_id=library_id,
             parent_id=parent_id,
@@ -449,6 +455,307 @@ class LibraryService:
             )
             return existing_doc
         return None
+
+    def _rollback_file_reservation(self, file_object_id: str) -> None:
+        """Compensa uma reserva de file_object se a criação da DocumentVersion falhar."""
+        if self.backend is not None:
+            from open_notebook.database.state_store import to_record_id
+
+            try:
+                self.backend.query_with_retry(
+                    """
+                    BEGIN TRANSACTION;
+                    LET $cur = (SELECT ref_count, quarantine_status FROM $rid)[0];
+                    IF $cur != NONE AND $cur.quarantine_status == 'approved' AND $cur.ref_count >= 1 {
+                        LET $next_ref = $cur.ref_count - 1;
+                        UPDATE $rid SET
+                            ref_count = $next_ref,
+                            quarantine_status = IF $next_ref == 0 THEN 'pending_delete' ELSE 'approved' END,
+                            delete_claim_token = IF $next_ref == 0 THEN NONE ELSE delete_claim_token END,
+                            delete_claim_expires_at = IF $next_ref == 0 THEN NONE ELSE delete_claim_expires_at END,
+                            version = (version ?? 1) + 1
+                        WHERE ref_count == $cur.ref_count AND quarantine_status = 'approved'
+                        RETURN AFTER;
+                    };
+                    COMMIT TRANSACTION;
+                    """,
+                    {"rid": to_record_id("file_object", file_object_id)},
+                )
+            except Exception:
+                pass
+            return
+
+        with self._file_ref_lock:
+            fobj = self.file_objects_by_id.get(file_object_id)
+            if fobj and fobj.ref_count >= 1:
+                fobj.ref_count -= 1
+                if fobj.ref_count == 0:
+                    fobj.quarantine_status = QuarantineStatus.PENDING_DELETE.value
+                    fobj.delete_claim_token = None
+                    fobj.delete_claim_expires_at = None
+                fobj.version += 1
+                self.file_objects_by_id[fobj.id] = fobj
+
+    def _reserve_or_promote_file_object(
+        self,
+        *,
+        q_path: Path,
+        sha256: str,
+        content_size: int,
+        mime_type: str,
+    ) -> StoredFileMetadata:
+        """Coordena deduplicação, reserva de referência e promoção sem corrida com exclusão física."""
+        if self.backend is None:
+            with self._file_ref_lock:
+                existing_obj = self.file_objects_by_sha.get(sha256)
+                if existing_obj is not None:
+                    if existing_obj.quarantine_status == QuarantineStatus.APPROVED.value and existing_obj.ref_count >= 1:
+                        target = self.storage.resolve_safe_path("originals", existing_obj.storage_key)
+                        if not target.exists():
+                            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                            existing_obj.storage_key = new_key
+                        q_path.unlink(missing_ok=True)
+                        existing_obj.ref_count += 1
+                        existing_obj.version += 1
+                        self.file_objects_by_id[existing_obj.id] = existing_obj
+                        self.file_objects_by_sha[sha256] = existing_obj
+                        return existing_obj
+                    if existing_obj.quarantine_status == QuarantineStatus.PENDING_DELETE.value and existing_obj.delete_claim_token is None:
+                        target = self.storage.resolve_safe_path("originals", existing_obj.storage_key)
+                        if not target.exists() or self.storage.compute_sha256(target) != sha256:
+                            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                            existing_obj.storage_key = new_key
+                        q_path.unlink(missing_ok=True)
+                        existing_obj.ref_count = 1
+                        existing_obj.quarantine_status = QuarantineStatus.APPROVED.value
+                        existing_obj.delete_claim_token = None
+                        existing_obj.delete_claim_expires_at = None
+                        existing_obj.version += 1
+                        self.file_objects_by_id[existing_obj.id] = existing_obj
+                        self.file_objects_by_sha[sha256] = existing_obj
+                        return existing_obj
+                    if existing_obj.quarantine_status == QuarantineStatus.DELETING.value:
+                        new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                        q_path.unlink(missing_ok=True)
+                        existing_obj.storage_key = new_key
+                        existing_obj.size_bytes = content_size
+                        existing_obj.mime_type = mime_type
+                        existing_obj.ref_count = 1
+                        existing_obj.quarantine_status = QuarantineStatus.APPROVED.value
+                        existing_obj.delete_claim_token = None
+                        existing_obj.delete_claim_expires_at = None
+                        existing_obj.version += 1
+                        self.file_objects_by_id[existing_obj.id] = existing_obj
+                        self.file_objects_by_sha[sha256] = existing_obj
+                        return existing_obj
+                    raise VaultIntegrityError(
+                        f"Estado inválido de file_object durante upload: {existing_obj.quarantine_status}"
+                    )
+
+                storage_key, _ = self.storage.promote_to_original(q_path, sha256)
+                file_obj = StoredFileMetadata(
+                    sha256=sha256,
+                    storage_key=storage_key,
+                    size_bytes=content_size,
+                    mime_type=mime_type,
+                    ref_count=1,
+                    quarantine_status=QuarantineStatus.APPROVED.value,
+                    version=1,
+                )
+                self.file_objects_by_id[file_obj.id] = file_obj
+                self.file_objects_by_sha[sha256] = file_obj
+                return file_obj
+
+        from open_notebook.database.state_store import (
+            _normalize_from_surreal,
+            _prepare_payload,
+            to_record_id,
+        )
+
+        last_conflict = "conflito concorrente de file_object"
+        for _ in range(12):
+            found_rows = self.backend.query(
+                "SELECT * FROM file_object WHERE sha256 = $sha LIMIT 1;",
+                {"sha": sha256},
+            )
+            if found_rows and isinstance(found_rows[0], dict):
+                existing = StoredFileMetadata.model_validate(_normalize_from_surreal(found_rows[0]))
+                frid = to_record_id("file_object", existing.id)
+                cur_ver = int(existing.version or 1)
+
+                if existing.quarantine_status == QuarantineStatus.APPROVED.value:
+                    upd_rows = self.backend.query_with_retry(
+                        """
+                        UPDATE $rid SET
+                            ref_count = ref_count + 1,
+                            version = (version ?? 1) + 1
+                        WHERE quarantine_status = 'approved'
+                          AND ref_count >= 1
+                          AND delete_claim_token = NONE
+                        RETURN AFTER;
+                        """,
+                        {"rid": frid},
+                    )
+                    if (
+                        len(upd_rows) == 1
+                        and isinstance(upd_rows[0], dict)
+                        and str(upd_rows[0].get("quarantine_status") or "") == QuarantineStatus.APPROVED.value
+                        and int(upd_rows[0].get("ref_count") or 0) >= 2
+                        and upd_rows[0].get("delete_claim_token") is None
+                    ):
+                        file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
+                        target = self.storage.resolve_safe_path("originals", file_obj.storage_key)
+                        if not target.exists():
+                            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                            repaired = self.backend.query_with_retry(
+                                "UPDATE $rid SET storage_key = $nk, version = (version ?? 1) + 1 RETURN AFTER;",
+                                {"rid": frid, "nk": new_key},
+                            )
+                            if len(repaired) == 1 and isinstance(repaired[0], dict):
+                                file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(repaired[0]))
+                        q_path.unlink(missing_ok=True)
+                        return file_obj
+                    last_conflict = "UPDATE de incremento ref_count não confirmou reserva"
+                    continue
+
+                if existing.quarantine_status == QuarantineStatus.PENDING_DELETE.value:
+                    upd_rows = self.backend.query_with_retry(
+                        """
+                        UPDATE $rid SET
+                            ref_count = 1,
+                            quarantine_status = 'approved',
+                            delete_claim_token = NONE,
+                            delete_claim_expires_at = NONE,
+                            version = (version ?? 1) + 1
+                        WHERE quarantine_status = 'pending_delete'
+                          AND ref_count = 0
+                          AND delete_claim_token = NONE
+                          AND (version ?? 1) = $ver
+                        RETURN AFTER;
+                        """,
+                        {"rid": frid, "ver": cur_ver},
+                    )
+                    if (
+                        len(upd_rows) == 1
+                        and isinstance(upd_rows[0], dict)
+                        and str(upd_rows[0].get("quarantine_status") or "") == QuarantineStatus.APPROVED.value
+                        and int(upd_rows[0].get("ref_count") or 0) == 1
+                    ):
+                        file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
+                        target = self.storage.resolve_safe_path("originals", file_obj.storage_key)
+                        if not target.exists() or self.storage.compute_sha256(target) != sha256:
+                            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                            repaired = self.backend.query_with_retry(
+                                """
+                                UPDATE $rid SET
+                                    storage_key = $nk,
+                                    size_bytes = $sz,
+                                    mime_type = $mime,
+                                    version = (version ?? 1) + 1
+                                RETURN AFTER;
+                                """,
+                                {"rid": frid, "nk": new_key, "sz": content_size, "mime": mime_type},
+                            )
+                            if len(repaired) == 1 and isinstance(repaired[0], dict):
+                                file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(repaired[0]))
+                        q_path.unlink(missing_ok=True)
+                        return file_obj
+                    last_conflict = "conflito ao recuperar registro pending_delete"
+                    continue
+
+                if existing.quarantine_status == QuarantineStatus.DELETING.value:
+                    # Nunca reutiliza storage_key sob exclusão física ativa: promove cópia nova com UUID único
+                    new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                    try:
+                        upd_rows = self.backend.query_with_retry(
+                            """
+                            UPDATE $rid SET
+                                storage_key = $nk,
+                                size_bytes = $sz,
+                                mime_type = $mime,
+                                ref_count = 1,
+                                quarantine_status = 'approved',
+                                delete_claim_token = NONE,
+                                delete_claim_expires_at = NONE,
+                                version = (version ?? 1) + 1
+                            WHERE quarantine_status = 'deleting'
+                              AND (version ?? 1) = $ver
+                            RETURN AFTER;
+                            """,
+                            {
+                                "rid": frid,
+                                "nk": new_key,
+                                "sz": content_size,
+                                "mime": mime_type,
+                                "ver": cur_ver,
+                            },
+                        )
+                    except Exception:
+                        self.storage.delete_original_if_unreferenced(new_key, 0)
+                        raise
+                    if (
+                        len(upd_rows) == 1
+                        and isinstance(upd_rows[0], dict)
+                        and str(upd_rows[0].get("storage_key") or "") == new_key
+                        and str(upd_rows[0].get("quarantine_status") or "") == QuarantineStatus.APPROVED.value
+                        and int(upd_rows[0].get("ref_count") or 0) == 1
+                    ):
+                        q_path.unlink(missing_ok=True)
+                        return StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
+                    # Outro processo concluiu DELETE ou venceu o CAS: remove cópia não referenciada e reitera
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    last_conflict = "conflito ao substituir registro em deleting"
+                    continue
+
+                raise VaultIntegrityError(
+                    f"Estado inválido de file_object durante upload: {existing.quarantine_status}"
+                )
+
+            # Nenhum registro existente para o SHA-256: promove cópia isolada e executa CREATE exclusivo
+            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+            candidate = StoredFileMetadata(
+                sha256=sha256,
+                storage_key=new_key,
+                size_bytes=content_size,
+                mime_type=mime_type,
+                ref_count=1,
+                quarantine_status=QuarantineStatus.APPROVED.value,
+                delete_claim_token=None,
+                delete_claim_expires_at=None,
+                version=1,
+            )
+            payload = _prepare_payload("file_object", candidate.model_dump(mode="python"))
+            try:
+                created = self.backend.query(
+                    "CREATE $rid CONTENT $data RETURN AFTER;",
+                    {"rid": to_record_id("file_object", candidate.id), "data": payload},
+                )
+            except Exception as exc:
+                self.storage.delete_original_if_unreferenced(new_key, 0)
+                low = str(exc).lower()
+                if any(
+                    marker in low
+                    for marker in ("already contains", "already exists", "unique", "idx_file_object_sha", "conflict")
+                ):
+                    last_conflict = str(exc)
+                    continue
+                raise
+
+            if (
+                len(created) == 1
+                and isinstance(created[0], dict)
+                and str(created[0].get("sha256") or "") == sha256
+                and str(created[0].get("storage_key") or "") == new_key
+            ):
+                q_path.unlink(missing_ok=True)
+                return StoredFileMetadata.model_validate(_normalize_from_surreal(created[0]))
+            self.storage.delete_original_if_unreferenced(new_key, 0)
+            last_conflict = "CREATE de file_object não retornou confirmação"
+
+        q_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Falha ao confirmar reserva persistente de arquivo após tentativas concorrentes ({last_conflict})."
+        )
 
     def upload_document(
         self,
@@ -515,78 +822,62 @@ class LibraryService:
             )
             return doc, verdict
 
-        # Deduplicação segura por SHA-256 sem vazar existência para outros usuários
-        with self._file_ref_lock:
-            existing_obj = self.file_objects_by_sha.get(sha256)
-            if existing_obj is not None:
-                q_path.unlink(missing_ok=True)
-                if self.backend is not None:
-                    from open_notebook.database.state_store import (
-                        _normalize_from_surreal,
-                        to_record_id,
-                    )
-
-                    rows = self.backend.query_with_retry(
-                        "UPDATE $rid SET ref_count += 1 RETURN AFTER;",
-                        {"rid": to_record_id("file_object", existing_obj.id)},
-                    )
-                    if rows and isinstance(rows[0], dict):
-                        file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(rows[0]))
-                    else:
-                        existing_obj.ref_count += 1
-                        file_obj = existing_obj
-                else:
-                    existing_obj.ref_count += 1
-                    self.file_objects_by_id[existing_obj.id] = existing_obj
-                    file_obj = existing_obj
-            else:
-                storage_key, _ = self.storage.promote_to_original(q_path, sha256)
-                file_obj = StoredFileMetadata(
-                    sha256=sha256,
-                    storage_key=storage_key,
-                    size_bytes=content_size,
-                    mime_type=verdict.detected_mime,
-                    ref_count=1,
-                )
-                self.file_objects_by_id[file_obj.id] = file_obj
-                if self.backend is None:
-                    self.file_objects_by_sha[sha256] = file_obj
-
-        if existing_document_id:
-            doc = self.documents[existing_document_id]
-            self._require(actor_id, PermissionCatalog.DOCUMENTS_MANAGE_VERSIONS, self.document_node(doc.id))
-            next_num = len(doc.version_ids) + 1
-        else:
-            doc = Document(
-                library_id=library_id,
-                folder_id=folder_id,
-                title=(title or Path(filename).stem).strip(),
-                original_filename=Path(filename).name,
-                format=ext,
-                owner_id=actor_id,
-                classification=classification,
-                tags=tags or [],
-                status=DocumentStatus.QUEUED,
-                quarantine_status=QuarantineStatus.APPROVED,
-                quarantine_reason=verdict.reason,
+        # Deduplicação e reserva persistente coordenada por SHA-256 (FIX-02)
+        try:
+            file_obj = self._reserve_or_promote_file_object(
+                q_path=q_path,
+                sha256=sha256,
+                content_size=content_size,
+                mime_type=verdict.detected_mime,
             )
-            next_num = 1
-            self.documents[doc.id] = doc
+        except Exception:
+            q_path.unlink(missing_ok=True)
+            raise
 
-        ver = DocumentVersion(
-            document_id=doc.id,
-            version_number=next_num,
-            file_object_id=file_obj.id,
-            sha256=sha256,
-            size_bytes=content_size,
-            mime_type=verdict.detected_mime,
-            created_by=actor_id,
-        )
-        self.versions[ver.id] = ver
-        doc.version_ids.append(ver.id)
-        doc.current_version_id = ver.id
-        doc.updated_at = datetime.now(timezone.utc)
-        self.documents[doc.id] = doc
+        try:
+            if existing_document_id:
+                doc = self.documents[existing_document_id]
+                self._require(
+                    actor_id,
+                    PermissionCatalog.DOCUMENTS_MANAGE_VERSIONS,
+                    self.document_node(doc.id),
+                    token_scopes=token_scopes,
+                )
+                next_num = len(doc.version_ids) + 1
+            else:
+                doc = Document(
+                    library_id=library_id,
+                    folder_id=folder_id,
+                    title=(title or Path(filename).stem).strip(),
+                    original_filename=Path(filename).name,
+                    format=ext,
+                    owner_id=actor_id,
+                    classification=classification,
+                    tags=tags or [],
+                    status=DocumentStatus.QUEUED,
+                    quarantine_status=QuarantineStatus.APPROVED,
+                    quarantine_reason=verdict.reason,
+                )
+                next_num = 1
+                self.documents[doc.id] = doc
+
+            ver = DocumentVersion(
+                document_id=doc.id,
+                version_number=next_num,
+                file_object_id=file_obj.id,
+                sha256=sha256,
+                size_bytes=content_size,
+                mime_type=verdict.detected_mime,
+                created_by=actor_id,
+            )
+            self.versions[ver.id] = ver
+            doc.version_ids.append(ver.id)
+            doc.current_version_id = ver.id
+            doc.updated_at = datetime.now(timezone.utc)
+            self.documents[doc.id] = doc
+        except Exception:
+            self._rollback_file_reservation(file_obj.id)
+            raise
 
         self.audit.record(
             action="documents.upload",
@@ -639,9 +930,15 @@ class LibraryService:
         actor_id: str,
         document_id: str,
         new_classification: DataClassification,
+        token_scopes: Optional[Set[str]] = None,
     ) -> Document:
         doc = self.documents[document_id]
-        self._require(actor_id, PermissionCatalog.DOCUMENTS_MANAGE_ACCESS, self.document_node(document_id))
+        self._require(
+            actor_id,
+            PermissionCatalog.DOCUMENTS_MANAGE_ACCESS,
+            self.document_node(document_id),
+            token_scopes=token_scopes,
+        )
         old = self.effective_classification(document_id)
         now = datetime.now(timezone.utc)
         updated = self.documents.patch(
@@ -692,12 +989,13 @@ class LibraryService:
         target_folder_id: Optional[str] = None,
         all_user_ids: Optional[List[str]] = None,
         confirm_access_expansion: bool = False,
+        token_scopes: Optional[Set[str]] = None,
     ) -> Document:
         doc = self.documents.get(document_id)
         if not doc or doc.deleted_at is not None or doc.status == DocumentStatus.PENDING_DELETE:
             raise KeyError("Documento foi excluído ou não está disponível para movimentação.")
         src_node = self.document_node(document_id)
-        self._require(actor_id, PermissionCatalog.DOCUMENTS_MOVE, src_node)
+        self._require(actor_id, PermissionCatalog.DOCUMENTS_MOVE, src_node, token_scopes=token_scopes)
 
         target_lib = self.libraries.get(target_library_id)
         if not target_lib or target_lib.deleted_at is not None:
@@ -712,7 +1010,7 @@ class LibraryService:
         else:
             dst_node = self.library_node(target_library_id)
 
-        self._require(actor_id, PermissionCatalog.DOCUMENTS_UPLOAD, dst_node)
+        self._require(actor_id, PermissionCatalog.DOCUMENTS_UPLOAD, dst_node, token_scopes=token_scopes)
 
         evaluated_users = [
             uid for uid in self._resolve_user_universe(all_user_ids) if uid != actor_id
@@ -749,9 +1047,20 @@ class LibraryService:
         )
         return doc
 
-    def soft_delete_document(self, *, actor_id: str, document_id: str) -> Document:
+    def soft_delete_document(
+        self,
+        *,
+        actor_id: str,
+        document_id: str,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> Document:
         doc = self.documents[document_id]
-        self._require(actor_id, PermissionCatalog.DOCUMENTS_DELETE, self.document_node(document_id))
+        self._require(
+            actor_id,
+            PermissionCatalog.DOCUMENTS_DELETE,
+            self.document_node(document_id),
+            token_scopes=token_scopes,
+        )
         now = datetime.now(timezone.utc)
         purge_at = now + timedelta(days=self.TRASH_RETENTION_DAYS)
         updated = self.documents.patch(
@@ -779,13 +1088,24 @@ class LibraryService:
         )
         return doc
 
-    def restore_document(self, *, actor_id: str, document_id: str) -> Document:
+    def restore_document(
+        self,
+        *,
+        actor_id: str,
+        document_id: str,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> Document:
         doc = self.documents.get(document_id)
         if not doc:
             raise KeyError("Documento não encontrado.")
         if doc.status == DocumentStatus.PENDING_DELETE:
             raise ValueError("Documento em processo de exclusão definitiva não pode ser restaurado.")
-        self._require(actor_id, PermissionCatalog.DOCUMENTS_RESTORE, self.document_node(document_id))
+        self._require(
+            actor_id,
+            PermissionCatalog.DOCUMENTS_RESTORE,
+            self.document_node(document_id),
+            token_scopes=token_scopes,
+        )
         restored_status = (
             DocumentStatus.READY
             if doc.quarantine_status == QuarantineStatus.APPROVED
@@ -818,30 +1138,209 @@ class LibraryService:
         )
         return doc
 
-    def cleanup_pending_unlinks(self) -> int:
-        """Executa limpeza durável de arquivos físicos marcados como `pending_delete` sem versões ativas."""
+    def cleanup_pending_unlinks(
+        self,
+        *,
+        lease_seconds: int = 60,
+        raise_on_unlink_error: bool = False,
+    ) -> int:
+        """Executa limpeza física sob reivindicação exclusiva persistente (`deleting` + `delete_claim_token`)."""
         removed = 0
-        referenced_ids = {v.file_object_id for v in self.versions.values()}
-        for fobj in list(self.file_objects_by_id.values()):
-            if fobj.quarantine_status != QuarantineStatus.PENDING_DELETE:
-                continue
-            if int(fobj.ref_count) > 0 or fobj.id in referenced_ids:
-                continue
-            self.storage.delete_original_if_unreferenced(fobj.storage_key, 0)
-            self.file_objects_by_id.pop(fobj.id, None)
-            if self.backend is None:
-                self.file_objects_by_sha.pop(fobj.sha256, None)
+        if self.backend is not None:
+            from open_notebook.database.state_store import (
+                _normalize_from_surreal,
+                to_record_id,
+            )
+
+            try:
+                candidates = self.backend.query(
+                    """
+                    SELECT * FROM file_object
+                    WHERE quarantine_status IN ['pending_delete', 'deleting']
+                      AND ref_count = 0;
+                    """
+                )
+            except Exception:
+                return 0
+
+            for raw_row in candidates:
+                if not isinstance(raw_row, dict):
+                    continue
+                fobj = StoredFileMetadata.model_validate(_normalize_from_surreal(raw_row))
+                frid = to_record_id("file_object", fobj.id)
+                claim_token = f"del:{uuid4().hex}"
+                lease_until = datetime.now(timezone.utc) + timedelta(seconds=max(5, int(lease_seconds)))
+                try:
+                    self.backend.query_with_retry(
+                        """
+                        BEGIN TRANSACTION;
+                        LET $refs = (SELECT count() AS c FROM document_version WHERE file_object_id = $frid GROUP ALL);
+                        LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+                        IF $ref_total > 0 {
+                            THROW "FILE_STILL_REFERENCED";
+                        };
+                        LET $claimed = (
+                            UPDATE $frid SET
+                                quarantine_status = 'deleting',
+                                delete_claim_token = $ctok,
+                                delete_claim_expires_at = $lease,
+                                version = (version ?? 1) + 1
+                            WHERE ref_count = 0
+                              AND (
+                                (quarantine_status = 'pending_delete' AND delete_claim_token = NONE)
+                                OR (quarantine_status = 'deleting' AND delete_claim_expires_at != NONE AND delete_claim_expires_at <= time::now())
+                              )
+                            RETURN AFTER
+                        );
+                        IF array::len($claimed) != 1 {
+                            THROW "DELETE_CLAIM_CONFLICT";
+                        };
+                        COMMIT TRANSACTION;
+                        """,
+                        {"frid": frid, "ctok": claim_token, "lease": lease_until},
+                    )
+                except Exception:
+                    continue
+
+                # Confirma explicitamente propriedade exclusiva da exclusão antes de tocar no disco
+                verified = self.backend.get_by_id(fobj.id, table="file_object")
+                if not isinstance(verified, dict):
+                    continue
+                if (
+                    str(verified.get("quarantine_status") or "") != QuarantineStatus.DELETING.value
+                    or str(verified.get("delete_claim_token") or "") != claim_token
+                    or int(verified.get("ref_count") or 0) != 0
+                ):
+                    continue
+                claimed_storage_key = str(verified.get("storage_key") or "").strip()
+                if not claimed_storage_key:
+                    continue
+
+                try:
+                    self.storage.delete_original_if_unreferenced(claimed_storage_key, 0)
+                except Exception as exc:
+                    # Reverte claim para pending_delete para retomada segura sem perder o registro
+                    try:
+                        self.backend.query_with_retry(
+                            """
+                            UPDATE $frid SET
+                                quarantine_status = 'pending_delete',
+                                delete_claim_token = NONE,
+                                delete_claim_expires_at = NONE,
+                                version = (version ?? 1) + 1
+                            WHERE quarantine_status = 'deleting'
+                              AND delete_claim_token = $ctok;
+                            """,
+                            {"frid": frid, "ctok": claim_token},
+                        )
+                    except Exception:
+                        pass
+                    self.audit.record(
+                        action="vault.cleanup.unlink_failed",
+                        resource_type="file_object",
+                        resource_id=fobj.id,
+                        outcome="denied",
+                        reason=f"Falha ao remover arquivo físico '{claimed_storage_key}': {exc}",
+                    )
+                    if raise_on_unlink_error:
+                        raise
+                    continue
+
+                # Remove metadado somente se o claim exclusivo ainda pertencer a esta execução
+                self.backend.query_with_retry(
+                    """
+                    DELETE $frid
+                    WHERE quarantine_status = 'deleting'
+                      AND delete_claim_token = $ctok
+                      AND ref_count = 0
+                    RETURN BEFORE;
+                    """,
+                    {"frid": frid, "ctok": claim_token},
+                )
+                removed += 1
+            return removed
+
+        now = datetime.now(timezone.utc)
+        while True:
+            claimed: Optional[Tuple[str, str, str, str]] = None
+            with self._file_ref_lock:
+                referenced_ids = {v.file_object_id for v in self.versions.values()}
+                for fobj in list(self.file_objects_by_id.values()):
+                    if int(fobj.ref_count) > 0 or fobj.id in referenced_ids:
+                        continue
+                    can_claim = (
+                        fobj.quarantine_status == QuarantineStatus.PENDING_DELETE.value
+                        and fobj.delete_claim_token is None
+                    ) or (
+                        fobj.quarantine_status == QuarantineStatus.DELETING.value
+                        and fobj.delete_claim_expires_at is not None
+                        and fobj.delete_claim_expires_at <= now
+                    )
+                    if not can_claim:
+                        continue
+                    claim_token = f"del:{uuid4().hex}"
+                    fobj.quarantine_status = QuarantineStatus.DELETING.value
+                    fobj.delete_claim_token = claim_token
+                    fobj.delete_claim_expires_at = now + timedelta(seconds=max(5, int(lease_seconds)))
+                    fobj.version += 1
+                    self.file_objects_by_id[fobj.id] = fobj
+                    self.file_objects_by_sha[fobj.sha256] = fobj
+                    claimed = (fobj.id, fobj.sha256, fobj.storage_key, claim_token)
+                    break
+            if claimed is None:
+                break
+            f_id, f_sha, f_key, ctok = claimed
+            try:
+                self.storage.delete_original_if_unreferenced(f_key, 0)
+            except Exception as exc:
+                with self._file_ref_lock:
+                    cur = self.file_objects_by_id.get(f_id)
+                    if cur and cur.delete_claim_token == ctok and cur.quarantine_status == QuarantineStatus.DELETING.value:
+                        cur.quarantine_status = QuarantineStatus.PENDING_DELETE.value
+                        cur.delete_claim_token = None
+                        cur.delete_claim_expires_at = None
+                        cur.version += 1
+                        self.file_objects_by_id[f_id] = cur
+                        self.file_objects_by_sha[f_sha] = cur
+                self.audit.record(
+                    action="vault.cleanup.unlink_failed",
+                    resource_type="file_object",
+                    resource_id=f_id,
+                    outcome="denied",
+                    reason=f"Falha ao remover arquivo físico '{f_key}': {exc}",
+                )
+                if raise_on_unlink_error:
+                    raise
+                break
+            with self._file_ref_lock:
+                cur = self.file_objects_by_id.get(f_id)
+                if (
+                    cur
+                    and cur.quarantine_status == QuarantineStatus.DELETING.value
+                    and cur.delete_claim_token == ctok
+                    and int(cur.ref_count) == 0
+                ):
+                    self.file_objects_by_id.pop(f_id, None)
+                    if self.file_objects_by_sha.get(f_sha) is cur:
+                        self.file_objects_by_sha.pop(f_sha, None)
             removed += 1
         return removed
 
-    def purge_document(self, *, actor_id: str, document_id: str, confirmed: bool = False) -> None:
+    def purge_document(
+        self,
+        *,
+        actor_id: str,
+        document_id: str,
+        confirmed: bool = False,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> None:
         if not confirmed:
             raise ValueError("Exclusão definitiva exige confirmação explícita.")
         doc = self.documents.get(document_id)
         if not doc:
             raise KeyError("Documento não encontrado.")
         node = self.document_node(document_id)
-        self._require(actor_id, PermissionCatalog.DOCUMENTS_PURGE, node)
+        self._require(actor_id, PermissionCatalog.DOCUMENTS_PURGE, node, token_scopes=token_scopes)
 
         with self._file_ref_lock:
             now = datetime.now(timezone.utc)
@@ -883,11 +1382,19 @@ class LibraryService:
                                 BEGIN TRANSACTION;
                                 LET $dv = (DELETE $vrid RETURN BEFORE);
                                 IF array::len($dv) == 1 {
+                                    LET $cur = (SELECT ref_count, quarantine_status FROM $frid)[0];
+                                    IF $cur == NONE OR $cur.quarantine_status != 'approved' OR $cur.ref_count < 1 {
+                                        THROW "REF_COUNT_INVALID";
+                                    };
+                                    LET $next_ref = $cur.ref_count - 1;
                                     LET $fo = (
                                         UPDATE $frid SET
-                                            ref_count = math::max([0, ref_count - 1]),
-                                            quarantine_status = IF ref_count <= 1 THEN 'pending_delete' ELSE quarantine_status END
-                                        WHERE ref_count >= 1
+                                            ref_count = $next_ref,
+                                            quarantine_status = IF $next_ref == 0 THEN 'pending_delete' ELSE 'approved' END,
+                                            delete_claim_token = IF $next_ref == 0 THEN NONE ELSE delete_claim_token END,
+                                            delete_claim_expires_at = IF $next_ref == 0 THEN NONE ELSE delete_claim_expires_at END,
+                                            version = (version ?? 1) + 1
+                                        WHERE ref_count == $cur.ref_count AND quarantine_status = 'approved'
                                         RETURN AFTER
                                     );
                                     IF array::len($fo) != 1 {
@@ -919,15 +1426,19 @@ class LibraryService:
                         if ver_id in self.versions:
                             fobj.ref_count -= 1
                             if fobj.ref_count == 0:
-                                fobj.quarantine_status = QuarantineStatus.PENDING_DELETE
+                                fobj.quarantine_status = QuarantineStatus.PENDING_DELETE.value
+                                fobj.delete_claim_token = None
+                                fobj.delete_claim_expires_at = None
+                            fobj.version += 1
                             self.file_objects_by_id[fobj.id] = fobj
+                            self.file_objects_by_sha[fobj.sha256] = fobj
                             self.versions.pop(ver_id, None)
                 else:
                     self.versions.pop(ver_id, None)
 
             # Remove metadado do documento antes de executar a fila durável de unlink físico
             self.documents.pop(document_id, None)
-            self.cleanup_pending_unlinks()
+            self.cleanup_pending_unlinks(raise_on_unlink_error=True)
 
             self.audit.record(
                 action="documents.purge",

@@ -126,6 +126,7 @@ DATETIME_FIELDS: FrozenSet[str] = frozenset(
         "acquired_at",
         "executed_at",
         "backup_quiesce_until",
+        "delete_claim_expires_at",
     }
 )
 

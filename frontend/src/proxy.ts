@@ -47,9 +47,13 @@ export function proxy(request: NextRequest) {
   }
 
   // Para chamadas /api/*, encaminha marcador indicando origem via proxy web público
+  // e remove cabeçalhos exclusivos de coordenação interna contra falsificação externa
   if (normalizedPath === '/api' || normalizedPath.startsWith('/api/')) {
     const apiHeaders = new Headers(request.headers)
     apiHeaders.set('x-bucketows-via-web-proxy', '1')
+    apiHeaders.delete('x-backup-coord-token')
+    apiHeaders.delete('x-backup-owner-token')
+    apiHeaders.delete('x-backup-fencing-token')
     return NextResponse.next({ request: { headers: apiHeaders } })
   }
 

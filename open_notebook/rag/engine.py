@@ -80,6 +80,7 @@ class SearchHit(BaseModel):
     lexical_score: float = 0.0
     vector_score: float = 0.0
     classification: DataClassification = DataClassification.INTERNAL
+    generation_id: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -268,15 +269,19 @@ class IsolatedRAGEngine:
         *,
         user_id: str,
         permission_epoch: int,
+        remote_epoch: int,
         query: str,
         allowed_doc_ids: List[str],
+        doc_generations: List[Tuple[str, str]],
         require_external_compatible: bool,
     ) -> str:
         payload = {
             "u": user_id,
             "pe": permission_epoch,
+            "re": remote_epoch,
             "q": normalize_pt_text(query),
             "docs": sorted(allowed_doc_ids),
+            "gens": doc_generations,
             "ext": require_external_compatible,
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
@@ -316,22 +321,33 @@ class IsolatedRAGEngine:
         if not allowed_doc_ids:
             return []
 
-        effective_epoch = self.get_permission_epoch(permission_epoch)
+        remote_epoch = self.get_permission_epoch(permission_epoch)
+        docs_snapshot = {
+            did: self.library_service.documents.get(did) for did in sorted(allowed_doc_ids)
+        }
+        doc_generations = [
+            (did, str(doc.active_generation_id or ""))
+            for did, doc in docs_snapshot.items()
+            if doc is not None
+        ]
         cache_key = self._cache_key(
             user_id=user_id,
-            permission_epoch=effective_epoch,
+            permission_epoch=permission_epoch,
+            remote_epoch=remote_epoch,
             query=query,
             allowed_doc_ids=allowed_doc_ids,
+            doc_generations=doc_generations,
             require_external_compatible=require_external_compatible,
         )
         if cache_key in self._cache:
-            # RG05-016: revalida classificação e política em tempo real mesmo em cache hit
+            # RG05-016 / FIX-03: revalida classificação, política e geração ativa em tempo real mesmo em cache hit
             revalidated: List[SearchHit] = []
             allowed_set = set(allowed_doc_ids)
+            stale_generation = False
             for hit in self._cache[cache_key]:
                 if hit.document_id not in allowed_set:
                     continue
-                doc = self.library_service.documents.get(hit.document_id)
+                doc = docs_snapshot.get(hit.document_id) or self.library_service.documents.get(hit.document_id)
                 if (
                     not doc
                     or doc.deleted_at is not None
@@ -339,6 +355,9 @@ class IsolatedRAGEngine:
                     or doc.quarantine_status != QuarantineStatus.APPROVED
                 ):
                     continue
+                if doc.active_generation_id is not None and hit.generation_id != doc.active_generation_id:
+                    stale_generation = True
+                    break
                 live_class = self.library_service.effective_classification(doc.id)
                 live_pol = self.library_service.effective_privacy_policy(doc.id)
                 if not live_pol.indexing_allowed:
@@ -351,8 +370,10 @@ class IsolatedRAGEngine:
                     revalidated.append(hit.model_copy(update={"classification": live_class}))
                 else:
                     revalidated.append(hit)
-            self._cache[cache_key] = revalidated
-            return revalidated[:limit]
+            if not stale_generation:
+                self._cache[cache_key] = revalidated
+                return revalidated[:limit]
+            self._cache.pop(cache_key, None)
 
         q_tokens = set(tokenize_for_bm25(query))
         lexical_ranked: List[Tuple[IndexedChunk, float]] = []
@@ -500,6 +521,7 @@ class IsolatedRAGEngine:
                     lexical_score=round(l_score, 4),
                     vector_score=round(v_score, 4),
                     classification=eff_class,
+                    generation_id=chunk.generation_id,
                 )
             )
 

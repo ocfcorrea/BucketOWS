@@ -406,6 +406,8 @@ class PolicyDecisionPoint:
             P.DOCUMENTS_READ,
             P.DOCUMENTS_DOWNLOAD,
             P.DOCUMENTS_PREVIEW,
+            P.DOCUMENTS_EXPORT,
+            P.DOCUMENTS_READ_METADATA,
             P.LIBRARIES_READ,
             P.LIBRARIES_MANAGE_ACCESS,
         )
@@ -428,7 +430,14 @@ class PolicyDecisionPoint:
                 f_node = library_service.folder_node(fid)  # type: ignore[attr-defined]
             except Exception:
                 continue
-            for perm in (P.DOCUMENTS_READ, P.DOCUMENTS_DOWNLOAD, P.FOLDERS_READ):
+            for perm in (
+                P.DOCUMENTS_READ,
+                P.DOCUMENTS_DOWNLOAD,
+                P.DOCUMENTS_PREVIEW,
+                P.DOCUMENTS_EXPORT,
+                P.DOCUMENTS_READ_METADATA,
+                P.FOLDERS_READ,
+            ):
                 if (
                     self.evaluate(target_user_id, perm, f_node).allowed
                     and not self.evaluate(actor_id, perm, f_node).allowed
@@ -444,6 +453,7 @@ class PolicyDecisionPoint:
             for perm in (
                 P.DOCUMENTS_READ,
                 P.DOCUMENTS_DOWNLOAD,
+                P.DOCUMENTS_PREVIEW,
                 P.DOCUMENTS_READ_METADATA,
                 P.DOCUMENTS_EXPORT,
             ):
@@ -621,9 +631,13 @@ class PolicyDecisionPoint:
                 "denied",
                 f"Permissão '{permission}' não permitida para contas de serviço.",
             )
-        effective_scopes = set(svc.scopes)
-        if token_scopes is not None:
-            effective_scopes &= set(token_scopes)
+        if token_scopes is None:
+            return AccessDecision(
+                False,
+                "denied",
+                "Escopos do token de serviço obrigatórios (negação padrão).",
+            )
+        effective_scopes = set(svc.scopes) & set(token_scopes)
         if permission not in effective_scopes:
             return AccessDecision(
                 False,

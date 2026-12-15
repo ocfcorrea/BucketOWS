@@ -6,8 +6,10 @@ import hmac
 import ipaddress
 import os
 import re
+import socket
+import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import urlparse
@@ -30,22 +32,76 @@ def redact_sensitive_text(value: str) -> str:
     return _AUTH_HEADER_RE.sub(r"\1[REDACTED]", masked)
 
 
-def _parse_trusted_proxy_networks(raw: Optional[str] = None) -> List[ipaddress._BaseNetwork]:
-    spec = (raw if raw is not None else os.environ.get("TRUSTED_PROXY_IPS", "")).strip()
+_TRUSTED_HOST_CACHE_LOCK = threading.Lock()
+_TRUSTED_HOST_CACHE: Dict[str, Tuple[float, List[ipaddress._BaseNetwork]]] = {}
+_TRUSTED_HOST_TTL_SECONDS = 30.0
+
+
+def _resolve_trusted_proxy_hosts(raw_hosts: Optional[str] = None) -> List[ipaddress._BaseNetwork]:
+    """Resolve hostnames internos explícitos (ex.: `bucketows-web`) para redes /32 ou /128 com cache curto."""
+    spec = (raw_hosts if raw_hosts is not None else os.environ.get("TRUSTED_PROXY_HOSTS", "")).strip()
     if not spec:
         return []
-    networks: List[ipaddress._BaseNetwork] = []
+    now = time.monotonic()
+    with _TRUSTED_HOST_CACHE_LOCK:
+        cached = _TRUSTED_HOST_CACHE.get(spec)
+        if cached is not None and cached[0] > now:
+            return list(cached[1])
+
+    resolved: List[ipaddress._BaseNetwork] = []
+    seen: Set[str] = set()
     for item in spec.split(","):
-        candidate = item.strip()
-        if not candidate:
+        host = item.strip()
+        if not host:
             continue
-        if candidate in ("*", "0.0.0.0/0", "::/0"):
-            logger.warning("TRUSTED_PROXY_IPS não aceita wildcard '{}'; ignorado por segurança.", candidate)
+        if host in ("*", "0.0.0.0", "::", "0.0.0.0/0", "::/0"):
+            logger.warning("TRUSTED_PROXY_HOSTS não aceita wildcard '{}'; ignorado.", host)
             continue
         try:
-            networks.append(ipaddress.ip_network(candidate, strict=False))
-        except ValueError:
-            logger.warning("Entrada inválida em TRUSTED_PROXY_IPS ignorada: '{}'.", candidate)
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError:
+            continue
+        for info in infos:
+            addr_str = str(info[4][0])
+            if addr_str in seen:
+                continue
+            try:
+                ip_obj = ipaddress.ip_address(addr_str)
+                net = ipaddress.ip_network(f"{ip_obj}/{ip_obj.max_prefixlen}", strict=False)
+                seen.add(addr_str)
+                resolved.append(net)
+            except ValueError:
+                continue
+
+    with _TRUSTED_HOST_CACHE_LOCK:
+        _TRUSTED_HOST_CACHE[spec] = (now + _TRUSTED_HOST_TTL_SECONDS, resolved)
+    return list(resolved)
+
+
+def _clear_trusted_proxy_host_cache() -> None:
+    with _TRUSTED_HOST_CACHE_LOCK:
+        _TRUSTED_HOST_CACHE.clear()
+
+
+def _parse_trusted_proxy_networks(
+    raw: Optional[str] = None,
+    raw_hosts: Optional[str] = None,
+) -> List[ipaddress._BaseNetwork]:
+    spec = (raw if raw is not None else os.environ.get("TRUSTED_PROXY_IPS", "")).strip()
+    networks: List[ipaddress._BaseNetwork] = []
+    if spec:
+        for item in spec.split(","):
+            candidate = item.strip()
+            if not candidate:
+                continue
+            if candidate in ("*", "0.0.0.0/0", "::/0"):
+                logger.warning("TRUSTED_PROXY_IPS não aceita wildcard '{}'; ignorado por segurança.", candidate)
+                continue
+            try:
+                networks.append(ipaddress.ip_network(candidate, strict=False))
+            except ValueError:
+                logger.warning("Entrada inválida em TRUSTED_PROXY_IPS ignorada: '{}'.", candidate)
+    networks.extend(_resolve_trusted_proxy_hosts(raw_hosts))
     return networks
 
 
@@ -76,15 +132,20 @@ def resolve_client_ip(request: Request) -> str:
             try:
                 hop_addr = ipaddress.ip_address(raw_hop)
             except ValueError:
-                continue
+                # Salto inválido interrompe a cadeia de confiança para impedir spoofing à esquerda
+                return peer
             if any(hop_addr in net for net in trusted):
                 continue
             return str(hop_addr)
+        # Se todos os saltos pertencem a proxies confiáveis, não aceitar cabeçalhos arbitrários à esquerda
+        return peer
 
     x_real = request.headers.get("x-real-ip", "").strip()
     if x_real:
         try:
-            return str(ipaddress.ip_address(x_real))
+            real_addr = ipaddress.ip_address(x_real)
+            if not any(real_addr in net for net in trusted):
+                return str(real_addr)
         except ValueError:
             pass
     return peer
@@ -275,7 +336,7 @@ class AttemptRecord:
 
 
 class LoginRateLimiter:
-    """Proteção contra força bruta e credential stuffing sem permitir bloqueio permanente."""
+    """Proteção contra força bruta e credential stuffing com memória estritamente limitada."""
 
     def __init__(
         self,
@@ -285,65 +346,138 @@ class LoginRateLimiter:
         window_seconds: int = 300,
         base_lockout_seconds: int = 60,
         max_lockout_seconds: int = 900,
+        max_ip_entries: int = 4096,
+        max_account_entries: int = 8192,
+        prune_batch_size: int = 256,
+        prune_interval_seconds: float = 30.0,
     ) -> None:
         self.max_attempts_per_ip = max_attempts_per_ip
         self.max_attempts_per_account = max_attempts_per_account
         self.window_seconds = window_seconds
         self.base_lockout_seconds = base_lockout_seconds
         self.max_lockout_seconds = max_lockout_seconds
-        self._ip_attempts: Dict[str, AttemptRecord] = defaultdict(
-            lambda: AttemptRecord(timestamps=deque())
-        )
-        self._account_attempts: Dict[str, AttemptRecord] = defaultdict(
-            lambda: AttemptRecord(timestamps=deque())
-        )
+        self.max_ip_entries = max(16, int(max_ip_entries))
+        self.max_account_entries = max(16, int(max_account_entries))
+        self.prune_batch_size = max(16, int(prune_batch_size))
+        self.prune_interval_seconds = max(0.0, float(prune_interval_seconds))
+        self._ip_attempts: Dict[str, AttemptRecord] = {}
+        self._account_attempts: Dict[str, AttemptRecord] = {}
+        self._last_prune_at: float = 0.0
+        self._ip_prune_cursor: int = 0
+        self._acc_prune_cursor: int = 0
 
     def _prune(self, rec: AttemptRecord, now: float) -> None:
         cutoff = now - self.window_seconds
         while rec.timestamps and rec.timestamps[0] < cutoff:
             rec.timestamps.popleft()
 
-    def _prune_stale_maps(self, now: float) -> None:
-        if len(self._ip_attempts) > 4096:
-            stale_ips = [
-                k for k, rec in self._ip_attempts.items()
-                if rec.locked_until <= now and not rec.timestamps
-            ]
-            for k in stale_ips:
-                self._ip_attempts.pop(k, None)
-        if len(self._account_attempts) > 8192:
-            stale_accs = [
-                k for k, rec in self._account_attempts.items()
-                if rec.locked_until <= now and not rec.timestamps
-            ]
-            for k in stale_accs:
-                self._account_attempts.pop(k, None)
+    def _is_expired(self, rec: AttemptRecord, now: float) -> bool:
+        if rec.locked_until > now:
+            return False
+        if not rec.timestamps:
+            return True
+        return rec.timestamps[-1] < (now - self.window_seconds)
+
+    def _prune_map_batch(
+        self,
+        store: Dict[str, AttemptRecord],
+        now: float,
+        max_entries: int,
+        cursor: int,
+    ) -> int:
+        if not store:
+            return 0
+        keys = list(store.keys())
+        total = len(keys)
+        if total == 0:
+            return 0
+        start = cursor % total
+        batch_len = min(self.prune_batch_size, total)
+        to_remove: List[str] = []
+        for offset in range(batch_len):
+            k = keys[(start + offset) % total]
+            rec = store.get(k)
+            if rec is not None and self._is_expired(rec, now):
+                to_remove.append(k)
+        for k in to_remove:
+            store.pop(k, None)
+
+        # Garantia de limite rígido de memória caso o mapa exceda max_entries
+        if len(store) > max_entries:
+            expired_all = [k for k, rec in store.items() if self._is_expired(rec, now)]
+            for k in expired_all:
+                store.pop(k, None)
+            if len(store) > max_entries:
+                excess = len(store) - max_entries
+                # Descarta entradas mais antigas não bloqueadas primeiro, depois mais antigas globais
+                ranked = sorted(
+                    store.items(),
+                    key=lambda kv: (
+                        kv[1].locked_until > now,
+                        kv[1].timestamps[-1] if kv[1].timestamps else 0.0,
+                    ),
+                )
+                for k, _ in ranked[:excess]:
+                    store.pop(k, None)
+        return (start + batch_len) % max(1, len(store))
+
+    def _maybe_prune_maps(self, now: float, *, force: bool = False) -> None:
+        over_cap = (
+            len(self._ip_attempts) > self.max_ip_entries
+            or len(self._account_attempts) > self.max_account_entries
+        )
+        if not force and not over_cap and (now - self._last_prune_at) < self.prune_interval_seconds:
+            return
+        self._last_prune_at = now
+        self._ip_prune_cursor = self._prune_map_batch(
+            self._ip_attempts, now, self.max_ip_entries, self._ip_prune_cursor
+        )
+        self._acc_prune_cursor = self._prune_map_batch(
+            self._account_attempts, now, self.max_account_entries, self._acc_prune_cursor
+        )
 
     def check_allowed(self, username: str, source_ip: str) -> Tuple[bool, int]:
         now = time.monotonic()
-        ip_rec = self._ip_attempts[source_ip]
+        self._maybe_prune_maps(now)
+
+        ip_rec = self._ip_attempts.get(source_ip)
         acc_key = f"{username.strip().lower()}@{source_ip}"
-        acc_rec = self._account_attempts[acc_key]
+        acc_rec = self._account_attempts.get(acc_key)
 
-        self._prune(ip_rec, now)
-        self._prune(acc_rec, now)
-        self._prune_stale_maps(now)
+        if ip_rec is not None:
+            self._prune(ip_rec, now)
+            if self._is_expired(ip_rec, now):
+                self._ip_attempts.pop(source_ip, None)
+                ip_rec = None
+        if acc_rec is not None:
+            self._prune(acc_rec, now)
+            if self._is_expired(acc_rec, now):
+                self._account_attempts.pop(acc_key, None)
+                acc_rec = None
 
-        if ip_rec.locked_until > now:
-            return False, int(ip_rec.locked_until - now) + 1
-        if acc_rec.locked_until > now:
-            return False, int(acc_rec.locked_until - now) + 1
-        if len(ip_rec.timestamps) >= self.max_attempts_per_ip:
-            return False, self.base_lockout_seconds
-        if len(acc_rec.timestamps) >= self.max_attempts_per_account:
-            return False, self.base_lockout_seconds
+        if ip_rec is not None:
+            if ip_rec.locked_until > now:
+                return False, int(ip_rec.locked_until - now) + 1
+            if len(ip_rec.timestamps) >= self.max_attempts_per_ip:
+                return False, self.base_lockout_seconds
+        if acc_rec is not None:
+            if acc_rec.locked_until > now:
+                return False, int(acc_rec.locked_until - now) + 1
+            if len(acc_rec.timestamps) >= self.max_attempts_per_account:
+                return False, self.base_lockout_seconds
         return True, 0
 
     def record_failure(self, username: str, source_ip: str) -> int:
         now = time.monotonic()
-        ip_rec = self._ip_attempts[source_ip]
+        ip_rec = self._ip_attempts.get(source_ip)
+        if ip_rec is None:
+            ip_rec = AttemptRecord(timestamps=deque())
+            self._ip_attempts[source_ip] = ip_rec
         acc_key = f"{username.strip().lower()}@{source_ip}"
-        acc_rec = self._account_attempts[acc_key]
+        acc_rec = self._account_attempts.get(acc_key)
+        if acc_rec is None:
+            acc_rec = AttemptRecord(timestamps=deque())
+            self._account_attempts[acc_key] = acc_rec
 
         for rec, limit in (
             (ip_rec, self.max_attempts_per_ip),
@@ -359,8 +493,13 @@ class LoginRateLimiter:
                     self.max_lockout_seconds,
                 )
                 rec.locked_until = now + duration
+        self._maybe_prune_maps(now)
         return max(0, int(acc_rec.locked_until - now))
 
     def record_success(self, username: str, source_ip: str) -> None:
         acc_key = f"{username.strip().lower()}@{source_ip}"
         self._account_attempts.pop(acc_key, None)
+        now = time.monotonic()
+        ip_rec = self._ip_attempts.get(source_ip)
+        if ip_rec is not None and self._is_expired(ip_rec, now):
+            self._ip_attempts.pop(source_ip, None)

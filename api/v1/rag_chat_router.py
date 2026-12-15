@@ -115,6 +115,7 @@ async def create_chat_v1(
             folder_id=payload.folder_id,
             document_ids=payload.document_ids,
             mode=payload.mode,
+            token_scopes=actor.token_scopes,
         )
         return sess.model_dump(mode="json")
     except PermissionError as exc:
@@ -141,7 +142,11 @@ async def get_chat_messages_v1(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     try:
-        msgs = rt.chat.get_session_messages(actor_id=actor.actor_id, session_id=session_id)
+        msgs = rt.chat.get_session_messages(
+            actor_id=actor.actor_id,
+            session_id=session_id,
+            token_scopes=actor.token_scopes,
+        )
         return [m.model_dump(mode="json") for m in msgs]
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -286,6 +291,7 @@ async def execute_chat_v1(
         hits=hits,
         provider_used=provider_used,
         model_used=model_used,
+        token_scopes=actor.token_scopes,
     )
     return {
         "user_message": u_msg.model_dump(mode="json"),
@@ -491,6 +497,7 @@ async def execute_chat_stream_v1(
                 hits=hits,
                 provider_used=provider_used,
                 model_used=model_used,
+                token_scopes=actor.token_scopes,
             )
         except Exception as exc:
             yield _sse_event(

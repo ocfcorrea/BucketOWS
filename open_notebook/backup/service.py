@@ -30,7 +30,7 @@ class BackupManifest(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     app_version: str = "1.0.0-bucketows"
-    schema_version: int = 34
+    schema_version: int = 36
     key_id: str = "k1"
     database_dump_sha256: str
     file_hashes: Dict[str, str] = Field(default_factory=dict)
@@ -202,15 +202,21 @@ class BackupService:
         manifests_dir: Optional[Path] = None,
         max_age_hours: int = 36,
     ) -> Dict[str, object]:
-        """Avalia frescor de snapshots Restic confirmados em disco e estágio operacional."""
+        """Avalia frescor de snapshots Restic confirmados em disco (fail-closed contra manifestos sem confirmação)."""
         resolved_dir = manifests_dir or Path(
             os.environ.get("BACKUP_MANIFESTS_DIR", "/backup/manifests")
         )
         disk_manifests: List[Dict[str, object]] = []
         latest_confirmed_ts: Optional[datetime] = None
         latest_integrity_verified_at: Optional[datetime] = None
+        latest_restore_tested_at: Optional[datetime] = self.last_tested_restore_at
         latest_attempt_status: Optional[str] = None
         latest_attempt_at: Optional[str] = None
+        latest_attempt_failed = False
+        repository_available: Optional[bool] = None
+        unverified_legacy_count = 0
+        confirmed_snapshot_count = 0
+        integrity_verified_count = 0
 
         def _parse_stamp(stamp_str: str) -> Optional[datetime]:
             if not stamp_str:
@@ -227,6 +233,12 @@ class BackupService:
                     st_data = json.loads(status_file.read_text(encoding="utf-8"))
                     latest_attempt_status = str(st_data.get("stage") or st_data.get("status") or "")
                     latest_attempt_at = str(st_data.get("timestamp_utc") or "")
+                    st_status = str(st_data.get("status") or "").lower()
+                    latest_attempt_failed = st_status == "failed" or latest_attempt_status.startswith("failed")
+                    if latest_attempt_status == "repository_unavailable":
+                        repository_available = False
+                    elif st_status == "success":
+                        repository_available = True
                 except Exception:
                     pass
             for mf in sorted(resolved_dir.glob("manifest-*.json")):
@@ -236,8 +248,34 @@ class BackupService:
                     dt = _parse_stamp(stamp_str)
                     consistent = bool(data.get("consistent"))
                     raw_confirmed = data.get("restic_snapshot_confirmed")
-                    snapshot_confirmed = consistent if raw_confirmed is None else (consistent and bool(raw_confirmed))
-                    integrity_verified = bool(data.get("integrity_verified"))
+                    # FIX-05 (fail-closed): manifesto antigo sem `restic_snapshot_confirmed` explícito
+                    # NÃO é tratado como confirmado até verificação real pelo serviço de backup.
+                    unverified_legacy = raw_confirmed is None
+                    snapshot_confirmed = consistent and (raw_confirmed is True)
+                    integrity_verified = snapshot_confirmed and bool(data.get("integrity_verified"))
+                    restore_tested = snapshot_confirmed and bool(data.get("restore_tested"))
+                    if unverified_legacy:
+                        unverified_legacy_count += 1
+                    if snapshot_confirmed:
+                        confirmed_snapshot_count += 1
+                    if integrity_verified:
+                        integrity_verified_count += 1
+
+                    raw_stage = str(data.get("stage") or "").strip()
+                    if not raw_stage:
+                        if restore_tested:
+                            stage = "restore_tested"
+                        elif integrity_verified:
+                            stage = "integrity_verified"
+                        elif snapshot_confirmed:
+                            stage = "snapshot_confirmed"
+                        elif unverified_legacy:
+                            stage = "manifest_created_unconfirmed"
+                        else:
+                            stage = "manifest_created"
+                    else:
+                        stage = raw_stage
+
                     if dt is not None and snapshot_confirmed:
                         if latest_confirmed_ts is None or dt > latest_confirmed_ts:
                             latest_confirmed_ts = dt
@@ -245,13 +283,21 @@ class BackupService:
                             latest_integrity_verified_at is None or dt > latest_integrity_verified_at
                         ):
                             latest_integrity_verified_at = dt
+                        if restore_tested and (
+                            latest_restore_tested_at is None or dt > latest_restore_tested_at
+                        ):
+                            latest_restore_tested_at = dt
                     disk_manifests.append(
                         {
                             "file": mf.name,
                             "timestamp_utc": stamp_str,
+                            "stage": stage,
                             "consistent": consistent,
                             "restic_snapshot_confirmed": snapshot_confirmed,
+                            "restic_snapshot_id": data.get("restic_snapshot_id"),
+                            "unverified_legacy_manifest": unverified_legacy,
                             "integrity_verified": integrity_verified,
+                            "restore_tested": restore_tested,
                             "quiesce_coordinated": bool(data.get("quiesce_coordinated")),
                             "vault_originals_count": int(data.get("vault_originals_count") or 0),
                         }
@@ -272,6 +318,9 @@ class BackupService:
             "backup_enabled": backup_enabled,
             "manifests_dir": str(resolved_dir),
             "disk_manifest_count": len(disk_manifests),
+            "confirmed_snapshot_count": confirmed_snapshot_count,
+            "integrity_verified_count": integrity_verified_count,
+            "unverified_legacy_count": unverified_legacy_count,
             "latest_disk_manifest": disk_manifests[-1] if disk_manifests else None,
             "latest_backup_at": latest_confirmed_ts.isoformat() if latest_confirmed_ts else None,
             "latest_snapshot_confirmed_at": (
@@ -281,10 +330,12 @@ class BackupService:
                 latest_integrity_verified_at.isoformat() if latest_integrity_verified_at else None
             ),
             "last_tested_restore_at": (
-                self.last_tested_restore_at.isoformat() if self.last_tested_restore_at else None
+                latest_restore_tested_at.isoformat() if latest_restore_tested_at else None
             ),
             "latest_attempt_status": latest_attempt_status,
             "latest_attempt_at": latest_attempt_at,
+            "latest_attempt_failed": latest_attempt_failed,
+            "repository_available": repository_available,
             "backup_stale": stale,
             "max_age_hours": max_age_hours,
         }
