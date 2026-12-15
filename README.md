@@ -30,12 +30,12 @@
   <p>
     <strong>Português (pt-BR)</strong> · <a href="README.en.md">English</a> · <a href="llms.txt">llms.txt</a>
     <br />
-    <a href="#o-que-e-o-bucketows">Sobre</a> ·
+    <a href="#o-que-é-o-bucketows">Sobre</a> ·
     <a href="#principais-funcionalidades">Funcionalidades</a> ·
     <a href="#capturas-de-tela">Capturas</a> ·
     <a href="#arquitetura">Arquitetura</a> ·
-    <a href="#inicio-rapido">Início Rápido</a> ·
-    <a href="#documentacao">Documentação</a> ·
+    <a href="#início-rápido">Início Rápido</a> ·
+    <a href="#documentação">Documentação</a> ·
     <a href="docs/FAQ.md">FAQ</a>
   </p>
 </div>

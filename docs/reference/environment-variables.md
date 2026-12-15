@@ -45,10 +45,10 @@
 | `SESSION_SECRET` | hex 64+ | Sim | *(vazio)* | Confidencial | Segredo para assinatura/derivação de sessões |
 | `OPEN_NOTEBOOK_ENCRYPTION_KEY` | hex/string | Sim | *(vazio)* | Confidencial | Chave para AES-256-GCM de credenciais em repouso |
 | `OPEN_NOTEBOOK_ENCRYPTION_KEY_ID` | string | Não | `k1` | Segurança | Identificador ativo da chave primária no `KeyRing` AES-256-GCM |
-| `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS` | lista | Não | *(vazio)* | Confidencial | Chaves anteriores (`kid=segredo,...`) apenas para decriptação durante rotação |
+| `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS` | lista | Não | *(vazio)* | Confidencial | Chaves anteriores (`kid=segredo,...` ou `kid:segredo,...`; entradas inválidas ou IDs com `:`/`=` são rejeitados) apenas para decriptação durante rotação |
 | `BACKUP_COORD_TOKEN` | segredo | Produção | *(vazio)* | Confidencial | Token interno para coordenação de quiesce entre `bucketows-backup` e `bucketows-api` |
 | `COOKIE_SECURE` | bool | Sim | `true` | Segurança | Exige TLS (`Secure=true`) no cookie de sessão em produção (`false` apenas em HTTP local de teste) |
-| `TRUSTED_PROXY_IPS` | CIDRs | Não | `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32` | Segurança | Sub-redes explícitas de proxies confiáveis autorizados a informar `X-Forwarded-*` (nunca aceita `*`) |
+| `TRUSTED_PROXY_IPS` | CIDRs | Não | `127.0.0.1/32` | Segurança | Sub-redes explícitas de proxies confiáveis autorizados a informar `X-Forwarded-*` (nunca aceita `*`) |
 | `SECRET_PROVIDER` | enum | Não | `environment` | Operacional | `environment`, `docker_secrets` ou `openbao` |
 | `OPENBAO_ADDR` | URL | Se OpenBao | *(vazio)* | Restrita | Endereço do servidor OpenBao |
 | `OPENBAO_ROLE_ID` | string | Se OpenBao | *(vazio)* | Confidencial | AppRole ID no OpenBao |

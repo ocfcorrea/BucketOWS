@@ -14,6 +14,7 @@
 ## Regras Invioláveis
 
 - `bucketows-web` **nunca** entra em `bucketows-db-net`, `bucketows-ai-net` ou `bucketows-scan-net`, e seu proxy HTTP nega com `403` qualquer requisição externa para `/api/*/internal/*`.
+- A comunicação interna entre `bucketows-web` e `bucketows-api` ocorre em HTTP sobre a rede Docker isolada `bucketows-edge-net` (`internal: true`) em host único; risco residual documentado como `R-08` em `docs/RISKS.md`.
 - Cabeçalhos `X-Forwarded-For` e `X-Forwarded-Host` só são aceitos quando o peer TCP pertence a CIDRs explícitos configurados em `TRUSTED_PROXY_IPS` (curinga `*` rejeitado).
 - `bucketows-db`, `bucketows-ollama` e `bucketows-transcriber` **não possuem** rota para a internet.
 - `EGRESS_GATEWAY_URL` e validadores SSRF rejeitam IPs decimais/octais/hexadecimais, loopback, RFC1918, ULA e link-local antes da conexão.
