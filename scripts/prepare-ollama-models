@@ -1,22 +1,60 @@
 #!/usr/bin/env sh
 set -eu
 
+if [ ! -f "$0" ] || [ ! -s "$0" ]; then
+  echo "ERRO CRÍTICO: Script de modelos Ollama '$0' ausente ou inválido." >&2
+  exit 1
+fi
+
+if ! command -v ollama >/dev/null 2>&1; then
+  echo "ERRO CRÍTICO: Binário 'ollama' não encontrado no container." >&2
+  exit 1
+fi
+
 AUTO_PREPARE_MODELS="${AUTO_PREPARE_MODELS:-true}"
 OLLAMA_ALLOW_MODEL_DOWNLOAD="${OLLAMA_ALLOW_MODEL_DOWNLOAD:-true}"
 PREPARE_MODELS_STRICT="${PREPARE_MODELS_STRICT:-false}"
-MODEL_PULL_RETRIES="${MODEL_PULL_RETRIES:-3}"
+RAW_RETRIES="${MODEL_PULL_RETRIES:-${MODEL_PREP_RETRIES:-3}}"
+case "${RAW_RETRIES}" in
+  ''|*[!0-9]*) MODEL_PULL_RETRIES=3 ;;
+  0) MODEL_PULL_RETRIES=1 ;;
+  *) MODEL_PULL_RETRIES="${RAW_RETRIES}" ;;
+esac
 CHAT_MODEL="${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}"
 EMBED_MODEL="${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}"
 EXTRA_MODELS="${OLLAMA_EXTRA_MODELS:-}"
+OLLAMA_STORE_DIR="${OLLAMA_MODELS:-/root/.ollama}"
 
 export OLLAMA_HOST="127.0.0.1:11434"
 export OLLAMA_NO_CLOUD=1
 
-echo "[BucketOWS Models] Iniciando preparação dos modelos Ollama (chat='${CHAT_MODEL}', embed='${EMBED_MODEL}')..."
+echo "[BucketOWS Models] Iniciando preparação dos modelos Ollama (chat='${CHAT_MODEL}', embed='${EMBED_MODEL}', strict=${PREPARE_MODELS_STRICT})..."
 
-if [ "${AUTO_PREPARE_MODELS}" != "true" ] || [ "${OLLAMA_ALLOW_MODEL_DOWNLOAD}" != "true" ]; then
+if [ ! -d "${OLLAMA_STORE_DIR}" ]; then
+  if ! mkdir -p "${OLLAMA_STORE_DIR}" 2>/dev/null; then
+    echo "ERRO CRÍTICO: Diretório de modelos Ollama '${OLLAMA_STORE_DIR}' inexistente e não pôde ser criado." >&2
+    exit 1
+  fi
+fi
+
+if [ ! -r "${OLLAMA_STORE_DIR}" ]; then
+  echo "ERRO CRÍTICO: Diretório de modelos Ollama '${OLLAMA_STORE_DIR}' sem permissão de leitura." >&2
+  exit 1
+fi
+
+if [ "${AUTO_PREPARE_MODELS}" = "true" ] && [ "${OLLAMA_ALLOW_MODEL_DOWNLOAD}" = "true" ] && [ ! -w "${OLLAMA_STORE_DIR}" ]; then
+  echo "ERRO CRÍTICO: Diretório de modelos Ollama '${OLLAMA_STORE_DIR}' sem permissão de escrita." >&2
+  exit 1
+fi
+
+DOWNLOAD_ENABLED="false"
+if [ "${AUTO_PREPARE_MODELS}" = "true" ] && [ "${OLLAMA_ALLOW_MODEL_DOWNLOAD}" = "true" ]; then
+  DOWNLOAD_ENABLED="true"
+else
   echo "[BucketOWS Models] Download automático desabilitado (AUTO_PREPARE_MODELS=${AUTO_PREPARE_MODELS}, OLLAMA_ALLOW_MODEL_DOWNLOAD=${OLLAMA_ALLOW_MODEL_DOWNLOAD})."
-  exit 0
+  if [ "${PREPARE_MODELS_STRICT}" != "true" ]; then
+    exit 0
+  fi
 fi
 
 ollama serve >/tmp/ollama-init.log 2>&1 &
@@ -29,7 +67,7 @@ trap cleanup EXIT INT TERM
 
 READY="false"
 i=0
-while [ "$i" -lt 20 ]; do
+while [ "$i" -lt 30 ]; do
   if ollama list >/dev/null 2>&1; then
     READY="true"
     break
@@ -39,7 +77,8 @@ while [ "$i" -lt 20 ]; do
 done
 
 if [ "${READY}" != "true" ]; then
-  echo "ERRO: Servidor temporário Ollama não respondeu para preparação de modelos." >&2
+  echo "ERRO: Servidor temporário Ollama não respondeu para preparação/verificação de modelos." >&2
+  [ -f /tmp/ollama-init.log ] && tail -n 20 /tmp/ollama-init.log >&2 || true
   [ "${PREPARE_MODELS_STRICT}" = "true" ] && exit 1
   echo "[BucketOWS Models] Inicialização degradada autorizada (sem fallback externo)." >&2
   exit 0
@@ -59,19 +98,30 @@ has_model() {
   return 1
 }
 
+verify_model_present() {
+  model="$1"
+  [ -z "${model}" ] && return 0
+  has_model "${model}" && ollama show "${model}" >/dev/null 2>&1
+}
+
 ensure_model() {
   model="$1"
   [ -z "${model}" ] && return 0
 
-  if has_model "${model}" && ollama show "${model}" >/dev/null 2>&1; then
+  if verify_model_present "${model}"; then
     echo "[BucketOWS Models] Modelo '${model}' já presente e íntegro no volume; pulando download."
     return 0
+  fi
+
+  if [ "${DOWNLOAD_ENABLED}" != "true" ]; then
+    echo "ERRO: Modelo obrigatório '${model}' ausente em '${OLLAMA_STORE_DIR}' com download desabilitado." >&2
+    return 1
   fi
 
   attempt=1
   while [ "${attempt}" -le "${MODEL_PULL_RETRIES}" ]; do
     echo "[BucketOWS Models] Baixando '${model}' (tentativa ${attempt}/${MODEL_PULL_RETRIES})..."
-    if ollama pull "${model}" && ollama show "${model}" >/dev/null 2>&1; then
+    if ollama pull "${model}" && verify_model_present "${model}"; then
       echo "[BucketOWS Models] Modelo '${model}' preparado e verificado com sucesso."
       return 0
     fi
@@ -90,11 +140,29 @@ for extra in ${EXTRA_MODELS}; do
   ensure_model "${extra}" || FAILED="true"
 done
 
+# Pós-condição explícita (FIX-04): valida disponibilidade efetiva de todos os modelos obrigatórios
+POSTCHECK_FAILED="false"
+for req_model in "${CHAT_MODEL}" "${EMBED_MODEL}"; do
+  [ -z "${req_model}" ] && continue
+  if ! verify_model_present "${req_model}"; then
+    echo "ERRO PÓS-CONDIÇÃO: Modelo obrigatório '${req_model}' indisponível no Ollama local." >&2
+    POSTCHECK_FAILED="true"
+  fi
+done
+for extra in ${EXTRA_MODELS}; do
+  [ -z "${extra}" ] && continue
+  if ! verify_model_present "${extra}"; then
+    echo "ERRO PÓS-CONDIÇÃO: Modelo adicional obrigatório '${extra}' indisponível no Ollama local." >&2
+    POSTCHECK_FAILED="true"
+  fi
+done
+
 ollama list || true
 
-if [ "${FAILED}" = "true" ]; then
+if [ "${FAILED}" = "true" ] || [ "${POSTCHECK_FAILED}" = "true" ]; then
   if [ "${PREPARE_MODELS_STRICT}" = "true" ]; then
+    echo "ERRO CRÍTICO: Pré-condições de modelos Ollama não satisfeitas com PREPARE_MODELS_STRICT=true." >&2
     exit 1
   fi
-  echo "[BucketOWS Models] AVISO: Inicialização degradada sem alguns modelos locais (zero fallback externo)." >&2
+  echo "[BucketOWS Models] AVISO: Inicialização degradada autorizada sem alguns modelos locais (zero fallback externo)." >&2
 fi

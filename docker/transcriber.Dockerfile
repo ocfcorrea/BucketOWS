@@ -26,8 +26,12 @@ RUN python -m venv /app/.venv \
 COPY --chown=10001:10001 open_notebook ./open_notebook
 COPY --chown=10001:10001 commands/transcriber_worker.py ./commands/transcriber_worker.py
 COPY --chown=10001:10001 pyproject.toml ./
+COPY --chown=10001:10001 scripts/prepare-whisper-model /usr/local/bin/prepare-whisper-model
 
-RUN mkdir -p /data/vault/originals /data/vault/transcripts /data/vault/tmp /models/whisper \
+RUN test -f /usr/local/bin/prepare-whisper-model \
+    && test -s /usr/local/bin/prepare-whisper-model \
+    && chmod 0755 /usr/local/bin/prepare-whisper-model \
+    && mkdir -p /data/vault/originals /data/vault/transcripts /data/vault/tmp /models/whisper \
     && touch ./commands/__init__.py \
     && chown -R 10001:10001 /data/vault /models/whisper ./commands
 
