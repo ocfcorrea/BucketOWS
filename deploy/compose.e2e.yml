@@ -180,10 +180,11 @@ services:
       - python
       - -c
       - |
-        import os, faster_whisper
-        faster_whisper.download_model(
-            os.environ.get("WHISPER_MODEL", "tiny"),
-            cache_dir=os.environ.get("WHISPER_MODEL_PATH", "/models/whisper"),
+        import os
+        from open_notebook.transcriber.model_store import prepare_whisper_model
+        prepare_whisper_model(
+            model_name=os.environ.get("WHISPER_MODEL", "tiny"),
+            model_dir=os.environ.get("WHISPER_MODEL_PATH", "/models/whisper"),
         )
         print("Whisper preload OK")
     networks:
