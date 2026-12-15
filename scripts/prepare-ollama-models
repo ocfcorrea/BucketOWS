@@ -1,0 +1,100 @@
+#!/usr/bin/env sh
+set -eu
+
+AUTO_PREPARE_MODELS="${AUTO_PREPARE_MODELS:-true}"
+OLLAMA_ALLOW_MODEL_DOWNLOAD="${OLLAMA_ALLOW_MODEL_DOWNLOAD:-true}"
+PREPARE_MODELS_STRICT="${PREPARE_MODELS_STRICT:-false}"
+MODEL_PULL_RETRIES="${MODEL_PULL_RETRIES:-3}"
+CHAT_MODEL="${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}"
+EMBED_MODEL="${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}"
+EXTRA_MODELS="${OLLAMA_EXTRA_MODELS:-}"
+
+export OLLAMA_HOST="127.0.0.1:11434"
+export OLLAMA_NO_CLOUD=1
+
+echo "[BucketOWS Models] Iniciando preparação dos modelos Ollama (chat='${CHAT_MODEL}', embed='${EMBED_MODEL}')..."
+
+if [ "${AUTO_PREPARE_MODELS}" != "true" ] || [ "${OLLAMA_ALLOW_MODEL_DOWNLOAD}" != "true" ]; then
+  echo "[BucketOWS Models] Download automático desabilitado (AUTO_PREPARE_MODELS=${AUTO_PREPARE_MODELS}, OLLAMA_ALLOW_MODEL_DOWNLOAD=${OLLAMA_ALLOW_MODEL_DOWNLOAD})."
+  exit 0
+fi
+
+ollama serve >/tmp/ollama-init.log 2>&1 &
+SERVER_PID=$!
+cleanup() {
+  kill "${SERVER_PID}" >/dev/null 2>&1 || true
+  wait "${SERVER_PID}" >/dev/null 2>&1 || true
+}
+trap cleanup EXIT INT TERM
+
+READY="false"
+i=0
+while [ "$i" -lt 20 ]; do
+  if ollama list >/dev/null 2>&1; then
+    READY="true"
+    break
+  fi
+  i=$((i + 1))
+  sleep 1
+done
+
+if [ "${READY}" != "true" ]; then
+  echo "ERRO: Servidor temporário Ollama não respondeu para preparação de modelos." >&2
+  [ "${PREPARE_MODELS_STRICT}" = "true" ] && exit 1
+  echo "[BucketOWS Models] Inicialização degradada autorizada (sem fallback externo)." >&2
+  exit 0
+fi
+
+has_model() {
+  target="$1"
+  installed="$(ollama list 2>/dev/null | awk 'NR>1 {print $1}')"
+  if printf '%s\n' "${installed}" | grep -Fxq "${target}"; then
+    return 0
+  fi
+  if printf '%s' "${target}" | grep -vq ':'; then
+    if printf '%s\n' "${installed}" | grep -Fxq "${target}:latest"; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+ensure_model() {
+  model="$1"
+  [ -z "${model}" ] && return 0
+
+  if has_model "${model}" && ollama show "${model}" >/dev/null 2>&1; then
+    echo "[BucketOWS Models] Modelo '${model}' já presente e íntegro no volume; pulando download."
+    return 0
+  fi
+
+  attempt=1
+  while [ "${attempt}" -le "${MODEL_PULL_RETRIES}" ]; do
+    echo "[BucketOWS Models] Baixando '${model}' (tentativa ${attempt}/${MODEL_PULL_RETRIES})..."
+    if ollama pull "${model}" && ollama show "${model}" >/dev/null 2>&1; then
+      echo "[BucketOWS Models] Modelo '${model}' preparado e verificado com sucesso."
+      return 0
+    fi
+    sleep $((attempt * 3))
+    attempt=$((attempt + 1))
+  done
+
+  echo "ERRO: Falha ao baixar/verificar modelo '${model}' após ${MODEL_PULL_RETRIES} tentativas." >&2
+  return 1
+}
+
+FAILED="false"
+ensure_model "${CHAT_MODEL}" || FAILED="true"
+ensure_model "${EMBED_MODEL}" || FAILED="true"
+for extra in ${EXTRA_MODELS}; do
+  ensure_model "${extra}" || FAILED="true"
+done
+
+ollama list || true
+
+if [ "${FAILED}" = "true" ]; then
+  if [ "${PREPARE_MODELS_STRICT}" = "true" ]; then
+    exit 1
+  fi
+  echo "[BucketOWS Models] AVISO: Inicialização degradada sem alguns modelos locais (zero fallback externo)." >&2
+fi

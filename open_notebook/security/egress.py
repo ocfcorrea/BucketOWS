@@ -6,11 +6,15 @@ import ipaddress
 import os
 import re
 import socket
+from datetime import datetime, timezone
 from enum import Enum
-from typing import Iterable, List, Literal, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Iterable, List, Literal, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from open_notebook.database.state_store import SurrealBackend
 
 
 class DataClassification(str, Enum):
@@ -138,13 +142,53 @@ class EgressPolicyGuard:
 
     LOCAL_PROVIDERS = frozenset({"ollama", "local_whisper"})
 
-    def __init__(self, config: Optional[EgressPolicyConfig] = None) -> None:
-        self.config = config or EgressPolicyConfig(
-            allow_external_ai=(
-                os.environ.get("ALLOW_EXTERNAL_AI", "false").strip().lower() == "true"
+    def __init__(
+        self,
+        config: Optional[EgressPolicyConfig] = None,
+        *,
+        backend: Optional["SurrealBackend"] = None,
+    ) -> None:
+        self.backend = backend
+        if config is not None:
+            self.config = config
+        else:
+            self.config = EgressPolicyConfig(
+                allow_external_ai=(
+                    os.environ.get("ALLOW_EXTERNAL_AI", "false").strip().lower() == "true"
+                )
             )
-        )
+            if backend is not None:
+                self.load_from_backend()
         self.dlp = DLPScanner()
+
+    def load_from_backend(self) -> EgressPolicyConfig:
+        if self.backend is None:
+            return self.config
+        row = self.backend.get_by_id("egress_policy:singleton")
+        if row:
+            self.config = EgressPolicyConfig.model_validate(row)
+        return self.config
+
+    def save_to_backend(self) -> None:
+        if self.backend is None:
+            return
+        payload = self.config.model_dump(mode="python")
+        payload["allowed_classifications"] = [
+            c.value if isinstance(c, DataClassification) else str(c)
+            for c in self.config.allowed_classifications
+        ]
+        payload["updated_at"] = datetime.now(timezone.utc)
+        for set_field in (
+            "authorized_providers",
+            "authorized_models",
+            "authorized_user_ids",
+            "authorized_library_ids",
+        ):
+            payload[set_field] = sorted(str(x) for x in payload.get(set_field, []))
+        self.backend.query(
+            "UPSERT egress_policy:singleton CONTENT $data;",
+            {"data": payload},
+        )
 
     def evaluate(self, ctx: EgressRequestContext) -> DLPResult:
         provider_norm = ctx.provider.strip().lower()
@@ -241,13 +285,13 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     )
 
 
-def validate_external_url(
+def resolve_and_validate_external_url(
     url: str,
     *,
     allow_internal_hosts: Optional[Set[str]] = None,
     resolve_dns: bool = True,
-) -> str:
-    """Valida URL contra SSRF; bloqueia loopback, rede interna e metadados para usuários."""
+) -> Tuple[str, Optional[str]]:
+    """Valida URL contra SSRF e retorna (url_validada, ip_seguro_fixado) contra DNS rebinding."""
     if not url or not url.strip():
         raise SSRFViolationError("URL não pode ser vazia.")
 
@@ -262,7 +306,7 @@ def validate_external_url(
 
     allowed_hosts = {h.lower() for h in (allow_internal_hosts or set())}
     if hostname in allowed_hosts:
-        return url.strip()
+        return url.strip(), None
 
     if hostname in ("localhost", "127.0.0.1", "::1", "0.0.0.0") or hostname.endswith(
         (".local", ".internal", ".localhost")
@@ -277,14 +321,15 @@ def validate_external_url(
             raise SSRFViolationError(
                 f"Endereço IP restrito '{hostname}' bloqueado contra SSRF."
             )
-        return url.strip()
+        return url.strip(), str(ip)
     except ValueError as exc:
         if isinstance(exc, SSRFViolationError):
             raise
 
+    pinned_ip: Optional[str] = None
     if resolve_dns:
         try:
-            infos = socket.getaddrinfo(hostname, None)
+            infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80))
         except socket.gaierror as exc:
             raise SSRFViolationError(
                 f"Não foi possível resolver o host '{hostname}'."
@@ -299,5 +344,22 @@ def validate_external_url(
                 raise SSRFViolationError(
                     f"Host '{hostname}' resolve para IP restrito '{ip_str}'."
                 )
+            if pinned_ip is None:
+                pinned_ip = str(resolved_ip)
 
-    return url.strip()
+    return url.strip(), pinned_ip
+
+
+def validate_external_url(
+    url: str,
+    *,
+    allow_internal_hosts: Optional[Set[str]] = None,
+    resolve_dns: bool = True,
+) -> str:
+    """Valida URL contra SSRF; bloqueia loopback, rede interna e metadados para usuários."""
+    validated, _ = resolve_and_validate_external_url(
+        url,
+        allow_internal_hosts=allow_internal_hosts,
+        resolve_dns=resolve_dns,
+    )
+    return validated

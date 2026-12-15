@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import os
+import threading
 from dataclasses import dataclass
-from typing import Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Optional
+from uuid import uuid4
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request
 
@@ -14,12 +17,21 @@ from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
 from open_notebook.auth.service import AuthService
 from open_notebook.backup.service import BackupService
 from open_notebook.chat.service import IsolatedChatService
+from open_notebook.database.state_store import (
+    DistributedLeaseLock,
+    DistributedLockConflictError,
+    DistributedLockOwnershipError,
+    DistributedLockResult,
+    SurrealBackend,
+    build_backend_from_env,
+    to_record_id,
+)
 from open_notebook.processing.queue import GPUConcurrencyController, ProcessingQueue
 from open_notebook.rag.engine import IsolatedRAGEngine
 from open_notebook.security.audit import AuditLogger
 from open_notebook.security.crypto import KeyRing, SecretCipher
 from open_notebook.security.egress import EgressPolicyGuard
-from open_notebook.security.secrets import get_secret_provider
+from open_notebook.security.secrets import get_secret_provider, validate_startup_secrets
 from open_notebook.transcriber.service import TranscriberService
 from open_notebook.vault.library import LibraryService
 from open_notebook.vault.quarantine import QuarantinePipeline
@@ -27,6 +39,27 @@ from open_notebook.vault.storage import VaultStorage
 
 SESSION_COOKIE_NAME = "bucketows_session"
 CSRF_COOKIE_NAME = "bucketows_csrf"
+
+
+class BackupLockConflictError(DistributedLockConflictError):
+    """Indica conflito ou expiração na aquisição/renovação exclusiva da trava de backup."""
+
+
+class BackupLockOwnershipError(DistributedLockOwnershipError):
+    """Indica tentativa de liberação da trava de backup por proprietário não autorizado."""
+
+
+def _parse_optional_dt(raw: Any) -> Optional[datetime]:
+    if not raw:
+        return None
+    dt = (
+        datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if not isinstance(raw, datetime)
+        else raw
+    )
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 @dataclass
@@ -43,20 +76,49 @@ class AuthenticatedActor:
 class BucketOWSRuntime:
     """Agrega os serviços determinísticos do BucketOWS em execução."""
 
-    def __init__(self, storage_root: Optional[str] = None) -> None:
+    def __init__(
+        self,
+        storage_root: Optional[str] = None,
+        *,
+        backend: Optional[SurrealBackend] = None,
+        persist: Optional[bool] = None,
+    ) -> None:
         sec_provider = get_secret_provider()
-        enc_key = sec_provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY") or "dev-local-enc-key-min16"
-        session_secret = sec_provider.get_secret("SESSION_SECRET") or "dev-local-session-secret-16"
+        app_env = os.environ.get("APP_ENV", "production").strip().lower()
+        in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        should_persist = (not in_pytest) if persist is None else persist
 
-        self.audit = AuditLogger()
+        if not in_pytest:
+            validate_startup_secrets(sec_provider, app_env=app_env)
+
+        if backend is not None:
+            self.backend: Optional[SurrealBackend] = backend
+        elif should_persist or os.environ.get("SURREAL_URL", "").strip():
+            self.backend = build_backend_from_env(require_for_prod=bool(should_persist))
+        else:
+            self.backend = None
+
+        enc_key = sec_provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY")
+        session_secret = sec_provider.get_secret("SESSION_SECRET")
+        if not enc_key:
+            if app_env in ("production", "prod", "staging") and not in_pytest:
+                raise RuntimeError("OPEN_NOTEBOOK_ENCRYPTION_KEY obrigatório.")
+            enc_key = "dev-local-enc-key-min16"
+        if not session_secret:
+            if app_env in ("production", "prod", "staging") and not in_pytest:
+                raise RuntimeError("SESSION_SECRET obrigatório.")
+            session_secret = "dev-local-session-secret-16"
+
+        self.audit = AuditLogger(backend=self.backend)
         self.keyring = KeyRing.from_master_secret(enc_key)
         self.cipher = SecretCipher(self.keyring)
-        self.pdp = PolicyDecisionPoint()
+        self.pdp = PolicyDecisionPoint(backend=self.backend)
         self.auth = AuthService(
             pdp=self.pdp,
             audit=self.audit,
             cipher=self.cipher,
             session_pepper=session_secret,
+            backend=self.backend,
         )
         self.storage = VaultStorage(root=storage_root)
         self.quarantine = QuarantinePipeline()
@@ -65,33 +127,373 @@ class BucketOWSRuntime:
             storage=self.storage,
             quarantine=self.quarantine,
             audit=self.audit,
+            backend=self.backend,
         )
-        self.queue = ProcessingQueue()
+        self.queue = ProcessingQueue(backend=self.backend)
         self.gpu = GPUConcurrencyController(
-            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1"))
+            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1")),
+            backend=self.backend,
         )
-        self.transcriber = TranscriberService()
-        self.rag = IsolatedRAGEngine(self.library)
+        self.transcriber = TranscriberService(backend=self.backend)
+        self.rag = IsolatedRAGEngine(self.library, backend=self.backend)
         self.chat = IsolatedChatService(
             pdp=self.pdp,
             library_service=self.library,
             rag=self.rag,
             audit=self.audit,
+            backend=self.backend,
         )
-        self.egress_guard = EgressPolicyGuard()
+        self.egress_guard = EgressPolicyGuard(backend=self.backend)
         self.ai_client = IsolatedAIClientService(
             cipher=self.cipher,
             egress_guard=self.egress_guard,
             audit=self.audit,
             gpu_controller=self.gpu,
+            backend=self.backend,
         )
         self.backup = BackupService(
             library_service=self.library,
             auth_service=self.auth,
             audit=self.audit,
+            backend=self.backend,
         )
-        self.maintenance_mode: bool = False
-        self.uploads_blocked: bool = False
+        self._flag_lock = threading.RLock()
+        self._maintenance_mode: bool = False
+        self._uploads_blocked: bool = False
+        self._backup_quiesce_until: Optional[datetime] = None
+        self._backup_quiesce_holder: Optional[str] = None
+        self._backup_owner_token: Optional[str] = None
+        self._backup_fencing_token: int = 0
+        self._load_system_flags()
+
+    def _backup_lock(self) -> DistributedLeaseLock:
+        if self.backend is None:
+            raise RuntimeError("Backend SurrealDB indisponível para trava distribuída.")
+        return DistributedLeaseLock(
+            backend=self.backend,
+            table="backup_lock",
+            record_key="singleton",
+            holder_field="holder",
+        )
+
+    def _read_setting_bool(self, key: str, legacy_row: Optional[Dict[str, Any]]) -> bool:
+        if self.backend is None:
+            return False
+        row = self.backend.get_by_id(f"system_setting:{key}", table="system_setting")
+        if row is not None and row.get("bool_value") is not None:
+            return bool(row.get("bool_value"))
+        if legacy_row is not None and key in legacy_row:
+            return bool(legacy_row.get(key, False))
+        return False
+
+    def _load_system_flags(self) -> None:
+        if self.backend is None:
+            return
+        legacy_row = self.backend.get_by_id("system_flag:singleton")
+        mm = self._read_setting_bool("maintenance_mode", legacy_row)
+        ub = self._read_setting_bool("uploads_blocked", legacy_row)
+        b_row = self.backend.get_by_id("backup_lock:singleton", table="backup_lock")
+        with self._flag_lock:
+            self._maintenance_mode = mm
+            self._uploads_blocked = ub
+            if b_row is not None and str(b_row.get("lock_state") or "") in ("active", "pending"):
+                self._backup_quiesce_until = _parse_optional_dt(b_row.get("expires_at"))
+                self._backup_quiesce_holder = b_row.get("holder")
+                self._backup_owner_token = b_row.get("owner_token")
+                self._backup_fencing_token = int(b_row.get("fencing_token") or 0)
+            else:
+                self._backup_quiesce_until = None
+                self._backup_quiesce_holder = None
+                self._backup_owner_token = None
+
+    @property
+    def maintenance_mode(self) -> bool:
+        if self.backend is not None:
+            self._load_system_flags()
+        return self._maintenance_mode
+
+    @maintenance_mode.setter
+    def maintenance_mode(self, value: bool) -> None:
+        self.set_system_flag(maintenance_mode=value)
+
+    @property
+    def uploads_blocked(self) -> bool:
+        if self.backend is not None:
+            self._load_system_flags()
+        return self._uploads_blocked
+
+    @uploads_blocked.setter
+    def uploads_blocked(self, value: bool) -> None:
+        self.set_system_flag(uploads_blocked=value)
+
+    def _write_setting_bool(self, key: str, value: bool) -> bool:
+        assert self.backend is not None
+        rid = to_record_id("system_setting", key)
+        full_id = f"system_setting:{key}"
+        expected = bool(value)
+        for _ in range(4):
+            now = datetime.now(timezone.utc)
+            self.backend.query_with_retry(
+                """
+                UPSERT $rid SET
+                    key = $k,
+                    bool_value = $v,
+                    version = (version ?? 0) + 1,
+                    updated_at = $now
+                RETURN AFTER;
+                """,
+                {"rid": rid, "k": key, "v": expected, "now": now},
+                retry_already_exists=True,
+                idempotent=True,
+            )
+            verified = self.backend.get_by_id(full_id, table="system_setting")
+            if verified is not None and bool(verified.get("bool_value")) is expected:
+                return expected
+        raise RuntimeError(f"Falha ao confirmar persistência da configuração '{key}' no SurrealDB.")
+
+    def set_system_flag(
+        self,
+        *,
+        maintenance_mode: Optional[bool] = None,
+        uploads_blocked: Optional[bool] = None,
+    ) -> None:
+        with self._flag_lock:
+            if maintenance_mode is not None:
+                self._maintenance_mode = bool(maintenance_mode)
+            if uploads_blocked is not None:
+                self._uploads_blocked = bool(uploads_blocked)
+            if self.backend is None:
+                return
+            if maintenance_mode is not None:
+                self._maintenance_mode = self._write_setting_bool(
+                    "maintenance_mode", bool(maintenance_mode)
+                )
+            if uploads_blocked is not None:
+                self._uploads_blocked = self._write_setting_bool(
+                    "uploads_blocked", bool(uploads_blocked)
+                )
+
+    def acquire_backup_quiesce_lease(
+        self,
+        *,
+        holder: str = "bucketows-backup",
+        ttl_seconds: int = 180,
+        owner_token: Optional[str] = None,
+    ) -> DistributedLockResult:
+        """Adquire exclusivamente a trava distribuída `backup_lock:singleton` com fencing token."""
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
+        ttl = max(1, int(ttl_seconds))
+        if self.backend is None:
+            with self._flag_lock:
+                now = datetime.now(timezone.utc)
+                until = now + timedelta(seconds=ttl)
+                if self._backup_quiesce_until is not None and self._backup_quiesce_until > now:
+                    raise BackupLockConflictError(
+                        f"Trava de backup já ativa para '{self._backup_quiesce_holder}' até "
+                        f"{self._backup_quiesce_until.isoformat()}."
+                    )
+                self._backup_fencing_token += 1
+                tok = owner_token or f"{clean_holder}:{uuid4().hex}"
+                self._backup_quiesce_until = until
+                self._backup_quiesce_holder = clean_holder
+                self._backup_owner_token = tok
+                return DistributedLockResult(
+                    holder=clean_holder,
+                    owner_token=tok,
+                    fencing_token=self._backup_fencing_token,
+                    version=self._backup_fencing_token,
+                    expires_at=until,
+                )
+
+        try:
+            lease = self._backup_lock().acquire(
+                holder=clean_holder,
+                ttl_seconds=ttl,
+                owner_token=owner_token,
+            )
+        except DistributedLockConflictError as exc:
+            raise BackupLockConflictError(str(exc)) from exc
+
+        with self._flag_lock:
+            self._backup_quiesce_until = lease.expires_at
+            self._backup_quiesce_holder = lease.holder
+            self._backup_owner_token = lease.owner_token
+            self._backup_fencing_token = lease.fencing_token
+        return lease
+
+    def acquire_backup_quiesce(
+        self,
+        *,
+        holder: str = "bucketows-backup",
+        ttl_seconds: int = 180,
+    ) -> datetime:
+        return self.acquire_backup_quiesce_lease(
+            holder=holder, ttl_seconds=ttl_seconds
+        ).expires_at
+
+    def renew_backup_quiesce_lease(
+        self,
+        *,
+        holder: str,
+        ttl_seconds: int = 180,
+        owner_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> DistributedLockResult:
+        """Renova a trava somente para o titular + owner_token + fencing_token ativos."""
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
+        ttl = max(1, int(ttl_seconds))
+        if self.backend is None:
+            with self._flag_lock:
+                now = datetime.now(timezone.utc)
+                until = now + timedelta(seconds=ttl)
+                if (
+                    self._backup_quiesce_holder != clean_holder
+                    or self._backup_quiesce_until is None
+                    or self._backup_quiesce_until <= now
+                    or (owner_token is not None and self._backup_owner_token != owner_token)
+                    or (fencing_token is not None and self._backup_fencing_token != fencing_token)
+                ):
+                    raise BackupLockConflictError(
+                        "Não foi possível renovar a trava de backup: inexistente, expirada ou pertencente a outro operador."
+                    )
+                self._backup_quiesce_until = until
+                return DistributedLockResult(
+                    holder=clean_holder,
+                    owner_token=self._backup_owner_token or "",
+                    fencing_token=self._backup_fencing_token,
+                    version=self._backup_fencing_token,
+                    expires_at=until,
+                )
+
+        try:
+            lease = self._backup_lock().renew(
+                holder=clean_holder,
+                ttl_seconds=ttl,
+                owner_token=owner_token,
+                fencing_token=fencing_token,
+            )
+        except DistributedLockConflictError as exc:
+            raise BackupLockConflictError(str(exc)) from exc
+        with self._flag_lock:
+            self._backup_quiesce_until = lease.expires_at
+        return lease
+
+    def renew_backup_quiesce(
+        self,
+        *,
+        holder: str,
+        ttl_seconds: int = 180,
+        owner_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> datetime:
+        return self.renew_backup_quiesce_lease(
+            holder=holder,
+            ttl_seconds=ttl_seconds,
+            owner_token=owner_token,
+            fencing_token=fencing_token,
+        ).expires_at
+
+    def release_backup_quiesce(
+        self,
+        *,
+        holder: str,
+        owner_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> bool:
+        """Libera a trava de backup apenas pelo proprietário/fence autorizado."""
+        clean_holder = holder.strip()
+        if not clean_holder:
+            raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
+        if self.backend is None:
+            with self._flag_lock:
+                now = datetime.now(timezone.utc)
+                is_live = self._backup_quiesce_until is not None and self._backup_quiesce_until > now
+                if is_live:
+                    if self._backup_quiesce_holder not in (None, clean_holder):
+                        raise BackupLockOwnershipError(
+                            f"Trava de backup pertence a '{self._backup_quiesce_holder}' e não pode ser liberada por '{clean_holder}'."
+                        )
+                    if owner_token is not None and self._backup_owner_token != owner_token:
+                        raise BackupLockOwnershipError("Token de propriedade divergente na liberação.")
+                    if fencing_token is not None and self._backup_fencing_token != fencing_token:
+                        raise BackupLockOwnershipError("Fencing token divergente na liberação.")
+                if (
+                    self._backup_quiesce_holder == clean_holder
+                    and (fencing_token is None or fencing_token == self._backup_fencing_token)
+                ):
+                    self._backup_quiesce_until = None
+                    self._backup_quiesce_holder = None
+                    self._backup_owner_token = None
+                    return True
+                return False
+
+        try:
+            released = self._backup_lock().release(
+                holder=clean_holder,
+                owner_token=owner_token,
+                fencing_token=fencing_token,
+            )
+        except DistributedLockOwnershipError as exc:
+            raise BackupLockOwnershipError(str(exc)) from exc
+        except DistributedLockConflictError as exc:
+            raise BackupLockConflictError(str(exc)) from exc
+
+        if released:
+            with self._flag_lock:
+                self._backup_quiesce_until = None
+                self._backup_quiesce_holder = None
+                self._backup_owner_token = None
+        return released
+
+    def set_backup_quiesce(
+        self,
+        *,
+        active: bool,
+        holder: str = "bucketows-backup",
+        ttl_seconds: int = 180,
+    ) -> Optional[datetime]:
+        """Compatibilidade para coordenação de janela de quiesce consistente."""
+        if active:
+            return self.acquire_backup_quiesce(holder=holder, ttl_seconds=ttl_seconds)
+        self.release_backup_quiesce(holder=holder)
+        return None
+
+    def get_backup_quiesce_status(self) -> Dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        if self.backend is not None:
+            row = self.backend.get_by_id("backup_lock:singleton", table="backup_lock")
+            if not row:
+                return {"active": False, "holder": None, "until": None, "fencing_token": 0, "owner_token": None}
+            state = str(row.get("lock_state") or "released")
+            until = _parse_optional_dt(row.get("expires_at"))
+            holder = row.get("holder")
+            active = state in ("active", "pending") and bool(until and until > now)
+            return {
+                "active": active,
+                "holder": holder if active else None,
+                "until": until if active else None,
+                "fencing_token": int(row.get("fencing_token") or 0),
+                "owner_token": row.get("owner_token") if active else None,
+                "lock_state": state if active else "released",
+            }
+        with self._flag_lock:
+            until_mem = self._backup_quiesce_until
+            active = bool(until_mem and until_mem > now)
+            return {
+                "active": active,
+                "holder": self._backup_quiesce_holder if active else None,
+                "until": until_mem if active else None,
+                "fencing_token": self._backup_fencing_token,
+                "owner_token": self._backup_owner_token if active else None,
+                "lock_state": "active" if active else "released",
+            }
+
+    def is_backup_quiesce_active(self) -> bool:
+        return bool(self.get_backup_quiesce_status()["active"])
 
 
 _runtime_instance: Optional[BucketOWSRuntime] = None

@@ -1,0 +1,11 @@
+-- Migration 31 rollback
+REMOVE TABLE IF EXISTS restore_execution;
+REMOVE TABLE IF EXISTS ai_usage_log;
+REMOVE TABLE IF EXISTS egress_policy;
+REMOVE TABLE IF EXISTS ai_provider_credential;
+REMOVE TABLE IF EXISTS gpu_lease;
+REMOVE TABLE IF EXISTS processing_job;
+REMOVE TABLE IF EXISTS oidc_pending_state;
+REMOVE TABLE IF EXISTS google_auth_config;
+REMOVE TABLE IF EXISTS system_flag;
+REMOVE TABLE IF EXISTS bootstrap_state;

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import os
 from typing import Optional
 
@@ -51,6 +52,20 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
 
         # Rotas /api/v1/* validam sessão/token nas dependências + guard global
         # Rotas legadas /api/* (quando montadas) também exigem sessão ou token válido
+        if path in (
+            "/api/v1/internal/backup/quiesce",
+            "/api/v1/internal/backup/renew",
+            "/api/v1/internal/backup/resume",
+        ):
+            coord_tok = request.headers.get("X-Backup-Coord-Token", "").strip()
+            expected_tok = os.environ.get("BACKUP_COORD_TOKEN", "").strip()
+            if coord_tok and expected_tok and hmac.compare_digest(coord_tok, expected_tok):
+                return await call_next(request)
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Token de coordenação de backup inválido ou ausente."},
+            )
+
         if path.startswith("/api/"):
             rt = get_runtime()
             cookie = request.cookies.get(SESSION_COOKIE_NAME)

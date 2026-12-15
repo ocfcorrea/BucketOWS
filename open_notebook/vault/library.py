@@ -5,13 +5,18 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Set, Tuple
+from typing import List, Literal, MutableMapping, Optional, Set, Tuple
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from open_notebook.auth.models import PermissionCatalog, ScopeType
 from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
+from open_notebook.database.state_store import (
+    PersistentModelList,
+    PersistentModelMap,
+    SurrealBackend,
+)
 from open_notebook.security.audit import AuditLogger
 from open_notebook.security.egress import DataClassification
 from open_notebook.vault.quarantine import (
@@ -94,7 +99,7 @@ class Folder(BaseModel):
 
 
 class DocumentVersion(BaseModel):
-    id: str = Field(default_factory=lambda: f"docver:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"document_version:{uuid4().hex}")
     document_id: str
     version_number: int
     file_object_id: str
@@ -131,7 +136,7 @@ class Document(BaseModel):
 
 
 class DeletionTombstone(BaseModel):
-    id: str = Field(default_factory=lambda: f"tomb:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"deletion_tombstone:{uuid4().hex}")
     target_type: Literal["document", "folder", "library"]
     target_id: str
     deleted_by: str
@@ -151,19 +156,42 @@ class LibraryService:
         storage: VaultStorage,
         quarantine: QuarantinePipeline,
         audit: AuditLogger,
+        backend: Optional[SurrealBackend] = None,
     ) -> None:
         self.pdp = pdp
         self.storage = storage
         self.quarantine = quarantine
         self.audit = audit
+        self.backend = backend
 
-        self.libraries: Dict[str, Library] = {}
-        self.folders: Dict[str, Folder] = {}
-        self.documents: Dict[str, Document] = {}
-        self.versions: Dict[str, DocumentVersion] = {}
-        self.file_objects_by_id: Dict[str, StoredFileMetadata] = {}
-        self.file_objects_by_sha: Dict[str, StoredFileMetadata] = {}
-        self.tombstones: List[DeletionTombstone] = []
+        self.libraries: MutableMapping[str, Library] = PersistentModelMap(
+            table="library", model_cls=Library, backend=backend
+        )
+        self.folders: MutableMapping[str, Folder] = PersistentModelMap(
+            table="folder", model_cls=Folder, backend=backend
+        )
+        self.documents: PersistentModelMap[Document] = PersistentModelMap(
+            table="document", model_cls=Document, backend=backend
+        )
+        self.versions: MutableMapping[str, DocumentVersion] = PersistentModelMap(
+            table="document_version", model_cls=DocumentVersion, backend=backend
+        )
+        self.file_objects_by_id: MutableMapping[str, StoredFileMetadata] = PersistentModelMap(
+            table="file_object", model_cls=StoredFileMetadata, backend=backend
+        )
+        self.file_objects_by_sha: MutableMapping[str, StoredFileMetadata] = PersistentModelMap(
+            table="file_object",
+            model_cls=StoredFileMetadata,
+            backend=backend,
+            lookup_field="sha256",
+            key_extractor=lambda f: f.sha256,
+        )
+        self.tombstones: PersistentModelList[DeletionTombstone] = PersistentModelList(
+            table="deletion_tombstone",
+            model_cls=DeletionTombstone,
+            backend=backend,
+            order_by="deleted_at",
+        )
 
     def _require(self, user_id: str, permission: str, node: Optional[ResourceNode] = None) -> None:
         decision = self.pdp.evaluate(user_id, permission, node)
@@ -387,8 +415,25 @@ class LibraryService:
         existing_obj = self.file_objects_by_sha.get(sha256)
         if existing_obj is not None:
             q_path.unlink(missing_ok=True)
-            existing_obj.ref_count += 1
-            file_obj = existing_obj
+            if self.backend is not None:
+                from open_notebook.database.state_store import (
+                    _normalize_from_surreal,
+                    to_record_id,
+                )
+
+                rows = self.backend.query_with_retry(
+                    "UPDATE $rid SET ref_count += 1 RETURN AFTER;",
+                    {"rid": to_record_id("file_object", existing_obj.id)},
+                )
+                if rows and isinstance(rows[0], dict):
+                    file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(rows[0]))
+                else:
+                    existing_obj.ref_count += 1
+                    file_obj = existing_obj
+            else:
+                existing_obj.ref_count += 1
+                self.file_objects_by_id[existing_obj.id] = existing_obj
+                file_obj = existing_obj
         else:
             storage_key, _ = self.storage.promote_to_original(q_path, sha256)
             file_obj = StoredFileMetadata(
@@ -399,7 +444,8 @@ class LibraryService:
                 ref_count=1,
             )
             self.file_objects_by_id[file_obj.id] = file_obj
-            self.file_objects_by_sha[sha256] = file_obj
+            if self.backend is None:
+                self.file_objects_by_sha[sha256] = file_obj
 
         if existing_document_id:
             doc = self.documents[existing_document_id]
@@ -435,6 +481,7 @@ class LibraryService:
         doc.version_ids.append(ver.id)
         doc.current_version_id = ver.id
         doc.updated_at = datetime.now(timezone.utc)
+        self.documents[doc.id] = doc
 
         self.audit.record(
             action="documents.upload",
@@ -484,8 +531,17 @@ class LibraryService:
         doc = self.documents[document_id]
         self._require(actor_id, PermissionCatalog.DOCUMENTS_MANAGE_ACCESS, self.document_node(document_id))
         old = self.effective_classification(document_id)
-        doc.classification = new_classification
-        doc.updated_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        updated = self.documents.patch(
+            document_id,
+            {"classification": new_classification.value, "updated_at": now},
+        )
+        if updated is not None:
+            doc = updated
+        else:
+            doc.classification = new_classification
+            doc.updated_at = now
+            self.documents[doc.id] = doc
         self.audit.record(
             action="documents.classification.change",
             resource_type="document",
@@ -525,9 +581,19 @@ class LibraryService:
                     "Movimentação amplia o acesso a outros usuários e exige confirmação explícita."
                 )
 
-        doc.library_id = target_library_id
-        doc.folder_id = target_folder_id
-        doc.updated_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        updated = self.documents.patch(
+            document_id,
+            {
+                "library_id": target_library_id,
+                "folder_id": target_folder_id,
+                "updated_at": now,
+            },
+            where="deleted_at = NONE",
+        )
+        if updated is None:
+            raise KeyError("Documento foi excluído ou não está mais disponível para movimentação.")
+        doc = updated
         self.audit.record(
             action="documents.move",
             resource_type="document",
@@ -542,9 +608,23 @@ class LibraryService:
         doc = self.documents[document_id]
         self._require(actor_id, PermissionCatalog.DOCUMENTS_DELETE, self.document_node(document_id))
         now = datetime.now(timezone.utc)
-        doc.deleted_at = now
-        doc.purge_after = now + timedelta(days=self.TRASH_RETENTION_DAYS)
-        doc.status = DocumentStatus.TRASHED
+        purge_at = now + timedelta(days=self.TRASH_RETENTION_DAYS)
+        updated = self.documents.patch(
+            document_id,
+            {
+                "deleted_at": now,
+                "purge_after": purge_at,
+                "status": DocumentStatus.TRASHED.value,
+                "updated_at": now,
+            },
+        )
+        if updated is not None:
+            doc = updated
+        else:
+            doc.deleted_at = now
+            doc.purge_after = purge_at
+            doc.status = DocumentStatus.TRASHED
+            self.documents[doc.id] = doc
         self.audit.record(
             action="documents.trash",
             resource_type="document",
@@ -557,14 +637,29 @@ class LibraryService:
     def restore_document(self, *, actor_id: str, document_id: str) -> Document:
         doc = self.documents[document_id]
         self._require(actor_id, PermissionCatalog.DOCUMENTS_RESTORE, self.document_node(document_id))
-        doc.deleted_at = None
-        doc.purge_after = None
-        doc.status = (
+        restored_status = (
             DocumentStatus.READY
             if doc.quarantine_status == QuarantineStatus.APPROVED
             else DocumentStatus.QUARANTINED
         )
-        doc.updated_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        updated = self.documents.patch(
+            document_id,
+            {
+                "deleted_at": None,
+                "purge_after": None,
+                "status": restored_status.value,
+                "updated_at": now,
+            },
+        )
+        if updated is not None:
+            doc = updated
+        else:
+            doc.deleted_at = None
+            doc.purge_after = None
+            doc.status = restored_status
+            doc.updated_at = now
+            self.documents[doc.id] = doc
         self.audit.record(
             action="documents.restore",
             resource_type="document",
@@ -586,11 +681,24 @@ class LibraryService:
                 continue
             fobj = self.file_objects_by_id.get(ver.file_object_id)
             if fobj:
-                fobj.ref_count -= 1
-                if fobj.ref_count <= 0:
-                    self.storage.delete_original_if_unreferenced(fobj.storage_key, fobj.ref_count)
+                if self.backend is not None:
+                    from open_notebook.database.state_store import to_record_id
+
+                    rows = self.backend.query(
+                        "UPDATE $rid SET ref_count -= 1 RETURN AFTER;",
+                        {"rid": to_record_id("file_object", fobj.id)},
+                    )
+                    new_rc = int(rows[0].get("ref_count", 0)) if rows else 0
+                else:
+                    fobj.ref_count -= 1
+                    new_rc = fobj.ref_count
+                if new_rc <= 0:
+                    self.storage.delete_original_if_unreferenced(fobj.storage_key, new_rc)
                     self.file_objects_by_id.pop(fobj.id, None)
-                    self.file_objects_by_sha.pop(fobj.sha256, None)
+                    if self.backend is None:
+                        self.file_objects_by_sha.pop(fobj.sha256, None)
+                elif self.backend is None:
+                    self.file_objects_by_id[fobj.id] = fobj
 
         self.documents.pop(document_id, None)
         self.tombstones.append(

@@ -3,7 +3,7 @@ services:
   bucketows-int-db:
     image: surrealdb/surrealdb:v2.7.0
     user: "0:0"
-    command: ["start", "--log", "warn", "--user", "int_root", "--pass", "int_root_password_change", "rocksdb:/mydata/int.db"]
+    command: ["start", "--log", "warn", "--user", "int_root", "--pass", "int_root_password_change", "${SURREAL_STORAGE_URI:-rocksdb:/mydata/int.db}"]
     ports:
       - "127.0.0.1:${INT_SURREAL_PORT:-18000}:8000"
     volumes:

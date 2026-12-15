@@ -6,23 +6,30 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, MutableMapping, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
 
 from open_notebook.auth.service import AuthService
+from open_notebook.database.state_store import (
+    PersistentModelList,
+    PersistentModelMap,
+    SurrealBackend,
+)
 from open_notebook.security.audit import AuditLogger
 from open_notebook.vault.library import DeletionTombstone, LibraryService
 
 
 class BackupManifest(BaseModel):
-    backup_id: str = Field(default_factory=lambda: f"bkp:{uuid4().hex}")
+    backup_id: str = Field(default_factory=lambda: f"backup_record:{uuid4().hex}")
+    snapshot_id: str = ""
+    status: str = "completed"
     timestamp_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     app_version: str = "1.0.0-bucketows"
-    schema_version: int = 30
+    schema_version: int = 34
     key_id: str = "k1"
     database_dump_sha256: str
     file_hashes: Dict[str, str] = Field(default_factory=dict)
@@ -31,14 +38,18 @@ class BackupManifest(BaseModel):
     encrypted: bool = True
     manifest_sha256: str = ""
 
+    @property
+    def id(self) -> str:
+        return self.backup_id
+
     def compute_manifest_hash(self) -> str:
-        payload = self.model_dump(exclude={"manifest_sha256"})
+        payload = self.model_dump(exclude={"manifest_sha256", "snapshot_id", "status"})
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class RestoreExecution(BaseModel):
-    id: str = Field(default_factory=lambda: f"restore:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"restore_execution:{uuid4().hex}")
     backup_id: str
     status: Literal["verified_isolated", "promoted", "failed"]
     sessions_invalidated: int = 0
@@ -57,12 +68,25 @@ class BackupService:
         library_service: LibraryService,
         auth_service: AuthService,
         audit: AuditLogger,
+        backend: Optional[SurrealBackend] = None,
     ) -> None:
         self.library_service = library_service
         self.auth_service = auth_service
         self.audit = audit
-        self.manifests: Dict[str, BackupManifest] = {}
-        self.restores: List[RestoreExecution] = []
+        self.backend = backend
+        self.manifests: MutableMapping[str, BackupManifest] = PersistentModelMap(
+            table="backup_record",
+            model_cls=BackupManifest,
+            backend=backend,
+            key_extractor=lambda b: b.backup_id,
+            id_extractor=lambda b: b.backup_id,
+        )
+        self.restores: PersistentModelList[RestoreExecution] = PersistentModelList(
+            table="restore_execution",
+            model_cls=RestoreExecution,
+            backend=backend,
+            order_by="executed_at",
+        )
         self.last_tested_restore_at: Optional[datetime] = None
 
     def create_consistent_manifest(
@@ -83,6 +107,7 @@ class BackupService:
             document_count=len(self.library_service.documents),
             user_count=len(self.auth_service.users),
         )
+        manifest.snapshot_id = manifest.backup_id
         manifest.manifest_sha256 = manifest.compute_manifest_hash()
         self.manifests[manifest.backup_id] = manifest
         self.audit.record(

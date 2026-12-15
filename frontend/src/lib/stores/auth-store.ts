@@ -23,13 +23,15 @@ interface AuthState {
   hasHydrated: boolean
   authRequired: boolean | null
   bootstrapRequired: boolean
+  bootstrapTokenRequired: boolean
   setHasHydrated: (state: boolean) => void
   checkAuthRequired: () => Promise<boolean>
   bootstrapSuperadmin: (
     username: string,
     fullName: string,
     password: string,
-    email?: string
+    email?: string,
+    bootstrapToken?: string
   ) => Promise<boolean>
   login: (username: string, password: string, totpCode?: string) => Promise<boolean>
   logout: () => Promise<void>
@@ -48,6 +50,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
   hasHydrated: true,
   authRequired: true,
   bootstrapRequired: false,
+  bootstrapTokenRequired: false,
 
   setHasHydrated: (state: boolean) => set({ hasHydrated: state }),
 
@@ -67,6 +70,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
       set({
         authRequired: true,
         bootstrapRequired: Boolean(data.bootstrap_required),
+        bootstrapTokenRequired: Boolean(data.bootstrap_token_required),
       })
       return true
     } catch {
@@ -78,7 +82,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
     }
   },
 
-  bootstrapSuperadmin: async (username, fullName, password, email) => {
+  bootstrapSuperadmin: async (username, fullName, password, email, bootstrapToken) => {
     set({ isLoading: true, error: null })
     try {
       const apiUrl = await getApiUrl()
@@ -91,6 +95,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
           full_name: fullName,
           password,
           email: email || null,
+          bootstrap_token: bootstrapToken || null,
         }),
       })
       if (!resp.ok) {

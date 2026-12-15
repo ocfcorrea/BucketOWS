@@ -24,17 +24,27 @@
 | `SURREAL_URL` | URI | Sim | `ws://bucketows-db:8000/rpc` | Interna | Endpoint WebSocket RPC do SurrealDB |
 | `SURREAL_NAMESPACE` | string | Sim | `bucketows` | Interna | Namespace lógico no banco |
 | `SURREAL_DATABASE` | string | Sim | `bucketows` | Interna | Database lógico no banco |
-| `SURREAL_USER` | string | Sim | `bucketows_app` | Restrita | Usuário de runtime com menor privilégio |
+| `SURREAL_ROOT_USER` | string | Setup DB | `root` | Restrita | Usuário administrativo inicial usado apenas por `db` e `db-migrate` |
+| `SURREAL_ROOT_PASSWORD` | segredo | Setup DB | *(vazio)* | Confidencial | Senha administrativa inicial do SurrealDB |
+| `SURREAL_MIGRATION_USER` | string | Setup DB | `bucketows_migrator` | Restrita | Usuário de migrations (`DB:OWNER`) |
+| `SURREAL_MIGRATION_PASSWORD` | segredo | Setup DB | *(vazio)* | Confidencial | Senha dedicada para execução de migrations |
+| `SURREAL_USER` | string | Sim | `bucketows_app` | Restrita | Usuário de runtime (`DB:EDITOR`, sem DDL) |
 | `SURREAL_PASSWORD` | segredo | Sim | *(vazio)* | Confidencial | Senha do usuário de runtime |
+| `SURREAL_BACKUP_USER` | string | Backup | `bucketows_backup` | Restrita | Usuário de exportação (`ROOT:VIEWER`, somente leitura) |
+| `SURREAL_BACKUP_PASSWORD` | segredo | Backup | *(vazio)* | Confidencial | Senha do usuário de exportação Restic |
 | `SURREAL_PORT` | int | Não | `8000` | Desenvolvimento | Porta local opcional em testes/dev |
 
 ## Autenticação, Segredos e Criptografia
 
 | Variável | Tipo | Obrigatória | Padrão | Classificação | Descrição |
 |---|---|---|---|---|---|
+| `BOOTSTRAP_TOKEN` | segredo | Produção | *(vazio)* | Confidencial | Token obrigatório de uso único para criar o 1º Superadministrador |
+| `BOOTSTRAP_TOKEN_TTL_HOURS` | int | Não | `24` | Segurança | Validade máxima do token de bootstrap em horas |
 | `APP_SECRET` | hex 64+ | Sim | *(vazio)* | Confidencial | Segredo mestre de aplicação |
 | `SESSION_SECRET` | hex 64+ | Sim | *(vazio)* | Confidencial | Segredo para assinatura/derivação de sessões |
 | `OPEN_NOTEBOOK_ENCRYPTION_KEY` | hex/string | Sim | *(vazio)* | Confidencial | Chave para AES-256-GCM de credenciais em repouso |
+| `BACKUP_COORD_TOKEN` | segredo | Produção | *(vazio)* | Confidencial | Token interno para coordenação de quiesce entre `bucketows-backup` e `bucketows-api` |
+| `COOKIE_SECURE` | bool | Sim | `true` | Segurança | Exige TLS (`Secure=true`) no cookie de sessão em produção (`false` apenas em HTTP local de teste) |
 | `SECRET_PROVIDER` | enum | Não | `environment` | Operacional | `environment`, `docker_secrets` ou `openbao` |
 | `OPENBAO_ADDR` | URL | Se OpenBao | *(vazio)* | Restrita | Endereço do servidor OpenBao |
 | `OPENBAO_ROLE_ID` | string | Se OpenBao | *(vazio)* | Confidencial | AppRole ID no OpenBao |
@@ -46,6 +56,9 @@
 |---|---|---|---|---|---|
 | `STORAGE_ROOT` | caminho | Sim | `/data/vault` | Interna | Caminho montado dentro dos containers |
 | `STORAGE_HOST_ROOT` | caminho | Produção | `/mnt/storage-dockers/SISTEMAS/bucketows` | Operacional | Raiz persistente obrigatória no servidor (`DEC-043`) |
+| `REQUIRE_DEDICATED_MOUNT` | bool | Produção | `true` | Segurança | Falha `bucketows-init` se o diretório raiz não for montagem dedicada |
+| `EXPECTED_STORAGE_ID` | string | Produção | *(vazio)* | Segurança | ID obrigatório que deve coincidir com `BUCKETOWS_STORAGE_ID` em `.bucketows-storage-identity` |
+| `MIN_FREE_SPACE_MB` | int | Não | `2048` | Segurança | Espaço livre mínimo exigido no volume persistente durante `bucketows-init` |
 | `CLAMAV_HOST` | host | Sim | `bucketows-clamav` | Interna | Host do daemon ClamAV |
 | `CLAMAV_PORT` | int | Sim | `3310` | Interna | Porta TCP do ClamAV (`INSTREAM`) |
 | `CLAMAV_REQUIRED` | bool | Sim | `true` | Segurança | Se `true`, falha/indisponibilidade mantém arquivo em quarentena |
@@ -59,8 +72,11 @@
 |---|---|---|---|---|---|
 | `OLLAMA_BASE_URL` | URL | Sim | `http://bucketows-ollama:11434` | Interna | URL do Ollama local |
 | `OLLAMA_API_BASE` | URL | Sim | `http://bucketows-ollama:11434` | Interna | Alias compatível com clientes IA |
+| `OLLAMA_CONTEXT_LENGTH` | int | Não | `4096` | Operacional | Janela de contexto padrão dos modelos locais Ollama (`4096` ou `2048` na T1000) |
 | `DEFAULT_CHAT_MODEL` | string | Não | `gemma4:e2b-it-qat` | Operacional | Modelo padrão de chat local |
 | `DEFAULT_EMBEDDING_MODEL` | string | Não | `embeddinggemma` | Operacional | Modelo padrão de embeddings |
+| `PREPARE_MODELS_STRICT` | bool | Não | `false` | Operacional | Se `true`, aborta startup se download automático falhar após retries |
+| `MODEL_PREP_RETRIES` | int | Não | `3` | Operacional | Número de tentativas em `bucketows-model-init` e `bucketows-whisper-init` |
 | `WHISPER_MODEL` | string | Não | `small` | Operacional | Modelo Faster Whisper |
 | `WHISPER_DEVICE` | enum | Não | `cpu` | Operacional | `cpu` ou `cuda` (CPU por padrão) |
 | `WHISPER_COMPUTE_TYPE` | string | Não | `int8` | Operacional | Precisão numérica do Faster Whisper |
@@ -73,7 +89,9 @@
 | `ALLOW_EXTERNAL_AI` | bool | Sim | `false` | Segurança | Provedores externos desligados por padrão |
 | `ALLOW_PUBLIC_REGISTRATION` | bool | Sim | `false` | Segurança | Impede autocadastro público |
 | `ALLOW_EXTERNAL_TELEMETRY` | bool | Sim | `false` | Segurança | Desativa telemetria e checagens automáticas externas |
+| `ENABLE_LEGACY_UNSCOPED_ROUTERS` | bool | Sim | `false` | Segurança | Mantém routers legados do Open Notebook desabilitados em runtime |
 | `EGRESS_PROXY_URL` | URL | Sim | `http://bucketows-egress:8080` | Interna | Gateway de saída auditado |
+| `EGRESS_SHARED_TOKEN` | segredo | Produção | *(vazio)* | Confidencial | Token interno autenticado entre `api` e `bucketows-egress` |
 | `GOOGLE_AUTH_ENABLED` | bool | Não | `false` | Segurança | Habilita login OIDC Google |
 | `GOOGLE_CLIENT_ID` | string | Se Google | *(vazio)* | Restrita | Client ID OAuth 2.0 |
 | `GOOGLE_CLIENT_SECRET` | segredo | Se Google | *(vazio)* | Confidencial | Client Secret OAuth 2.0 |

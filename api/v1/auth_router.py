@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 from api.v1.runtime import (
@@ -33,6 +33,7 @@ class BootstrapRequest(BaseModel):
     full_name: str = Field(..., min_length=2, max_length=120)
     password: str = Field(..., min_length=15, max_length=256)
     email: Optional[str] = None
+    bootstrap_token: Optional[str] = None
 
 
 class LoginRequest(BaseModel):
@@ -64,6 +65,9 @@ class GoogleConfigUpdateRequest(BaseModel):
 
 
 def _is_secure_cookie() -> bool:
+    override = os.environ.get("COOKIE_SECURE", "").strip().lower()
+    if override in ("true", "false"):
+        return override == "true"
     return os.environ.get("APP_ENV", "production").strip().lower() == "production"
 
 
@@ -89,10 +93,12 @@ def _set_session_cookies(response: Response, raw_token: str, csrf_token: str) ->
 
 @router.get("/status")
 async def auth_status(rt: BucketOWSRuntime = Depends(get_runtime)):
+    bootstrap_req = not rt.auth.is_bootstrap_completed() and not rt.auth.has_superadmin()
     return {
         "auth_enabled": True,
         "public_registration_enabled": False,
-        "bootstrap_required": not rt.auth.has_superadmin(),
+        "bootstrap_required": bootstrap_req,
+        "bootstrap_token_required": bootstrap_req and rt.auth.requires_bootstrap_token(),
         "google_auth_enabled": rt.auth.google_settings.google_auth_enabled,
         "local_auth_enabled": rt.auth.google_settings.local_auth_enabled,
     }
@@ -101,15 +107,24 @@ async def auth_status(rt: BucketOWSRuntime = Depends(get_runtime)):
 @router.post("/bootstrap", status_code=201)
 async def bootstrap_superadmin(
     payload: BootstrapRequest,
+    request: Request,
+    x_bootstrap_token: Optional[str] = Header(default=None),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    token = payload.bootstrap_token or x_bootstrap_token
+    source_ip = request.client.host if request.client else "127.0.0.1"
     try:
         user = rt.auth.bootstrap_superadmin(
             username=payload.username,
             full_name=payload.full_name,
             password=payload.password,
             email=payload.email,
+            bootstrap_token=token,
+            source_ip=source_ip,
+            via_cli=False,
         )
+    except AccountLockedError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
     except BootstrapUnavailableError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (PasswordPolicyError, ValueError) as exc:
@@ -342,6 +357,7 @@ async def update_auth_provider_settings(
     if payload.mfa_required_for_admins is not None:
         gs.mfa_required_for_admins = payload.mfa_required_for_admins
 
+    rt.auth.save_google_settings(gs)
     rt.audit.record(
         action="auth.provider_settings.update",
         resource_type="system",

@@ -2,14 +2,22 @@
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timezone
+from typing import Any, Dict, List, MutableMapping, Optional
 from uuid import uuid4
 
 import httpx
 from pydantic import BaseModel, Field
 
+from open_notebook.database.state_store import (
+    PersistentModelMap,
+    SurrealBackend,
+    to_record_id,
+)
 from open_notebook.processing.queue import GPUConcurrencyController
 from open_notebook.security.audit import AuditLogger
 from open_notebook.security.crypto import SecretCipher
@@ -17,12 +25,26 @@ from open_notebook.security.egress import (
     DataClassification,
     DLPResult,
     EgressPolicyGuard,
+    EgressPolicyViolation,
     EgressRequestContext,
 )
 
+OPENAI_COMPAT_DEFAULT_URLS: Dict[str, str] = {
+    "openai": "https://api.openai.com/v1",
+    "openrouter": "https://openrouter.ai/api/v1",
+    "deepseek": "https://api.deepseek.com/v1",
+    "opencode": "https://opencode.ai/zen/v1",
+    "opencode_zen": "https://opencode.ai/zen/v1",
+    "mistral": "https://api.mistral.ai/v1",
+    "groq": "https://api.groq.com/openai/v1",
+    "xai": "https://api.x.ai/v1",
+    "together": "https://api.together.xyz/v1",
+    "fireworks": "https://api.fireworks.ai/inference/v1",
+}
+
 
 class ProviderCredentialRecord(BaseModel):
-    id: str = Field(default_factory=lambda: f"pcred:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"ai_provider_credential:{uuid4().hex}")
     name: str
     provider: str
     is_local: bool = False
@@ -54,15 +76,53 @@ class IsolatedAIClientService:
         egress_guard: EgressPolicyGuard,
         audit: AuditLogger,
         gpu_controller: Optional[GPUConcurrencyController] = None,
+        backend: Optional[SurrealBackend] = None,
     ) -> None:
         self.cipher = cipher
         self.egress_guard = egress_guard
         self.audit = audit
+        self.backend = backend
         self.gpu_controller = gpu_controller or GPUConcurrencyController(
-            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1"))
+            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1")),
+            backend=backend,
         )
-        self.credentials: Dict[str, ProviderCredentialRecord] = {}
+        self.credentials: MutableMapping[str, ProviderCredentialRecord] = PersistentModelMap(
+            table="ai_provider_credential",
+            model_cls=ProviderCredentialRecord,
+            backend=backend,
+        )
         self.usage_logs: List[Dict[str, Any]] = []
+
+    def _record_usage(
+        self,
+        *,
+        user_id: str,
+        provider: str,
+        model: str,
+        is_local: bool,
+        status: str,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+        latency_ms: int = 0,
+    ) -> None:
+        entry = {
+            "user_id": user_id,
+            "provider": provider,
+            "model": model,
+            "is_local": is_local,
+            "status": status,
+            "tokens_in": tokens_in,
+            "tokens_out": tokens_out,
+            "latency_ms": latency_ms,
+            "created_at": datetime.now(timezone.utc),
+        }
+        self.usage_logs.append(entry)
+        if self.backend is not None:
+            try:
+                rid = to_record_id("ai_usage_log", uuid4().hex)
+                self.backend.query("CREATE $rid CONTENT $data;", {"rid": rid, "data": entry})
+            except Exception:
+                pass
 
     def register_credential(
         self,
@@ -163,16 +223,135 @@ class IsolatedAIClientService:
             )
         return cfg, dlp_res
 
+    @staticmethod
+    def build_external_adapter_request(
+        cfg: IsolatedProviderConfig,
+        *,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+    ) -> tuple[str, Dict[str, str], Dict[str, Any]]:
+        """Constrói requisição isolada específica do provedor sem mutar ambiente global."""
+        if not cfg.api_key:
+            raise PermissionError(
+                f"Credencial para provedor '{cfg.provider}' não possui chave configurada."
+            )
+        p = cfg.provider.strip().lower()
+        sys_text = (
+            system_instruction
+            or "Responda sempre em português brasileiro claro e baseie-se estritamente nas fontes."
+        )
+
+        if p == "anthropic":
+            base = (cfg.base_url or "https://api.anthropic.com/v1").rstrip("/")
+            target_url = f"{base}/messages"
+            headers = {
+                "x-api-key": cfg.api_key,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            }
+            body: Dict[str, Any] = {
+                "model": cfg.model,
+                "max_tokens": 2048,
+                "system": sys_text,
+                "messages": [{"role": "user", "content": prompt}],
+            }
+            return target_url, headers, body
+
+        if p in ("gemini", "google", "google_gemini"):
+            base = (cfg.base_url or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+            target_url = f"{base}/models/{cfg.model}:generateContent"
+            headers = {
+                "x-goog-api-key": cfg.api_key,
+                "content-type": "application/json",
+            }
+            body = {
+                "systemInstruction": {"parts": [{"text": sys_text}]},
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            }
+            return target_url, headers, body
+
+        if p == "azure_openai":
+            if not cfg.base_url:
+                raise ValueError("Azure OpenAI exige base_url configurada explicitamente.")
+            base = cfg.base_url.rstrip("/")
+            target_url = (
+                base
+                if "/chat/completions" in base
+                else f"{base}/chat/completions?api-version=2024-10-21"
+            )
+            headers = {
+                "api-key": cfg.api_key,
+                "content-type": "application/json",
+            }
+            body = {
+                "model": cfg.model,
+                "messages": [
+                    {"role": "system", "content": sys_text},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+            return target_url, headers, body
+
+        base = (cfg.base_url or OPENAI_COMPAT_DEFAULT_URLS.get(p, "")).rstrip("/")
+        if not base:
+            raise ValueError(f"Provedor externo '{cfg.provider}' não suportado.")
+        target_url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        headers = {
+            "authorization": f"Bearer {cfg.api_key}",
+            "content-type": "application/json",
+        }
+        body = {
+            "model": cfg.model,
+            "messages": [
+                {"role": "system", "content": sys_text},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        return target_url, headers, body
+
+    @staticmethod
+    def parse_external_adapter_response(provider: str, raw_body: str) -> tuple[str, int, int]:
+        """Extrai resposta textual e contagem aproximada de tokens por adaptador."""
+        data = json.loads(raw_body)
+        p = provider.strip().lower()
+        if p == "anthropic":
+            blocks = data.get("content") or []
+            text = "\n".join(str(b.get("text", "")) for b in blocks if b.get("type") == "text")
+            usage = data.get("usage") or {}
+            return text.strip(), int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0))
+        if p in ("gemini", "google", "google_gemini"):
+            cands = data.get("candidates") or []
+            text = ""
+            if cands:
+                parts = ((cands[0].get("content") or {}).get("parts")) or []
+                text = "\n".join(str(part.get("text", "")) for part in parts if "text" in part)
+            usage = data.get("usageMetadata") or {}
+            return (
+                text.strip(),
+                int(usage.get("promptTokenCount", 0)),
+                int(usage.get("candidatesTokenCount", 0)),
+            )
+        choices = data.get("choices") or []
+        text = ""
+        if choices:
+            msg = choices[0].get("message") or {}
+            text = str(msg.get("content", "")).strip()
+        usage = data.get("usage") or {}
+        return text, int(usage.get("prompt_tokens", 0)), int(usage.get("completion_tokens", 0))
+
     async def call_ollama_chat(
         self,
         *,
         base_url: str,
         model: str,
         prompt: str,
+        user_id: str = "system",
         num_ctx: int = 4096,
         timeout_seconds: float = 180.0,
     ) -> str:
         """Executa inferência local no Ollama sob controle de concorrência da GPU (nunca faz fallback externo)."""
+        t0 = time.monotonic()
+
         async def _invoke() -> str:
             url = f"{base_url.rstrip('/')}/api/generate"
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
@@ -186,6 +365,113 @@ class IsolatedAIClientService:
                     },
                 )
                 resp.raise_for_status()
-                return str(resp.json().get("response", ""))
+                payload = resp.json()
+                answer = str(payload.get("response", ""))
+                self._record_usage(
+                    user_id=user_id,
+                    provider="ollama",
+                    model=model,
+                    is_local=True,
+                    status="success",
+                    tokens_in=int(payload.get("prompt_eval_count", 0)),
+                    tokens_out=int(payload.get("eval_count", 0)),
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                return answer
 
-        return await self.gpu_controller.run_exclusive(f"ollama:{model}", _invoke)
+        try:
+            return await self.gpu_controller.run_exclusive(f"ollama:{model}", _invoke)
+        except Exception:
+            self._record_usage(
+                user_id=user_id,
+                provider="ollama",
+                model=model,
+                is_local=True,
+                status="error",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+            raise
+
+    async def execute_external_chat(
+        self,
+        cfg: IsolatedProviderConfig,
+        *,
+        prompt: str,
+        user_id: str,
+        system_instruction: Optional[str] = None,
+        timeout_seconds: float = 90.0,
+    ) -> str:
+        """Executa chamada externa exclusivamente através do gateway `bucketows-egress`."""
+        gateway_url = (
+            os.environ.get("EGRESS_GATEWAY_URL")
+            or os.environ.get("EGRESS_PROXY_URL")
+            or "http://bucketows-egress:8080"
+        ).rstrip("/")
+        egress_token = (
+            os.environ.get("EGRESS_SHARED_TOKEN") or os.environ.get("APP_SECRET") or ""
+        ).strip()
+        if not egress_token:
+            raise EgressPolicyViolation(
+                "Gateway bucketows-egress sem token compartilhado configurado."
+            )
+
+        target_url, headers, body = self.build_external_adapter_request(
+            cfg,
+            prompt=prompt,
+            system_instruction=system_instruction,
+        )
+        t0 = time.monotonic()
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            gw_resp = await client.post(
+                f"{gateway_url}/forward",
+                headers={"X-Egress-Token": egress_token},
+                json={
+                    "method": "POST",
+                    "target_url": target_url,
+                    "headers": headers,
+                    "json_body": body,
+                    "timeout_seconds": timeout_seconds,
+                },
+            )
+        if gw_resp.status_code >= 400:
+            detail = gw_resp.text[:300]
+            self._record_usage(
+                user_id=user_id,
+                provider=cfg.provider,
+                model=cfg.model,
+                is_local=False,
+                status="blocked",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+            raise EgressPolicyViolation(
+                f"Gateway bloqueou ou recusou chamada externa ({gw_resp.status_code}): {detail}"
+            )
+
+        gw_data = gw_resp.json()
+        upstream_status = int(gw_data.get("status_code", 502))
+        upstream_body = str(gw_data.get("body", ""))
+        if upstream_status >= 400:
+            self._record_usage(
+                user_id=user_id,
+                provider=cfg.provider,
+                model=cfg.model,
+                is_local=False,
+                status="error",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
+            raise RuntimeError(
+                f"Provedor externo '{cfg.provider}' retornou HTTP {upstream_status}."
+            )
+
+        answer, tok_in, tok_out = self.parse_external_adapter_response(cfg.provider, upstream_body)
+        self._record_usage(
+            user_id=user_id,
+            provider=cfg.provider,
+            model=cfg.model,
+            is_local=False,
+            status="success",
+            tokens_in=tok_in,
+            tokens_out=tok_out,
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
+        return answer

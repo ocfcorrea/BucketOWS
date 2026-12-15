@@ -5,11 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    from open_notebook.database.state_store import SurrealBackend
 
 SeverityLevel = Literal["info", "low", "medium", "high", "critical"]
 
@@ -67,9 +71,10 @@ def redact_sensitive(data: Any) -> Any:
 class AuditEvent(BaseModel):
     """Registro de auditoria estruturado com encadeamento criptográfico SHA-256."""
 
-    id: str = Field(default_factory=lambda: f"audit:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"audit_event:{uuid4().hex}")
+    seq: int = 0
     timestamp_utc: str = Field(
-        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+        default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
     )
     actor_id: Optional[str] = None
     actor_username: Optional[str] = None
@@ -85,9 +90,16 @@ class AuditEvent(BaseModel):
     event_hash: str = ""
 
     def compute_hash(self) -> str:
+        try:
+            dt = datetime.fromisoformat(str(self.timestamp_utc).replace("Z", "+00:00"))
+            ts_canon = (
+                dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            ).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+        except Exception:
+            ts_canon = str(self.timestamp_utc)
         payload = {
             "id": self.id,
-            "timestamp_utc": self.timestamp_utc,
+            "timestamp_utc": ts_canon,
             "actor_id": self.actor_id,
             "action": self.action,
             "resource_type": self.resource_type,
@@ -106,7 +118,7 @@ class AuditEvent(BaseModel):
 class SecurityEvent(BaseModel):
     """Evento classificado exibido na Central de Segurança."""
 
-    id: str = Field(default_factory=lambda: f"sec:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"security_event:{uuid4().hex}")
     timestamp_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
@@ -119,18 +131,26 @@ class SecurityEvent(BaseModel):
 
 
 class AuditLogger:
-    """Coletor append-only de auditoria e eventos de segurança."""
+    """Coletor append-only de auditoria e eventos de segurança com persistência opcional em SurrealDB."""
 
-    def __init__(self) -> None:
+    def __init__(self, backend: Optional["SurrealBackend"] = None) -> None:
+        self._backend = backend
+        self._lock = threading.RLock()
         self._events: List[AuditEvent] = []
         self._security_events: List[SecurityEvent] = []
 
     @property
     def events(self) -> List[AuditEvent]:
+        if self._backend is not None:
+            rows = self._backend.list_table("audit_event", order_by="seq ASC")
+            return [AuditEvent.model_validate(r) for r in rows]
         return list(self._events)
 
     @property
     def security_events(self) -> List[SecurityEvent]:
+        if self._backend is not None:
+            rows = self._backend.list_table("security_event", order_by="timestamp_utc ASC")
+            return [SecurityEvent.model_validate(r) for r in rows]
         return list(self._security_events)
 
     def record(
@@ -147,24 +167,79 @@ class AuditLogger:
         reason: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
     ) -> AuditEvent:
-        prev_hash = self._events[-1].event_hash if self._events else "GENESIS"
         safe_details = redact_sensitive(details or {})
-        event = AuditEvent(
-            actor_id=actor_id,
-            actor_username=actor_username,
-            action=action,
-            resource_type=resource_type,
-            resource_id=resource_id,
-            outcome=outcome,
-            source_ip=source_ip,
-            correlation_id=correlation_id or uuid4().hex,
-            reason=reason,
-            details=safe_details if isinstance(safe_details, dict) else {"value": safe_details},
-            previous_hash=prev_hash,
-        )
-        event.event_hash = event.compute_hash()
-        self._events.append(event)
-        return event
+        clean_details = safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        corr_id = correlation_id or uuid4().hex
+
+        if self._backend is not None:
+            from surrealdb import RecordID  # type: ignore
+
+            from open_notebook.database.state_store import _prepare_payload
+
+            last_exc: Optional[Exception] = None
+            for attempt in range(16):
+                tail = self._backend.query_with_retry(
+                    "SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1;"
+                )
+                prev_hash = str(tail[0]["event_hash"]) if tail else "GENESIS"
+                next_seq = int(tail[0]["seq"]) + 1 if tail else 1
+                event = AuditEvent(
+                    seq=next_seq,
+                    actor_id=actor_id,
+                    actor_username=actor_username,
+                    action=action,
+                    resource_type=resource_type,
+                    resource_id=resource_id,
+                    outcome=outcome,
+                    source_ip=source_ip,
+                    correlation_id=corr_id,
+                    reason=reason,
+                    details=clean_details,
+                    previous_hash=prev_hash,
+                )
+                event.event_hash = event.compute_hash()
+                rid = RecordID.parse(event.id)
+                data = _prepare_payload("audit_event", event.model_dump(mode="python"))
+                try:
+                    self._backend.query("CREATE $rid CONTENT $data;", {"rid": rid, "data": data})
+                    return event
+                except Exception as exc:
+                    last_exc = exc
+                    msg = str(exc).lower()
+                    if (
+                        "idx_audit_seq" in msg
+                        or "already contains" in msg
+                        or "conflict" in msg
+                        or "can be retried" in msg
+                    ):
+                        import random
+                        import time
+
+                        time.sleep(min(0.03, 0.002 * (attempt + 1)) + random.uniform(0.0, 0.006))
+                        continue
+                    raise
+            raise RuntimeError(f"Falha ao gravar auditoria após múltiplas colisões de sequência: {last_exc}")
+
+        with self._lock:
+            prev_hash = self._events[-1].event_hash if self._events else "GENESIS"
+            next_seq = len(self._events) + 1
+            event = AuditEvent(
+                seq=next_seq,
+                actor_id=actor_id,
+                actor_username=actor_username,
+                action=action,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                outcome=outcome,
+                source_ip=source_ip,
+                correlation_id=corr_id,
+                reason=reason,
+                details=clean_details,
+                previous_hash=prev_hash,
+            )
+            event.event_hash = event.compute_hash()
+            self._events.append(event)
+            return event
 
     def record_security(
         self,
@@ -185,13 +260,17 @@ class AuditLogger:
             source_ip=source_ip,
             metadata=safe_meta if isinstance(safe_meta, dict) else {"value": safe_meta},
         )
-        self._security_events.append(sec_event)
+        if self._backend is not None:
+            self._backend.upsert_model("security_event", sec_event.id, sec_event)
+            return sec_event
+        with self._lock:
+            self._security_events.append(sec_event)
         return sec_event
 
     def verify_chain(self) -> bool:
         """Verifica se nenhum evento foi adulterado ou removido na cadeia de hashes."""
         expected_prev = "GENESIS"
-        for event in self._events:
+        for event in self.events:
             if event.previous_hash != expected_prev:
                 return False
             if event.event_hash != event.compute_hash():
@@ -207,6 +286,25 @@ class AuditLogger:
         outcome: Optional[str] = None,
         limit: int = 100,
     ) -> List[AuditEvent]:
+        if self._backend is not None:
+            clauses = []
+            params: Dict[str, Any] = {"limit": max(1, limit)}
+            if actor_id:
+                clauses.append("actor_id = $actor_id")
+                params["actor_id"] = actor_id
+            if action:
+                clauses.append("action = $action")
+                params["action"] = action
+            if outcome:
+                clauses.append("outcome = $outcome")
+                params["outcome"] = outcome
+            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = self._backend.query(
+                f"SELECT * FROM audit_event{where_sql} ORDER BY seq DESC LIMIT $limit;",
+                params,
+            )
+            return [AuditEvent.model_validate(r) for r in rows]
+
         items = self._events
         if actor_id:
             items = [e for e in items if e.actor_id == actor_id]

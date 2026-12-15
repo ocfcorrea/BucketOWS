@@ -1,7 +1,7 @@
 # BucketOWS Worker (Processamento de Documentos, OCR PT/EN, MOBI via Calibre)
 FROM python:3.12-slim-trixie AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.12.7 /uv /uvx /bin/
 WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -48,4 +48,4 @@ USER 10001:10001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD python -c "import os; exit(0 if os.path.exists('/data/vault') else 1)"
 
-CMD ["sh", "-c", "surreal-commands-worker --import-modules commands --max-tasks ${WORKER_CONCURRENCY:-1}"]
+CMD ["python", "-m", "commands.bucketows_worker"]

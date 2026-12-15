@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+import os
+import time
+from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, MutableMapping, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
+
+from open_notebook.database.state_store import (
+    PersistentModelMap,
+    SurrealBackend,
+    to_record_id,
+    validate_single_record,
+)
 
 
 class JobStatus(str, Enum):
@@ -23,7 +32,7 @@ class JobStatus(str, Enum):
 
 
 class ProcessingJob(BaseModel):
-    id: str = Field(default_factory=lambda: f"job:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"processing_job:{uuid4().hex}")
     job_type: str
     document_id: str
     document_version_id: Optional[str] = None
@@ -34,6 +43,9 @@ class ProcessingJob(BaseModel):
     progress_pct: float = 0.0
     attempts: int = 0
     max_attempts: int = 3
+    worker_id: Optional[str] = None
+    claim_token: Optional[str] = None
+    lease_until: Optional[datetime] = None
     payload: Dict[str, Any] = Field(default_factory=dict)
     result: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
@@ -42,28 +54,67 @@ class ProcessingJob(BaseModel):
 
 
 class GPUConcurrencyController:
-    """Controlador de acesso exclusivo à GPU NVIDIA T1000 (4 GB VRAM)."""
+    """Controlador de acesso exclusivo à GPU NVIDIA T1000 (4 GB VRAM) entre processos."""
 
-    def __init__(self, max_gpu_tasks: int = 1) -> None:
+    def __init__(
+        self,
+        max_gpu_tasks: int = 1,
+        *,
+        backend: Optional[SurrealBackend] = None,
+        lease_ttl_seconds: int = 300,
+        wait_timeout_seconds: float = 120.0,
+    ) -> None:
         self.max_gpu_tasks = max(1, max_gpu_tasks)
         self._semaphore = asyncio.Semaphore(self.max_gpu_tasks)
         self.active_task_label: Optional[str] = None
+        self.backend = backend
+        self.lease_ttl_seconds = lease_ttl_seconds
+        self.wait_timeout_seconds = wait_timeout_seconds
 
     async def run_exclusive(self, label: str, coro_fn):
         async with self._semaphore:
+            holder_id = f"{os.getpid()}:{uuid4().hex[:8]}"
+            lease_acquired = False
+            if self.backend is not None:
+                lease_acquired = await asyncio.to_thread(
+                    self.backend.acquire_gpu_lease,
+                    holder_id=holder_id,
+                    label=label,
+                    ttl_seconds=self.lease_ttl_seconds,
+                    wait_timeout=self.wait_timeout_seconds,
+                )
+                if not lease_acquired:
+                    raise TimeoutError(
+                        "Tempo limite excedido aguardando exclusividade da GPU compartilhada."
+                    )
             self.active_task_label = label
             try:
                 return await coro_fn()
             finally:
                 self.active_task_label = None
+                if lease_acquired and self.backend is not None:
+                    try:
+                        await asyncio.to_thread(self.backend.release_gpu_lease, holder_id)
+                    except Exception:
+                        pass
 
 
 class ProcessingQueue:
-    """Fila persistente com idempotência, cancelamento e recuperação pós-reinício."""
+    """Fila persistente compartilhada (API/Worker/Transcriber) com leases e idempotência."""
 
-    def __init__(self) -> None:
-        self.jobs: Dict[str, ProcessingJob] = {}
+    def __init__(self, backend: Optional[SurrealBackend] = None) -> None:
+        self.backend = backend
+        self.jobs: MutableMapping[str, ProcessingJob] = PersistentModelMap(
+            table="processing_job", model_cls=ProcessingJob, backend=backend
+        )
         self.idempotency_index: Dict[str, str] = {}
+
+    def _find_by_idempotency(self, idempotency_key: str) -> Optional[ProcessingJob]:
+        if self.backend is not None:
+            row = self.backend.find_one("processing_job", "idempotency_key", idempotency_key)
+            return ProcessingJob.model_validate(row) if row else None
+        existing_id = self.idempotency_index.get(idempotency_key)
+        return self.jobs.get(existing_id) if existing_id else None
 
     def enqueue(
         self,
@@ -76,11 +127,13 @@ class ProcessingQueue:
         document_version_id: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
     ) -> ProcessingJob:
-        existing_id = self.idempotency_index.get(idempotency_key)
-        if existing_id and existing_id in self.jobs:
-            existing = self.jobs[existing_id]
+        existing = self._find_by_idempotency(idempotency_key)
+        if existing is not None:
             if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                 return existing
+            # Permite reprocessamento após falha/cancelamento mantendo unicidade no índice
+            if self.backend is not None:
+                self.backend.delete_by_id(existing.id, table="processing_job")
 
         job = ProcessingJob(
             job_type=job_type,
@@ -95,56 +148,311 @@ class ProcessingQueue:
         self.idempotency_index[idempotency_key] = job.id
         return job
 
-    def next_pending(self) -> Optional[ProcessingJob]:
-        candidates = [j for j in self.jobs.values() if j.status == JobStatus.PENDING]
+    def claim_next_job(
+        self,
+        *,
+        worker_id: str = "local-worker",
+        job_types: Optional[Iterable[str]] = None,
+        lease_seconds: int = 180,
+    ) -> Optional[ProcessingJob]:
+        allowed_types = list(job_types) if job_types is not None else None
+        now = datetime.now(timezone.utc)
+        lease_until = now + timedelta(seconds=lease_seconds)
+
+        if self.backend is not None:
+            # Primeiro recupera leases expirados antes de disputar novo job
+            self.recover_interrupted_on_startup()
+            if allowed_types is not None:
+                rows = self.backend.query(
+                    """
+                    SELECT id, priority, created_at FROM processing_job
+                    WHERE status = 'pending' AND job_type IN $types
+                    ORDER BY priority ASC, created_at ASC
+                    LIMIT 5;
+                    """,
+                    {"types": allowed_types},
+                )
+            else:
+                rows = self.backend.query(
+                    """
+                    SELECT id, priority, created_at FROM processing_job
+                    WHERE status = 'pending'
+                    ORDER BY priority ASC, created_at ASC
+                    LIMIT 5;
+                    """
+                )
+            for row in rows:
+                jid = str(row.get("id", ""))
+                if not jid:
+                    continue
+                ctok = uuid4().hex
+                try:
+                    updated = self.backend.query_with_retry(
+                        """
+                        UPDATE $rid SET
+                            status = 'running',
+                            worker_id = $wid,
+                            claim_token = $ctok,
+                            lease_until = $lease,
+                            attempts += 1,
+                            updated_at = $now
+                        WHERE status = 'pending'
+                        RETURN AFTER;
+                        """,
+                        {
+                            "rid": to_record_id("processing_job", jid),
+                            "wid": worker_id,
+                            "ctok": ctok,
+                            "lease": lease_until,
+                            "now": now,
+                        },
+                        max_retries=6,
+                    )
+                except Exception:
+                    continue
+                claimed = validate_single_record(
+                    updated,
+                    expected_id=jid if ":" in jid else f"processing_job:{jid}",
+                    required_fields={"status": "running", "worker_id": worker_id, "claim_token": ctok},
+                )
+                if claimed is None:
+                    continue
+                # Confirma titularidade exclusiva após estabilização curta (evita double-claim em engines sem abort)
+                time.sleep(0.012)
+                verified = self.backend.get_by_id(jid, table="processing_job")
+                if (
+                    verified
+                    and verified.get("status") == "running"
+                    and verified.get("worker_id") == worker_id
+                    and verified.get("claim_token") == ctok
+                ):
+                    return ProcessingJob.model_validate(verified)
+            return None
+
+        candidates = [
+            j
+            for j in self.jobs.values()
+            if j.status == JobStatus.PENDING
+            and (allowed_types is None or j.job_type in allowed_types)
+        ]
         if not candidates:
             return None
         candidates.sort(key=lambda j: (j.priority, j.created_at))
         job = candidates[0]
         job.status = JobStatus.RUNNING
+        job.worker_id = worker_id
+        job.lease_until = lease_until
         job.attempts += 1
-        job.updated_at = datetime.now(timezone.utc)
+        job.updated_at = now
+        self.jobs[job.id] = job
         return job
 
-    def complete(self, job_id: str, result: Optional[Dict[str, Any]] = None, warnings: bool = False) -> ProcessingJob:
+    def next_pending(self) -> Optional[ProcessingJob]:
+        return self.claim_next_job(worker_id="api-inline")
+
+    def heartbeat(self, job_id: str, worker_id: str, lease_seconds: int = 180) -> Optional[ProcessingJob]:
+        now = datetime.now(timezone.utc)
+        lease_until = now + timedelta(seconds=lease_seconds)
+        if self.backend is not None:
+            rows = self.backend.query_with_retry(
+                """
+                UPDATE $rid SET lease_until = $lease, updated_at = $now
+                WHERE status = 'running' AND worker_id = $wid
+                RETURN AFTER;
+                """,
+                {
+                    "rid": to_record_id("processing_job", job_id),
+                    "lease": lease_until,
+                    "now": now,
+                    "wid": worker_id,
+                },
+            )
+            return ProcessingJob.model_validate(rows[0]) if rows else None
+        job = self.jobs.get(job_id)
+        if job and job.status == JobStatus.RUNNING and job.worker_id == worker_id:
+            job.lease_until = lease_until
+            job.updated_at = now
+            self.jobs[job.id] = job
+            return job
+        return None
+
+    def complete(
+        self,
+        job_id: str,
+        result: Optional[Dict[str, Any]] = None,
+        warnings: bool = False,
+        *,
+        worker_id: Optional[str] = None,
+    ) -> ProcessingJob:
+        now = datetime.now(timezone.utc)
+        target_status = (
+            JobStatus.COMPLETED_WITH_WARNINGS.value if warnings else JobStatus.COMPLETED.value
+        )
+        if self.backend is not None:
+            rid = to_record_id("processing_job", job_id)
+            where_extra = " AND worker_id = $wid" if worker_id else ""
+            params: Dict[str, Any] = {
+                "rid": rid,
+                "st": target_status,
+                "res": result or {},
+                "now": now,
+            }
+            if worker_id:
+                params["wid"] = worker_id
+            rows = self.backend.query_with_retry(
+                f"""
+                UPDATE $rid SET
+                    status = $st,
+                    progress_pct = 100.0,
+                    result = $res,
+                    worker_id = NONE,
+                    claim_token = NONE,
+                    lease_until = NONE,
+                    updated_at = $now
+                WHERE status IN ['pending', 'running']{where_extra}
+                RETURN AFTER;
+                """,
+                params,
+            )
+            if not rows:
+                raise RuntimeError(f"Conflito ao concluir tarefa {job_id}: estado ou lease alterado.")
+            return ProcessingJob.model_validate(rows[0])
+
         job = self.jobs[job_id]
         job.status = JobStatus.COMPLETED_WITH_WARNINGS if warnings else JobStatus.COMPLETED
         job.progress_pct = 100.0
         job.result = result or {}
-        job.updated_at = datetime.now(timezone.utc)
+        job.worker_id = None
+        job.lease_until = None
+        job.updated_at = now
+        self.jobs[job.id] = job
         return job
 
     def fail(self, job_id: str, error_message: str, *, security_block: bool = False) -> ProcessingJob:
+        now = datetime.now(timezone.utc)
+        err = error_message[:500]
+        if self.backend is not None:
+            rows = self.backend.query_with_retry(
+                """
+                UPDATE $rid SET
+                    error_message = $err,
+                    status = IF $sec THEN 'blocked_by_security' ELSE IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
+                    worker_id = NONE,
+                    claim_token = NONE,
+                    lease_until = NONE,
+                    updated_at = $now
+                WHERE status IN ['pending', 'running']
+                RETURN AFTER;
+                """,
+                {"rid": to_record_id("processing_job", job_id), "err": err, "sec": security_block, "now": now},
+            )
+            if rows:
+                return ProcessingJob.model_validate(rows[0])
+            return self.jobs[job_id]
+
         job = self.jobs[job_id]
-        job.error_message = error_message[:500]
+        job.error_message = err
         if security_block:
             job.status = JobStatus.BLOCKED_BY_SECURITY
         elif job.attempts < job.max_attempts:
             job.status = JobStatus.PENDING
         else:
             job.status = JobStatus.ERROR
-        job.updated_at = datetime.now(timezone.utc)
+        job.worker_id = None
+        job.lease_until = None
+        job.updated_at = now
+        self.jobs[job.id] = job
         return job
 
     def cancel(self, job_id: str) -> ProcessingJob:
+        now = datetime.now(timezone.utc)
+        if self.backend is not None:
+            rows = self.backend.query_with_retry(
+                """
+                UPDATE $rid SET
+                    status = 'cancelled',
+                    worker_id = NONE,
+                    claim_token = NONE,
+                    lease_until = NONE,
+                    updated_at = $now
+                WHERE status NOT IN ['completed', 'completed_with_warnings']
+                RETURN AFTER;
+                """,
+                {"rid": to_record_id("processing_job", job_id), "now": now},
+            )
+            if not rows:
+                raise ValueError("Não é possível cancelar tarefa já concluída.")
+            return ProcessingJob.model_validate(rows[0])
+
         job = self.jobs[job_id]
         if job.status in (JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_WARNINGS):
             raise ValueError("Não é possível cancelar tarefa já concluída.")
         job.status = JobStatus.CANCELLED
-        job.updated_at = datetime.now(timezone.utc)
+        job.worker_id = None
+        job.lease_until = None
+        job.updated_at = now
+        self.jobs[job.id] = job
         return job
 
-    def recover_interrupted_on_startup(self) -> int:
-        """Reenfileira tarefas que ficaram em 'running' durante reinício inesperado do container."""
+    def recover_interrupted_on_startup(self, *, only_expired_leases: bool = False) -> int:
+        """Reenfileira tarefas presas em 'running' (por reinício inesperado ou lease expirado)."""
+        now = datetime.now(timezone.utc)
+        if self.backend is not None:
+            if only_expired_leases:
+                rows = self.backend.query_with_retry(
+                    """
+                    UPDATE processing_job SET
+                        status = 'pending',
+                        worker_id = NONE,
+                        claim_token = NONE,
+                        lease_until = NONE,
+                        updated_at = $now
+                    WHERE status = 'running' AND (lease_until = NONE OR lease_until <= $now)
+                    RETURN AFTER;
+                    """,
+                    {"now": now},
+                )
+            else:
+                rows = self.backend.query_with_retry(
+                    """
+                    UPDATE processing_job SET
+                        status = 'pending',
+                        worker_id = NONE,
+                        claim_token = NONE,
+                        lease_until = NONE,
+                        updated_at = $now
+                    WHERE status = 'running' AND (lease_until = NONE OR lease_until <= $now OR worker_id = NONE)
+                    RETURN AFTER;
+                    """,
+                    {"now": now},
+                )
+            return len(rows)
+
         recovered = 0
-        for job in self.jobs.values():
+        for job in list(self.jobs.values()):
             if job.status == JobStatus.RUNNING:
+                if only_expired_leases and job.lease_until and job.lease_until > now:
+                    continue
                 job.status = JobStatus.PENDING
-                job.updated_at = datetime.now(timezone.utc)
+                job.worker_id = None
+                job.lease_until = None
+                job.updated_at = now
+                self.jobs[job.id] = job
                 recovered += 1
         return recovered
 
     def list_jobs(self, *, status: Optional[JobStatus] = None) -> List[ProcessingJob]:
+        if self.backend is not None:
+            if status is not None:
+                rows = self.backend.query(
+                    "SELECT * FROM processing_job WHERE status = $st ORDER BY created_at DESC LIMIT 200;",
+                    {"st": status.value},
+                )
+            else:
+                rows = self.backend.query(
+                    "SELECT * FROM processing_job ORDER BY created_at DESC LIMIT 200;"
+                )
+            return [ProcessingJob.model_validate(r) for r in rows]
         items = list(self.jobs.values())
         if status is not None:
             items = [j for j in items if j.status == status]

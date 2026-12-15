@@ -8,11 +8,14 @@ import math
 import re
 import unicodedata
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
+import httpx
 from pydantic import BaseModel, Field
 
+from open_notebook.database.state_store import SurrealBackend, to_record_id
 from open_notebook.security.egress import DataClassification
 from open_notebook.vault.library import DocumentStatus, LibraryService
 from open_notebook.vault.quarantine import QuarantineStatus
@@ -41,7 +44,7 @@ def cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
 
 
 class IndexedChunk(BaseModel):
-    id: str = Field(default_factory=lambda: f"chunk:{uuid4().hex}")
+    id: str = Field(default_factory=lambda: f"extracted_chunk:{uuid4().hex}")
     document_id: str
     document_version_id: str
     library_id: str
@@ -106,24 +109,111 @@ class CitationValidationResult(BaseModel):
 class IsolatedRAGEngine:
     """Motor de busca híbrida e RAG com isolamento determinístico por usuário/escopo."""
 
-    def __init__(self, library_service: LibraryService) -> None:
+    def __init__(
+        self,
+        library_service: LibraryService,
+        backend: Optional[SurrealBackend] = None,
+    ) -> None:
         self.library_service = library_service
+        self.backend = backend
         self.chunks_by_doc: Dict[str, List[IndexedChunk]] = {}
         self._cache: Dict[str, List[SearchHit]] = {}
 
+    def _bump_remote_epoch(self) -> None:
+        if self.backend is None:
+            return
+        try:
+            self.backend.query_with_retry(
+                """
+                UPSERT system_setting:permission_epoch SET
+                    key = 'permission_epoch',
+                    int_value = (int_value ?? 0) + 1,
+                    version = (version ?? 0) + 1,
+                    updated_at = $now;
+                """,
+                {"now": datetime.now(timezone.utc)},
+                retry_already_exists=True,
+                idempotent=True,
+            )
+        except Exception:
+            pass
+
+    def get_permission_epoch(self, fallback_epoch: int = 1) -> int:
+        if self.backend is None:
+            return fallback_epoch
+        row = self.backend.get_by_id("system_setting:permission_epoch", table="system_setting")
+        if row and row.get("int_value") is not None:
+            return int(row["int_value"])
+        legacy = self.backend.get_by_id("system_flag:singleton")
+        if legacy and legacy.get("permission_epoch"):
+            return int(legacy["permission_epoch"])
+        return fallback_epoch
+
+    @staticmethod
+    async def embed_query_ollama(
+        text: str,
+        *,
+        base_url: str,
+        model: str = "embeddinggemma",
+        timeout_seconds: float = 30.0,
+    ) -> Optional[List[float]]:
+        """Gera embedding vetorial real da consulta via Ollama (`/api/embed`)."""
+        clean = text.strip()
+        if not clean:
+            return None
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            resp = await client.post(
+                f"{base_url.rstrip('/')}/api/embed",
+                json={"model": model, "input": clean},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            embeddings = data.get("embeddings") or []
+            if embeddings and isinstance(embeddings[0], list):
+                return [float(x) for x in embeddings[0]]
+            single = data.get("embedding")
+            if isinstance(single, list):
+                return [float(x) for x in single]
+        return None
+
     def index_chunks(self, document_id: str, chunks: List[IndexedChunk]) -> None:
-        """Substitui o índice do documento somente após validar a nova lista (Seção 41)."""
+        """Substitui o índice do documento somente após validar e gravar a nova lista (Seção 41)."""
         if not chunks:
             raise ValueError("Não é permitido apagar índice válido com lista vazia de chunks.")
-        self.chunks_by_doc[document_id] = list(chunks)
+        prepared: List[IndexedChunk] = []
+        for ch in chunks:
+            cid = ch.id if ch.id.startswith("extracted_chunk:") else f"extracted_chunk:{ch.id.split(':', 1)[-1]}"
+            prepared.append(ch.model_copy(update={"id": cid, "document_id": document_id}))
+
+        if self.backend is not None:
+            new_rids = []
+            for ch in prepared:
+                self.backend.upsert_model("extracted_chunk", ch.id, ch)
+                new_rids.append(to_record_id("extracted_chunk", ch.id))
+            doc_rid = to_record_id("document", document_id)
+            self.backend.query(
+                "DELETE FROM extracted_chunk WHERE document_id = $did AND id NOT IN $keep;",
+                {"did": doc_rid, "keep": new_rids},
+            )
+            self._bump_remote_epoch()
+        else:
+            self.chunks_by_doc[document_id] = prepared
         self.invalidate_cache()
 
     def remove_document_index(self, document_id: str) -> None:
-        self.chunks_by_doc.pop(document_id, None)
+        if self.backend is not None:
+            self.backend.delete_where(
+                "extracted_chunk", "document_id", document_id, target_table="document"
+            )
+            self._bump_remote_epoch()
+        else:
+            self.chunks_by_doc.pop(document_id, None)
         self.invalidate_cache()
 
-    def invalidate_cache(self) -> None:
+    def invalidate_cache(self, *, bump_epoch: bool = False) -> None:
         self._cache.clear()
+        if bump_epoch:
+            self._bump_remote_epoch()
 
     def _cache_key(
         self,
@@ -156,7 +246,7 @@ class IsolatedRAGEngine:
         document_ids: Optional[List[str]] = None,
         tags: Optional[List[str]] = None,
         limit: int = 8,
-        min_vector_score: float = 0.15,
+        min_vector_score: float = 0.22,
         require_external_compatible: bool = False,
     ) -> List[SearchHit]:
         """Executa pesquisa híbrida somente nos documentos autorizados ao usuário (Seção 47)."""
@@ -176,9 +266,10 @@ class IsolatedRAGEngine:
         if not allowed_doc_ids:
             return []
 
+        effective_epoch = self.get_permission_epoch(permission_epoch)
         cache_key = self._cache_key(
             user_id=user_id,
-            permission_epoch=permission_epoch,
+            permission_epoch=effective_epoch,
             query=query,
             allowed_doc_ids=allowed_doc_ids,
             require_external_compatible=require_external_compatible,
@@ -187,28 +278,93 @@ class IsolatedRAGEngine:
             return list(self._cache[cache_key])[:limit]
 
         q_tokens = set(tokenize_for_bm25(query))
-        candidate_chunks: List[IndexedChunk] = []
-        for doc_id in allowed_doc_ids:
-            candidate_chunks.extend(self.chunks_by_doc.get(doc_id, []))
-
-        if not candidate_chunks:
-            return []
-
-        # Pontuação lexical (BM25 simplificada) + vetorial com RRF
         lexical_ranked: List[Tuple[IndexedChunk, float]] = []
         vector_ranked: List[Tuple[IndexedChunk, float]] = []
 
-        for chunk in candidate_chunks:
-            c_tokens = tokenize_for_bm25(chunk.content)
-            if q_tokens and c_tokens:
-                overlap = sum(1 for t in c_tokens if t in q_tokens)
-                lex = overlap / (len(q_tokens) + 0.25 * len(c_tokens) ** 0.5)
-                if overlap > 0:
-                    lexical_ranked.append((chunk, lex))
-            if query_embedding is not None and chunk.embedding is not None:
-                vsim = cosine_similarity(query_embedding, chunk.embedding)
-                if vsim >= min_vector_score:
-                    vector_ranked.append((chunk, vsim))
+        if self.backend is not None:
+            allowed_rids = [to_record_id("document", did) for did in allowed_doc_ids]
+            candidate_k = max(limit * 4, 24)
+            # Busca full-text escopada no SurrealDB
+            ft_rows = self.backend.query(
+                "RETURN fn::bucketows_text_search($q, $k, $docs);",
+                {"q": query.strip(), "k": candidate_k, "docs": allowed_rids},
+            )
+            docs_meta = {
+                did: self.library_service.documents.get(did) for did in allowed_doc_ids
+            }
+            for row in ft_rows:
+                if not isinstance(row, dict):
+                    continue
+                did = str(row.get("document_id", ""))
+                doc = docs_meta.get(did)
+                row_norm = dict(row)
+                if not row_norm.get("document_title") and doc:
+                    row_norm["document_title"] = doc.title
+                chunk = IndexedChunk.model_validate(row_norm)
+                lexical_ranked.append((chunk, float(row.get("relevance") or 0.1)))
+
+            # Fallback lexical BM25 sobre chunks persistidos se o analyzer full-text não retornar acentos/substrings
+            if not lexical_ranked:
+                persisted_rows = self.backend.query(
+                    "SELECT * FROM extracted_chunk WHERE document_id IN $docs;",
+                    {"docs": allowed_rids},
+                )
+                for row in persisted_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    did = str(row.get("document_id", ""))
+                    doc = docs_meta.get(did)
+                    row_norm = dict(row)
+                    if not row_norm.get("document_title") and doc:
+                        row_norm["document_title"] = doc.title
+                    chunk = IndexedChunk.model_validate(row_norm)
+                    c_tokens = tokenize_for_bm25(chunk.content)
+                    if q_tokens and c_tokens:
+                        overlap = sum(1 for t in c_tokens if t in q_tokens)
+                        if overlap > 0:
+                            lex = overlap / (len(q_tokens) + 0.25 * len(c_tokens) ** 0.5)
+                            lexical_ranked.append((chunk, lex))
+
+            if query_embedding is not None:
+                vec_rows = self.backend.query(
+                    "RETURN fn::bucketows_vector_search($emb, $k, $min_sim, $docs);",
+                    {
+                        "emb": [float(x) for x in query_embedding],
+                        "k": candidate_k,
+                        "min_sim": float(min_vector_score),
+                        "docs": allowed_rids,
+                    },
+                )
+                for row in vec_rows:
+                    if not isinstance(row, dict):
+                        continue
+                    did = str(row.get("document_id", ""))
+                    doc = docs_meta.get(did)
+                    row_norm = dict(row)
+                    if not row_norm.get("document_title") and doc:
+                        row_norm["document_title"] = doc.title
+                    chunk = IndexedChunk.model_validate(row_norm)
+                    vector_ranked.append((chunk, float(row.get("similarity") or 0.0)))
+        else:
+            candidate_chunks: List[IndexedChunk] = []
+            for doc_id in allowed_doc_ids:
+                candidate_chunks.extend(self.chunks_by_doc.get(doc_id, []))
+
+            if not candidate_chunks:
+                return []
+
+            # Pontuação lexical (BM25 simplificada) + vetorial com RRF em memória (testes unitários)
+            for chunk in candidate_chunks:
+                c_tokens = tokenize_for_bm25(chunk.content)
+                if q_tokens and c_tokens:
+                    overlap = sum(1 for t in c_tokens if t in q_tokens)
+                    lex = overlap / (len(q_tokens) + 0.25 * len(c_tokens) ** 0.5)
+                    if overlap > 0:
+                        lexical_ranked.append((chunk, lex))
+                if query_embedding is not None and chunk.embedding is not None:
+                    vsim = cosine_similarity(query_embedding, chunk.embedding)
+                    if vsim >= min_vector_score:
+                        vector_ranked.append((chunk, vsim))
 
         lexical_ranked.sort(key=lambda item: item[1], reverse=True)
         vector_ranked.sort(key=lambda item: item[1], reverse=True)
@@ -329,7 +485,7 @@ class IsolatedRAGEngine:
     def verify_citations(answer_text: str, retrieved_hits: Iterable[SearchHit]) -> CitationValidationResult:
         """Valida determinísticamente que toda citação apresentada existe nos trechos recuperados."""
         allowed_ids = {h.chunk_id for h in retrieved_hits}
-        found = re.findall(r"\[(chunk:[a-fA-F0-9]+)\]", answer_text)
+        found = re.findall(r"\[((?:extracted_chunk|chunk):[a-fA-F0-9]+)\]", answer_text)
         valid: List[str] = []
         invalid: List[str] = []
         for cid in found:

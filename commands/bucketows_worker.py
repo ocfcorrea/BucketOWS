@@ -1,0 +1,378 @@
+"""Worker assíncrono compartilhado do BucketOWS (`bucketows-worker`).
+
+Consome tarefas persistentes `processing_job` no SurrealDB com leases, extrai
+texto/OCR/MOBI, gera embeddings via Ollama e indexa chunks em `extracted_chunk`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import signal
+import socket
+from datetime import datetime, timezone
+from typing import Any, List, Optional
+
+import httpx
+from loguru import logger
+
+from open_notebook.auth.rbac import PolicyDecisionPoint
+from open_notebook.database.state_store import SurrealBackend, build_backend_from_env
+from open_notebook.processing.extractors import (
+    DRMProtectedError,
+    ExtractedSegment,
+    ExtractionError,
+    extract_document,
+)
+from open_notebook.processing.queue import GPUConcurrencyController, ProcessingQueue
+from open_notebook.rag.engine import IndexedChunk, IsolatedRAGEngine
+from open_notebook.security.audit import AuditLogger
+from open_notebook.vault.library import DocumentStatus, LibraryService
+from open_notebook.vault.quarantine import QuarantinePipeline
+from open_notebook.vault.storage import VaultStorage
+
+
+def chunk_segments(
+    segments: List[ExtractedSegment],
+    *,
+    max_chars: int = 1200,
+    overlap_chars: int = 150,
+) -> List[ExtractedSegment]:
+    """Divide segmentos extraídos preservando página, capítulo, seção e timestamps."""
+    chunks: List[ExtractedSegment] = []
+    for seg in segments:
+        txt = (seg.content or "").strip()
+        if not txt:
+            continue
+        if len(txt) <= max_chars:
+            chunks.append(
+                ExtractedSegment(
+                    order=len(chunks),
+                    content=txt,
+                    page_number=seg.page_number,
+                    chapter=seg.chapter,
+                    section=seg.section,
+                    start_ms=seg.start_ms,
+                    end_ms=seg.end_ms,
+                )
+            )
+            continue
+        start = 0
+        step = max(200, max_chars - overlap_chars)
+        while start < len(txt):
+            piece = txt[start : start + max_chars].strip()
+            if piece:
+                chunks.append(
+                    ExtractedSegment(
+                        order=len(chunks),
+                        content=piece,
+                        page_number=seg.page_number,
+                        chapter=seg.chapter,
+                        section=seg.section,
+                        start_ms=seg.start_ms,
+                        end_ms=seg.end_ms,
+                    )
+                )
+            if start + max_chars >= len(txt):
+                break
+            start += step
+    return chunks
+
+
+async def embed_texts_ollama(
+    texts: List[str],
+    *,
+    base_url: str,
+    model: str,
+    gpu_controller: GPUConcurrencyController,
+    timeout_seconds: float = 120.0,
+) -> List[Optional[List[float]]]:
+    """Gera embeddings em lote no Ollama sob controle distribuído de GPU."""
+    if not texts:
+        return []
+
+    async def _invoke() -> List[Optional[List[float]]]:
+        results: List[Optional[List[float]]] = []
+        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+            for item in texts:
+                resp = await client.post(
+                    f"{base_url.rstrip('/')}/api/embed",
+                    json={"model": model, "input": item},
+                )
+                resp.raise_for_status()
+                payload = resp.json()
+                embs = payload.get("embeddings") or []
+                if embs and isinstance(embs[0], list):
+                    results.append([float(x) for x in embs[0]])
+                elif isinstance(payload.get("embedding"), list):
+                    results.append([float(x) for x in payload["embedding"]])
+                else:
+                    results.append(None)
+        return results
+
+    return await gpu_controller.run_exclusive(f"embed:{model}", _invoke)
+
+
+class BucketOWSWorker:
+    """Executor persistente de ingestão documental para `bucketows-worker`."""
+
+    def __init__(self, backend: Optional[SurrealBackend] = None) -> None:
+        self.backend = backend or build_backend_from_env(require_for_prod=True)
+        if self.backend is None:
+            raise RuntimeError("SURREAL_URL obrigatório para iniciar bucketows-worker.")
+        self.worker_id = f"worker:{socket.gethostname()}:{os.getpid()}"
+        self.audit = AuditLogger(backend=self.backend)
+        self.pdp = PolicyDecisionPoint(backend=self.backend)
+        self.storage = VaultStorage()
+        self.quarantine = QuarantinePipeline()
+        self.library = LibraryService(
+            pdp=self.pdp,
+            storage=self.storage,
+            quarantine=self.quarantine,
+            audit=self.audit,
+            backend=self.backend,
+        )
+        self.queue = ProcessingQueue(backend=self.backend)
+        self.gpu = GPUConcurrencyController(
+            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1")),
+            backend=self.backend,
+        )
+        self.rag = IsolatedRAGEngine(self.library, backend=self.backend)
+        self.ollama_url = (
+            os.environ.get("OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or "http://bucketows-ollama:11434"
+        ).strip()
+        self.embedding_model = (
+            os.environ.get("OLLAMA_EMBEDDING_MODEL")
+            or os.environ.get("DEFAULT_EMBEDDING_MODEL")
+            or "embeddinggemma"
+        ).strip()
+        self.require_embeddings = (
+            os.environ.get("REQUIRE_EMBEDDINGS", "false").strip().lower() == "true"
+        )
+
+    def _is_backup_quiesce_active(self) -> bool:
+        if self.backend is None:
+            return False
+        try:
+            row = self.backend.get_by_id("backup_lock:singleton", table="backup_lock")
+            if row:
+                state = str(row.get("lock_state") or "released")
+                raw_until = row.get("expires_at")
+                if state not in ("active", "pending") or not raw_until:
+                    return False
+                until = (
+                    datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+                    if not isinstance(raw_until, datetime)
+                    else raw_until
+                )
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+                return until > datetime.now(timezone.utc)
+            legacy = self.backend.get_by_id("system_flag:singleton")
+            if not legacy:
+                return False
+            raw_until = legacy.get("backup_quiesce_until")
+            if not raw_until:
+                return False
+            until = (
+                datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+                if not isinstance(raw_until, datetime)
+                else raw_until
+            )
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=timezone.utc)
+            return until > datetime.now(timezone.utc)
+        except Exception as exc:
+            logger.warning("Erro ao consultar estado de backup_lock (falha segura/pausa): {}", exc)
+            return True
+
+    async def process_one_job(self) -> bool:
+        if await asyncio.to_thread(self._is_backup_quiesce_active):
+            return False
+        job = await asyncio.to_thread(
+            self.queue.claim_next_job,
+            worker_id=self.worker_id,
+            job_types=("ingest_document", "reprocess_document"),
+            lease_seconds=300,
+        )
+        if job is None:
+            return False
+
+        logger.info("Worker {} assumiu tarefa {} ({})", self.worker_id, job.id, job.document_id)
+        try:
+            doc = self.library.documents.get(job.document_id)
+            if not doc:
+                raise KeyError(f"Documento {job.document_id} não encontrado no banco.")
+            if doc.deleted_at is not None:
+                self.queue.cancel(job.id)
+                return True
+
+            ver_id = job.document_version_id or doc.current_version_id
+            if not ver_id:
+                raise ValueError("Documento sem versão associada.")
+            ver = self.library.versions.get(ver_id)
+            if not ver:
+                raise KeyError(f"Versão {ver_id} não encontrada.")
+            fobj = self.library.file_objects_by_id.get(ver.file_object_id)
+            if not fobj:
+                raise KeyError(f"Arquivo físico {ver.file_object_id} não encontrado.")
+
+            doc.status = DocumentStatus.PROCESSING
+            doc.updated_at = datetime.now(timezone.utc)
+            self.library.documents[doc.id] = doc
+
+            self.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
+            file_path = self.storage.resolve_safe_path("originals", fobj.storage_key)
+
+            # Revalidação antivírus no worker antes da extração quando ClamAV estiver exigido
+            if self.quarantine.clamav_required:
+                verdict = self.quarantine.validate_and_scan(
+                    filename=doc.original_filename,
+                    file_path=file_path,
+                )
+                if verdict.status.value != "approved":
+                    doc.status = DocumentStatus.QUARANTINED
+                    doc.quarantine_reason = verdict.reason
+                    self.library.documents[doc.id] = doc
+                    self.queue.fail(job.id, verdict.reason, security_block=True)
+                    return True
+
+            policy = self.library.effective_privacy_policy(doc.id)
+            raw_segments = await asyncio.to_thread(
+                extract_document,
+                file_path,
+                doc.format,
+                allow_ocr=policy.ocr_allowed,
+            )
+            chunks_seg = chunk_segments(raw_segments)
+            if not chunks_seg:
+                raise ExtractionError("Nenhum conteúdo textual extraível encontrado no documento.")
+
+            embeddings: List[Optional[List[float]]] = [None] * len(chunks_seg)
+            warnings = False
+            if policy.indexing_allowed and self.ollama_url:
+                try:
+                    embeddings = await embed_texts_ollama(
+                        [s.content for s in chunks_seg],
+                        base_url=self.ollama_url,
+                        model=self.embedding_model,
+                        gpu_controller=self.gpu,
+                    )
+                except Exception as exc:
+                    if self.require_embeddings:
+                        raise RuntimeError(
+                            f"Falha ao gerar embeddings obrigatórios via Ollama ({self.embedding_model}): {exc}"
+                        ) from exc
+                    warnings = True
+                    logger.warning(
+                        "Embeddings vetoriais indisponíveis ({}); indexando apenas lexical para {}: {}",
+                        self.embedding_model,
+                        doc.id,
+                        exc,
+                    )
+
+            indexed_chunks: List[IndexedChunk] = []
+            for idx, (seg, emb) in enumerate(zip(chunks_seg, embeddings)):
+                indexed_chunks.append(
+                    IndexedChunk(
+                        document_id=doc.id,
+                        document_version_id=ver.id,
+                        library_id=doc.library_id,
+                        document_title=doc.title,
+                        chunk_index=idx,
+                        content=seg.content,
+                        page_number=seg.page_number,
+                        chapter=seg.chapter,
+                        section=seg.section,
+                        start_ms=seg.start_ms,
+                        end_ms=seg.end_ms,
+                        embedding=emb,
+                        embedding_model=self.embedding_model,
+                        embedding_dim=len(emb) if emb else None,
+                    )
+                )
+
+            if policy.indexing_allowed:
+                await asyncio.to_thread(self.rag.index_chunks, doc.id, indexed_chunks)
+
+            doc.status = DocumentStatus.READY
+            doc.updated_at = datetime.now(timezone.utc)
+            self.library.documents[doc.id] = doc
+
+            self.queue.complete(
+                job.id,
+                result={
+                    "chunks_indexed": len(indexed_chunks),
+                    "embedded_chunks": sum(1 for e in embeddings if e is not None),
+                    "warnings": warnings,
+                },
+                warnings=warnings,
+                worker_id=self.worker_id,
+            )
+            self.audit.record(
+                action="worker.document.indexed",
+                resource_type="document",
+                resource_id=doc.id,
+                outcome="success",
+                actor_id=job.actor_id,
+                details={"chunks": len(indexed_chunks), "warnings": warnings},
+            )
+            return True
+
+        except DRMProtectedError as exc:
+            doc = self.library.documents.get(job.document_id)
+            if doc:
+                doc.status = DocumentStatus.FAILED
+                doc.updated_at = datetime.now(timezone.utc)
+                self.library.documents[doc.id] = doc
+            self.queue.fail(job.id, str(exc), security_block=True)
+            return True
+        except Exception as exc:
+            logger.error("Erro no processamento do job {}: {}", job.id, exc)
+            failed = self.queue.fail(job.id, str(exc))
+            if failed.status.value == "error":
+                doc = self.library.documents.get(job.document_id)
+                if doc:
+                    doc.status = DocumentStatus.FAILED
+                    doc.updated_at = datetime.now(timezone.utc)
+                    self.library.documents[doc.id] = doc
+            return True
+
+    async def run_forever(self, *, poll_interval: float = 1.5) -> None:
+        stop_event = asyncio.Event()
+
+        def _stop(*_args: Any) -> None:
+            stop_event.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _stop)
+            except Exception:
+                pass
+
+        recovered = await asyncio.to_thread(
+            self.queue.recover_interrupted_on_startup, only_expired_leases=True
+        )
+        if recovered:
+            logger.warning("Recuperadas {} tarefa(s) interrompida(s) na inicialização.", recovered)
+
+        logger.info("Worker {} pronto e aguardando tarefas persistidas...", self.worker_id)
+        while not stop_event.is_set():
+            try:
+                did_work = await self.process_one_job()
+                if not did_work:
+                    await asyncio.sleep(poll_interval)
+            except Exception as exc:
+                logger.error("Falha no loop do worker {}: {}", self.worker_id, exc)
+                await asyncio.sleep(max(2.0, poll_interval))
+
+
+def main() -> None:
+    worker = BucketOWSWorker()
+    asyncio.run(worker.run_forever())
+
+
+if __name__ == "__main__":
+    main()

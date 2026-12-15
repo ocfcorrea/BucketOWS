@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
+import os
 from typing import List, Literal, Optional, Set
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from api.v1.runtime import (
     AuthenticatedActor,
+    BackupLockConflictError,
+    BackupLockOwnershipError,
     BucketOWSRuntime,
     get_current_actor,
     get_runtime,
@@ -280,7 +284,7 @@ async def assign_role(
             actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
             actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
         )
-        rt.rag.invalidate_cache()
+        rt.rag.invalidate_cache(bump_epoch=True)
         rt.audit.record(
             action="roles.assign",
             resource_type=payload.scope_type.value,
@@ -393,6 +397,7 @@ async def update_egress_policy(
     cfg = rt.egress_guard.config
     for field_name, val in payload.model_dump(exclude_none=True).items():
         setattr(cfg, field_name, val)
+    rt.egress_guard.save_to_backend()
     rt.audit.record(
         action="egress.policy.update",
         resource_type="system",
@@ -511,11 +516,12 @@ async def emergency_controls(
 ):
     require_permission(rt, actor, PermissionCatalog.SYSTEM_MAINTENANCE_EXECUTE)
     if payload.maintenance_mode is not None:
-        rt.maintenance_mode = payload.maintenance_mode
+        rt.set_system_flag(maintenance_mode=payload.maintenance_mode)
     if payload.uploads_blocked is not None:
-        rt.uploads_blocked = payload.uploads_blocked
+        rt.set_system_flag(uploads_blocked=payload.uploads_blocked)
     if payload.external_ai_kill_switch is not None:
         rt.egress_guard.config.emergency_kill_switch = payload.external_ai_kill_switch
+        rt.egress_guard.save_to_backend()
     rt.audit.record(
         action="security.emergency.toggle",
         resource_type="system",
@@ -570,6 +576,44 @@ async def system_health(
     }
 
 
+@router.get("/jobs")
+async def list_processing_jobs(
+    status: Optional[str] = Query(default=None),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
+    from open_notebook.processing.queue import JobStatus
+
+    st_enum = JobStatus(status) if status else None
+    return [j.model_dump(mode="json") for j in rt.queue.list_jobs(status=st_enum)]
+
+
+@router.get("/security/routes-inventory")
+async def routes_inventory(
+    request: Request,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Inventário real das rotas registradas no aplicativo FastAPI para auditoria de autorização."""
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
+    items = []
+    for route in request.app.routes:
+        path = getattr(route, "path", None)
+        methods = sorted(getattr(route, "methods", set()) or [])
+        if not path or not methods:
+            continue
+        items.append(
+            {
+                "path": path,
+                "methods": methods,
+                "scope": "v1_rbac" if path.startswith("/api/v1") else "system_or_legacy",
+                "name": getattr(route, "name", ""),
+            }
+        )
+    return {"total": len(items), "routes": sorted(items, key=lambda x: x["path"])}
+
+
 @router.get("/backup/status")
 async def backup_status(
     actor: AuthenticatedActor = Depends(get_current_actor),
@@ -579,9 +623,149 @@ async def backup_status(
     return {
         "manifests": [m.model_dump(mode="json") for m in rt.backup.manifests.values()],
         "restores": [r.model_dump(mode="json") for r in rt.backup.restores],
+        "backup_quiesce_active": rt.is_backup_quiesce_active(),
         "last_tested_restore_at": (
             rt.backup.last_tested_restore_at.isoformat()
             if rt.backup.last_tested_restore_at
             else None
         ),
     }
+
+
+internal_backup_router = APIRouter(prefix="/internal/backup", tags=["v1-internal-backup"])
+
+
+def _verify_backup_coord_token(token: Optional[str]) -> None:
+    expected = os.environ.get("BACKUP_COORD_TOKEN", "").strip()
+    provided = (token or "").strip()
+    if not expected or not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(
+            status_code=401,
+            detail="Token de coordenação de backup inválido ou ausente.",
+        )
+
+
+@internal_backup_router.post("/quiesce")
+async def backup_quiesce_acquire(
+    x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    ttl_seconds: int = Query(default=180, ge=15, le=900),
+    holder: str = Query(default="bucketows-backup"),
+    owner_token: Optional[str] = Query(default=None),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    _verify_backup_coord_token(x_backup_coord_token)
+    try:
+        lease = rt.acquire_backup_quiesce_lease(
+            holder=holder, ttl_seconds=ttl_seconds, owner_token=owner_token
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BackupLockConflictError as exc:
+        rt.audit.record(
+            action="backup.quiesce.conflict",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
+            outcome="denied",
+            actor_id=holder,
+            reason=str(exc),
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    rt.audit.record(
+        action="backup.quiesce.acquire",
+        resource_type="backup_lock",
+        resource_id="backup_lock:singleton",
+        outcome="success",
+        actor_id=holder,
+        details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
+    )
+    return {
+        "quiesce_active": True,
+        "holder": lease.holder,
+        "owner_token": lease.owner_token,
+        "fencing_token": lease.fencing_token,
+        "version": lease.version,
+        "until": lease.expires_at.isoformat(),
+    }
+
+
+@internal_backup_router.post("/renew")
+async def backup_quiesce_renew(
+    x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    ttl_seconds: int = Query(default=180, ge=15, le=900),
+    holder: str = Query(default="bucketows-backup"),
+    owner_token: Optional[str] = Query(default=None),
+    fencing_token: Optional[int] = Query(default=None),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    _verify_backup_coord_token(x_backup_coord_token)
+    try:
+        lease = rt.renew_backup_quiesce_lease(
+            holder=holder,
+            ttl_seconds=ttl_seconds,
+            owner_token=owner_token,
+            fencing_token=fencing_token,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BackupLockConflictError as exc:
+        rt.audit.record(
+            action="backup.quiesce.renew_failed",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
+            outcome="denied",
+            actor_id=holder,
+            reason=str(exc),
+        )
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    rt.audit.record(
+        action="backup.quiesce.renew",
+        resource_type="backup_lock",
+        resource_id="backup_lock:singleton",
+        outcome="success",
+        actor_id=holder,
+        details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
+    )
+    return {
+        "quiesce_active": True,
+        "holder": lease.holder,
+        "owner_token": lease.owner_token,
+        "fencing_token": lease.fencing_token,
+        "version": lease.version,
+        "until": lease.expires_at.isoformat(),
+    }
+
+
+@internal_backup_router.post("/resume")
+async def backup_quiesce_release(
+    x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    holder: str = Query(default="bucketows-backup"),
+    owner_token: Optional[str] = Query(default=None),
+    fencing_token: Optional[int] = Query(default=None),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    _verify_backup_coord_token(x_backup_coord_token)
+    try:
+        released = rt.release_backup_quiesce(
+            holder=holder, owner_token=owner_token, fencing_token=fencing_token
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BackupLockOwnershipError as exc:
+        rt.audit.record(
+            action="backup.quiesce.release_denied",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
+            outcome="denied",
+            actor_id=holder,
+            reason=str(exc),
+        )
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    rt.audit.record(
+        action="backup.quiesce.release",
+        resource_type="backup_lock",
+        resource_id="backup_lock:singleton",
+        outcome="success",
+        actor_id=holder,
+        details={"released": released, "fencing_token": fencing_token},
+    )
+    return {"quiesce_active": False, "released": released, "holder": holder}

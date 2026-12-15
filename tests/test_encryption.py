@@ -305,10 +305,21 @@ async def test_pass_requires_encryption_key(patch_repo, monkeypatch):
 @pytest.fixture()
 def client():
     """Cliente autenticado compatível com EnforceSessionGuardMiddleware do BucketOWS."""
+    from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from api.main import app
-    from api.v1.runtime import BucketOWSRuntime, SESSION_COOKIE_NAME, get_runtime, set_runtime
+    from api.bucketows_app import EnforceSessionGuardMiddleware
+    from api.routers import credentials
+    from api.v1.runtime import (
+        SESSION_COOKIE_NAME,
+        BucketOWSRuntime,
+        get_runtime,
+        set_runtime,
+    )
+
+    test_app = FastAPI()
+    test_app.add_middleware(EnforceSessionGuardMiddleware)
+    test_app.include_router(credentials.router, prefix="/api", tags=["credentials"])
 
     previous_runtime = get_runtime()
     rt = BucketOWSRuntime()
@@ -325,7 +336,7 @@ def client():
     )
     set_runtime(rt)
     try:
-        tc = TestClient(app)
+        tc = TestClient(test_app)
         tc.cookies.set(SESSION_COOKIE_NAME, raw_token)
         tc.cookies.set("bucketows_csrf", session.csrf_token)
         tc.headers.update({"X-CSRF-Token": session.csrf_token})

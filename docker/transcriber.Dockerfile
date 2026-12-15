@@ -12,17 +12,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN python -m venv /app/.venv \
     && /app/.venv/bin/pip install --no-cache-dir \
     faster-whisper==1.2.1 \
+    fastapi==0.136.3 \
     pydantic==2.12.5 \
+    httpx==0.28.1 \
+    argon2-cffi==25.1.0 \
+    cryptography==50.0.0 \
+    pyotp==2.12.5 \
+    beautifulsoup4==4.14.3 \
+    python-dotenv==1.2.2 \
     surrealdb==1.0.8 \
-    surreal-commands==1.3.1 \
     loguru==0.7.3
 
 COPY --chown=10001:10001 open_notebook ./open_notebook
-COPY --chown=10001:10001 commands ./commands
+COPY --chown=10001:10001 commands/transcriber_worker.py ./commands/transcriber_worker.py
 COPY --chown=10001:10001 pyproject.toml ./
 
 RUN mkdir -p /data/vault/originals /data/vault/transcripts /data/vault/tmp /models/whisper \
-    && chown -R 10001:10001 /data/vault /models/whisper
+    && touch ./commands/__init__.py \
+    && chown -R 10001:10001 /data/vault /models/whisper ./commands
 
 ENV PATH="/app/.venv/bin:$PATH" \
     VIRTUAL_ENV=/app/.venv \

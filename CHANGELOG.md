@@ -5,7 +5,63 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased] — BucketOWS
+## [Unreleased] — Release Gate 04
+
+### Fixed
+- **Separação de configurações e eliminação de lost updates entre `memory` e `rocksdb` (`RG04-001`–`RG04-003`):** Reproduzida empiricamente a diferença do mecanismo SurrealDB v2.7.0 `memory` (`mem://`) vs. `rocksdb` sob escrita concorrente; substituído o registro monolítico `system_flag:singleton` por registros chaveados independentes na tabela `system_setting` (`maintenance_mode`, `uploads_blocked`, `permission_epoch`) via migration `34.surrealql`, com leitura pós-escrita verificada e reset seguro para `False` em `_load_system_flags` quando registros estiverem ausentes.
+- **Trava distribuída de backup com 2-phase fenced CAS (`RG04-004`–`RG04-006`):** Isolada a coordenação de backup na tabela dedicada `backup_lock:singleton` com `DistributedLeaseLock` em duas fases (`pending` → estabilização → `active`), `owner_token` exclusivo por aquisição, `fencing_token` monotônico crescente, verificação estrita de registro único (`validate_single_record`), rejeição de renovação/liberação por detentores antigos (`HTTP 409`/`403`) e propagação completa em `/api/v1/internal/backup/{quiesce,renew,resume}`, `scripts/backup` e `scripts/restore`.
+- **Endurecimento de SDK, fila, GPU lease e auditoria (`RG04-005`, `RG04-010`):** Endurecido `SurrealBackend.query` contra retornos `None`/erros silenciosos e bloqueada retentativa automática de socket em escritas não idempotentes; migrados `gpu_lease:t1000`, `ProcessingQueue.claim_next_job` (`claim_token` + read-back), `AuditLogger.record` (`16` tentativas contra conflito de sequência), `bootstrap_state:singleton`, `revoke_session_by_id` e `file_object.ref_count` (corrigido atributo `self.backend` + `_normalize_from_surreal` em `open_notebook/vault/library.py`).
+
+### Added
+- **Suíte de estresse 1.000x + matriz CI RocksDB e Memory (`RG04-007`, `RG04-008`):** Criado `tests/integration/test_surrealdb_concurrency_stress.py` cobrindo `1.000` rodadas multi-cliente (`2`, `4`, `8` conexões independentes) e `200` rodadas multi-processo OS (`multiprocessing`) tanto em SurrealDB `memory` quanto em `rocksdb`; atualizado `.github/workflows/ci.yml` com matriz obrigatória `rocksdb` + `memory` sem `continue-on-error` e `deploy/compose.integration.yml` parametrizado por `SURREAL_STORAGE_URI` (padrão `rocksdb:/mydata/int.db`).
+
+## [Unreleased] — Release Gate 03
+
+### Fixed
+- **Eliminada condição de corrida TOCTOU em `system_flag:singleton` (`RG03-001`):** Substituído o padrão não atômico `get_by_id` → `CREATE` em `set_system_flag` e `set_backup_quiesce` (`api/v1/runtime.py`) por inicialização idempotente via migration `33.surrealql` (`UPSERT ... updated_at = updated_at ?? time::now()`), `UPSERT ... SET` estritamente seletivo por campo (sem `CONTENT`) e `SurrealBackend.query_with_retry` com recuo exponencial e jitter contra conflitos transitórios de escrita/transação; também aplicado a `IsolatedRAGEngine._bump_remote_epoch`.
+- **Coordenação exclusiva e segura de trava de backup (`RG03-002`):** Implementados `acquire_backup_quiesce`, `renew_backup_quiesce` e `release_backup_quiesce` com identificação única do titular (`holder`), bloqueio de backups concorrentes (`HTTP 409`), renovação exclusiva por proprietário (`POST /api/v1/internal/backup/renew`), liberação restrita ao proprietário (`HTTP 403`), recuperação segura de travas expiradas e proteção contra liberação acidental por toggles de manutenção.
+- **Resiliência fail-closed em `scripts/backup`:** Adicionado loop em segundo plano de renovação contínua da trava (`/api/v1/internal/backup/renew`) com aborto caso expiração ocorra durante a captura, e removidos fallbacks silenciosos (`|| echo '0'` / `|| echo '[[]]'`) na verificação de `processing_job`, `file_object` e contagens do SurrealDB.
+
+### Added
+- **Regressão determinística de concorrência (`RG03-003`):** Adicionado `test_surrealdb_system_flag_and_backup_quiesce_concurrency_regression_50x` em `tests/integration/test_surrealdb_migrations_and_rag.py` (50 rodadas sincronizadas por `threading.Barrier` com 4 clientes SurrealDB/runtimes independentes e 5º runtime pós-reinício) além de `test_rg03_backup_quiesce_endpoints_exclusive_lock_renew_and_script_fail_closed` em `tests/security/test_release_gate_controls.py`.
+
+### Changed & Security (Dependabot + Auditoria `RG03-004`–`RG03-012`)
+- **GitHub Actions (PR #1):** Atualizados `actions/checkout` (`v4` → `v7.0.1`), `astral-sh/setup-uv` (`v5` → `v7`) e `actions/setup-node` (`v4` → `v7.2.0`) fixados por commit SHA verificável (`node24`) em `.github/workflows/ci.yml` e `.github/workflows/e2e-manual.yml`; adicionado passo `always()` de limpeza do `ci-surrealdb` e checagem `npm audit --omit=dev --audit-level=high`.
+- **Next.js e Vitest (PR #3, PR #2):** Atualizados `next` e `eslint-config-next` (`16.4.5` → `16.5.1`), `vitest`, `@vitest/coverage-v8` e `@vitest/ui` (`5.1.0` → `5.1.2`).
+- **Jest DOM (PR #6):** Atualizado `@testing-library/jest-dom` (`7.0.1` → `8.0.0`, compatível com `vitest 5.1.2` e `@testing-library/dom 10.4.1`, aprovado em `tsc`, `eslint` e `601/601` testes).
+- **Grupo NPM (PR #4 — 28 pacotes compatíveis):** Atualizados `@hookform/resolvers` (`7.0.19`), componentes `@radix-ui/*`, `@tanstack/react-query` (`5.108.7`), `@uiw/react-md-editor` (`4.2.7`), `axios` (`1.22.0`), `i18next` (`27.2.12`), `i18next-browser-languagedetector` (`8.3.1`), `mermaid` (`12.4.1`), `react-hook-form` (`7.93.0`), `react-i18next` (`18.0.3`), `tailwind-merge` (`3.7.3`), `@types/node` (`22.20.8`) e `@types/react` (`19.3.4`), preservando override `ws` (`8.23.2`).
+- **Vulnerabilidades transitivas (`RG03-010`, `RG03-011`):** Preservado `filelock == 4.6.0` (superando `4.3.0` do PR #7) com `0` alertas no `uvx pip-audit --local`; atualizado `@typescript-eslint/*` (`8.72.2` → `8.76.0`) / `minimatch` (`10.2.6` → `11.0.13`) via `npm audit fix`, alcançando `found 0 vulnerabilities` em `npm audit` completo e `--omit=dev`.
+
+## [Unreleased] — Release Gate 02
+
+### Added
+- **Override oficial de testes Coolify e CI endurecido:** Adicionado `deploy/compose.coolify.test-override.yml` e `scripts/validate_compose.py` com parser YAML estrito contra chaves duplicadas e tags `!override`/`!reset`; `.github/workflows/ci.yml` atualizado e workflow manual `.github/workflows/e2e-manual.yml` adicionado (`RELEASE-001`, `RELEASE-002`, `RELEASE-011`).
+- **Identidade física de armazenamento (`RELEASE-003`):** `scripts/init-stack` passa a exigir `.bucketows-storage-identity` (`BUCKETOWS_STORAGE_ID`), correspondência com `EXPECTED_STORAGE_ID`, espaço mínimo configurável (`MIN_FREE_SPACE_MB`) e `create_host_path: false` no `deploy/compose.coolify.yml`, sem nunca criar o sentinela automaticamente.
+- **Backup coordenado consistente e restauração em 2ª stack (`RELEASE-004`, `RELEASE-005`):** Adicionada migration `32.surrealql` (`backup_quiesce_until`), endpoints internos `/api/v1/internal/backup/{quiesce,resume}`, pausa cooperativa nos workers, reconciliação SHA-256 no `scripts/backup` e suíte `tests/e2e/test_coolify_production_gate.py` validando restauração completa via Restic em uma segunda stack Docker isolada.
+- **Preparação automática dos modelos e fala PT-BR real (`RELEASE-006`, `RELEASE-007`, `RELEASE-008`):** Removido o profile manual `init-models` de `deploy/compose.coolify.yml`, adicionados `scripts/prepare-ollama-models` e `scripts/prepare-whisper-model` (com verificação prévia, retries, modo degradado opcional e isolamento de volumes) além da fixture sintetizada `tests/fixtures/fala_ptbr_bucketows.wav` para validar Ollama + Faster Whisper reais em CPU no Docker Desktop.
+
+### Fixed
+- **Correção estrutural do Compose de produção (`RELEASE-001`):** Removido bloco corrompido de `bucketows-whisper-init` dentro de `bucketows-web.depends_on` e removida duplicação de `bucketows-api` em `deploy/compose.coolify.yml`, adicionando healthchecks em todos os serviços principais.
+- **Consistência atômica da persistência (`RELEASE-010`):** Adicionados `SurrealBackend.patch_fields`, `renew_gpu_lease`, `PersistentModelMap.patch`, incremento atômico de `permission_epoch`, decréscimo atômico de `ref_count`, proteção `WHERE revoked = false` / `deleted_at = NONE` / `worker_id` e correção do nome de tabela `user_session` em `open_notebook/auth/service.py`, cobertos por `tests/security/test_release_gate_controls.py`.
+
+### Security
+- **Credenciais independentes sem fallback (`RELEASE-009`):** Removidos fallbacks de senha entre `SURREAL_ROOT_PASSWORD`, `SURREAL_MIGRATION_PASSWORD`, `SURREAL_PASSWORD`, `SURREAL_BACKUP_PASSWORD`, `APP_SECRET`, `SESSION_SECRET`, `OPEN_NOTEBOOK_ENCRYPTION_KEY`, `BOOTSTRAP_TOKEN`, `RESTIC_PASSWORD`, `EGRESS_SHARED_TOKEN` e `BACKUP_COORD_TOKEN`, com validação estrita no startup (`open_notebook/security/secrets.py` e `open_notebook/cli/db.py`).
+- **Atualizações de dependências (`RELEASE-012`):** `filelock` atualizado de `4.2.9` para `4.6.0` (`pyproject.toml` / `uv.lock`), `cryptography==50.0.0` / `python-dotenv==1.2.2` / `pyotp==2.12.5` em `docker/transcriber.Dockerfile` e override `ws` atualizado para `8.23.2` em `frontend/package.json` (`0` vulnerabilidades high/críticas no `npm audit --audit-level=high` e no `pip-audit`).
+
+## [Unreleased] — Auditoria Corretiva
+
+### Added
+- **Persistência integral em SurrealDB v2 (Migration `31.surrealql`):** Adicionadas tabelas `bootstrap_state`, `system_flag`, `google_auth_config`, `oidc_pending_state`, `processing_job`, `gpu_lease`, `ai_provider_credential`, `egress_policy`, `ai_usage_log`, `restore_execution` e sequência monotônica `audit_event.seq` com índice único (`open_notebook/database/state_store.py`).
+- **Bootstrap único protegido por `BOOTSTRAP_TOKEN`:** Controle atômico em banco (`WHERE initialized = false`), expiração por TTL, rate-limit/bloqueio persistido contra força bruta e suporte na UI de `/login`.
+- **Workers compartilhados pela fila `processing_job`:** Implementado `commands/bucketows_worker.py` (extração multi-formato/OCR/MOBI + embeddings Ollama + indexação em `extracted_chunk`) e conectado `commands/transcriber_worker.py` (FFmpeg + Faster Whisper offline por WAV 16 kHz PCM + indexação de segmentos).
+- **Adaptadores externos e anti-DNS rebinding no `bucketows-egress`:** Implementada execução real via gateway para OpenAI, compatíveis (OpenRouter, DeepSeek, OpenCode Zen, Mistral, Groq, xAI, Together, Fireworks, Azure OpenAI), Anthropic Claude e Google Gemini (substituindo `HTTP 501` em `api/v1/rag_chat_router.py`), com fixação do IP validado em `open_notebook/security/egress_gateway.py`.
+- **Implantação integrada Coolify (`deploy/compose.coolify.yml`):** Provisionamento autossuficiente de `init` (validação de montagem real via `/proc/self/mountinfo`), `db`, `db-migrate` (papéis separados `DB:OWNER`, `DB:EDITOR`, `ROOT:VIEWER`), `ollama:0.40.22` (`OLLAMA_NO_CLOUD=1`), `clamav-updater` + `clamav:1.5.5-debian13-slim` isolado, profile `init-models`, `api`, `worker`, `transcriber`, `egress`, `backup` (Debian Trixie glibc compatível com `surreal` CLI) e `web`, com todos os serviços internos restritos a redes `internal: true`.
+
+### Security
+- Desabilitados por padrão todos os routers legados sem escopo do Open Notebook em `api/main.py` (`ENABLE_LEGACY_UNSCOPED_ROUTERS=false`), mantendo apenas `/api/v1/*`, `/api/config`, `/health` e `/`, além de inventário em `/api/v1/admin/security/routes-inventory`.
+- Removida a conectividade não interna de `bucketows-edge-net`, impedindo saída direta da API para a internet; corrigida restauração idempotente no script `scripts/restore` para importação Restic + SurrealDB em banco limpo.
+
+## [Unreleased] — BucketOWS (Base Inicial)
 
 ### Added
 - **Identidade e Governança BucketOWS:** Fork endurecido do Open Notebook congelado no commit `214788ab66734d9e17d30a3a6c851472eaf0b382`, com paleta própria, logotipos SVG (`docs/assets/branding/` e `frontend/public/`), banner bilíngue (`README.md` em `pt-BR` e `README.en.md` em inglês) e estrutura documental completa em `docs/`.

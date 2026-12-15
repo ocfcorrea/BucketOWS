@@ -45,14 +45,14 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrations_reach_version_30_and_runtime_user_connects(
+async def test_migrations_reach_version_34_and_runtime_user_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = AsyncMigrationManager()
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 30
+    assert version == 34
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
@@ -149,3 +149,522 @@ async def test_surrealdb_scoped_rag_functions_enforce_zero_leak_and_pt_analyzer(
         await repo_query(
             f"DELETE {chunk_a}, {chunk_b}, {doc_a}, {doc_b}, {lib_a}, {lib_b}, {user_id};"
         )
+
+
+@pytest.mark.asyncio
+async def test_surrealdb_concurrent_persistence_and_atomic_updates(tmp_path) -> None:
+    """Valida RELEASE-010 contra SurrealDB v2.7.0 real em concorrência (9 cenários)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from api.v1.runtime import BucketOWSRuntime
+    from open_notebook.auth.models import RoleAssignment, ScopeType, UserStatus
+    from open_notebook.database.state_store import SurrealBackend, to_record_id
+    from open_notebook.processing.queue import JobStatus
+    from open_notebook.security.egress import DataClassification
+    from open_notebook.vault.library import LibraryKind
+
+    backend = SurrealBackend(
+        url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+        namespace="bucketows_int",
+        database="bucketows_int",
+        username="bucketows_app",
+        password="int_app_password_change",
+        auth_scope="database",
+    )
+    rt = BucketOWSRuntime(storage_root=str(tmp_path / "vault"), backend=backend, persist=True)
+    suffix = uuid.uuid4().hex[:6]
+
+    admin = rt.auth.create_user(
+        username=f"conc.admin.{suffix}",
+        full_name="Admin Concorrencia",
+        password=f"frase-conc-admin-{suffix}-2026",
+        actor_id=None,
+    )
+    rt.pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id=admin.id,
+            role_id="role:superadmin",
+            scope_type=ScopeType.SYSTEM,
+            scope_id="system",
+            granted_by=admin.id,
+        ),
+        actor_is_superadmin=True,
+    )
+    user2 = rt.auth.create_user(
+        username=f"conc.user.{suffix}",
+        full_name="User Concorrencia",
+        password=f"frase-conc-user-{suffix}-2026",
+        actor_id=admin.id,
+    )
+
+    # 1. Revogação de sessão durante autenticações concorrentes
+    _, raw_tok, _ = rt.auth.login_local(
+        username=user2.username,
+        password=f"frase-conc-user-{suffix}-2026",
+    )
+    rt.auth.revoke_all_user_sessions(user2.id, reason="conc_test", actor_id=admin.id)
+    with pytest.raises(Exception):
+        rt.auth.authenticate_session(raw_tok)
+
+    # 2. Alteração de permissões incrementa permission_epoch atomicamente no DB
+    before_epoch = rt.auth.users[user2.id].permission_epoch
+    lib_a = rt.library.create_library(actor_id=admin.id, name=f"LibA-{suffix}", kind=LibraryKind.PRIVATE)
+    lib_b = rt.library.create_library(actor_id=admin.id, name=f"LibB-{suffix}", kind=LibraryKind.PRIVATE)
+    rt.pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id=user2.id,
+            role_id="role:reader",
+            scope_type=ScopeType.LIBRARY,
+            scope_id=lib_a.id,
+            granted_by=admin.id,
+        ),
+        actor_is_superadmin=True,
+    )
+    assert rt.auth.users[user2.id].permission_epoch > before_epoch
+
+    # 3 & 4. Alteração concorrente de classificação e movimentação no mesmo documento
+    doc, _ = rt.library.upload_document(
+        actor_id=admin.id,
+        library_id=lib_a.id,
+        filename="conc.txt",
+        content=b"conteudo para teste de concorrencia real no surrealdb",
+    )
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_move = pool.submit(
+            rt.library.move_document,
+            actor_id=admin.id,
+            document_id=doc.id,
+            target_library_id=lib_b.id,
+        )
+        f_cls = pool.submit(
+            rt.library.change_classification,
+            actor_id=admin.id,
+            document_id=doc.id,
+            new_classification=DataClassification.CONFIDENTIAL,
+        )
+        f_move.result()
+        f_cls.result()
+
+    persisted_doc = rt.library.documents[doc.id]
+    assert persisted_doc.library_id == lib_b.id
+    assert persisted_doc.classification == DataClassification.CONFIDENTIAL
+
+    # 5. Alteração concorrente de configurações (system_flag)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_mm = pool.submit(rt.set_system_flag, maintenance_mode=True)
+        f_ub = pool.submit(rt.set_system_flag, uploads_blocked=True)
+        f_mm.result()
+        f_ub.result()
+    assert rt.maintenance_mode is True
+    assert rt.uploads_blocked is True
+    rt.set_system_flag(maintenance_mode=False, uploads_blocked=False)
+
+    # 6 & 8. Atualização concorrente de tarefas + lease expirado + bloqueio de conclusão stale
+    job = rt.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc.id,
+        actor_id=admin.id,
+        idempotency_key=f"conc-job-{suffix}",
+    )
+    claimed = rt.queue.claim_next_job(worker_id="w1", job_types=("ingest_document",), lease_seconds=60)
+    assert claimed is not None and claimed.worker_id == "w1"
+    with pytest.raises(RuntimeError):
+        rt.queue.complete(job.id, worker_id="w-stale")
+    hb = rt.queue.heartbeat(job.id, worker_id="w1", lease_seconds=120)
+    assert hb is not None
+    done = rt.queue.complete(job.id, result={"ok": True}, worker_id="w1")
+    assert done.status == JobStatus.COMPLETED
+
+    # Simula job preso com lease expirado e recuperação automática
+    stuck = rt.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc.id,
+        actor_id=admin.id,
+        idempotency_key=f"conc-stuck-{suffix}",
+    )
+    backend.query(
+        "UPDATE $rid SET status = 'running', worker_id = 'dead', lease_until = time::now() - 10s;",
+        {"rid": to_record_id("processing_job", stuck.id)},
+    )
+    recovered = rt.queue.recover_interrupted_on_startup(only_expired_leases=True)
+    assert recovered >= 1
+    rt.queue.cancel(stuck.id)
+
+    # 7. Exclusão de documento (movimentação deve falhar após soft_delete)
+    rt.library.soft_delete_document(actor_id=admin.id, document_id=doc.id)
+    with pytest.raises(KeyError):
+        rt.library.move_document(actor_id=admin.id, document_id=doc.id, target_library_id=lib_a.id)
+    rt.library.purge_document(actor_id=admin.id, document_id=doc.id, confirmed=True)
+
+    # 9. Expiração e renovação de lease de GPU
+    assert backend.acquire_gpu_lease(holder_id="gpu-h1", label="test1", ttl_seconds=30, wait_timeout=1.0)
+    assert backend.renew_gpu_lease("gpu-h1", ttl_seconds=60)
+    assert not backend.acquire_gpu_lease(holder_id="gpu-h2", label="test2", ttl_seconds=30, wait_timeout=0.5)
+    backend.release_gpu_lease("gpu-h1")
+    assert backend.acquire_gpu_lease(holder_id="gpu-h2", label="test2", ttl_seconds=30, wait_timeout=1.0)
+    backend.release_gpu_lease("gpu-h2")
+    rt.auth.set_user_status(user2.id, UserStatus.INACTIVE, actor_id=admin.id)
+
+
+def test_surrealdb_system_flag_and_backup_quiesce_concurrency_regression_50x(tmp_path: Any) -> None:
+    """RG03-001, RG03-002 e RG03-003: regressão determinística de 50 rodadas no SurrealDB real."""
+    import threading
+    import time
+
+    from api.v1.runtime import (
+        BackupLockConflictError,
+        BackupLockOwnershipError,
+        BucketOWSRuntime,
+    )
+    from open_notebook.database.state_store import SurrealBackend
+
+    def _new_runtime(tag: str) -> BucketOWSRuntime:
+        storage_dir = tmp_path / f"vault_{tag}"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        backend = SurrealBackend(
+            url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+            namespace="bucketows_int",
+            database="bucketows_int",
+            username="bucketows_app",
+            password="int_app_password_change",
+        )
+        return BucketOWSRuntime(persist=True, storage_root=storage_dir, backend=backend)
+
+    # 4 clientes/runtimes completamente independentes (conexões WebSocket distintas)
+    runtimes = [_new_runtime(f"rt{i}") for i in range(4)]
+
+    # Garante fechamento de qualquer trava anterior antes das rodadas controladas
+    for cleanup_stmt in (
+        "DELETE system_setting:maintenance_mode;",
+        "DELETE system_setting:uploads_blocked;",
+        "DELETE backup_lock:singleton;",
+        "DELETE system_flag:singleton;",
+    ):
+        runtimes[0].backend.query(cleanup_stmt)  # type: ignore[union-attr]
+
+    # RG04-003: garante que _load_system_flags reseta para False quando registros não existem
+    runtimes[0].set_system_flag(maintenance_mode=True, uploads_blocked=True)
+    assert runtimes[0].maintenance_mode is True
+    assert runtimes[0].uploads_blocked is True
+    runtimes[0].backend.query("DELETE system_setting:maintenance_mode; DELETE system_setting:uploads_blocked; DELETE system_flag:singleton;")  # type: ignore[union-attr]
+    assert runtimes[0].maintenance_mode is False
+    assert runtimes[0].uploads_blocked is False
+
+    # 50 iterações determinísticas com threading.Barrier:
+    # - Rodadas pares: estado inicial sem registros (testa registro inexistente sob TOCTOU)
+    # - Rodadas ímpares: estado inicial com registros pré-existentes
+    for iteration in range(50):
+        from_absent = iteration % 2 == 0
+        if from_absent:
+            runtimes[0].backend.query(  # type: ignore[union-attr]
+                "DELETE system_setting:maintenance_mode; DELETE system_setting:uploads_blocked; "
+                "DELETE backup_lock:singleton; DELETE system_flag:singleton;"
+            )
+        else:
+            runtimes[0].set_system_flag(maintenance_mode=False, uploads_blocked=False)
+            runtimes[0].backend.query(  # type: ignore[union-attr]
+                "UPDATE backup_lock:singleton SET lock_state = 'released', holder = NONE, "
+                "owner_token = NONE, acquired_at = NONE, expires_at = NONE;"
+            )
+            runtimes[0].backend.query(  # type: ignore[union-attr]
+                "UPDATE system_flag:singleton SET backup_quiesce_until = NONE, backup_quiesce_holder = NONE;"
+            )
+
+        barrier = threading.Barrier(4)
+        errors: List[BaseException] = []
+        lock_winners: List[str] = []
+        lock_conflicts: List[str] = []
+        result_guard = threading.Lock()
+
+        def worker_mm(rt_idx: int) -> None:
+            try:
+                barrier.wait(timeout=10)
+                runtimes[rt_idx].set_system_flag(maintenance_mode=True)
+            except BaseException as exc:
+                with result_guard:
+                    errors.append(exc)
+
+        def worker_ub(rt_idx: int) -> None:
+            try:
+                barrier.wait(timeout=10)
+                runtimes[rt_idx].set_system_flag(uploads_blocked=True)
+            except BaseException as exc:
+                with result_guard:
+                    errors.append(exc)
+
+        def worker_lock(rt_idx: int, holder_name: str) -> None:
+            try:
+                barrier.wait(timeout=10)
+                runtimes[rt_idx].acquire_backup_quiesce(holder=holder_name, ttl_seconds=30)
+                with result_guard:
+                    lock_winners.append(holder_name)
+            except BackupLockConflictError:
+                with result_guard:
+                    lock_conflicts.append(holder_name)
+            except BaseException as exc:
+                with result_guard:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=worker_mm, args=(0,)),
+            threading.Thread(target=worker_ub, args=(1,)),
+            threading.Thread(target=worker_lock, args=(2, f"bkp-a-{iteration}")),
+            threading.Thread(target=worker_lock, args=(3, f"bkp-b-{iteration}")),
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=20)
+            assert not th.is_alive()
+
+        assert errors == [], f"Falha na iteração {iteration}: {errors}"
+        assert len(lock_winners) == 1, f"Esperado 1 vencedor na trava (iter {iteration}): {lock_winners}"
+        assert len(lock_conflicts) == 1, f"Esperado 1 conflito na trava (iter {iteration}): {lock_conflicts}"
+
+        winner = lock_winners[0]
+        loser = f"bkp-b-{iteration}" if winner == f"bkp-a-{iteration}" else f"bkp-a-{iteration}"
+
+        # Verifica que campos não modificados permaneceram preservados
+        reader = runtimes[0]
+        assert reader.maintenance_mode is True
+        assert reader.uploads_blocked is True
+        status = reader.get_backup_quiesce_status()
+        assert status["active"] is True
+        assert status["holder"] == winner
+
+        # Operação de manutenção NÃO pode liberar a trava de backup ativa
+        runtimes[1].set_system_flag(maintenance_mode=False)
+        status_after_mm = reader.get_backup_quiesce_status()
+        assert status_after_mm["active"] is True
+        assert status_after_mm["holder"] == winner
+        assert reader.maintenance_mode is False
+        assert reader.uploads_blocked is True
+
+        # Liberação por proprietário incorreto falha e preserva trava
+        with pytest.raises(BackupLockOwnershipError):
+            runtimes[2].release_backup_quiesce(holder=loser)
+        assert reader.get_backup_quiesce_status()["holder"] == winner
+
+        # Renovação pelo proprietário funciona e por outro operador falha
+        renewed_until = runtimes[3].renew_backup_quiesce(holder=winner, ttl_seconds=45)
+        assert renewed_until is not None
+        with pytest.raises(BackupLockConflictError):
+            runtimes[2].renew_backup_quiesce(holder=loser, ttl_seconds=45)
+
+        # Liberação autorizada pelo proprietário libera a trava preservando uploads_blocked=True
+        assert runtimes[2].release_backup_quiesce(holder=winner) is True
+        assert reader.get_backup_quiesce_status()["active"] is False
+        assert reader.uploads_blocked is True
+
+    # Testa recuperação segura de trava expirada + preservação pós-"reinicialização" (novo runtime)
+    runtimes[0].set_system_flag(maintenance_mode=True, uploads_blocked=False)
+    runtimes[1].acquire_backup_quiesce(holder="stale-holder", ttl_seconds=1)
+    with pytest.raises(BackupLockConflictError):
+        runtimes[2].acquire_backup_quiesce(holder="active-challenger", ttl_seconds=30)
+    time.sleep(1.25)
+    with pytest.raises(BackupLockConflictError):
+        runtimes[1].renew_backup_quiesce(holder="stale-holder", ttl_seconds=30)
+    recovered_until = runtimes[2].acquire_backup_quiesce(holder="recovered-holder", ttl_seconds=60)
+    assert recovered_until is not None
+
+    # Simula reinicialização lendo a partir de um 5º runtime/conexão recém-criado
+    restarted = _new_runtime("restarted")
+    assert restarted.maintenance_mode is True
+    assert restarted.uploads_blocked is False
+    restarted_status = restarted.get_backup_quiesce_status()
+    assert restarted_status["active"] is True
+    assert restarted_status["holder"] == "recovered-holder"
+
+    # Limpa trava e flags ao final do teste
+    assert restarted.release_backup_quiesce(holder="recovered-holder") is True
+    restarted.set_system_flag(maintenance_mode=False, uploads_blocked=False)
+
+
+def test_rg04_fenced_backup_lock_8_clients_and_gpu_queue_concurrency(tmp_path: Any) -> None:
+    """RG04-004/006/010: valida fencing tokens com 8 clientes, GPU lease e fila distribuída."""
+    import threading
+    import time
+
+    from api.v1.runtime import (
+        BackupLockConflictError,
+        BackupLockOwnershipError,
+        BucketOWSRuntime,
+    )
+    from open_notebook.database.state_store import DistributedLockResult, SurrealBackend
+
+    def _new_runtime(tag: str) -> BucketOWSRuntime:
+        storage_dir = tmp_path / f"vault_rg04_{tag}"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+        backend = SurrealBackend(
+            url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+            namespace="bucketows_int",
+            database="bucketows_int",
+            username="bucketows_app",
+            password="int_app_password_change",
+        )
+        return BucketOWSRuntime(persist=True, storage_root=storage_dir, backend=backend)
+
+    runtimes = [_new_runtime(f"c{i}") for i in range(8)]
+    runtimes[0].backend.query(  # type: ignore[union-attr]
+        "DELETE backup_lock:singleton; DELETE gpu_lease:t1000; DELETE processing_job;"
+    )
+
+    # 1. Aquisição simultânea de backup_lock por 8 clientes independentes
+    for round_idx in range(10):
+        if round_idx % 2 == 0:
+            runtimes[0].backend.query("DELETE backup_lock:singleton;")  # type: ignore[union-attr]
+        barrier = threading.Barrier(8)
+        winners: List[DistributedLockResult] = []
+        conflicts: List[str] = []
+        errs: List[BaseException] = []
+        guard = threading.Lock()
+
+        def _contend(idx: int) -> None:
+            holder = f"rg04-h-{idx}"
+            try:
+                barrier.wait(timeout=10)
+                lease = runtimes[idx].acquire_backup_quiesce_lease(holder=holder, ttl_seconds=15)
+                with guard:
+                    winners.append(lease)
+            except BackupLockConflictError:
+                with guard:
+                    conflicts.append(holder)
+            except BaseException as exc:
+                with guard:
+                    errs.append(exc)
+
+        threads = [threading.Thread(target=_contend, args=(i,)) for i in range(8)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=20)
+            assert not th.is_alive()
+
+        assert errs == [], f"Erros inesperados na rodada {round_idx}: {errs}"
+        assert len(winners) == 1, f"Esperado 1 vencedor em 8 clientes, obtido {len(winners)}: {winners}"
+        assert len(conflicts) == 7
+
+        lease = winners[0]
+        assert lease.owner_token
+        assert lease.fencing_token >= 1
+
+        # 2. Renovação com token errado ou fencing_token antigo falha
+        with pytest.raises(BackupLockConflictError):
+            runtimes[0].renew_backup_quiesce_lease(
+                holder=lease.holder,
+                ttl_seconds=30,
+                owner_token="wrong-token",
+                fencing_token=lease.fencing_token,
+            )
+        with pytest.raises(BackupLockConflictError):
+            runtimes[0].renew_backup_quiesce_lease(
+                holder=lease.holder,
+                ttl_seconds=30,
+                owner_token=lease.owner_token,
+                fencing_token=max(0, lease.fencing_token - 1),
+            )
+        renewed = runtimes[1].renew_backup_quiesce_lease(
+            holder=lease.holder,
+            ttl_seconds=30,
+            owner_token=lease.owner_token,
+            fencing_token=lease.fencing_token,
+        )
+        assert renewed.fencing_token == lease.fencing_token
+
+        # 3. Liberação com owner_token errado ou fencing antigo rejeitada
+        with pytest.raises(BackupLockOwnershipError):
+            runtimes[2].release_backup_quiesce(
+                holder=lease.holder,
+                owner_token="wrong-token",
+                fencing_token=lease.fencing_token,
+            )
+        assert runtimes[3].release_backup_quiesce(
+            holder=lease.holder,
+            owner_token=lease.owner_token,
+            fencing_token=lease.fencing_token,
+        )
+
+    # 4. Expiração + takeover incrementa fencing_token e bloqueia liberação pelo antigo dono
+    stale_lease = runtimes[0].acquire_backup_quiesce_lease(holder="stale-owner", ttl_seconds=1)
+    time.sleep(1.3)
+    new_lease = runtimes[1].acquire_backup_quiesce_lease(holder="new-owner", ttl_seconds=30)
+    assert new_lease.fencing_token > stale_lease.fencing_token
+    with pytest.raises(BackupLockOwnershipError):
+        runtimes[0].release_backup_quiesce(
+            holder="stale-owner",
+            owner_token=stale_lease.owner_token,
+            fencing_token=stale_lease.fencing_token,
+        )
+    assert runtimes[1].release_backup_quiesce(
+        holder="new-owner",
+        owner_token=new_lease.owner_token,
+        fencing_token=new_lease.fencing_token,
+    )
+
+    # 5. RG04-006 #15: backup lock + preservação das configurações de upload/manutenção
+    suffix = uuid.uuid4().hex[:8]
+    active_lock = runtimes[0].acquire_backup_quiesce_lease(holder="bkp-block-writes", ttl_seconds=30)
+    assert runtimes[1].is_backup_quiesce_active() is True
+    runtimes[0].set_system_flag(uploads_blocked=True)
+    assert runtimes[1].uploads_blocked is True
+    runtimes[0].set_system_flag(uploads_blocked=False)
+    runtimes[0].release_backup_quiesce(
+        holder="bkp-block-writes",
+        owner_token=active_lock.owner_token,
+        fencing_token=active_lock.fencing_token,
+    )
+
+    # 6. GPU lease: 4 clientes simultâneos -> apenas 1 vencedor
+    gpu_barrier = threading.Barrier(4)
+    gpu_winners: List[str] = []
+    gpu_guard = threading.Lock()
+
+    def _gpu_worker(idx: int) -> None:
+        gpu_barrier.wait(timeout=10)
+        if runtimes[idx].backend.acquire_gpu_lease(holder_id=f"gpu-w{idx}", label="t1000", ttl_seconds=15, wait_timeout=0.0):  # type: ignore[union-attr]
+            with gpu_guard:
+                gpu_winners.append(f"gpu-w{idx}")
+
+    gthreads = [threading.Thread(target=_gpu_worker, args=(i,)) for i in range(4)]
+    for th in gthreads:
+        th.start()
+    for th in gthreads:
+        th.join(timeout=15)
+    assert len(gpu_winners) == 1, f"GPU lease teve múltiplos vencedores: {gpu_winners}"
+    assert runtimes[0].backend.renew_gpu_lease(gpu_winners[0], ttl_seconds=30)  # type: ignore[union-attr]
+    runtimes[0].backend.release_gpu_lease(gpu_winners[0])  # type: ignore[union-attr]
+
+    # 7. ProcessingQueue: 4 workers concorrentes disputando 1 único job -> apenas 1 reivindicação
+    job = runtimes[0].queue.enqueue(
+        job_type="ingest_document",
+        document_id=f"document:rg04_{suffix}",
+        actor_id=f"user:rg04_{suffix}",
+        idempotency_key=f"rg04-q-{suffix}",
+        payload={"library_id": f"library:rg04_{suffix}"},
+    )
+    q_barrier = threading.Barrier(4)
+    claimed_by: List[str] = []
+    q_errs: List[BaseException] = []
+    q_guard = threading.Lock()
+
+    def _q_worker(idx: int) -> None:
+        try:
+            q_barrier.wait(timeout=10)
+            c = runtimes[idx].queue.claim_next_job(worker_id=f"qw-{idx}", job_types=("ingest_document",), lease_seconds=30)
+            if c is not None and c.id == job.id:
+                with q_guard:
+                    claimed_by.append(f"qw-{idx}")
+        except BaseException as exc:
+            with q_guard:
+                q_errs.append(exc)
+
+    qthreads = [threading.Thread(target=_q_worker, args=(i,)) for i in range(4)]
+    for th in qthreads:
+        th.start()
+    for th in qthreads:
+        th.join(timeout=15)
+    assert q_errs == []
+    assert len(claimed_by) == 1, f"Job reivindicado por múltiplos workers: {claimed_by}"
+    runtimes[0].queue.complete(job.id, result={"ok": True}, worker_id=claimed_by[0])

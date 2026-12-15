@@ -25,6 +25,15 @@ from open_notebook.vault.storage import StorageQuotaError
 router = APIRouter(tags=["v1-library"])
 
 
+def _ensure_writable(rt: BucketOWSRuntime) -> None:
+    if rt.is_backup_quiesce_active():
+        raise HTTPException(
+            status_code=503,
+            detail="Sistema temporariamente em janela de backup consistente.",
+            headers={"Retry-After": "5"},
+        )
+
+
 class LibraryCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=120)
     description: str = ""
@@ -75,6 +84,7 @@ async def create_library(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         lib = rt.library.create_library(
             actor_id=actor.actor_id,
@@ -94,6 +104,7 @@ async def create_folder(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         folder = rt.library.create_folder(
             actor_id=actor.actor_id,
@@ -147,9 +158,11 @@ async def upload_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    if rt.uploads_blocked:
+    _ensure_writable(rt)
+    if not rt.uploads_blocked:
+        raw = await file.read()
+    else:
         raise HTTPException(status_code=503, detail="Uploads temporariamente suspensos por emergência.")
-    raw = await file.read()
     try:
         doc, verdict = rt.library.upload_document(
             actor_id=actor.actor_id,
@@ -169,6 +182,19 @@ async def upload_document(
     except StorageQuotaError as exc:
         raise HTTPException(status_code=507, detail=str(exc)) from exc
 
+    job = None
+    if doc.status.value == "queued":
+        media_formats = {"mp3", "wav", "ogg", "flac", "aac", "m4a", "mp4", "mkv", "webm", "avi", "mov"}
+        jtype = "transcribe_media" if doc.format.lower() in media_formats else "ingest_document"
+        job = rt.queue.enqueue(
+            job_type=jtype,
+            document_id=doc.id,
+            document_version_id=doc.current_version_id,
+            actor_id=actor.actor_id,
+            idempotency_key=f"{jtype}:{doc.id}:{doc.current_version_id or 'v1'}",
+            payload={"library_id": library_id, "format": doc.format},
+        )
+
     return {
         "document": doc.model_dump(mode="json"),
         "quarantine": {
@@ -177,6 +203,7 @@ async def upload_document(
             "engine": verdict.engine,
             "reason": verdict.reason,
         },
+        "job": job.model_dump(mode="json") if job else None,
     }
 
 
@@ -236,6 +263,7 @@ async def move_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         doc = rt.library.move_document(
             actor_id=actor.actor_id,
@@ -259,6 +287,7 @@ async def update_classification(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         doc = rt.library.change_classification(
             actor_id=actor.actor_id,
@@ -278,9 +307,10 @@ async def trash_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         doc = rt.library.soft_delete_document(actor_id=actor.actor_id, document_id=document_id)
-        rt.rag.invalidate_cache()
+        rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -294,9 +324,10 @@ async def restore_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         doc = rt.library.restore_document(actor_id=actor.actor_id, document_id=document_id)
-        rt.rag.invalidate_cache()
+        rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -311,6 +342,7 @@ async def purge_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     try:
         rt.library.purge_document(
             actor_id=actor.actor_id, document_id=document_id, confirmed=confirmed
@@ -352,6 +384,7 @@ async def update_transcript(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    _ensure_writable(rt)
     doc = rt.library.documents.get(document_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Documento não encontrado.")

@@ -1,0 +1,3 @@
+-- Rollback migration 32
+REMOVE FIELD IF EXISTS backup_quiesce_until ON TABLE system_flag;
+REMOVE FIELD IF EXISTS backup_quiesce_holder ON TABLE system_flag;
