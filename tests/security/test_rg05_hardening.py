@@ -441,8 +441,12 @@ def test_rg05_004_016_egress_ssrf_ollama_lock_and_rag_live_revalidation(tmp_path
             )
         )
 
-    # RAG live cache revalidation (RG05-016): elevação para RESTRICTED invalida recuperação mesmo em cache hit
+    # RAG live cache revalidation (RG05-016): elevação INTERNAL -> CONFIDENTIAL -> RESTRICTED em cache hit
     lib = rt.library.create_library(actor_id=super_u.id, name="RAG Lib", kind=LibraryKind.SHARED)
+    lib.privacy_policy = PrivacyPolicy(
+        local_only=False, external_query_allowed=True, indexing_allowed=True
+    )
+    rt.library.libraries[lib.id] = lib
     member = rt.auth.create_user(
         actor_id=super_u.id,
         username="reader1",
@@ -501,7 +505,41 @@ def test_rg05_004_016_egress_ssrf_ollama_lock_and_rag_live_revalidation(tmp_path
     assert "</FONTE>" not in prompt_ctx
 
     # Documento rebaixado para RESTRICTED impede uso externo e atualiza classificação mesmo em cache hit
+    # Reclassificação progressiva INTERNAL -> CONFIDENTIAL -> RESTRICTED atualiza mesmo em cache hit
     saved_doc = rt.library.documents[doc.id]
+    saved_doc.privacy_policy = PrivacyPolicy(
+        local_only=False, external_query_allowed=True, indexing_allowed=True
+    )
+    saved_doc.classification = DataClassification.INTERNAL
+    rt.library.documents[doc.id] = saved_doc
+    hits_int = rt.rag.search(
+        user_id=member.id,
+        permission_epoch=member.permission_epoch,
+        query="Orcamento secreto",
+        library_ids=[lib.id],
+        require_external_compatible=True,
+    )
+    assert len(hits_int) == 1 and hits_int[0].classification == DataClassification.INTERNAL
+
+    saved_doc.classification = DataClassification.CONFIDENTIAL
+    rt.library.documents[doc.id] = saved_doc
+    hits_conf = rt.rag.search(
+        user_id=member.id,
+        permission_epoch=member.permission_epoch,
+        query="Orcamento secreto",
+        library_ids=[lib.id],
+    )
+    assert len(hits_conf) == 1 and hits_conf[0].classification == DataClassification.CONFIDENTIAL
+    hits_conf_ext = rt.rag.search(
+        user_id=member.id,
+        permission_epoch=member.permission_epoch,
+        query="Orcamento secreto",
+        library_ids=[lib.id],
+        require_external_compatible=True,
+    )
+    assert len(hits_conf_ext) == 1 and hits_conf_ext[0].classification == DataClassification.CONFIDENTIAL
+
+    # Elevação para RESTRICTED bloqueia saída externa mesmo com external_query_allowed=True
     saved_doc.classification = DataClassification.RESTRICTED
     rt.library.documents[doc.id] = saved_doc
     hits2 = rt.rag.search(
@@ -680,6 +718,120 @@ def test_rg05_008_and_009_worker_fencing_and_gpu_lease_loss(tmp_path: Path, monk
     with pytest.raises(GpuLeaseLostError):
         asyncio.run(gpu.run_exclusive("test-gpu", _slow_task))
 
+    # Renovação contínua do lease de GPU mantém execução longa viva (>= 2 renovações)
+    renew_calls: list[str] = []
+
+    def _ok_renew(holder_id: str, ttl_seconds: int = 15) -> bool:
+        renew_calls.append(holder_id)
+        return True
+
+    gpu_ok = GPUConcurrencyController(
+        backend=SimpleNamespace(
+            acquire_gpu_lease=lambda **kw: True,
+            renew_gpu_lease=_ok_renew,
+            release_gpu_lease=lambda *a, **kw: None,
+        ),
+        lease_ttl_seconds=15,
+        renew_interval_seconds=0.04,
+    )
+
+    async def _long_gpu_task() -> str:
+        await asyncio.sleep(0.15)
+        return "gpu-ok"
+
+    assert asyncio.run(gpu_ok.run_exclusive("test-gpu-renew", _long_gpu_task)) == "gpu-ok"
+    assert len(renew_calls) >= 2
+
+    # Heartbeat ativo do worker durante extração demorada e aborto seguro antes de READY se titularidade cair
+    from commands.bucketows_worker import BucketOWSWorker
+
+    rt_w = _make_runtime(tmp_path / "worker_hb")
+    rt_w.quarantine.clamav_required = False
+    sup_w = rt_w.auth.bootstrap_superadmin(
+        username="supw", full_name="Sup W", password="FraseWorkerSegura2026!"
+    )
+    lib_w = rt_w.library.create_library(actor_id=sup_w.id, name="Lib W", kind=LibraryKind.PRIVATE)
+    doc_w, _ = rt_w.library.upload_document(
+        actor_id=sup_w.id, library_id=lib_w.id, filename="lento.txt", content=b"Texto longo para worker"
+    )
+    job_w = rt_w.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc_w.id,
+        document_version_id=doc_w.current_version_id,
+        actor_id=sup_w.id,
+        idempotency_key=f"hb:{doc_w.id}",
+    )
+    monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL_SECONDS", "0.04")
+    monkeypatch.setenv("WORKER_HEARTBEAT_FILE", str(tmp_path / "w.heartbeat"))
+    hb_count = 0
+    orig_hb = rt_w.queue.heartbeat
+
+    def _counting_hb(*a, **kw):
+        nonlocal hb_count
+        hb_count += 1
+        return orig_hb(*a, **kw)
+
+    worker = BucketOWSWorker.__new__(BucketOWSWorker)
+    worker.backend = None
+    worker.worker_id = "w-hb-1"
+    worker.audit = rt_w.audit
+    worker.pdp = rt_w.pdp
+    worker.storage = rt_w.storage
+    worker.quarantine = rt_w.quarantine
+    worker.library = rt_w.library
+    worker.queue = rt_w.queue
+    worker.gpu = GPUConcurrencyController(max_gpu_tasks=1, backend=None)
+    worker.rag = rt_w.rag
+    worker.ollama_url = ""
+    worker.embedding_model = "embeddinggemma"
+    worker.require_embeddings = False
+    worker.lease_seconds = 5
+    worker.heartbeat_interval_seconds = 0.04
+    worker.healthcheck_file = tmp_path / "w.heartbeat"
+
+    def _slow_extract(*a, **kw):
+        import time as _t
+
+        from open_notebook.processing.extractors import ExtractedSegment
+
+        _t.sleep(0.16)
+        return [ExtractedSegment(order=0, content="Trecho longo processado", page_number=1)]
+
+    with (
+        patch.object(rt_w.queue, "heartbeat", side_effect=_counting_hb),
+        patch("commands.bucketows_worker.extract_document", side_effect=_slow_extract),
+    ):
+        assert asyncio.run(worker.process_one_job()) is True
+    assert hb_count >= 2
+    assert rt_w.queue.jobs[job_w.id].status.value == "completed"
+    assert rt_w.library.documents[doc_w.id].status.value == "ready"
+    assert (tmp_path / "w.heartbeat").exists()
+
+    # Worker zumbi perdendo titularidade durante extração NÃO publica READY
+    doc_z, _ = rt_w.library.upload_document(
+        actor_id=sup_w.id, library_id=lib_w.id, filename="zumbi.txt", content=b"Texto zumbi"
+    )
+    job_z = rt_w.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc_z.id,
+        document_version_id=doc_z.current_version_id,
+        actor_id=sup_w.id,
+        idempotency_key=f"hb:{doc_z.id}",
+    )
+
+    def _steal_during_extract(*a, **kw):
+        from open_notebook.processing.extractors import ExtractedSegment
+
+        stolen = rt_w.queue.jobs[job_z.id].model_copy(
+            update={"worker_id": "w-winner", "fencing_token": 99, "claim_token": "stolen-tok"}
+        )
+        rt_w.queue.jobs[job_z.id] = stolen
+        return [ExtractedSegment(order=0, content="Nao deve publicar", page_number=1)]
+
+    with patch("commands.bucketows_worker.extract_document", side_effect=_steal_during_extract):
+        assert asyncio.run(worker.process_one_job()) is True
+    assert rt_w.library.documents[doc_z.id].status.value != "ready"
+
     # DistributedLeaseLock: memory engine proibido em produção; rocksdb usa delay 0.0
     monkeypatch.setenv("APP_ENV", "production")
     mem_backend = SurrealBackend(url="ws://127.0.0.1:8000/rpc", storage_engine="memory")
@@ -796,3 +948,120 @@ def test_rg05_007_021_scripts_hardening_and_operational_backup_health(tmp_path: 
     health = rt.backup.evaluate_backup_health(manifests_dir=manifests_dir, max_age_hours=24)
     assert health["disk_manifest_count"] == 1
     assert health["backup_stale"] is False
+
+
+def test_rg05_env_vars_bootstrap_ttl_chunked_limits_and_trusted_proxy_origin(
+    tmp_path: Path, monkeypatch
+):
+    from api.middleware import MaxBodySizeMiddleware, get_max_upload_size_bytes
+    from open_notebook.auth.service import BootstrapUnavailableError
+    from open_notebook.security.headers import _allowed_origins_for_request
+
+    # 1. BOOTSTRAP_TOKEN_TTL_HOURS padrão 24h, regeneração pré-init invalida anterior e pós-init falha
+    monkeypatch.delenv("BOOTSTRAP_TOKEN_TTL_HOURS", raising=False)
+    monkeypatch.delenv("BOOTSTRAP_TOKEN_TTL_MINUTES", raising=False)
+    monkeypatch.setenv("BOOTSTRAP_TOKEN", "inicial-bootstrap-token-seguro-2026")
+    rt = _make_runtime(tmp_path)
+    state0 = rt.auth._get_bootstrap_state()
+    exp0 = rt.auth._parse_dt(state0["expires_at"])
+    assert exp0 is not None
+    ttl_sec = (exp0 - datetime.now(timezone.utc)).total_seconds()
+    assert 23 * 3600 <= ttl_sec <= 24 * 3600 + 5
+
+    new_tok = "novo-bootstrap-token-regenerado-2026"
+    rt.auth.regenerate_bootstrap_token(new_tok)
+    with pytest.raises(BootstrapUnavailableError):
+        rt.auth.bootstrap_superadmin(
+            username="sup",
+            full_name="Sup",
+            password="FraseBootstrapSegura2026!",
+            bootstrap_token="inicial-bootstrap-token-seguro-2026",
+        )
+    # Token expirado também falha antes do consumo
+    state1 = rt.auth._get_bootstrap_state()
+    rt.auth._save_bootstrap_state(
+        initialized=False,
+        token_hash=state1["token_hash"],
+        expires_at=datetime.now(timezone.utc) - timedelta(seconds=10),
+    )
+    with pytest.raises(BootstrapUnavailableError):
+        rt.auth.bootstrap_superadmin(
+            username="sup",
+            full_name="Sup",
+            password="FraseBootstrapSegura2026!",
+            bootstrap_token=new_tok,
+        )
+    rt.auth.regenerate_bootstrap_token(new_tok, ttl_hours=24)
+    rt.auth.bootstrap_superadmin(
+        username="sup",
+        full_name="Sup",
+        password="FraseBootstrapSegura2026!",
+        bootstrap_token=new_tok,
+    )
+    with pytest.raises(BootstrapUnavailableError):
+        rt.auth.regenerate_bootstrap_token("outro-token-invalido-2026")
+
+    # 2. MAX_UPLOAD_SIZE_MB padrão 500 MB + rejeição ASGI chunked (sem Content-Length) com 413
+    monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
+    monkeypatch.delenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", raising=False)
+    assert get_max_upload_size_bytes() == 500 * 1024 * 1024
+
+    async def _dummy_app(scope, receive, send):
+        while True:
+            msg = await receive()
+            if not msg.get("more_body", False):
+                break
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    mw = MaxBodySizeMiddleware(_dummy_app, max_body_size=100)
+    chunks = [
+        {"type": "http.request", "body": b"a" * 60, "more_body": True},
+        {"type": "http.request", "body": b"b" * 60, "more_body": False},
+    ]
+    sent: list[dict] = []
+
+    async def _recv():
+        return chunks.pop(0) if chunks else {"type": "http.disconnect"}
+
+    async def _send(msg):
+        sent.append(msg)
+
+    asyncio.run(
+        mw(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/chats/execute/stream",
+                "headers": [(b"transfer-encoding", b"chunked")],
+            },
+            _recv,
+            _send,
+        )
+    )
+    assert sent[0]["status"] == 413
+
+    # 3. TRUSTED_PROXY_IPS controla X-Forwarded-Host para origens permitidas
+    monkeypatch.setenv("TRUSTED_PROXY_IPS", "*,10.0.0.0/8")
+    req_trusted = SimpleNamespace(
+        client=SimpleNamespace(host="10.2.3.4"),
+        url=SimpleNamespace(scheme="http"),
+        headers={"host": "bucketows-api:5055", "x-forwarded-host": "app.local:23000", "x-forwarded-proto": "https"},
+    )
+    req_untrusted = SimpleNamespace(
+        client=SimpleNamespace(host="198.51.100.99"),
+        url=SimpleNamespace(scheme="http"),
+        headers={"host": "bucketows-api:5055", "x-forwarded-host": "evil.attacker.invalid", "x-forwarded-proto": "https"},
+    )
+    assert "https://app.local:23000" in _allowed_origins_for_request(req_trusted)
+    assert "https://evil.attacker.invalid" not in _allowed_origins_for_request(req_untrusted)
+
+    # 4. Contratos de retries, backup-loop e compose Coolify com BACKUP_ENABLED
+    repo = pathlib.Path(__file__).resolve().parent.parent.parent
+    compose_src = (repo / "deploy" / "compose.coolify.yml").read_text(encoding="utf-8")
+    whisper_prep = (repo / "scripts" / "prepare-whisper-model").read_text(encoding="utf-8")
+    backup_loop = (repo / "scripts" / "backup-loop").read_text(encoding="utf-8")
+    assert "MODEL_PULL_RETRIES=${MODEL_PREP_RETRIES:-${MODEL_PULL_RETRIES:-3}}" in compose_src
+    assert 'os.environ.get("MODEL_PULL_RETRIES"' in whisper_prep
+    assert 'BACKUP_ENABLED="${BACKUP_ENABLED:-false}"' in backup_loop
+    assert "/usr/local/bin/bucketows-backup" in backup_loop
