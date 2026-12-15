@@ -67,6 +67,8 @@ Todas as decisões aprovadas no Master Blueprint (DEC-001 a DEC-030) e na Ordem 
 | DEC-049 | Criptografia de aplicação AES-256-GCM versionada | 2026-12-14 | Substituir Fernet legado em novas gravações por AES-256-GCM com `key_id` versionado (mantendo leitor compatível para tokens `pbkdf2v1:` durante migração), atendendo rotação de chaves e ASVS 5.0 L2. |
 | DEC-050 | Prefixação versionada `/api/v1` + compatibilidade interna controlada | 2026-12-14 | Expor a nova API autenticada/autorizada em `/api/v1/*`, mantendo apenas rotas de saúde (`/health`) e remoção/substituição explícita dos endpoints legados inseguros. |
 | DEC-051 | Preservação de localização em `extracted_chunk` | 2026-12-14 | Estender metadados dos chunks no SurrealDB para registrar `page_number`, `chapter`, `section`, `start_ms`, `end_ms` e `document_version_id`, garantindo referências clicáveis verificáveis. |
+| DEC-052 | Atualização atômica seletiva de `system_flag:singleton` e trava exclusiva de backup | 2026-12-15 | Eliminar condição de corrida TOCTOU (`get_by_id` → `CREATE`) usando migration idempotente `33.surrealql`, `UPSERT ... SET` seletivo (sem `CONTENT`) com retry para conflitos transitórios e máquina de estados atômica (`acquire`/`renew`/`release`) na trava de quiesce por proprietário. |
+| DEC-053 | Cadeia de suprimentos CI/Dependabot pinada e consolidada em `develop` | 2026-12-15 | Fixar GitHub Actions `v7` (`node24`) por commit SHA verificável nos workflows e aplicar atualizações compatíveis de Dependabot incrementalmente sobre `develop` preservando lockfiles regenerados e overrides de segurança. |
 
 ## Padrão de Documentação e Apresentação (`DEC-DOC-001` a `DEC-DOC-010`)
 

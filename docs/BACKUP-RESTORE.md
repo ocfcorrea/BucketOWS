@@ -8,8 +8,9 @@
 
 ## Escopo e Consistência
 
-- Exportação lógica consistente do SurrealDB (`surreal export`) coordenada com pausa/checkpoint da fila de gravação.
-- Cópia de `vault/originals/`, `vault/transcripts/`, `vault/extracted/`, manifestos SHA-256 e metadados de versão do schema/aplicação.
+- Exportação lógica consistente do SurrealDB (`surreal export`) coordenada com pausa cooperativa da API/workers (`POST /api/v1/internal/backup/quiesce`), trava exclusiva por titular único (`holder` por execução, bloqueando concorrência com HTTP `409`), renovação contínua em segundo plano (`/api/v1/internal/backup/renew`) contra expiração em backups longos e liberação restrita ao proprietário autorizado (`/api/v1/internal/backup/resume`, HTTP `403` para terceiros).
+- Verificação estrita e fail-closed de tarefas ativas em `processing_job`: erros de consulta ou parsing ao SurrealDB abortam imediatamente o backup sem assumir ausência de tarefas; perda de renovação da trava durante a captura aborta e invalida o manifesto antes do fechamento.
+- Cópia de `vault/originals/`, `vault/transcripts/`, `vault/extracted/`, reconciliação SHA-256 contra `file_object`, manifestos SHA-256 e metadados de versão do schema (`v33`)/aplicação.
 - Chaves de criptografia (`RESTIC_PASSWORD`, `APP_SECRET`, `OPEN_NOTEBOOK_ENCRYPTION_KEY`) armazenadas **separadamente** dos arquivos de backup.
 
 ## Retenção e Metas

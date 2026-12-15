@@ -52,7 +52,7 @@ Diferente de soluções single-user ou dependentes de nuvem, o BucketOWS separa 
 ## Funcionalidades
 
 ### Biblioteca Inteligente
-- **Validada ponta a ponta (Docker Desktop):** Bibliotecas privadas, compartilhadas, por grupo e restritas; diretórios e subdiretórios aninhados; upload com caminhos físicos opacos (UUID/SHA-256); deduplicação segura; versionamento; classificação da informação (`Pública`, `Interna`, `Confidencial`, `Restrita`); persistência integral em SurrealDB v2 (migrations `1..32`) e consistência atômica sob concorrência (`RELEASE-010`) sobreviva à recriação de containers; lixeira com retenção de 30 dias e `DeletionTombstone`.
+- **Validada ponta a ponta (Docker Desktop):** Bibliotecas privadas, compartilhadas, por grupo e restritas; diretórios e subdiretórios aninhados; upload com caminhos físicos opacos (UUID/SHA-256); deduplicação segura; versionamento; classificação da informação (`Pública`, `Interna`, `Confidencial`, `Restrita`); persistência integral em SurrealDB v2 (migrations `1..33`), atualizações atômicas sem TOCTOU sob concorrência (`RG03-001`–`003`) sobreviva à recriação de containers; lixeira com retenção de 30 dias e `DeletionTombstone`.
 - **Em desenvolvimento:** Interface avançada de arrastar/soltar em lote e upload retomável chunked na UI web.
 
 ### Inteligência Artificial e RAG Isolado

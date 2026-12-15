@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — Release Gate 03
+
+### Fixed
+- **Eliminada condição de corrida TOCTOU em `system_flag:singleton` (`RG03-001`):** Substituído o padrão não atômico `get_by_id` → `CREATE` em `set_system_flag` e `set_backup_quiesce` (`api/v1/runtime.py`) por inicialização idempotente via migration `33.surrealql` (`UPSERT ... updated_at = updated_at ?? time::now()`), `UPSERT ... SET` estritamente seletivo por campo (sem `CONTENT`) e `SurrealBackend.query_with_retry` com recuo exponencial e jitter contra conflitos transitórios de escrita/transação; também aplicado a `IsolatedRAGEngine._bump_remote_epoch`.
+- **Coordenação exclusiva e segura de trava de backup (`RG03-002`):** Implementados `acquire_backup_quiesce`, `renew_backup_quiesce` e `release_backup_quiesce` com identificação única do titular (`holder`), bloqueio de backups concorrentes (`HTTP 409`), renovação exclusiva por proprietário (`POST /api/v1/internal/backup/renew`), liberação restrita ao proprietário (`HTTP 403`), recuperação segura de travas expiradas e proteção contra liberação acidental por toggles de manutenção.
+- **Resiliência fail-closed em `scripts/backup`:** Adicionado loop em segundo plano de renovação contínua da trava (`/api/v1/internal/backup/renew`) com aborto caso expiração ocorra durante a captura, e removidos fallbacks silenciosos (`|| echo '0'` / `|| echo '[[]]'`) na verificação de `processing_job`, `file_object` e contagens do SurrealDB.
+
+### Added
+- **Regressão determinística de concorrência (`RG03-003`):** Adicionado `test_surrealdb_system_flag_and_backup_quiesce_concurrency_regression_50x` em `tests/integration/test_surrealdb_migrations_and_rag.py` (50 rodadas sincronizadas por `threading.Barrier` com 4 clientes SurrealDB/runtimes independentes e 5º runtime pós-reinício) além de `test_rg03_backup_quiesce_endpoints_exclusive_lock_renew_and_script_fail_closed` em `tests/security/test_release_gate_controls.py`.
+
+### Changed & Security (Dependabot + Auditoria `RG03-004`–`RG03-012`)
+- **GitHub Actions (PR #1):** Atualizados `actions/checkout` (`v4` → `v7.0.1`), `astral-sh/setup-uv` (`v5` → `v7`) e `actions/setup-node` (`v4` → `v7.2.0`) fixados por commit SHA verificável (`node24`) em `.github/workflows/ci.yml` e `.github/workflows/e2e-manual.yml`; adicionado passo `always()` de limpeza do `ci-surrealdb` e checagem `npm audit --omit=dev --audit-level=high`.
+- **Next.js e Vitest (PR #3, PR #2):** Atualizados `next` e `eslint-config-next` (`16.4.5` → `16.5.1`), `vitest`, `@vitest/coverage-v8` e `@vitest/ui` (`5.1.0` → `5.1.2`).
+- **Jest DOM (PR #6):** Atualizado `@testing-library/jest-dom` (`7.0.1` → `8.0.0`, compatível com `vitest 5.1.2` e `@testing-library/dom 10.4.1`, aprovado em `tsc`, `eslint` e `601/601` testes).
+- **Grupo NPM (PR #4 — 28 pacotes compatíveis):** Atualizados `@hookform/resolvers` (`7.0.19`), componentes `@radix-ui/*`, `@tanstack/react-query` (`5.108.7`), `@uiw/react-md-editor` (`4.2.7`), `axios` (`1.22.0`), `i18next` (`27.2.12`), `i18next-browser-languagedetector` (`8.3.1`), `mermaid` (`12.4.1`), `react-hook-form` (`7.93.0`), `react-i18next` (`18.0.3`), `tailwind-merge` (`3.7.3`), `@types/node` (`22.20.8`) e `@types/react` (`19.3.4`), preservando override `ws` (`8.23.2`).
+- **Vulnerabilidades transitivas (`RG03-010`, `RG03-011`):** Preservado `filelock == 4.6.0` (superando `4.3.0` do PR #7) com `0` alertas no `uvx pip-audit --local`; atualizado `@typescript-eslint/*` (`8.72.2` → `8.76.0`) / `minimatch` (`10.2.6` → `11.0.13`) via `npm audit fix`, alcançando `found 0 vulnerabilities` em `npm audit` completo e `--omit=dev`.
+
 ## [Unreleased] — Release Gate 02
 
 ### Added
