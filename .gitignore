@@ -46,6 +46,11 @@ mcp.local.json
 !.env.template
 !.env.test.example
 docker.env
+.coolify.local*
+.coolify-secrets*
+.coolify-token*
+*.coolify.env
+*.coolify.json
 
 *.pem
 *.key
