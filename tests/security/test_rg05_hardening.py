@@ -22,6 +22,7 @@ from open_notebook.auth.models import (
     RoleAssignment,
     ScopeType,
 )
+from open_notebook.auth.service import AuthenticationFailure
 from open_notebook.database.state_store import DistributedLeaseLock, SurrealBackend
 from open_notebook.processing.queue import (
     GPUConcurrencyController,
@@ -45,11 +46,13 @@ from open_notebook.security.headers import (
 )
 from open_notebook.security.passwords import PasswordPolicyError
 from open_notebook.vault.library import LibraryKind, PrivacyPolicy, VaultIntegrityError
-from open_notebook.vault.quarantine import QuarantinePipeline
+from open_notebook.vault.quarantine import QuarantinePipeline, QuarantineSecurityError
 
 
 @pytest.fixture(autouse=True)
 def _test_env(monkeypatch):
+    monkeypatch.delenv("SURREAL_URL", raising=False)
+    monkeypatch.delenv("BOOTSTRAP_TOKEN", raising=False)
     monkeypatch.setenv("APP_ENV", "test")
     monkeypatch.setenv("COOKIE_SECURE", "false")
 
@@ -144,7 +147,15 @@ def test_rg05_001_admin_hierarchy_step_up_and_atomic_recovery_tokens(tmp_path: P
     app = create_bucketows_app(runtime=rt)
     sys_client, sys_hdr = _login_client(app, "sysadmin", "FraseSistemaBetaSegura2026!")
 
-    # Step-up com senha incorreta é negado e sem step-up mutação administrativa falha (403)
+    # System_admin não pode emitir recovery-token para outros usuários com permissões de conteúdo/sistema superiores (DEC-027)
+    assert (
+        sys_client.post(
+            f"/api/v1/admin/users/{bob.id}/recovery-token",
+            headers=sys_hdr,
+        ).status_code
+        == 403
+    )
+
     bad_step = sys_client.post(
         "/api/v1/auth/step-up",
         json={"password": "WrongPassword!"},
@@ -158,6 +169,31 @@ def test_rg05_001_admin_hierarchy_step_up_and_atomic_recovery_tokens(tmp_path: P
         headers=sys_hdr,
     )
     assert step_ok.status_code == 200
+
+    # Para superadmin, alvo privilegiado exige step-up válido antes de emitir token para sysadmin
+    super_client, super_hdr = _login_client(app, "superadmin", "FraseCofreAlfaSegura2026!")
+    assert (
+        super_client.post(
+            f"/api/v1/admin/users/{sys_admin.id}/recovery-token",
+            headers=super_hdr,
+        ).status_code
+        == 403
+    )
+    assert (
+        super_client.post(
+            "/api/v1/auth/step-up",
+            json={"password": "FraseCofreAlfaSegura2026!"},
+            headers=super_hdr,
+        ).status_code
+        == 200
+    )
+    assert (
+        super_client.post(
+            f"/api/v1/admin/users/{sys_admin.id}/recovery-token",
+            headers=super_hdr,
+        ).status_code
+        == 200
+    )
 
     # Mesmo após step-up, system_admin NÃO pode gerar token para superadmin (403)
     r_super = sys_client.post(
@@ -201,7 +237,7 @@ def test_rg05_001_admin_hierarchy_step_up_and_atomic_recovery_tokens(tmp_path: P
         target_user_id=bob.id,
         step_up_password="FraseCofreAlfaSegura2026!",
     )
-    with pytest.raises(Exception):
+    with pytest.raises(AuthenticationFailure):
         rt.auth.consume_recovery_token(raw_token=tok1, new_password="FraseNovaDeltaSegura2026!")
 
     # Política de senha fraca NÃO consome nem invalida tok2 prematuramente
@@ -222,7 +258,7 @@ def test_rg05_001_admin_hierarchy_step_up_and_atomic_recovery_tokens(tmp_path: P
                 raw_token=tok2, new_password="FraseFinalDeltaSegura2026!"
             )
             results.append("ok")
-        except Exception:
+        except AuthenticationFailure:
             results.append("err")
 
     threads = [threading.Thread(target=_consume_worker) for _ in range(2)]
@@ -349,9 +385,9 @@ def test_rg05_003_and_006_vault_invariants_shared_file_purge_and_download_type(t
             content=b"conteudo",
         )
 
-    # Extensão .svg perigosa é bloqueada na quarentena; .html é aceita mas servida com octet-stream
+    # Extensão .svg perigosa é bloqueada na quarentena; .html e .md são servidos com octet-stream
     payload = b"<h1>XSS payload test</h1><script>alert(1)</script>"
-    with pytest.raises(Exception):
+    with pytest.raises(QuarantineSecurityError):
         rt.library.upload_document(
             actor_id=super_u.id, library_id=lib_a.id, filename="vector.svg", content=payload
         )
@@ -369,14 +405,15 @@ def test_rg05_003_and_006_vault_invariants_shared_file_purge_and_download_type(t
     phys_path = rt.storage.resolve_safe_path("originals", rt.library.file_objects_by_id[fobj_id].storage_key)
     assert phys_path.exists()
 
-    # Download via /api/v1 força application/octet-stream + nosniff mesmo para texto/markdown
+    # Download via /api/v1 força application/octet-stream + nosniff para HTML e Markdown
     app = create_bucketows_app(runtime=rt)
     client, hdr = _login_client(app, "superadmin", "FraseCofreAlfaSegura2026!")
-    dl_md = client.get(f"/api/v1/documents/{doc1.id}/download")
-    assert dl_md.status_code == 200
-    assert dl_md.headers["content-type"].startswith("application/octet-stream")
-    assert dl_md.headers["x-content-type-options"] == "nosniff"
-    assert "attachment" in dl_md.headers["content-disposition"]
+    for dl_doc in (doc1.id, doc2.id):
+        dl_resp = client.get(f"/api/v1/documents/{dl_doc}/download")
+        assert dl_resp.status_code == 200
+        assert dl_resp.headers["content-type"].startswith("application/octet-stream")
+        assert dl_resp.headers["x-content-type-options"] == "nosniff"
+        assert "attachment" in dl_resp.headers["content-disposition"]
 
     # Purge do primeiro documento decrementa ref_count para 1 e PRESERVA arquivo físico
     rt.library.soft_delete_document(actor_id=super_u.id, document_id=doc1.id)
@@ -384,7 +421,7 @@ def test_rg05_003_and_006_vault_invariants_shared_file_purge_and_download_type(t
     assert rt.library.file_objects_by_id[fobj_id].ref_count == 1
     assert phys_path.exists()
 
-    # Se ocorrer erro de validação antes de excluir (ex.: sem confirmação ou doc ativo), falha fechado
+    # Purge sem confirmação deve falhar fechado mantendo arquivo físico intacto
     with pytest.raises((ValueError, VaultIntegrityError)):
         rt.library.purge_document(actor_id=super_u.id, document_id=doc2.id, confirmed=False)
     assert phys_path.exists()
@@ -394,7 +431,7 @@ def test_rg05_003_and_006_vault_invariants_shared_file_purge_and_download_type(t
     rt.library.purge_document(actor_id=super_u.id, document_id=doc2.id, confirmed=True)
     assert not phys_path.exists()
 
-    # Registro corrompido com biblioteca removida aparece no diagnóstico e não quebra listagem de outros docs
+    # Registro corrompido com biblioteca removida aparece no diagnóstico e não quebra listagem HTTP
     doc3, _ = rt.library.upload_document(
         actor_id=super_u.id, library_id=lib_b.id, filename="ok.txt", content=b"legitimo"
     )
@@ -402,6 +439,11 @@ def test_rg05_003_and_006_vault_invariants_shared_file_purge_and_download_type(t
         update={"id": "document:orphan", "library_id": "library:ghost"}
     )
     rt.library.documents[bad_doc.id] = bad_doc
+    list_res = client.get("/api/v1/documents", params={"library_id": lib_b.id})
+    assert list_res.status_code == 200
+    returned_ids = {item["id"] for item in list_res.json()}
+    assert doc3.id in returned_ids
+    assert "document:orphan" not in returned_ids
     report = rt.library.diagnose_integrity()
     assert report["issues_total"] >= 1
     assert "document:orphan" in report["documents_without_library"]
@@ -597,10 +639,17 @@ def test_rg05_005_and_014_streaming_upload_limit_and_sse_streaming(tmp_path: Pat
     app = create_bucketows_app(runtime=rt)
     client, hdr = _login_client(app, "superadmin", "FraseCofreAlfaSegura2026!")
 
-    # Streaming SSE via /api/v1/chats/execute/stream
+    # Streaming SSE incremental via /api/v1/chats/execute/stream (1o token chega ANTES da conclusão)
+    first_chunk_seen = threading.Event()
+    release_tail = threading.Event()
+
     async def _fake_stream(*args, **kwargs):
-        for piece in ("Resposta ", "em tempo real [1]."):
-            yield piece
+        yield "Resposta "
+        for _ in range(100):
+            if release_tail.is_set():
+                break
+            await asyncio.sleep(0.005)
+        yield "em tempo real [1]."
 
     sess_resp = client.post(
         "/api/v1/chats",
@@ -610,16 +659,27 @@ def test_rg05_005_and_014_streaming_upload_limit_and_sse_streaming(tmp_path: Pat
     assert sess_resp.status_code == 201
     sid = sess_resp.json()["id"]
 
+    observed_events: list[str] = []
     with patch.object(rt.ai_client, "stream_ollama_chat", side_effect=_fake_stream):
-        sse_resp = client.post(
+        with client.stream(
+            "POST",
             "/api/v1/chats/execute/stream",
             json={"session_id": sid, "question": "Como funciona o SSE?"},
             headers=hdr,
-        )
-    assert sse_resp.status_code == 200
-    assert "text/event-stream" in sse_resp.headers["content-type"]
-    assert "Resposta " in sse_resp.text
-    assert '"type": "done"' in sse_resp.text
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            assert "text/event-stream" in sse_resp.headers["content-type"]
+            for line in sse_resp.iter_lines():
+                if not line:
+                    continue
+                observed_events.append(line)
+                if '"Resposta "' in line:
+                    first_chunk_seen.set()
+                    release_tail.set()
+    assert first_chunk_seen.is_set()
+    joined_sse = "\n".join(observed_events)
+    assert "em tempo real [1]." in joined_sse
+    assert '"type": "done"' in joined_sse
 
     # Upload HTTP em streaming válido e rejeição acima do limite (413)
     ok_up = client.post(
@@ -720,9 +780,12 @@ def test_rg05_008_and_009_worker_fencing_and_gpu_lease_loss(tmp_path: Path, monk
 
     # Renovação contínua do lease de GPU mantém execução longa viva (>= 2 renovações)
     renew_calls: list[str] = []
+    renew_ready = threading.Event()
 
     def _ok_renew(holder_id: str, ttl_seconds: int = 15) -> bool:
         renew_calls.append(holder_id)
+        if len(renew_calls) >= 2:
+            renew_ready.set()
         return True
 
     gpu_ok = GPUConcurrencyController(
@@ -732,12 +795,15 @@ def test_rg05_008_and_009_worker_fencing_and_gpu_lease_loss(tmp_path: Path, monk
             release_gpu_lease=lambda *a, **kw: None,
         ),
         lease_ttl_seconds=15,
-        renew_interval_seconds=0.04,
+        renew_interval_seconds=0.02,
     )
 
     async def _long_gpu_task() -> str:
-        await asyncio.sleep(0.15)
-        return "gpu-ok"
+        for _ in range(200):
+            if renew_ready.is_set():
+                return "gpu-ok"
+            await asyncio.sleep(0.01)
+        raise AssertionError("Lease de GPU não foi renovado no tempo esperado")
 
     assert asyncio.run(gpu_ok.run_exclusive("test-gpu-renew", _long_gpu_task)) == "gpu-ok"
     assert len(renew_calls) >= 2
@@ -761,14 +827,17 @@ def test_rg05_008_and_009_worker_fencing_and_gpu_lease_loss(tmp_path: Path, monk
         actor_id=sup_w.id,
         idempotency_key=f"hb:{doc_w.id}",
     )
-    monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL_SECONDS", "0.04")
+    monkeypatch.setenv("WORKER_HEARTBEAT_INTERVAL_SECONDS", "0.02")
     monkeypatch.setenv("WORKER_HEARTBEAT_FILE", str(tmp_path / "w.heartbeat"))
     hb_count = 0
+    hb_ready = threading.Event()
     orig_hb = rt_w.queue.heartbeat
 
     def _counting_hb(*a, **kw):
         nonlocal hb_count
         hb_count += 1
+        if hb_count >= 2:
+            hb_ready.set()
         return orig_hb(*a, **kw)
 
     worker = BucketOWSWorker.__new__(BucketOWSWorker)
@@ -786,15 +855,13 @@ def test_rg05_008_and_009_worker_fencing_and_gpu_lease_loss(tmp_path: Path, monk
     worker.embedding_model = "embeddinggemma"
     worker.require_embeddings = False
     worker.lease_seconds = 5
-    worker.heartbeat_interval_seconds = 0.04
+    worker.heartbeat_interval_seconds = 0.02
     worker.healthcheck_file = tmp_path / "w.heartbeat"
 
     def _slow_extract(*a, **kw):
-        import time as _t
-
         from open_notebook.processing.extractors import ExtractedSegment
 
-        _t.sleep(0.16)
+        assert hb_ready.wait(timeout=2.0)
         return [ExtractedSegment(order=0, content="Trecho longo processado", page_number=1)]
 
     with (
@@ -862,13 +929,25 @@ def test_rg05_011_012_015_csrf_session_binding_trusted_proxy_and_keyring(tmp_pat
     )
     assert res_forged.status_code == 403
 
-    # Origin estrangeira ou Sec-Fetch-Site=cross-site retornam 403
+    # Origin estrangeira ou Sec-Fetch-Site=cross-site (mesmo com Origin válida) retornam 403
     res_origin = client.post(
         "/api/v1/libraries",
         json={"name": "Origem Ruim", "kind": "private"},
         headers={**valid_hdr, "Origin": "https://evil.attacker.invalid"},
     )
     assert res_origin.status_code == 403
+    res_cross_site = client.post(
+        "/api/v1/libraries",
+        json={"name": "Cross Site", "kind": "private"},
+        headers={**valid_hdr, "Origin": "http://testserver", "Sec-Fetch-Site": "cross-site"},
+    )
+    assert res_cross_site.status_code == 403
+    res_same_site = client.post(
+        "/api/v1/libraries",
+        json={"name": "Same Origin Ok", "kind": "private"},
+        headers={**valid_hdr, "Origin": "http://testserver", "Sec-Fetch-Site": "same-origin"},
+    )
+    assert res_same_site.status_code == 201
 
     # Google OIDC incompleto é rejeitado e local_auth não pode ser desligado
     assert (
@@ -921,32 +1000,117 @@ def test_rg05_011_012_015_csrf_session_binding_trusted_proxy_and_keyring(tmp_pat
 
 
 def test_rg05_007_021_scripts_hardening_and_operational_backup_health(tmp_path: Path, monkeypatch):
-    # scripts/restore deve rejeitar caminhos protegidos e usar staging aleatório
-    restore_src = (
-        pathlib.Path(__file__).resolve().parent.parent.parent / "scripts" / "restore"
-    ).read_text(encoding="utf-8")
-    assert "rm -rf \"$TARGET_DIR\"" not in restore_src
-    assert "/mnt/storage-dockers" in restore_src
-    assert "mktemp -d" in restore_src
+    import os
+    import shutil
+    import subprocess
 
-    # scripts/init-stack exige EXPECTED_STORAGE_ID não vazio quando dedicado
-    init_src = (
-        pathlib.Path(__file__).resolve().parent.parent.parent / "scripts" / "init-stack"
-    ).read_text(encoding="utf-8")
-    assert 'if [ -z "${EXPECTED_STORAGE_ID}" ]; then' in init_src
+    repo_root = pathlib.Path(__file__).resolve().parent.parent.parent
+    restore_path = repo_root / "scripts" / "restore"
+    init_path = repo_root / "scripts" / "init-stack"
 
-    # BackupService.evaluate_backup_health detecta manifesto recente vs obsoleto
+    # Identifica interpretador POSIX real quando disponível (CI Linux ou Git Bash)
+    bash_candidates = [
+        shutil.which("bash"),
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ]
+    bash_exe = next(
+        (
+            c
+            for c in bash_candidates
+            if c and Path(c).exists() and "WindowsApps" not in c and "System32" not in c.lower()
+        ),
+        None,
+    )
+    if bash_exe:
+        staging_root = tmp_path / "backup_staging"
+        staging_root.mkdir(parents=True)
+        repo_dir = tmp_path / "restic_repo"
+        repo_dir.mkdir(parents=True)
+        env_base = {
+            **os.environ,
+            "RESTIC_REPOSITORY": repo_dir.as_posix(),
+            "RESTIC_PASSWORD": "test-password",
+            "RESTORE_STAGING_ROOT": staging_root.as_posix(),
+        }
+        for bad_target in ("/mnt/storage-dockers/prod", "/", "/backup/../etc", "relativo"):
+            proc = subprocess.run(
+                [bash_exe, restore_path.as_posix(), "latest", bad_target, "isolated"],
+                env=env_base,
+                capture_output=True,
+                text=True,
+            )
+            assert proc.returncode != 0
+            assert "ERRO CRÍTICO" in proc.stderr
+
+        # init-stack falha quando raiz não existe
+        proc_init = subprocess.run(
+            [bash_exe, init_path.as_posix(), (tmp_path / "ausente").as_posix()],
+            env={**os.environ, "EXPECTED_STORAGE_ID": ""},
+            capture_output=True,
+            text=True,
+        )
+        assert proc_init.returncode != 0
+        assert "ERRO CRÍTICO" in proc_init.stderr
+    else:
+        restore_src = restore_path.read_text(encoding="utf-8")
+        assert 'rm -rf "$TARGET_DIR"' not in restore_src
+        assert "/mnt/storage-dockers" in restore_src
+        assert "mktemp -d" in restore_src
+
+    # BackupService.evaluate_backup_health: não-confirmado NÃO atualiza saúde; stale é detectado; confirmado recente passa
     rt = _make_runtime(tmp_path)
     manifests_dir = tmp_path / "manifests"
     manifests_dir.mkdir(parents=True)
-    fresh_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    (manifests_dir / f"manifest-{fresh_ts}.json").write_text(
-        json.dumps({"timestamp_utc": fresh_ts, "consistent": True, "quiesce_coordinated": True}),
+    monkeypatch.setenv("BACKUP_ENABLED", "true")
+
+    # 1. Manifesto antigo confirmado -> stale=True
+    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=48)).strftime("%Y%m%dT%H%M%SZ")
+    (manifests_dir / f"manifest-{stale_ts}.json").write_text(
+        json.dumps(
+            {
+                "timestamp_utc": stale_ts,
+                "consistent": True,
+                "quiesce_coordinated": True,
+                "restic_snapshot_confirmed": True,
+            }
+        ),
         encoding="utf-8",
     )
-    monkeypatch.setenv("BACKUP_ENABLED", "true")
+    stale_health = rt.backup.evaluate_backup_health(manifests_dir=manifests_dir, max_age_hours=24)
+    assert stale_health["backup_stale"] is True
+
+    # 2. Tentativa recente com restic_snapshot_confirmed=False NÃO promove último backup saudável
+    failed_ts = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y%m%dT%H%M%SZ")
+    (manifests_dir / f"manifest-{failed_ts}.json").write_text(
+        json.dumps(
+            {
+                "timestamp_utc": failed_ts,
+                "consistent": True,
+                "quiesce_coordinated": True,
+                "restic_snapshot_confirmed": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    still_stale = rt.backup.evaluate_backup_health(manifests_dir=manifests_dir, max_age_hours=24)
+    assert still_stale["backup_stale"] is True
+
+    # 3. Manifesto recente confirmado -> stale=False
+    fresh_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    (manifests_dir / f"manifest-{fresh_ts}.json").write_text(
+        json.dumps(
+            {
+                "timestamp_utc": fresh_ts,
+                "consistent": True,
+                "quiesce_coordinated": True,
+                "restic_snapshot_confirmed": True,
+            }
+        ),
+        encoding="utf-8",
+    )
     health = rt.backup.evaluate_backup_health(manifests_dir=manifests_dir, max_age_hours=24)
-    assert health["disk_manifest_count"] == 1
+    assert health["disk_manifest_count"] == 3
     assert health["backup_stale"] is False
 
 

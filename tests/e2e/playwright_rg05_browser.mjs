@@ -127,7 +127,9 @@ async function main() {
     await page.click('button[aria-label="Criar biblioteca"]')
     await page.getByRole('button', { name: new RegExp(libName) }).click()
 
-    const tmpTxtPath = path.join(os.tmpdir(), `bucketows-pw-${Date.now()}.txt`)
+    const tmpStem = `bucketows-pw-${Date.now()}`
+    const tmpBaseName = `${tmpStem}.txt`
+    const tmpTxtPath = path.join(os.tmpdir(), tmpBaseName)
     const docKeyword = `SafiraBrowser${Date.now()}`
     fs.writeFileSync(
       tmpTxtPath,
@@ -144,17 +146,26 @@ async function main() {
       if (fs.existsSync(tmpTxtPath)) fs.unlinkSync(tmpTxtPath)
     }
 
-    // Recarrega /library até o documento aparecer como ready no worker
+    // Recarrega /library até o documento específico desta biblioteca aparecer como ready no worker
     let readyVisible = false
     for (let i = 0; i < 30; i += 1) {
-      const bodyText = await page.locator('body').innerText()
-      if (bodyText.includes('Estado: ready')) {
+      await page.waitForSelector('[data-libraries-loaded="true"]', { timeout: 15000 })
+      await page.getByRole('button', { name: new RegExp(libName) }).click()
+      const found = await page
+        .waitForFunction(
+          (stem) =>
+            document.body.innerText.includes(stem) &&
+            document.body.innerText.includes('Estado: ready'),
+          tmpStem,
+          { timeout: 1500 }
+        )
+        .then(() => true)
+        .catch(() => false)
+      if (found) {
         readyVisible = true
         break
       }
-      await page.waitForTimeout(1000)
-      await page.goto(`${BASE_URL}/library`, { waitUntil: 'domcontentloaded' })
-      await page.getByRole('button', { name: new RegExp(libName) }).click()
+      await page.reload({ waitUntil: 'domcontentloaded' })
     }
     assert(readyVisible, 'Documento enviado pela UI não ficou ready no worker dentro de 30s')
 
@@ -175,11 +186,28 @@ async function main() {
       { timeout: 15000 }
     )
 
-    // 8. Testar Chat IA com Streaming SSE (/api/v1/chats/execute/stream) pela UI
-    await page.fill('input[placeholder="Pergunte sobre os documentos autorizados..."]', `O que diz sobre ${docKeyword}?`)
+    // 8. Testar Chat IA com Streaming SSE (/api/v1/chats/execute/stream) pela UI criando sessão explícita para a nova biblioteca
+    const newSessionBtn = page.getByRole('button', { name: 'Nova conversa' })
+    await newSessionBtn.waitFor({ state: 'visible', timeout: 10000 })
+    await Promise.all([
+      page.waitForResponse(
+        (resp) => resp.url().includes('/api/v1/chats') && resp.request().method() === 'POST' && resp.status() === 201,
+        { timeout: 15000 }
+      ),
+      newSessionBtn.click(),
+    ])
+    // Em compose.e2e.yml (sem Ollama ativo), pergunta sem sobreposição lexical exercita o fluxo SSE completo
+    // (metadata -> token -> done -> persistência SurrealDB) exclusivamente na sessão recém-criada
+    const noEvQuestion = `termoinexistentepw${Date.now()}`
+    await page.fill('input[placeholder="Pergunte sobre os documentos autorizados..."]', noEvQuestion)
     await page.getByRole('button', { name: 'Enviar' }).click()
     await page.waitForFunction(
-      () => document.body.innerText.includes('Você') && document.body.innerText.includes('BucketOWS IA'),
+      (q) =>
+        document.body.innerText.includes(q) &&
+        document.body.innerText.includes('Você') &&
+        document.body.innerText.includes('BucketOWS IA') &&
+        document.body.innerText.includes('evidências suficientes'),
+      noEvQuestion,
       { timeout: 25000 }
     )
 
@@ -228,8 +256,13 @@ async function main() {
       await readerPage.click('button[type="submit"]')
       await readerPage.waitForURL((url) => !url.pathname.startsWith('/login'), { timeout: 15000 })
 
+      const readerLibrariesResp = readerPage.waitForResponse(
+        (resp) => resp.url().includes('/api/v1/libraries') && resp.request().method() === 'GET' && resp.status() === 200,
+        { timeout: 15000 }
+      )
       await readerPage.goto(`${BASE_URL}/library`, { waitUntil: 'domcontentloaded' })
-      await readerPage.waitForTimeout(800)
+      await readerLibrariesResp
+      await readerPage.waitForSelector('[data-libraries-loaded="true"]', { timeout: 15000 })
       const readerLibBody = await readerPage.locator('body').innerText()
       assert(!readerLibBody.includes(libName), 'Vazamento: leitor viu biblioteca privada de outro usuário!')
 
