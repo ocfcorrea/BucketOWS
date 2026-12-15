@@ -3,7 +3,7 @@
 | ID | Risco | Severidade | Mitigação | Status |
 |---|---|---|---|---|
 | R-01 | Saturação da GPU NVIDIA T1000 (4 GB VRAM) com `Gemma 4 E2B QAT` + contexto longo | Alta | `GPU_CONCURRENCY=1`, `num_ctx=4096/2048`, Whisper em CPU, benchmark empírico em `scripts/benchmark-ai` | Monitorado |
-| R-02 | Escalabilidade e conflitos de escrita no SurrealDB v2 (RocksDB) sem índice HNSW ativo | Alta | Retries controlados (`query_with_retry`), `UPSERT ... SET` seletivo sem TOCTOU, trava exclusiva de backup com renovação, pré-filtragem por escopo e regressão concorrente 50x em CI | Monitorado |
+| R-02 | Escalabilidade e conflitos de escrita no SurrealDB v2 (`memory` vs. `rocksdb`) sem índice HNSW ativo | Média | `system_setting:*` isolado por chave, trava distribuída `backup_lock:singleton` com 2-phase fenced CAS (`owner_token` + `fencing_token`), retries limitados apenas a conflitos/leituras idempotentes, matriz CI `rocksdb`+`memory` e validação empírica de `1.000+` rodadas concorrentes em ambos os engines | Monitorado |
 | R-03 | ClamAV indisponível ou assinaturas desatualizadas | Média | Política fail-closed (`CLAMAV_REQUIRED=true` mantém arquivo em quarentena) | Mitigado por design |
 | R-04 | Prompt injection em documentos importados | Média | Delimitação de contexto, sem tools privilegiadas no chat, validação de citações | Mitigado parcialmente |
 | R-05 | Dependência de infraestrutura externa (Coolify/GPU/OpenBao/Restic off-site) no ambiente dev local | Média | Scripts parametrizados, compose Coolify validado com override de teste CPU, armazenamento isolado e `.bucketows-storage-identity` | Aberto (aguarda deploy alvo) |

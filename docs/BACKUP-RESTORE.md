@@ -8,9 +8,9 @@
 
 ## Escopo e Consistência
 
-- Exportação lógica consistente do SurrealDB (`surreal export`) coordenada com pausa cooperativa da API/workers (`POST /api/v1/internal/backup/quiesce`), trava exclusiva por titular único (`holder` por execução, bloqueando concorrência com HTTP `409`), renovação contínua em segundo plano (`/api/v1/internal/backup/renew`) contra expiração em backups longos e liberação restrita ao proprietário autorizado (`/api/v1/internal/backup/resume`, HTTP `403` para terceiros).
-- Verificação estrita e fail-closed de tarefas ativas em `processing_job`: erros de consulta ou parsing ao SurrealDB abortam imediatamente o backup sem assumir ausência de tarefas; perda de renovação da trava durante a captura aborta e invalida o manifesto antes do fechamento.
-- Cópia de `vault/originals/`, `vault/transcripts/`, `vault/extracted/`, reconciliação SHA-256 contra `file_object`, manifestos SHA-256 e metadados de versão do schema (`v33`)/aplicação.
+- Exportação lógica consistente do SurrealDB (`surreal export`) coordenada com pausa cooperativa da API/workers (`POST /api/v1/internal/backup/quiesce`), trava distribuída dedicada em `backup_lock:singleton` com aquisição CAS em duas fases, `owner_token` exclusivo por execução e `fencing_token` monotônico crescente (bloqueando concorrência com HTTP `409`), renovação contínua em segundo plano (`/api/v1/internal/backup/renew` validando `owner_token` e `fencing_token`) contra expiração em backups longos e liberação restrita ao proprietário/fencing token autorizado (`/api/v1/internal/backup/resume`, HTTP `403` para terceiros ou donos obsoletos).
+- Verificação estrita e fail-closed de tarefas ativas em `processing_job`: erros de consulta ou parsing ao SurrealDB abortam imediatamente o backup e workers pausam por segurança em caso de erro de consulta à trava; perda de renovação da trava durante a captura aborta e invalida o manifesto antes do fechamento.
+- Cópia de `vault/originals/`, `vault/transcripts/`, `vault/extracted/`, reconciliação SHA-256 contra `file_object`, manifestos SHA-256 e metadados de versão do schema (`v34`)/aplicação; na restauração (`scripts/restore`), a trava `backup_lock:singleton` é resetada para `released` preservando `fencing_token` monotônico.
 - Chaves de criptografia (`RESTIC_PASSWORD`, `APP_SECRET`, `OPEN_NOTEBOOK_ENCRYPTION_KEY`) armazenadas **separadamente** dos arquivos de backup.
 
 ## Retenção e Metas

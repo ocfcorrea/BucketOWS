@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — Release Gate 04
+
+### Fixed
+- **Separação de configurações e eliminação de lost updates entre `memory` e `rocksdb` (`RG04-001`–`RG04-003`):** Reproduzida empiricamente a diferença do mecanismo SurrealDB v2.7.0 `memory` (`mem://`) vs. `rocksdb` sob escrita concorrente; substituído o registro monolítico `system_flag:singleton` por registros chaveados independentes na tabela `system_setting` (`maintenance_mode`, `uploads_blocked`, `permission_epoch`) via migration `34.surrealql`, com leitura pós-escrita verificada e reset seguro para `False` em `_load_system_flags` quando registros estiverem ausentes.
+- **Trava distribuída de backup com 2-phase fenced CAS (`RG04-004`–`RG04-006`):** Isolada a coordenação de backup na tabela dedicada `backup_lock:singleton` com `DistributedLeaseLock` em duas fases (`pending` → estabilização → `active`), `owner_token` exclusivo por aquisição, `fencing_token` monotônico crescente, verificação estrita de registro único (`validate_single_record`), rejeição de renovação/liberação por detentores antigos (`HTTP 409`/`403`) e propagação completa em `/api/v1/internal/backup/{quiesce,renew,resume}`, `scripts/backup` e `scripts/restore`.
+- **Endurecimento de SDK, fila, GPU lease e auditoria (`RG04-005`, `RG04-010`):** Endurecido `SurrealBackend.query` contra retornos `None`/erros silenciosos e bloqueada retentativa automática de socket em escritas não idempotentes; migrados `gpu_lease:t1000`, `ProcessingQueue.claim_next_job` (`claim_token` + read-back), `AuditLogger.record` (`16` tentativas contra conflito de sequência), `bootstrap_state:singleton`, `revoke_session_by_id` e `file_object.ref_count` (corrigido atributo `self.backend` + `_normalize_from_surreal` em `open_notebook/vault/library.py`).
+
+### Added
+- **Suíte de estresse 1.000x + matriz CI RocksDB e Memory (`RG04-007`, `RG04-008`):** Criado `tests/integration/test_surrealdb_concurrency_stress.py` cobrindo `1.000` rodadas multi-cliente (`2`, `4`, `8` conexões independentes) e `200` rodadas multi-processo OS (`multiprocessing`) tanto em SurrealDB `memory` quanto em `rocksdb`; atualizado `.github/workflows/ci.yml` com matriz obrigatória `rocksdb` + `memory` sem `continue-on-error` e `deploy/compose.integration.yml` parametrizado por `SURREAL_STORAGE_URI` (padrão `rocksdb:/mydata/int.db`).
+
 ## [Unreleased] — Release Gate 03
 
 ### Fixed
