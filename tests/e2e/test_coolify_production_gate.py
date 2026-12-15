@@ -98,107 +98,477 @@ def _wait_doc_ready(client: httpx.Client, doc_id: str, timeout: float = 120.0) -
 def test_release_003_init_stack_requires_physical_identity_and_space(tmp_path: pathlib.Path) -> None:
     storage_dir = tmp_path / "host_storage"
     storage_dir.mkdir(parents=True, exist_ok=True)
-    init_script = ROOT / "scripts" / "init-stack"
-
-    # 1. Sem arquivo sentinela e REQUIRE_DEDICATED_MOUNT=true -> DEVE falhar e NÃO criar sentinela
-    res_missing = _run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-e",
-            "REQUIRE_DEDICATED_MOUNT=true",
-            "-v",
-            f"{storage_dir}:/storage-root",
-            "-v",
-            f"{init_script}:/usr/local/bin/init-stack:ro",
-            "alpine:3.21",
-            "/bin/sh",
-            "/usr/local/bin/init-stack",
-            "/storage-root",
-        ],
+    init_image = f"bucketows-init-test:{uuid.uuid4().hex[:8]}"
+    build_res = _run(
+        ["docker", "build", "-f", "docker/init.Dockerfile", "-t", init_image, "."],
         check=False,
     )
-    assert res_missing.returncode != 0
-    assert not (storage_dir / ".bucketows-storage-identity").exists()
-    assert not (storage_dir / "database").exists()
+    assert build_res.returncode == 0, build_res.stderr
 
-    # 2. Com sentinela criada previamente pelo operador, porém EXPECTED_STORAGE_ID divergente -> DEVE falhar
-    (storage_dir / ".bucketows-storage-identity").write_text(
-        "BUCKETOWS_STORAGE_ID=bucketows-gate-disk-01\n", encoding="utf-8"
-    )
-    res_mismatch = _run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-e",
-            "REQUIRE_DEDICATED_MOUNT=true",
-            "-e",
-            "EXPECTED_STORAGE_ID=outro-disco-invalido",
-            "-v",
-            f"{storage_dir}:/storage-root",
-            "-v",
-            f"{init_script}:/usr/local/bin/init-stack:ro",
-            "alpine:3.21",
-            "/bin/sh",
-            "/usr/local/bin/init-stack",
-            "/storage-root",
-        ],
-        check=False,
-    )
-    assert res_mismatch.returncode != 0
+    try:
+        # 1. Sem arquivo sentinela e REQUIRE_DEDICATED_MOUNT=true -> DEVE falhar e NÃO criar sentinela
+        res_missing = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-v",
+                f"{storage_dir}:/storage-root",
+                init_image,
+                "/storage-root",
+            ],
+            check=False,
+        )
+        assert res_missing.returncode != 0
+        assert not (storage_dir / ".bucketows-storage-identity").exists()
+        assert not (storage_dir / "database").exists()
 
-    # 3. Espaço mínimo insuficiente -> DEVE falhar
-    res_space = _run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-e",
-            "REQUIRE_DEDICATED_MOUNT=true",
-            "-e",
-            "EXPECTED_STORAGE_ID=bucketows-gate-disk-01",
-            "-e",
-            "MIN_FREE_SPACE_MB=999999999",
-            "-v",
-            f"{storage_dir}:/storage-root",
-            "-v",
-            f"{init_script}:/usr/local/bin/init-stack:ro",
-            "alpine:3.21",
-            "/bin/sh",
-            "/usr/local/bin/init-stack",
-            "/storage-root",
-        ],
-        check=False,
-    )
-    assert res_space.returncode != 0
+        # 2. Com sentinela criada previamente pelo operador, porém EXPECTED_STORAGE_ID divergente -> DEVE falhar
+        (storage_dir / ".bucketows-storage-identity").write_text(
+            "BUCKETOWS_STORAGE_ID=bucketows-gate-disk-01\n", encoding="utf-8"
+        )
+        res_mismatch = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                "EXPECTED_STORAGE_ID=outro-disco-invalido",
+                "-v",
+                f"{storage_dir}:/storage-root",
+                init_image,
+                "/storage-root",
+            ],
+            check=False,
+        )
+        assert res_mismatch.returncode != 0
 
-    # 4. Armazenamento válido com sentinela + espaço suficiente -> sucesso e permissões 750 (sem 777)
-    res_ok = _run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "-e",
-            "REQUIRE_DEDICATED_MOUNT=true",
-            "-e",
-            "EXPECTED_STORAGE_ID=bucketows-gate-disk-01",
-            "-e",
-            "MIN_FREE_SPACE_MB=64",
-            "-v",
-            f"{storage_dir}:/storage-root",
-            "-v",
-            f"{init_script}:/usr/local/bin/init-stack:ro",
-            "alpine:3.21",
-            "/bin/sh",
-            "-c",
-            "/usr/local/bin/init-stack /storage-root && stat -c '%a' /storage-root/vault/originals",
-        ],
-        check=False,
-    )
-    assert res_ok.returncode == 0, res_ok.stderr
-    assert res_ok.stdout.strip().endswith("750")
+        # 3. Espaço mínimo insuficiente -> DEVE falhar
+        res_space = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                "EXPECTED_STORAGE_ID=bucketows-gate-disk-01",
+                "-e",
+                "MIN_FREE_SPACE_MB=999999999",
+                "-v",
+                f"{storage_dir}:/storage-root",
+                init_image,
+                "/storage-root",
+            ],
+            check=False,
+        )
+        assert res_space.returncode != 0
+
+        # 4. Armazenamento válido com sentinela + espaço suficiente + capabilities restritas -> sucesso, 10001/1000 e 750
+        res_ok = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--cap-drop=ALL",
+                "--cap-add=CHOWN",
+                "--cap-add=DAC_OVERRIDE",
+                "--cap-add=DAC_READ_SEARCH",
+                "--cap-add=FOWNER",
+                "--cap-add=SETUID",
+                "--cap-add=SETGID",
+                "--security-opt=no-new-privileges:true",
+                "--entrypoint",
+                "/bin/sh",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                "EXPECTED_STORAGE_ID=bucketows-gate-disk-01",
+                "-e",
+                "MIN_FREE_SPACE_MB=64",
+                "-v",
+                f"{storage_dir}:/storage-root",
+                init_image,
+                "-c",
+                "/usr/local/bin/init-stack /storage-root && stat -c '%u:%g %a' /storage-root/vault/originals && stat -c '%u:%g %a' /storage-root/clamav",
+            ],
+            check=False,
+        )
+        assert res_ok.returncode == 0, res_ok.stderr
+        lines = [ln.strip() for ln in res_ok.stdout.strip().splitlines() if ln.strip()]
+        assert lines[-2] == "10001:10001 750"
+        assert lines[-1] == "1000:1000 750"
+    finally:
+        _run(["docker", "rmi", "-f", init_image], check=False)
+
+
+def test_coolify_deployment_fix01_self_contained_initializers_and_recovery(tmp_path: pathlib.Path) -> None:
+    """FIX-01..07: reproduz causa raiz, valida inicializadores autocontidos fora do checkout, recuperação root:root e falhas estritas."""
+    suffix = uuid.uuid4().hex[:8]
+    init_img = f"bkt-fix01-init:{suffix}"
+    model_img = f"bkt-fix01-model:{suffix}"
+    whisper_img = f"bkt-fix01-whisper:{suffix}"
+    remote_cwd = tmp_path / "remote_daemon_no_checkout"
+    remote_cwd.mkdir(parents=True, exist_ok=True)
+    # Copia apenas compose.coolify.yml para diretório isolado sem ../scripts para provar compatibilidade com daemon remoto
+    (remote_cwd / "docker-compose.yml").write_text(COOLIFY_COMPOSE.read_text(encoding="utf-8"), encoding="utf-8")
+
+    b_init = _run(["docker", "build", "-f", "docker/init.Dockerfile", "-t", init_img, "."], check=False)
+    assert b_init.returncode == 0, b_init.stderr
+    b_model = _run(["docker", "build", "-f", "docker/model-init.Dockerfile", "-t", model_img, "."], check=False)
+    assert b_model.returncode == 0, b_model.stderr
+    b_whisp = _run(["docker", "build", "-f", "docker/transcriber.Dockerfile", "-t", whisper_img, "."], check=False)
+    assert b_whisp.returncode == 0, b_whisp.stderr
+
+    empty_script_dir = tmp_path / "empty_dir_mount"
+    empty_script_dir.mkdir(parents=True, exist_ok=True)
+    storage_dir = tmp_path / "recovered_storage"
+    storage_dir.mkdir(parents=True, exist_ok=True)
+    surreal_cname = f"bkt-fix01-db-{suffix}"
+
+    try:
+        # 1. Reprodução técnica da falha original: /bin/sh em diretório vazio retorna ExitCode=0 sem logs
+        repro = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{empty_script_dir}:/usr/local/bin/init-stack:ro",
+                "alpine:3.21",
+                "/bin/sh",
+                "/usr/local/bin/init-stack",
+                "/storage-root",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert repro.returncode == 0
+        assert repro.stdout == "" and repro.stderr == ""
+
+        # 2. Simula storage parcialmente criado e pertencente a root:root (como após deploy interrompido) + dados existentes
+        for rel in ("database", "clamav", "vault/originals", "models/whisper"):
+            p = storage_dir / rel
+            p.mkdir(parents=True, exist_ok=True)
+        (storage_dir / "vault" / "originals" / "dado-preservado.txt").write_text("integridade-ok-2026", encoding="utf-8")
+        (storage_dir / ".bucketows-storage-identity").write_text("BUCKETOWS_STORAGE_ID=fix01-disk-ok\n", encoding="utf-8")
+
+        # Força propriedade root:root modo 755 em subdiretórios no filesystem Linux do container e verifica recuperação
+        prep_root = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{storage_dir}:/storage-root",
+                "alpine:3.21",
+                "/bin/sh",
+                "-c",
+                "chown -R 0:0 /storage-root/database /storage-root/clamav /storage-root/vault /storage-root/models && chmod -R 755 /storage-root/database /storage-root/clamav /storage-root/vault /storage-root/models",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert prep_root.returncode == 0, prep_root.stderr
+
+        # Executa bucketows-init autocontido A PARTIR de remote_cwd (sem checkout e sem bind mount de scripts)
+        recover = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--cap-drop=ALL",
+                "--cap-add=CHOWN",
+                "--cap-add=DAC_OVERRIDE",
+                "--cap-add=DAC_READ_SEARCH",
+                "--cap-add=FOWNER",
+                "--cap-add=SETUID",
+                "--cap-add=SETGID",
+                "--security-opt=no-new-privileges:true",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                "EXPECTED_STORAGE_ID=fix01-disk-ok",
+                "-e",
+                "MIN_FREE_SPACE_MB=64",
+                "-v",
+                f"{storage_dir}:/storage-root",
+                init_img,
+                "/storage-root",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert recover.returncode == 0, f"Recuperação init falhou:\nSTDOUT:{recover.stdout}\nSTDERR:{recover.stderr}"
+        assert "UID 10001 e UID 1000 verificados" in recover.stdout
+        assert (storage_dir / "vault" / "originals" / "dado-preservado.txt").read_text(encoding="utf-8") == "integridade-ok-2026"
+
+        # 3. Confirma que SurrealDB RocksDB sobe estritamente como user 10001:10001 (sem root) no storage recuperado
+        db_start = subprocess.run(
+            [
+                "docker",
+                "run",
+                "-d",
+                "--name",
+                surreal_cname,
+                "--user",
+                "10001:10001",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "-v",
+                f"{storage_dir}/database:/mydata",
+                "surrealdb/surrealdb:v2.7.0",
+                "start",
+                "--log",
+                "warn",
+                "--user",
+                "root",
+                "--pass",
+                "fix01-root-pass",
+                "rocksdb:/mydata/bucketows.db",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert db_start.returncode == 0, db_start.stderr
+        db_ready = False
+        for _ in range(30):
+            chk = _run(["docker", "exec", surreal_cname, "/surreal", "isready", "--conn", "http://127.0.0.1:8000"], check=False)
+            if chk.returncode == 0:
+                db_ready = True
+                break
+            time.sleep(0.5)
+        assert db_ready, _run(["docker", "logs", surreal_cname], check=False).stdout
+
+        # 4. Redeploy idempotente de init-stack preserva dados no RocksDB e vault sem erro
+        redeploy_init = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                "EXPECTED_STORAGE_ID=fix01-disk-ok",
+                "-e",
+                "MIN_FREE_SPACE_MB=64",
+                "-v",
+                f"{storage_dir}:/storage-root",
+                init_img,
+                "/storage-root",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert redeploy_init.returncode == 0, redeploy_init.stderr
+        assert (storage_dir / "vault" / "originals" / "dado-preservado.txt").read_text(encoding="utf-8") == "integridade-ok-2026"
+
+        # 5. Pós-condições Ollama e Whisper em volume vazio: modo estrito FALHA; modo não-estrito respeita contrato
+        # 5a. Ollama download desabilitado + estrito -> exit != 0
+        m_strict_off = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges:true",
+                "-e",
+                "AUTO_PREPARE_MODELS=false",
+                "-e",
+                "PREPARE_MODELS_STRICT=true",
+                "-v",
+                f"{storage_dir}/models/ollama:/root/.ollama",
+                model_img,
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert m_strict_off.returncode != 0
+
+        # 5b. Ollama falha de rede (--network=none) + estrito -> exit != 0; não-estrito -> aviso + exit 0
+        m_net_fail = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                "--cap-drop=ALL",
+                "-e",
+                "MODEL_PULL_RETRIES=1",
+                "-e",
+                "PREPARE_MODELS_STRICT=true",
+                "-v",
+                f"{storage_dir}/models/ollama:/root/.ollama",
+                model_img,
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert m_net_fail.returncode != 0
+        m_degraded = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                "--cap-drop=ALL",
+                "-e",
+                "MODEL_PULL_RETRIES=1",
+                "-e",
+                "PREPARE_MODELS_STRICT=false",
+                "-v",
+                f"{storage_dir}/models/ollama:/root/.ollama",
+                model_img,
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert m_degraded.returncode == 0
+        assert "Inicialização degradada autorizada" in m_degraded.stderr or "Inicialização degradada autorizada" in m_degraded.stdout
+
+        # 5c. Whisper download desabilitado + estrito (não-root 10001:10001) -> exit != 0; falha de rede + estrito -> exit != 0
+        w_strict_off = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--cap-drop=ALL",
+                "--entrypoint",
+                "/bin/sh",
+                "-e",
+                "AUTO_PREPARE_MODELS=false",
+                "-e",
+                "PREPARE_MODELS_STRICT=true",
+                "-e",
+                "WHISPER_MODEL=tiny",
+                "-v",
+                f"{storage_dir}/models/whisper:/models/whisper",
+                whisper_img,
+                "/usr/local/bin/prepare-whisper-model",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert w_strict_off.returncode != 0
+        w_net_fail = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                "--cap-drop=ALL",
+                "--entrypoint",
+                "/bin/sh",
+                "-e",
+                "MODEL_PULL_RETRIES=1",
+                "-e",
+                "PREPARE_MODELS_STRICT=true",
+                "-e",
+                "WHISPER_MODEL=tiny",
+                "-v",
+                f"{storage_dir}/models/whisper:/models/whisper",
+                whisper_img,
+                "/usr/local/bin/prepare-whisper-model",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert w_net_fail.returncode != 0
+        w_degraded = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network=none",
+                "--cap-drop=ALL",
+                "--entrypoint",
+                "/bin/sh",
+                "-e",
+                "MODEL_PULL_RETRIES=1",
+                "-e",
+                "PREPARE_MODELS_STRICT=false",
+                "-e",
+                "WHISPER_MODEL=tiny",
+                "-v",
+                f"{storage_dir}/models/whisper:/models/whisper",
+                whisper_img,
+                "/usr/local/bin/prepare-whisper-model",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert w_degraded.returncode == 0
+
+        # 6. Diretório /models/whisper pertencente a root:root 755 (legível, sem escrita para UID 10001) -> falha imediata
+        ro_whisper = tmp_path / "ro_whisper"
+        ro_whisper.mkdir(parents=True, exist_ok=True)
+        _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{ro_whisper}:/models/whisper",
+                "alpine:3.21",
+                "/bin/sh",
+                "-c",
+                "chown 0:0 /models/whisper && chmod 755 /models/whisper",
+            ]
+        )
+        w_perm_fail = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--cap-drop=ALL",
+                "--entrypoint",
+                "/bin/sh",
+                "-e",
+                "PREPARE_MODELS_STRICT=false",
+                "-e",
+                "WHISPER_MODEL=tiny",
+                "-v",
+                f"{ro_whisper}:/models/whisper",
+                whisper_img,
+                "/usr/local/bin/prepare-whisper-model",
+            ],
+            cwd=str(remote_cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert w_perm_fail.returncode != 0
+        assert "sem permissão de escrita efetiva" in w_perm_fail.stderr
+    finally:
+        _run(["docker", "rm", "-f", surreal_cname], check=False)
+        for img in (init_img, model_img, whisper_img):
+            _run(["docker", "rmi", "-f", img], check=False)
 
 
 def _write_coolify_env(
@@ -306,17 +676,47 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
         up = _compose(proj_orig, orig_env, ["up", "-d", "--build", "--wait"], check=False)
         assert up.returncode == 0, f"Falha no startup do compose.coolify.yml:\nSTDOUT:{up.stdout}\nSTDERR:{up.stderr}"
 
-        # Comprova isolamento de mounts nos containers de preparação de modelos (sem vault/db)
-        for prep_svc in ("bucketows-model-init", "bucketows-whisper-init"):
+        # Comprova ausência de bind mounts de scripts e isolamento de mounts nos 3 inicializadores
+        for prep_svc in ("bucketows-init", "bucketows-model-init", "bucketows-whisper-init", "bucketows-db-migrate"):
             insp = _compose(proj_orig, orig_env, ["ps", "-a", "-q", prep_svc])
             cid = insp.stdout.strip()
             assert cid, f"Container {prep_svc} não foi criado automaticamente sem --profile"
-            mounts = _run(["docker", "inspect", "-f", "{{json .Mounts}}", cid]).stdout
-            assert "/data/vault" not in mounts and "/mydata" not in mounts
+            state_json = json.loads(_run(["docker", "inspect", cid]).stdout)[0]
+            assert state_json["State"]["ExitCode"] == 0
+            mounts_str = json.dumps(state_json.get("Mounts") or [])
+            assert "/usr/local/bin/" not in mounts_str
+            assert "scripts" not in mounts_str
+            if prep_svc in ("bucketows-model-init", "bucketows-whisper-init"):
+                assert "/data/vault" not in mounts_str and "/mydata" not in mounts_str
+            logs_out = _run(["docker", "logs", cid], check=False)
+            combined_logs = (logs_out.stdout or "") + (logs_out.stderr or "")
+            assert len(combined_logs.strip()) > 0, f"Container {prep_svc} encerrou sem logs!"
 
-        # Segunda execução do init de modelos NÃO baixa novamente
+        # Confirma os 10 serviços permanentes healthy e web na porta interna 3010
+        for perm_svc in (
+            "bucketows-db",
+            "bucketows-clamav-updater",
+            "bucketows-clamav",
+            "bucketows-ollama",
+            "bucketows-api",
+            "bucketows-web",
+            "bucketows-worker",
+            "bucketows-transcriber",
+            "bucketows-egress",
+            "bucketows-backup",
+        ):
+            cid = _compose(proj_orig, orig_env, ["ps", "-q", perm_svc]).stdout.strip()
+            assert cid, f"Serviço permanente {perm_svc} não encontrado"
+            health = _run(["docker", "inspect", "-f", "{{.State.Health.Status}}", cid]).stdout.strip()
+            assert health == "healthy", f"{perm_svc} health={health}"
+        web_cid = _compose(proj_orig, orig_env, ["ps", "-q", "bucketows-web"]).stdout.strip()
+        assert _run(["docker", "exec", web_cid, "printenv", "PORT"]).stdout.strip() == "3010"
+
+        # Segunda execução dos inicializadores de modelos NÃO baixa novamente (idempotência)
         re_init = _compose(proj_orig, orig_env, ["run", "--rm", "bucketows-model-init"])
         assert "pulando download" in re_init.stdout.lower()
+        re_whisper = _compose(proj_orig, orig_env, ["run", "--rm", "bucketows-whisper-init"])
+        assert "validado" in re_whisper.stdout.lower() or "reutiliz" in re_whisper.stdout.lower()
 
         base_url = "http://127.0.0.1:24100"
         admin_user = "admin.gate"

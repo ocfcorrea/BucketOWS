@@ -1,6 +1,11 @@
 #!/usr/bin/env sh
 set -eu
 
+if [ ! -f "$0" ] || [ ! -s "$0" ]; then
+  echo "ERRO CRÍTICO: Script inicializador '$0' ausente ou inválido." >&2
+  exit 1
+fi
+
 STORAGE_ROOT="${1:-/storage-root}"
 REQUIRE_DEDICATED_MOUNT="${REQUIRE_DEDICATED_MOUNT:-true}"
 MIN_FREE_SPACE_MB="${MIN_FREE_SPACE_MB:-1024}"
@@ -73,27 +78,39 @@ if [ -z "${AVAIL_MB}" ] || [ "${AVAIL_MB}" -lt "${MIN_FREE_SPACE_MB}" ]; then
   exit 1
 fi
 
-mkdir -p \
-  "${STORAGE_ROOT}/database" \
-  "${STORAGE_ROOT}/vault/originals" \
-  "${STORAGE_ROOT}/vault/quarantine" \
-  "${STORAGE_ROOT}/vault/derivatives" \
-  "${STORAGE_ROOT}/vault/extracted" \
-  "${STORAGE_ROOT}/vault/transcripts" \
-  "${STORAGE_ROOT}/vault/previews" \
-  "${STORAGE_ROOT}/vault/exports" \
-  "${STORAGE_ROOT}/vault/tmp" \
-  "${STORAGE_ROOT}/models/ollama" \
-  "${STORAGE_ROOT}/models/whisper" \
-  "${STORAGE_ROOT}/models/embeddings" \
-  "${STORAGE_ROOT}/models/ocr" \
-  "${STORAGE_ROOT}/clamav" \
-  "${STORAGE_ROOT}/backups/staging" \
-  "${STORAGE_ROOT}/backups/manifests" \
-  "${STORAGE_ROOT}/backups/restic-repo" \
-  "${STORAGE_ROOT}/config" \
-  "${STORAGE_ROOT}/logs"
+BUCKETOWS_DIRS="
+  ${STORAGE_ROOT}/database
+  ${STORAGE_ROOT}/vault
+  ${STORAGE_ROOT}/vault/originals
+  ${STORAGE_ROOT}/vault/quarantine
+  ${STORAGE_ROOT}/vault/derivatives
+  ${STORAGE_ROOT}/vault/extracted
+  ${STORAGE_ROOT}/vault/transcripts
+  ${STORAGE_ROOT}/vault/previews
+  ${STORAGE_ROOT}/vault/exports
+  ${STORAGE_ROOT}/vault/tmp
+  ${STORAGE_ROOT}/models/whisper
+  ${STORAGE_ROOT}/models/embeddings
+  ${STORAGE_ROOT}/models/ocr
+  ${STORAGE_ROOT}/backups
+  ${STORAGE_ROOT}/backups/staging
+  ${STORAGE_ROOT}/backups/manifests
+  ${STORAGE_ROOT}/backups/restic-repo
+  ${STORAGE_ROOT}/config
+  ${STORAGE_ROOT}/logs
+"
 
+ALL_DIRS="${BUCKETOWS_DIRS}
+  ${STORAGE_ROOT}/models
+  ${STORAGE_ROOT}/models/ollama
+  ${STORAGE_ROOT}/clamav
+"
+
+for dir in ${ALL_DIRS}; do
+  mkdir -p "${dir}"
+done
+
+# Corrige propriedade e diretórios parcialmente criados por deploys interrompidos sem apagar dados existentes
 chown -R 10001:10001 \
   "${STORAGE_ROOT}/database" \
   "${STORAGE_ROOT}/vault" \
@@ -106,18 +123,84 @@ chown -R 10001:10001 \
 
 chown -R 1000:1000 "${STORAGE_ROOT}/clamav"
 
-chmod 750 \
+# Permissões restritivas apenas em diretórios (preserva modos de arquivos de dados existentes, sem chmod 777)
+find \
   "${STORAGE_ROOT}/database" \
   "${STORAGE_ROOT}/vault" \
-  "${STORAGE_ROOT}/vault/originals" \
-  "${STORAGE_ROOT}/vault/quarantine" \
   "${STORAGE_ROOT}/backups" \
-  "${STORAGE_ROOT}/clamav" \
   "${STORAGE_ROOT}/config" \
-  "${STORAGE_ROOT}/logs"
+  "${STORAGE_ROOT}/logs" \
+  "${STORAGE_ROOT}/clamav" \
+  "${STORAGE_ROOT}/models/whisper" \
+  "${STORAGE_ROOT}/models/embeddings" \
+  "${STORAGE_ROOT}/models/ocr" \
+  -type d -exec chmod 750 {} +
 
-# Verificação de escrita efêmera (sem chmod 777)
-touch "${STORAGE_ROOT}/vault/.bucketows-write-check"
-rm -f "${STORAGE_ROOT}/vault/.bucketows-write-check"
+chmod 755 "${STORAGE_ROOT}/models"
+chmod 750 "${STORAGE_ROOT}/models/ollama"
 
-echo "[BucketOWS Init] Armazenamento '${STORAGE_ROOT}' validado (livre=${AVAIL_MB} MB)."
+# 4. Pós-condições obrigatórias (FIX-04): existência, propriedade UID:GID, modo restritivo e escrita efetiva
+IS_ROOT="false"
+if [ "$(id -u)" -eq 0 ]; then
+  IS_ROOT="true"
+fi
+
+verify_dir_contract() {
+  target_dir="$1"
+  expected_owner="$2"
+  expected_mode="$3"
+  if [ ! -d "${target_dir}" ]; then
+    echo "ERRO CRÍTICO: Diretório obrigatório não encontrado após inicialização: '${target_dir}'." >&2
+    exit 1
+  fi
+  if [ "${IS_ROOT}" = "true" ]; then
+    actual_owner="$(stat -c '%u:%g' "${target_dir}")"
+    if [ "${actual_owner}" != "${expected_owner}" ]; then
+      echo "ERRO CRÍTICO: Proprietário inválido em '${target_dir}' (esperado='${expected_owner}', encontrado='${actual_owner}')." >&2
+      exit 1
+    fi
+    actual_mode="$(stat -c '%a' "${target_dir}")"
+    if [ "${actual_mode}" != "${expected_mode}" ]; then
+      echo "ERRO CRÍTICO: Permissão inválida em '${target_dir}' (esperado='${expected_mode}', encontrado='${actual_mode}')." >&2
+      exit 1
+    fi
+  fi
+}
+
+for dir in ${BUCKETOWS_DIRS}; do
+  verify_dir_contract "${dir}" "10001:10001" "750"
+done
+verify_dir_contract "${STORAGE_ROOT}/clamav" "1000:1000" "750"
+
+if [ ! -d "${STORAGE_ROOT}/models/ollama" ] || [ ! -w "${STORAGE_ROOT}/models/ollama" ]; then
+  echo "ERRO CRÍTICO: Diretório '${STORAGE_ROOT}/models/ollama' ausente ou sem permissão de escrita." >&2
+  exit 1
+fi
+
+verify_uid_rw() {
+  target_user="$1"
+  target_dir="$2"
+  probe="${target_dir}/.bucketows-write-check.$$"
+  if [ "${IS_ROOT}" = "true" ] && id "${target_user}" >/dev/null 2>&1; then
+    if ! su -s /bin/sh "${target_user}" -c "touch '${probe}' && test -r '${probe}' && test -w '${probe}' && rm -f '${probe}'"; then
+      echo "ERRO CRÍTICO: Usuário '${target_user}' não possui permissão efetiva de leitura/escrita em '${target_dir}'." >&2
+      rm -f "${probe}" >/dev/null 2>&1 || true
+      exit 1
+    fi
+  else
+    if ! (touch "${probe}" && test -r "${probe}" && test -w "${probe}" && rm -f "${probe}"); then
+      echo "ERRO CRÍTICO: Sem permissão efetiva de leitura/escrita em '${target_dir}'." >&2
+      rm -f "${probe}" >/dev/null 2>&1 || true
+      exit 1
+    fi
+  fi
+}
+
+verify_uid_rw "bucketows" "${STORAGE_ROOT}/database"
+verify_uid_rw "bucketows" "${STORAGE_ROOT}/vault/originals"
+verify_uid_rw "bucketows" "${STORAGE_ROOT}/models/whisper"
+verify_uid_rw "bucketows" "${STORAGE_ROOT}/backups/manifests"
+verify_uid_rw "bucketows" "${STORAGE_ROOT}/logs"
+verify_uid_rw "clamav" "${STORAGE_ROOT}/clamav"
+
+echo "[BucketOWS Init] Armazenamento '${STORAGE_ROOT}' validado (livre=${AVAIL_MB} MB, UID 10001 e UID 1000 verificados)."

@@ -348,3 +348,47 @@ def test_rg04_backup_fencing_token_network_drop_and_writes_blocked(
     assert "OWNER_TOKEN" in backup_script
     assert "FENCING_TOKEN" in backup_script
     assert "QUIESCE_LOST_FILE" in backup_script
+
+
+def test_coolify_deployment_fix01_self_contained_initializers_contracts() -> None:
+    """Garante imagens autocontidas dos inicializadores, ausência de bind mounts de scripts e pós-condições."""
+    from scripts.validate_compose import main as validate_compose_main
+
+    assert validate_compose_main() == 0
+
+    root = pathlib.Path(__file__).resolve().parent.parent.parent
+    coolify = (root / "deploy" / "compose.coolify.yml").read_text(encoding="utf-8")
+    test_override = (root / "deploy" / "compose.coolify.test-override.yml").read_text(encoding="utf-8")
+    preload = (root / "deploy" / "compose.model-preload.yml").read_text(encoding="utf-8")
+    for name, txt in (
+        ("compose.coolify.yml", coolify),
+        ("compose.coolify.test-override.yml", test_override),
+        ("compose.model-preload.yml", preload),
+    ):
+        assert "../scripts/" not in txt, f"{name} não pode conter bind mount de ../scripts/"
+
+    init_df = (root / "docker" / "init.Dockerfile").read_text(encoding="utf-8")
+    model_df = (root / "docker" / "model-init.Dockerfile").read_text(encoding="utf-8")
+    tr_df = (root / "docker" / "transcriber.Dockerfile").read_text(encoding="utf-8")
+
+    assert "FROM alpine:3.21" in init_df
+    assert "COPY scripts/init-stack /usr/local/bin/init-stack" in init_df
+    assert "FROM ollama/ollama:0.40.22" in model_df
+    assert "COPY scripts/prepare-ollama-models /usr/local/bin/prepare-ollama-models" in model_df
+    assert "COPY --chown=10001:10001 scripts/prepare-whisper-model /usr/local/bin/prepare-whisper-model" in tr_df
+    assert "USER 10001:10001" in tr_df
+
+    init_sh = (root / "scripts" / "init-stack").read_text(encoding="utf-8")
+    model_sh = (root / "scripts" / "prepare-ollama-models").read_text(encoding="utf-8")
+    whisper_sh = (root / "scripts" / "prepare-whisper-model").read_text(encoding="utf-8")
+    init_code_lines = [ln for ln in init_sh.splitlines() if not ln.lstrip().startswith("#")]
+    assert "verify_uid_rw" in init_sh and all("chmod 777" not in ln for ln in init_code_lines)
+    assert "verify_model_present" in model_sh and "POSTCHECK_FAILED" in model_sh
+    assert "validate_local_model_dir" in whisper_sh and "require_checksums=True" in whisper_sh
+
+    # Rejeita qualquer regressão de bind mount de script no validator
+    coolify_cfg = parse_strict_yaml(root / "deploy" / "compose.coolify.yml")
+    assert coolify_cfg["services"]["bucketows-db"]["user"] == "10001:10001"
+    assert coolify_cfg["services"]["bucketows-init"]["build"]["dockerfile"] == "docker/init.Dockerfile"
+    assert coolify_cfg["services"]["bucketows-model-init"]["build"]["dockerfile"] == "docker/model-init.Dockerfile"
+    assert coolify_cfg["services"]["bucketows-whisper-init"]["build"]["dockerfile"] == "docker/transcriber.Dockerfile"
