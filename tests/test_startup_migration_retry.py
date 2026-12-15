@@ -31,10 +31,19 @@ def no_retry_delay(monkeypatch):
     return sleep
 
 
+def _set_valid_prod_secrets(monkeypatch) -> None:
+    monkeypatch.setenv("APP_SECRET", "prod-app-secret-0123456789")
+    monkeypatch.setenv("SESSION_SECRET", "prod-sess-secret-0123456789")
+    monkeypatch.setenv("OPEN_NOTEBOOK_ENCRYPTION_KEY", "prod-enc-key-0123456789")
+    monkeypatch.setenv("SURREAL_PASSWORD", "prod-db-pass-0123456789")
+    monkeypatch.setenv("RUN_MIGRATIONS_ON_API_STARTUP", "true")
+
+
 @pytest.mark.asyncio
 async def test_database_reachable_on_first_probe_runs_migrations_once(
     monkeypatch, no_retry_delay
 ):
+    monkeypatch.setenv("RUN_MIGRATIONS_ON_API_STARTUP", "true")
     manager = FakeMigrationManager(
         ping_side_effect=[None],
         current_versions=[13, 14],
@@ -51,9 +60,27 @@ async def test_database_reachable_on_first_probe_runs_migrations_once(
 
 
 @pytest.mark.asyncio
+async def test_database_fail_closed_when_startup_migrations_disabled(
+    monkeypatch, no_retry_delay
+):
+    monkeypatch.setenv("RUN_MIGRATIONS_ON_API_STARTUP", "false")
+    manager = FakeMigrationManager(
+        ping_side_effect=[None],
+        current_versions=[13],
+        needs_migration=True,
+    )
+    monkeypatch.setattr(api_main, "AsyncMigrationManager", lambda: manager)
+
+    with pytest.raises(RuntimeError, match="Schema SurrealDB desatualizado"):
+        await api_main._run_database_migrations()
+    manager.run_migration_up.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_database_retry_succeeds_after_initial_probe_failures(
     monkeypatch, no_retry_delay
 ):
+    monkeypatch.setenv("RUN_MIGRATIONS_ON_API_STARTUP", "true")
     temporary_error = OSError("Temporary failure in name resolution")
     manager = FakeMigrationManager(
         ping_side_effect=[temporary_error, temporary_error, None],
@@ -73,6 +100,7 @@ async def test_database_retry_succeeds_after_initial_probe_failures(
 async def test_lifespan_raises_after_database_retry_budget_exhausted(
     monkeypatch, no_retry_delay
 ):
+    _set_valid_prod_secrets(monkeypatch)
     manager = FakeMigrationManager(
         ping_side_effect=OSError(-3, "Temporary failure in name resolution"),
     )
@@ -93,6 +121,7 @@ async def test_lifespan_raises_after_database_retry_budget_exhausted(
 async def test_lifespan_does_not_retry_real_migration_errors(
     monkeypatch, no_retry_delay
 ):
+    _set_valid_prod_secrets(monkeypatch)
     manager = FakeMigrationManager(
         ping_side_effect=[None],
         current_versions=[13],
@@ -112,49 +141,57 @@ async def test_lifespan_does_not_retry_real_migration_errors(
     manager.run_migration_up.assert_awaited_once()
 
 
-async def _run_lifespan_capturing_warnings(monkeypatch) -> list[str]:
-    monkeypatch.setattr(api_main, "_run_database_migrations", AsyncMock())
-    warnings: list[str] = []
-    sink_id = api_main.logger.add(
-        lambda m: warnings.append(m.record["message"]), level="WARNING"
-    )
-    try:
-        # lifespan never touches its app argument, so None keeps the test
-        # independent of the real app's middleware/routers.
+@pytest.mark.asyncio
+async def test_lifespan_fails_closed_when_required_secrets_missing(monkeypatch):
+    from open_notebook.security.secrets import SecretConfigurationError
+
+    for name in (
+        "APP_SECRET",
+        "SESSION_SECRET",
+        "OPEN_NOTEBOOK_ENCRYPTION_KEY",
+        "SURREAL_PASSWORD",
+    ):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(f"{name}_FILE", raising=False)
+    monkeypatch.setenv("APP_ENV", "production")
+
+    with pytest.raises(SecretConfigurationError):
         async with api_main.lifespan(None):  # type: ignore[arg-type]
             pass
-    finally:
-        api_main.logger.remove(sink_id)
-    return warnings
 
 
 @pytest.mark.asyncio
-async def test_lifespan_warns_when_password_unset(monkeypatch):
-    monkeypatch.delenv("OPEN_NOTEBOOK_PASSWORD", raising=False)
-    monkeypatch.delenv("OPEN_NOTEBOOK_PASSWORD_FILE", raising=False)
+async def test_lifespan_succeeds_when_secrets_set(monkeypatch):
+    _set_valid_prod_secrets(monkeypatch)
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setattr(api_main, "_run_database_migrations", AsyncMock())
+    monkeypatch.setattr(
+        "api.v1.runtime.BucketOWSRuntime",
+        lambda persist=True: type("R", (), {"queue": type("Q", (), {"recover_interrupted_on_startup": lambda *a, **kw: 0})()})(),
+    )
 
-    warnings = await _run_lifespan_capturing_warnings(monkeypatch)
-
-    assert any("OPEN_NOTEBOOK_PASSWORD not set" in w for w in warnings)
-
-
-@pytest.mark.asyncio
-async def test_lifespan_does_not_warn_when_password_set(monkeypatch):
-    monkeypatch.delenv("OPEN_NOTEBOOK_PASSWORD_FILE", raising=False)
-    monkeypatch.setenv("OPEN_NOTEBOOK_PASSWORD", "s3cret")
-
-    warnings = await _run_lifespan_capturing_warnings(monkeypatch)
-
-    assert not any("OPEN_NOTEBOOK_PASSWORD" in w for w in warnings)
+    async with api_main.lifespan(None):  # type: ignore[arg-type]
+        pass
 
 
 @pytest.mark.asyncio
-async def test_lifespan_does_not_warn_when_password_file_set(monkeypatch, tmp_path):
-    password_file = tmp_path / "password"
-    password_file.write_text("s3cret\n")
-    monkeypatch.delenv("OPEN_NOTEBOOK_PASSWORD", raising=False)
-    monkeypatch.setenv("OPEN_NOTEBOOK_PASSWORD_FILE", str(password_file))
+async def test_lifespan_accepts_file_loaded_secrets(monkeypatch, tmp_path):
+    for key, fname, val in (
+        ("APP_SECRET", "app_secret", "file-app-secret-0123456789"),
+        ("SESSION_SECRET", "sess_secret", "file-sess-secret-0123456789"),
+        ("OPEN_NOTEBOOK_ENCRYPTION_KEY", "enc_key", "file-enc-key-0123456789ab"),
+        ("SURREAL_PASSWORD", "db_pass", "file-db-pass-0123456789ab"),
+    ):
+        monkeypatch.delenv(key, raising=False)
+        p = tmp_path / fname
+        p.write_text(val + "\n", encoding="utf-8")
+        monkeypatch.setenv(f"{key}_FILE", str(p))
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setattr(api_main, "_run_database_migrations", AsyncMock())
+    monkeypatch.setattr(
+        "api.v1.runtime.BucketOWSRuntime",
+        lambda persist=True: type("R", (), {"queue": type("Q", (), {"recover_interrupted_on_startup": lambda *a, **kw: 0})()})(),
+    )
 
-    warnings = await _run_lifespan_capturing_warnings(monkeypatch)
-
-    assert not any("OPEN_NOTEBOOK_PASSWORD" in w for w in warnings)
+    async with api_main.lifespan(None):  # type: ignore[arg-type]
+        pass

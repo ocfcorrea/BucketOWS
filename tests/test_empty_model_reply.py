@@ -182,14 +182,15 @@ async def test_source_chat_failed_turn_is_rolled_back_and_retry_is_clean():
     ]
 
 
-def test_notebook_chat_failed_turn_is_rolled_back_and_retry_is_clean():
-    from fastapi.testclient import TestClient
+@pytest.mark.asyncio
+async def test_notebook_chat_failed_turn_is_rolled_back_and_retry_is_clean():
+    from api.routers.chat import ExecuteChatRequest, execute_chat
 
-    from api.main import app
-
-    client = TestClient(app)
     graph = _toy_graph(["", "the answer"])
     session = MagicMock(model_override=None, save=AsyncMock())
+    req = ExecuteChatRequest(
+        session_id="chat_session:n", message="question", context={}
+    )
     with (
         patch("api.routers.chat.chat_graph", graph),
         patch(
@@ -198,15 +199,14 @@ def test_notebook_chat_failed_turn_is_rolled_back_and_retry_is_clean():
         ),
         patch("api.routers.chat.repo_query", new=AsyncMock(return_value=[])),
     ):
-        payload = {"session_id": "chat_session:n", "message": "question", "context": {}}
-        failed = client.post("/api/chat/execute", json=payload)
-        assert failed.status_code >= 400
-        assert "empty response" in failed.json()["detail"]
+        with pytest.raises(Exception) as exc_info:
+            await execute_chat(req)
+        assert "empty response" in str(exc_info.value)
         assert _history(graph, "chat_session:n") == []
 
-        retried = client.post("/api/chat/execute", json=payload)
+        retried = await execute_chat(req)
 
-    assert retried.status_code == 200
+    assert retried.session_id == "chat_session:n"
     assert _history(graph, "chat_session:n") == [
         ("human", "question"),
         ("ai", "the answer"),

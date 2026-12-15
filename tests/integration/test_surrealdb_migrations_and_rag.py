@@ -29,6 +29,12 @@ def _surreal_reachable() -> bool:
         return False
 
 
+_REQUIRE_INT = os.environ.get("BUCKETOWS_REQUIRE_INTEGRATION") == "1"
+if _REQUIRE_INT and not _surreal_reachable():
+    raise RuntimeError(
+        f"BUCKETOWS_REQUIRE_INTEGRATION=1 exige SurrealDB ativo em {SURREAL_HOST}:{SURREAL_PORT}."
+    )
+
 pytestmark = pytest.mark.skipif(
     not _surreal_reachable(),
     reason="SurrealDB de integração (porta 18000) não está ativo no Docker Desktop.",
@@ -45,14 +51,14 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrations_reach_version_34_and_runtime_user_connects(
+async def test_migrations_reach_version_35_and_runtime_user_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = AsyncMigrationManager()
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 34
+    assert version == 35
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
