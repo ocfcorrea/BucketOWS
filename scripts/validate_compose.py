@@ -141,7 +141,19 @@ def validate_coolify_compose(path: pathlib.Path) -> list[str]:
     if web_env.get("PORT") != "${WEB_PORT:-3010}":
         errors.append("bucketows-web deve configurar PORT=${WEB_PORT:-3010}")
 
+    # Inicializadores e demais serviços de produção não podem depender de bind mounts de scripts/código-fonte do checkout
+    forbidden_source_prefixes = ("../scripts", "./scripts", "../api", "../open_notebook", "../commands", "../frontend")
+    for svc_name, svc_cfg in services.items():
+        for vol in (svc_cfg.get("volumes") or []):
+            vol_src = str(vol.get("source") or "") if isinstance(vol, dict) else str(vol).split(":", 1)[0]
+            if any(vol_src.startswith(prefix) for prefix in forbidden_source_prefixes):
+                errors.append(
+                    f"Serviço '{svc_name}' em {path.name} não pode montar script/código-fonte do host via volume ({vol_src})"
+                )
+
     init_svc = services.get("bucketows-init", {})
+    if (init_svc.get("build") or {}).get("dockerfile") != "docker/init.Dockerfile":
+        errors.append("bucketows-init deve utilizar imagem autocontida (docker/init.Dockerfile)")
     init_vols = init_svc.get("volumes") or []
     has_no_create = any(
         isinstance(v, dict)
@@ -153,6 +165,12 @@ def validate_coolify_compose(path: pathlib.Path) -> list[str]:
         errors.append("bucketows-init deve montar /storage-root com bind.create_host_path: false")
 
     # Model prep automático sem profiles manuais e isolado de vault/db/segredos
+    model_init = services.get("bucketows-model-init", {})
+    if (model_init.get("build") or {}).get("dockerfile") != "docker/model-init.Dockerfile":
+        errors.append("bucketows-model-init deve utilizar imagem derivada autocontida (docker/model-init.Dockerfile)")
+    whisper_init = services.get("bucketows-whisper-init", {})
+    if (whisper_init.get("build") or {}).get("dockerfile") != "docker/transcriber.Dockerfile":
+        errors.append("bucketows-whisper-init deve utilizar imagem autocontida (docker/transcriber.Dockerfile)")
     for prep_name in ("bucketows-model-init", "bucketows-whisper-init"):
         prep = services.get(prep_name, {})
         if prep.get("profiles"):
@@ -196,7 +214,14 @@ def main() -> int:
     all_errors: list[str] = []
     for cfile in compose_files:
         try:
-            parse_strict_yaml(cfile)
+            parsed = parse_strict_yaml(cfile)
+            for svc_name, svc_cfg in (parsed.get("services") or {}).items():
+                for vol in (svc_cfg.get("volumes") or []):
+                    vol_src = str(vol.get("source") or "") if isinstance(vol, dict) else str(vol).split(":", 1)[0]
+                    if "../scripts" in vol_src or vol_src.startswith("./scripts"):
+                        all_errors.append(
+                            f"{cfile.name} ({svc_name}): bind mount de script do host proibido em runtime ({vol_src})"
+                        )
         except Exception as exc:
             all_errors.append(f"{cfile.name}: {exc}")
 
