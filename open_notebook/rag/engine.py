@@ -123,9 +123,10 @@ class IsolatedRAGEngine:
         if self.backend is None:
             return
         try:
-            self.backend.query(
+            self.backend.query_with_retry(
                 "UPSERT system_flag:singleton SET permission_epoch = (permission_epoch ?? 0) + 1, updated_at = $now;",
                 {"now": datetime.now(timezone.utc)},
+                retry_already_exists=True,
             )
         except Exception:
             pass

@@ -8,6 +8,7 @@ garantindo consistência entre API, worker, transcriber e reinicializações.
 from __future__ import annotations
 
 import os
+import random
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -298,6 +299,21 @@ def _prepare_payload(table: str, raw: Dict[str, Any]) -> Dict[str, Any]:
     return clean
 
 
+def _is_retryable_db_conflict(exc: Exception, *, retry_already_exists: bool = False) -> bool:
+    msg = str(exc).lower()
+    tokens = [
+        "conflict",
+        "can be retried",
+        "read or write",
+        "transaction",
+        "deadlock",
+        "serialization",
+    ]
+    if retry_already_exists:
+        tokens.append("already exists")
+    return any(tok in msg for tok in tokens)
+
+
 class SurrealBackend:
     """Cliente síncrono seguro para SurrealDB v2 com coerção SCHEMAFULL e operações atômicas."""
 
@@ -386,6 +402,32 @@ class SurrealBackend:
                         continue
                     raise
             return []
+
+    def query_with_retry(
+        self,
+        sql: str,
+        params: Optional[Dict[str, Any]] = None,
+        *,
+        max_retries: int = 12,
+        retry_already_exists: bool = False,
+    ) -> List[Any]:
+        """Executa consulta com retentativas limitadas para conflitos transitórios de transação."""
+        last_exc: Optional[Exception] = None
+        attempts = max(1, max_retries)
+        for attempt in range(attempts):
+            try:
+                return self.query(sql, params)
+            except Exception as exc:
+                last_exc = exc
+                if attempt + 1 < attempts and _is_retryable_db_conflict(
+                    exc, retry_already_exists=retry_already_exists
+                ):
+                    base_delay = min(0.05, 0.004 * (attempt + 1))
+                    time.sleep(base_delay + random.uniform(0.0, 0.012))
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def health_check(self) -> bool:
         try:

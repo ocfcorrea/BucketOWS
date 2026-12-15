@@ -1,0 +1,2 @@
+-- Rollback Migration 33: Preserva registro operacional system_flag:singleton sem perda de estado
+RETURN true;

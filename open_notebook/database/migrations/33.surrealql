@@ -1,0 +1,6 @@
+-- Migration 33: Inicializacao idempotente de system_flag:singleton sem sobrescrever configuracoes existentes
+UPSERT system_flag:singleton SET
+    maintenance_mode = maintenance_mode ?? false,
+    uploads_blocked = uploads_blocked ?? false,
+    permission_epoch = permission_epoch ?? 1,
+    updated_at = updated_at ?? time::now();
