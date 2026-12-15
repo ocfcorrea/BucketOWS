@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import multiprocessing
 import os
 import signal
 import socket
@@ -23,10 +24,45 @@ from open_notebook.processing.queue import (
 )
 from open_notebook.rag.engine import IndexedChunk, IsolatedRAGEngine
 from open_notebook.security.audit import AuditLogger
-from open_notebook.transcriber.service import TranscriberService
+from open_notebook.transcriber.service import TranscriberService, Transcript
 from open_notebook.vault.library import DocumentStatus, LibraryService
 from open_notebook.vault.quarantine import QuarantinePipeline
 from open_notebook.vault.storage import VaultStorage
+
+
+def _gpu_transcribe_worker_entry(
+    *,
+    model_size: str,
+    device: str,
+    compute_type: str,
+    model_path: str,
+    local_files_only: bool,
+    document_id: str,
+    document_version_id: str,
+    media_path: str,
+    language: Optional[str],
+    out_queue: Any,
+) -> None:
+    """Executa Faster Whisper em processo filho interrompível quando em modo GPU."""
+    try:
+        svc = TranscriberService(
+            model_size=model_size,
+            device=device,
+            compute_type=compute_type,
+            model_path=model_path,
+            local_files_only=local_files_only,
+            backend=None,
+        )
+        tr = svc.transcribe_media(
+            document_id=document_id,
+            document_version_id=document_version_id,
+            media_path=Path(media_path),
+            language=language,
+            persist=False,
+        )
+        out_queue.put(("ok", tr.model_dump(mode="json")))
+    except BaseException as exc:
+        out_queue.put(("err", f"{type(exc).__name__}: {exc}"))
 
 
 class BucketOWSTranscriberWorker:
@@ -76,6 +112,11 @@ class BucketOWSTranscriberWorker:
                 )
             ),
         )
+        if self.heartbeat_interval_seconds >= self.lease_seconds:
+            raise ValueError(
+                f"WORKER_HEARTBEAT_INTERVAL_SECONDS ({self.heartbeat_interval_seconds}s) "
+                f"deve ser estritamente menor que TRANSCRIBER_LEASE_SECONDS ({self.lease_seconds}s)."
+            )
         self.healthcheck_file = Path(
             os.environ.get("TRANSCRIBER_HEARTBEAT_FILE", "/tmp/bucketows-transcriber.heartbeat")
         )
@@ -177,9 +218,12 @@ class BucketOWSTranscriberWorker:
             if not fobj:
                 raise KeyError(f"Arquivo físico {ver.file_object_id} não encontrado.")
 
-            doc.status = DocumentStatus.PROCESSING
-            doc.updated_at = datetime.now(timezone.utc)
-            self.library.documents[doc.id] = doc
+            self.library.documents.patch(
+                doc.id,
+                {"status": DocumentStatus.PROCESSING.value, "updated_at": datetime.now(timezone.utc)},
+                where="status IN ['queued', 'processing']",
+            )
+            generation_id = f"{job.id}:{job.fencing_token}:{job.claim_token or 'local'}"
 
             self.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
             media_path = self.storage.resolve_safe_path("originals", fobj.storage_key)
@@ -188,7 +232,7 @@ class BucketOWSTranscriberWorker:
             resolved_ver_id = ver.id
             language = (job.payload or {}).get("language")
 
-            async def _run_stt():
+            async def _run_stt_cpu():
                 return await asyncio.to_thread(
                     self.transcriber.transcribe_media,
                     document_id=doc_id,
@@ -198,10 +242,57 @@ class BucketOWSTranscriberWorker:
                     persist=False,
                 )
 
+            async def _run_stt_gpu_interruptible():
+                ctx = multiprocessing.get_context("spawn")
+                out_q = ctx.Queue(maxsize=1)
+                proc = ctx.Process(
+                    target=_gpu_transcribe_worker_entry,
+                    kwargs={
+                        "model_size": self.transcriber.model_size,
+                        "device": self.transcriber.device,
+                        "compute_type": self.transcriber.compute_type,
+                        "model_path": self.transcriber.model_path,
+                        "local_files_only": self.transcriber.local_files_only,
+                        "document_id": doc_id,
+                        "document_version_id": resolved_ver_id,
+                        "media_path": str(media_path),
+                        "language": language,
+                        "out_queue": out_q,
+                    },
+                    daemon=True,
+                )
+                proc.start()
+                try:
+                    while proc.is_alive():
+                        if ownership_lost.is_set():
+                            raise JobOwnershipError(
+                                f"Titularidade perdida durante transcrição GPU de {doc_id}."
+                            )
+                        await asyncio.sleep(0.1)
+                    proc.join(timeout=2.0)
+                    if out_q.empty():
+                        raise RuntimeError("Processo filho de transcrição GPU encerrou sem resultado.")
+                    status, payload = out_q.get_nowait()
+                    if status != "ok":
+                        raise RuntimeError(f"Erro na transcrição GPU: {payload}")
+                    return Transcript.model_validate(payload)
+                finally:
+                    if proc.is_alive():
+                        proc.terminate()
+                        await asyncio.to_thread(proc.join, 3.0)
+                        if proc.is_alive():
+                            proc.kill()
+                            await asyncio.to_thread(proc.join, 2.0)
+                    try:
+                        out_q.close()
+                        out_q.join_thread()
+                    except Exception:
+                        pass
+
             if self.transcriber.device.lower() != "cpu":
-                transcript = await self.gpu.run_exclusive(f"whisper:{doc.id}", _run_stt)
+                transcript = await self.gpu.run_exclusive(f"whisper:{doc.id}", _run_stt_gpu_interruptible)
             else:
-                transcript = await _run_stt()
+                transcript = await _run_stt_cpu()
 
             extracted = [
                 ExtractedSegment(
@@ -250,7 +341,12 @@ class BucketOWSTranscriberWorker:
                 fencing_token=job.fencing_token,
             )
 
-            await asyncio.to_thread(self.transcriber.persist_transcript, transcript)
+            staged_transcript = await asyncio.to_thread(
+                self.transcriber.stage_transcript_segments,
+                transcript,
+                generation_id=generation_id,
+                fencing_token=job.fencing_token,
+            )
             if chunks_seg and policy.indexing_allowed:
                 indexed = [
                     IndexedChunk(
@@ -268,40 +364,44 @@ class BucketOWSTranscriberWorker:
                     )
                     for idx, (seg, emb) in enumerate(zip(chunks_seg, embeddings))
                 ]
-                await asyncio.to_thread(self.rag.index_chunks, doc.id, indexed)
+                await asyncio.to_thread(
+                    self.rag.stage_chunks,
+                    doc.id,
+                    indexed,
+                    generation_id=generation_id,
+                    fencing_token=job.fencing_token,
+                )
 
             if ownership_lost.is_set():
-                raise JobOwnershipError(f"Titularidade perdida durante publicação de transcrição de {doc.id}.")
-            await asyncio.to_thread(
-                self.queue.verify_ownership,
-                job.id,
-                self.worker_id,
-                claim_token=job.claim_token,
-                fencing_token=job.fencing_token,
-            )
+                raise JobOwnershipError(f"Titularidade perdida durante preparação de transcrição de {doc.id}.")
 
-            self.queue.complete(
-                job.id,
+            await asyncio.to_thread(
+                self.queue.publish_and_complete,
+                job_id=job.id,
+                document_id=doc.id,
+                worker_id=self.worker_id,
+                claim_token=job.claim_token or "",
+                fencing_token=job.fencing_token,
+                generation_id=generation_id,
+                library_service=self.library,
                 result={
-                    "transcript_id": transcript.id,
-                    "segments": len(transcript.segments),
-                    "language": transcript.language,
+                    "transcript_id": staged_transcript.id,
+                    "segments": len(staged_transcript.segments),
+                    "language": staged_transcript.language,
                 },
                 warnings=warnings,
-                worker_id=self.worker_id,
-                claim_token=job.claim_token,
-                fencing_token=job.fencing_token,
+                cleanup_chunks=bool(chunks_seg and policy.indexing_allowed),
+                rag_engine=self.rag,
+                transcript=staged_transcript,
+                transcriber_service=self.transcriber,
             )
-            doc.status = DocumentStatus.READY
-            doc.updated_at = datetime.now(timezone.utc)
-            self.library.documents[doc.id] = doc
             self.audit.record(
                 action="transcriber.completed",
                 resource_type="document",
                 resource_id=doc.id,
                 outcome="success",
                 actor_id=job.actor_id,
-                details={"segments": len(transcript.segments), "language": transcript.language},
+                details={"segments": len(staged_transcript.segments), "language": staged_transcript.language},
             )
             return True
         except JobOwnershipError as exc:

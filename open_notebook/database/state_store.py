@@ -160,16 +160,18 @@ TABLE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "is_favorite_by": [],
         "versions": [],
         "version": 1,
+        "last_fencing_token": 0,
     },
     "document_version": {
         "size_bytes": 0,
         "mime_type": "application/octet-stream",
         "quarantine_status": "approved",
     },
-    "extracted_chunk": {"document_title": "", "classification": "internal"},
+    "extracted_chunk": {"document_title": "", "classification": "internal", "fencing_token": 0},
     "transcript": {
         "model_name": "Systran/faster-whisper-small",
         "version": 1,
+        "fencing_token": 0,
         "note_audio_only": "Transcrição gerada exclusivamente a partir da faixa de áudio.",
         "segments": [],
     },
@@ -313,6 +315,8 @@ def _prepare_payload(table: str, raw: Dict[str, Any]) -> Dict[str, Any]:
 
 def _is_retryable_db_conflict(exc: Exception, *, retry_already_exists: bool = False) -> bool:
     msg = str(exc).lower()
+    if any(app_err in msg for app_err in ("job_ownership_lost", "ref_count_invalid")):
+        return False
     tokens = [
         "conflict",
         "can be retried",
@@ -1194,7 +1198,9 @@ class PersistentModelMap(MutableMapping[str, M], Generic[M]):
             existing = self._mem.get(key)
             if existing is None:
                 return None
-            updated_obj = existing.model_copy(update=updates)
+            updated_obj = self._model_cls.model_validate(
+                {**existing.model_dump(mode="python"), **updates}
+            )
             self._mem[key] = updated_obj
             return updated_obj
 

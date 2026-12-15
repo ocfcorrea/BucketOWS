@@ -60,6 +60,8 @@ class IndexedChunk(BaseModel):
     embedding: Optional[List[float]] = None
     embedding_model: str = "embeddinggemma"
     embedding_dim: Optional[int] = None
+    generation_id: Optional[str] = None
+    fencing_token: int = 0
 
 
 class SearchHit(BaseModel):
@@ -118,6 +120,7 @@ class IsolatedRAGEngine:
         self.library_service = library_service
         self.backend = backend
         self.chunks_by_doc: Dict[str, List[IndexedChunk]] = {}
+        self._staged_chunks_by_gen: Dict[Tuple[str, str], List[IndexedChunk]] = {}
         self._cache: Dict[str, List[SearchHit]] = {}
 
     def _bump_remote_epoch(self) -> None:
@@ -176,6 +179,50 @@ class IsolatedRAGEngine:
             if isinstance(single, list):
                 return [float(x) for x in single]
         return None
+
+    def stage_chunks(
+        self,
+        document_id: str,
+        chunks: List[IndexedChunk],
+        *,
+        generation_id: str,
+        fencing_token: int = 0,
+    ) -> List[IndexedChunk]:
+        """Grava chunks isolados por geração sem ativá-los nem remover a geração vigente."""
+        if not chunks:
+            raise ValueError("Não é permitido preparar geração vazia de chunks.")
+        prepared: List[IndexedChunk] = []
+        for idx, ch in enumerate(chunks):
+            gen_digest = hashlib.sha256(
+                f"{document_id}:{generation_id}:{idx}".encode("utf-8")
+            ).hexdigest()[:24]
+            cid = f"extracted_chunk:{gen_digest}"
+            prepared.append(
+                ch.model_copy(
+                    update={
+                        "id": cid,
+                        "document_id": document_id,
+                        "generation_id": generation_id,
+                        "fencing_token": int(fencing_token),
+                    }
+                )
+            )
+        if self.backend is not None:
+            for ch in prepared:
+                self.backend.upsert_model("extracted_chunk", ch.id, ch)
+        else:
+            self._staged_chunks_by_gen[(document_id, generation_id)] = prepared
+        return prepared
+
+    def activate_staged_chunks(self, document_id: str, generation_id: str) -> None:
+        """Ativa chunks preparados no modo em memória e limpa rascunhos da geração."""
+        staged = self._staged_chunks_by_gen.pop((document_id, generation_id), None)
+        if staged is not None:
+            self.chunks_by_doc[document_id] = staged
+        # Remove rascunhos antigos desse documento
+        for key in [k for k in self._staged_chunks_by_gen if k[0] == document_id]:
+            self._staged_chunks_by_gen.pop(key, None)
+        self.invalidate_cache()
 
     def index_chunks(self, document_id: str, chunks: List[IndexedChunk]) -> None:
         """Substitui o índice do documento somente após validar e gravar a nova lista (Seção 41)."""
@@ -249,6 +296,7 @@ class IsolatedRAGEngine:
         limit: int = 8,
         min_vector_score: float = 0.22,
         require_external_compatible: bool = False,
+        token_scopes: Optional[Set[str]] = None,
     ) -> List[SearchHit]:
         """Executa pesquisa híbrida somente nos documentos autorizados ao usuário (Seção 47)."""
         if not query or not query.strip():
@@ -263,6 +311,7 @@ class IsolatedRAGEngine:
             document_ids=document_ids,
             tags=tags,
             require_indexable=True,
+            token_scopes=token_scopes,
         )
         if not allowed_doc_ids:
             return []
@@ -334,7 +383,12 @@ class IsolatedRAGEngine:
             # Fallback lexical BM25 sobre chunks persistidos se o analyzer full-text não retornar acentos/substrings
             if not lexical_ranked:
                 persisted_rows = self.backend.query(
-                    "SELECT * FROM extracted_chunk WHERE document_id IN $docs;",
+                    """
+                    SELECT * FROM extracted_chunk
+                    WHERE document_id IN $docs
+                      AND ((document_id.active_generation_id == NONE AND generation_id == NONE)
+                           OR generation_id == document_id.active_generation_id);
+                    """,
                     {"docs": allowed_rids},
                 )
                 for row in persisted_rows:

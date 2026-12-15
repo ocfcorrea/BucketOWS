@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -53,6 +54,8 @@ class TranscriptSegment(BaseModel):
     start_ms: int
     end_ms: int
     text: str
+    generation_id: Optional[str] = None
+    fencing_token: int = 0
 
 
 class Transcript(BaseModel):
@@ -62,6 +65,8 @@ class Transcript(BaseModel):
     language: str = "pt"
     model_name: str = "Systran/faster-whisper-small"
     version: int = 1
+    generation_id: Optional[str] = None
+    fencing_token: int = 0
     segments: List[TranscriptSegment] = Field(default_factory=list)
     summary: Optional[str] = None
     note_audio_only: str = (
@@ -131,6 +136,7 @@ class TranscriberService:
             self.local_files_only = local_files_only
         self._model = None
         self.backend = backend
+        self._staged_transcripts_by_gen: dict[tuple[str, str], Transcript] = {}
         self.transcripts_by_doc: MutableMapping[str, Transcript] = PersistentModelMap(
             table="transcript",
             model_cls=Transcript,
@@ -139,6 +145,72 @@ class TranscriberService:
             lookup_target_table="document",
             key_extractor=lambda t: t.document_id,
         )
+
+    def stage_transcript_segments(
+        self,
+        transcript: Transcript,
+        *,
+        generation_id: str,
+        fencing_token: int = 0,
+    ) -> Transcript:
+        """Prepara segmentos isolados por geração sem sobrescrever a transcrição ativa."""
+        existing = self.transcripts_by_doc.get(transcript.document_id)
+        tr_id = existing.id if existing else transcript.id
+        staged_segs: List[TranscriptSegment] = []
+        for seg in transcript.segments:
+            seg_digest = hashlib.sha256(
+                f"{transcript.document_id}:{generation_id}:{seg.segment_index}".encode("utf-8")
+            ).hexdigest()[:24]
+            staged_segs.append(
+                seg.model_copy(
+                    update={
+                        "id": f"transcript_segment:{seg_digest}",
+                        "generation_id": generation_id,
+                        "fencing_token": int(fencing_token),
+                    }
+                )
+            )
+        staged = transcript.model_copy(
+            update={
+                "id": tr_id,
+                "generation_id": generation_id,
+                "fencing_token": int(fencing_token),
+                "segments": staged_segs,
+                "updated_at": datetime.now(timezone.utc),
+            }
+        )
+        if self.backend is not None:
+            doc_rid = to_record_id("document", staged.document_id)
+            tr_rid = to_record_id("transcript", staged.id)
+            for seg in staged.segments:
+                self.backend.query(
+                    "UPSERT $rid CONTENT $data;",
+                    {
+                        "rid": to_record_id("transcript_segment", seg.id),
+                        "data": {
+                            "transcript_id": tr_rid,
+                            "document_id": doc_rid,
+                            "segment_index": seg.segment_index,
+                            "start_ms": seg.start_ms,
+                            "end_ms": seg.end_ms,
+                            "text": seg.text,
+                            "generation_id": generation_id,
+                            "fencing_token": int(fencing_token),
+                        },
+                    },
+                )
+        else:
+            self._staged_transcripts_by_gen[(staged.document_id, generation_id)] = staged
+        return staged
+
+    def activate_staged_transcript(self, document_id: str, generation_id: str) -> Optional[Transcript]:
+        """Ativa transcrição preparada no modo em memória."""
+        staged = self._staged_transcripts_by_gen.pop((document_id, generation_id), None)
+        if staged is not None:
+            self.transcripts_by_doc[document_id] = staged
+        for key in [k for k in self._staged_transcripts_by_gen if k[0] == document_id]:
+            self._staged_transcripts_by_gen.pop(key, None)
+        return staged
 
     def _persist_transcript(self, transcript: Transcript) -> None:
         self.transcripts_by_doc[transcript.document_id] = transcript

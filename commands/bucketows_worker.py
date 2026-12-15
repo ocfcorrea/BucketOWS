@@ -161,6 +161,11 @@ class BucketOWSWorker:
             1.0,
             float(os.environ.get("WORKER_HEARTBEAT_INTERVAL_SECONDS", str(min(60.0, self.lease_seconds / 3.0)))),
         )
+        if self.heartbeat_interval_seconds >= self.lease_seconds:
+            raise ValueError(
+                f"WORKER_HEARTBEAT_INTERVAL_SECONDS ({self.heartbeat_interval_seconds}s) "
+                f"deve ser estritamente menor que WORKER_LEASE_SECONDS ({self.lease_seconds}s)."
+            )
         self.healthcheck_file = Path(
             os.environ.get("WORKER_HEARTBEAT_FILE", "/tmp/bucketows-worker.heartbeat")
         )
@@ -262,9 +267,12 @@ class BucketOWSWorker:
             if not fobj:
                 raise KeyError(f"Arquivo físico {ver.file_object_id} não encontrado.")
 
-            doc.status = DocumentStatus.PROCESSING
-            doc.updated_at = datetime.now(timezone.utc)
-            self.library.documents[doc.id] = doc
+            self.library.documents.patch(
+                doc.id,
+                {"status": DocumentStatus.PROCESSING.value, "updated_at": datetime.now(timezone.utc)},
+                where="status IN ['queued', 'processing']",
+            )
+            generation_id = f"{job.id}:{job.fencing_token}:{job.claim_token or 'local'}"
 
             self.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
             file_path = self.storage.resolve_safe_path("originals", fobj.storage_key)
@@ -278,22 +286,14 @@ class BucketOWSWorker:
                 )
                 if verdict.status.value != "approved":
                     await asyncio.to_thread(
-                        self.queue.verify_ownership,
-                        job.id,
-                        self.worker_id,
-                        claim_token=job.claim_token,
-                        fencing_token=job.fencing_token,
-                    )
-                    doc.status = DocumentStatus.QUARANTINED
-                    doc.quarantine_reason = verdict.reason
-                    self.library.documents[doc.id] = doc
-                    self.queue.fail(
-                        job.id,
-                        verdict.reason,
-                        security_block=True,
+                        self.queue.quarantine_and_fail,
+                        job_id=job.id,
+                        document_id=doc.id,
+                        reason=verdict.reason,
                         worker_id=self.worker_id,
-                        claim_token=job.claim_token,
+                        claim_token=job.claim_token or "",
                         fencing_token=job.fencing_token,
+                        library_service=self.library,
                     )
                     return True
 
@@ -377,34 +377,36 @@ class BucketOWSWorker:
             )
 
             if policy.indexing_allowed:
-                await asyncio.to_thread(self.rag.index_chunks, doc.id, indexed_chunks)
+                await asyncio.to_thread(
+                    self.rag.stage_chunks,
+                    doc.id,
+                    indexed_chunks,
+                    generation_id=generation_id,
+                    fencing_token=job.fencing_token,
+                )
 
-            # Reconfirma titularidade antes de concluir e marcar READY (reduz janela pós-indexação)
             if ownership_lost.is_set():
-                raise JobOwnershipError(f"Titularidade perdida durante indexação de {doc.id}.")
-            await asyncio.to_thread(
-                self.queue.verify_ownership,
-                job.id,
-                self.worker_id,
-                claim_token=job.claim_token,
-                fencing_token=job.fencing_token,
-            )
+                raise JobOwnershipError(f"Titularidade perdida durante preparação de {doc.id}.")
 
-            self.queue.complete(
-                job.id,
+            # Ativação atômica de chunks/geração + documento READY + conclusão do job
+            await asyncio.to_thread(
+                self.queue.publish_and_complete,
+                job_id=job.id,
+                document_id=doc.id,
+                worker_id=self.worker_id,
+                claim_token=job.claim_token or "",
+                fencing_token=job.fencing_token,
+                generation_id=generation_id,
+                library_service=self.library,
                 result={
                     "chunks_indexed": len(indexed_chunks),
                     "embedded_chunks": sum(1 for e in embeddings if e is not None),
                     "warnings": warnings,
                 },
                 warnings=warnings,
-                worker_id=self.worker_id,
-                claim_token=job.claim_token,
-                fencing_token=job.fencing_token,
+                cleanup_chunks=policy.indexing_allowed,
+                rag_engine=self.rag,
             )
-            doc.status = DocumentStatus.READY
-            doc.updated_at = datetime.now(timezone.utc)
-            self.library.documents[doc.id] = doc
             self.audit.record(
                 action="worker.document.indexed",
                 resource_type="document",
