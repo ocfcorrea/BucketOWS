@@ -21,6 +21,7 @@ VALID_MERMAID_HEADERS = (
 BUCKETOWS_DOC_FILES = [
     "README.md",
     "README.en.md",
+    "llms.txt",
     "SECURITY.md",
     "THIRD-PARTY-NOTICES.md",
     "CHANGELOG.md",

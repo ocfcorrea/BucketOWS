@@ -10,7 +10,7 @@
   <h3>Your knowledge library. Your AI. Your data.</h3>
 
   <p>
-    Private, self-hosted knowledge management and research platform for organizing, searching, and analyzing documents, ebooks, audio, and video using local AI (Ollama / Faster Whisper) or explicitly authorized external providers.
+    Private, multi-user, self-hosted knowledge management and AI research platform for organizing, searching, and analyzing documents, ebooks, audio, and video with local AI (Ollama & Faster Whisper) or explicitly authorized external providers.
   </p>
 
   <p>
@@ -21,11 +21,13 @@
     <img src="https://img.shields.io/badge/FastAPI-0.136-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
     <img src="https://img.shields.io/badge/Next.js-16-0F172A?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js 16" />
     <img src="https://img.shields.io/badge/SurrealDB-v2.7.0-FF00A0?style=flat-square" alt="SurrealDB v2.7.0" />
+    <img src="https://img.shields.io/badge/Ollama-Local%20AI-06B6D4?style=flat-square" alt="Ollama Local AI" />
+    <img src="https://img.shields.io/badge/Docker%20%26%20Coolify-Ready-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker & Coolify" />
     <img src="https://img.shields.io/badge/Privacy-Local--First-10B981?style=flat-square" alt="Privacy First" />
   </p>
 
   <p>
-    <a href="README.md">Português (pt-BR)</a> · <strong>English</strong>
+    <a href="README.md">Português (pt-BR)</a> · <strong>English</strong> · <a href="llms.txt">llms.txt</a>
   </p>
 </div>
 
@@ -33,34 +35,76 @@
 
 ## Overview
 
-**BucketOWS** is a hardened, multi-user fork of [Open Notebook](https://github.com/lfnovo/open-notebook) (MIT License, frozen at commit `214788ab66734d9e17d30a3a6c851472eaf0b382`), engineered for private self-hosted deployments with Coolify and Docker.
+**BucketOWS** is a hardened, multi-user, self-hosted fork of [Open Notebook](https://github.com/lfnovo/open-notebook) (MIT License, frozen at commit `214788ab66734d9e17d30a3a6c851472eaf0b382`), engineered for private deployments on Docker and Coolify.
 
-## Maturity & Validated Capabilities (Alpha)
+While inspired by Google NotebookLM, BucketOWS focuses on **data sovereignty**, **default-deny backend authorization**, and **local-first AI execution**:
 
-- **End-to-End Validated (Docker Desktop CPU + Playwright Chromium / `compose.coolify.yml` + test override):** Individual AuthN (`Argon2id` 15+ chars), admin hierarchy & step-up (`system_admin` blocked on `superadmin`), zero-library default `service_account`, single-use `BOOTSTRAP_TOKEN`, revocable `HttpOnly` sessions + server-bound CSRF + per-request cryptographic CSP nonce + `sanitizeMermaidSvg`, `TRUSTED_PROXY_IPS` strict CIDRs, default-deny RBAC (`DEC-027`, `ENABLE_LEGACY_UNSCOPED_ROUTERS=false`), full SurrealDB v2.7.0 persistence (`migrations 1..35`, RocksDB required in production, `processing_job.fencing_token`, independent `system_setting:*` keys and 2-phase fenced CAS `backup_lock:singleton` stress-tested across 1,000+ concurrent rounds on SurrealDB Memory and RocksDB), Next.js `16.5.1` standalone UI/SSE chat streaming (`/api/v1/chats/execute/stream`), real Ollama CPU embeddings & multi-source RAG chat (`all-minilm` + `qwen2.5:0.5b`), offline Faster Whisper transcription (`pt-BR` speech WAV + silent WAV), split ClamAV blocking EICAR, strict `internal: true` network isolation, `.bucketows-storage-identity`, scheduled `scripts/backup-loop` + `X-Backup-*` header coordination + full restore into a second isolated Docker stack. Zero known vulnerabilities in `pip-audit` (`orjson` removed) and `npm audit`.
-- **Integration / Contract Tested:** External AI provider adapters (`OpenAI`, `Anthropic`, `Gemini`, `OpenRouter`, `DeepSeek`, `OpenCode Zen`) via `bucketows-egress` using simulated HTTP endpoints, anti-DNS rebinding IP pinning, DLP scanning, and isolated per-request credentials (`DEC-033`).
-- **Pending Production Host Validation:** Integrated `deploy/compose.coolify.yml` deployment with NVIDIA T1000 (`4 GB VRAM`, `ollama/ollama:0.40.22` + `OLLAMA_NO_CLOUD=1`, `gemma4:e2b-it-qat`, `embeddinggemma`), remote 3-2-1 off-site Restic repository, OpenBao `SecretProvider`, and Google OIDC activation over HTTPS.
+- **Local-First AI & Offline Transcription:** Runs LLMs and embeddings via **Ollama** (`OLLAMA_NO_CLOUD=1`) and audio/video transcription via **FFmpeg + Faster Whisper** on your own hardware (GPU or CPU).
+- **Default-Deny Multi-User Isolation:** Individual accounts (`Argon2id`), RBAC with hierarchical libraries/folders/documents, scoped hybrid RAG search with verifiable citations, and administrative isolation (technical admins do not automatically gain read access to private libraries).
+- **Zero-Trust Container Architecture:** Splits web UI, API, document workers, transcriber, SurrealDB v2.7.0 (RocksDB), ClamAV scanner/updater, egress DLP gateway, and encrypted Restic backups across `internal: true` Docker networks.
+- **Controlled External Providers (Disabled by Default):** Optional integration with OpenAI, Anthropic, Google Gemini, DeepSeek, OpenRouter, and compatible APIs is blocked unless explicitly authorized and routed through the `bucketows-egress` DLP/anti-SSRF gateway.
 
-> Full user and operator documentation is maintained primarily in Portuguese (`pt-BR`) under [docs/README.md](docs/README.md).
+> Full user and operator documentation is maintained in Brazilian Portuguese (`pt-BR`) under [docs/README.md](docs/README.md). See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/TESTING.md](docs/TESTING.md) for current validation status and test evidence.
 
-## Real Screenshots (Synthetic Data)
+---
 
-| Login (`pt-BR`) | Knowledge Library | Security Center |
-|---|---|---|
-| ![Login](docs/assets/screenshots/login-desktop.png) | ![Library](docs/assets/screenshots/library-desktop.png) | ![Security Center](docs/assets/screenshots/admin-security-desktop.png) |
+## Screenshots (Synthetic Demo Data)
 
-## Quick Local Development & Tests
+| Private Login (`pt-BR`) | Knowledge Library |
+|---|---|
+| ![Login](docs/assets/screenshots/login-desktop.png) | ![Library](docs/assets/screenshots/library-desktop.png) |
+
+| Security Center | Responsive Mobile View |
+|---|---|
+| ![Security Center](docs/assets/screenshots/admin-security-desktop.png) | ![Mobile Library](docs/assets/screenshots/library-mobile.png) |
+
+---
+
+## Quick Start
+
+### Local Development (Docker Desktop · CPU Profile)
 
 ```bash
-# Python backend checks
+cp .env.example .env
+docker context show
+docker compose -p bucketows-dev -f deploy/compose.development.yml up -d
+```
+
+See [docs/getting-started/quickstart.md](docs/getting-started/quickstart.md) and [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md) (`pt-BR`).
+
+### Production Self-Hosting (Coolify)
+
+Use [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), configure independent secrets based on [`.env.example`](.env.example), prepare the persistent host storage identity sentinel, and expose only `bucketows-web` behind HTTPS. See [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
+
+---
+
+## Local Tests & Verification
+
+```bash
+# Backend checks (Python 3.12 + uv)
 uv sync --frozen
+uv run ruff check .
 uv run pytest tests/security/ -v
 
-# Frontend checks
-cd frontend && npm ci && npm run lint && npm run test && npm run build
+# Frontend checks (Node.js 22+)
+cd frontend
+npm ci
+npm run lint && npm run test && npm run build
 ```
+
+Full integration, SurrealDB concurrency stress, Playwright E2E, and Coolify compose test details are documented in [docs/TESTING.md](docs/TESTING.md).
+
+---
+
+## Current Status (`0.1.1-alpha`)
+
+- Validated locally on Docker Desktop (CPU profile, SurrealDB RocksDB & Memory, Playwright Chromium E2E, and Restic restore into an isolated second stack).
+- Production Coolify deployment benchmarking with **NVIDIA T1000 (4 GB VRAM)**, operational OpenBao secret backend, Google OIDC over HTTPS, and off-site 3-2-1 backup destination remain pending on the target host.
+
+---
 
 ## License & Upstream Attribution
 
 - Licensed under the [MIT License](LICENSE).
-- Derived from [lfnovo/open-notebook](https://github.com/lfnovo/open-notebook) (`214788ab66734d9e17d30a3a6c851472eaf0b382`). See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+- Derived from [lfnovo/open-notebook](https://github.com/lfnovo/open-notebook) (MIT License, Copyright (c) 2024 Luis Novo), frozen at commit `214788ab66734d9e17d30a3a6c851472eaf0b382`.
+- See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), [docs/UPSTREAM.md](docs/UPSTREAM.md), and [SECURITY.md](SECURITY.md).
