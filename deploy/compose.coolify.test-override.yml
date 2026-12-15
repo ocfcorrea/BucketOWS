@@ -70,6 +70,7 @@ services:
       - DEFAULT_EMBEDDING_MODEL=${COOLIFY_TEST_EMBEDDING_MODEL:-all-minilm}
     volumes: !override
       - test_vault_data:/data/vault
+      - test_backup_manifests:/backup/manifests:ro
     ports:
       - "127.0.0.1:${COOLIFY_TEST_API_PORT:-26055}:5055"
 
@@ -102,6 +103,7 @@ services:
     volumes: !override
       - test_vault_data:/data/vault
       - test_backup_data:/backup
+      - test_backup_manifests:/backup/manifests
 
   bucketows-web:
     ports:
@@ -114,3 +116,4 @@ volumes:
   test_ollama_data:
   test_whisper_data:
   test_backup_data:
+  test_backup_manifests:

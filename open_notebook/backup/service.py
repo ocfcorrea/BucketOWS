@@ -202,34 +202,56 @@ class BackupService:
         manifests_dir: Optional[Path] = None,
         max_age_hours: int = 36,
     ) -> Dict[str, object]:
-        """Avalia frescor dos manifestos operacionais Restic em disco e último restore validado."""
+        """Avalia frescor de snapshots Restic confirmados em disco e estágio operacional."""
         resolved_dir = manifests_dir or Path(
             os.environ.get("BACKUP_MANIFESTS_DIR", "/backup/manifests")
         )
         disk_manifests: List[Dict[str, object]] = []
-        latest_ts: Optional[datetime] = None
+        latest_confirmed_ts: Optional[datetime] = None
+        latest_integrity_verified_at: Optional[datetime] = None
+        latest_attempt_status: Optional[str] = None
+        latest_attempt_at: Optional[str] = None
+
+        def _parse_stamp(stamp_str: str) -> Optional[datetime]:
+            if not stamp_str:
+                return None
+            if stamp_str.endswith("Z") and "T" in stamp_str and "-" not in stamp_str:
+                return datetime.strptime(stamp_str, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+            dt = datetime.fromisoformat(stamp_str.replace("Z", "+00:00"))
+            return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
         if resolved_dir.exists() and resolved_dir.is_dir():
+            status_file = resolved_dir / ".backup_status.json"
+            if status_file.exists():
+                try:
+                    st_data = json.loads(status_file.read_text(encoding="utf-8"))
+                    latest_attempt_status = str(st_data.get("stage") or st_data.get("status") or "")
+                    latest_attempt_at = str(st_data.get("timestamp_utc") or "")
+                except Exception:
+                    pass
             for mf in sorted(resolved_dir.glob("manifest-*.json")):
                 try:
                     data = json.loads(mf.read_text(encoding="utf-8"))
                     stamp_str = str(data.get("timestamp_utc") or "")
-                    dt: Optional[datetime] = None
-                    if stamp_str:
-                        if stamp_str.endswith("Z") and "T" in stamp_str and "-" not in stamp_str:
-                            dt = datetime.strptime(stamp_str, "%Y%m%dT%H%M%SZ").replace(
-                                tzinfo=timezone.utc
-                            )
-                        else:
-                            dt = datetime.fromisoformat(stamp_str.replace("Z", "+00:00"))
-                            if dt.tzinfo is None:
-                                dt = dt.replace(tzinfo=timezone.utc)
-                    if dt is not None and (latest_ts is None or dt > latest_ts):
-                        latest_ts = dt
+                    dt = _parse_stamp(stamp_str)
+                    consistent = bool(data.get("consistent"))
+                    raw_confirmed = data.get("restic_snapshot_confirmed")
+                    snapshot_confirmed = consistent if raw_confirmed is None else (consistent and bool(raw_confirmed))
+                    integrity_verified = bool(data.get("integrity_verified"))
+                    if dt is not None and snapshot_confirmed:
+                        if latest_confirmed_ts is None or dt > latest_confirmed_ts:
+                            latest_confirmed_ts = dt
+                        if integrity_verified and (
+                            latest_integrity_verified_at is None or dt > latest_integrity_verified_at
+                        ):
+                            latest_integrity_verified_at = dt
                     disk_manifests.append(
                         {
                             "file": mf.name,
                             "timestamp_utc": stamp_str,
-                            "consistent": bool(data.get("consistent")),
+                            "consistent": consistent,
+                            "restic_snapshot_confirmed": snapshot_confirmed,
+                            "integrity_verified": integrity_verified,
                             "quiesce_coordinated": bool(data.get("quiesce_coordinated")),
                             "vault_originals_count": int(data.get("vault_originals_count") or 0),
                         }
@@ -240,10 +262,10 @@ class BackupService:
         backup_enabled = os.environ.get("BACKUP_ENABLED", "false").strip().lower() == "true"
         stale = False
         if backup_enabled:
-            if latest_ts is None:
+            if latest_confirmed_ts is None:
                 stale = True
             else:
-                age_hours = (datetime.now(timezone.utc) - latest_ts).total_seconds() / 3600.0
+                age_hours = (datetime.now(timezone.utc) - latest_confirmed_ts).total_seconds() / 3600.0
                 stale = age_hours > max(1, max_age_hours)
 
         return {
@@ -251,7 +273,18 @@ class BackupService:
             "manifests_dir": str(resolved_dir),
             "disk_manifest_count": len(disk_manifests),
             "latest_disk_manifest": disk_manifests[-1] if disk_manifests else None,
-            "latest_backup_at": latest_ts.isoformat() if latest_ts else None,
+            "latest_backup_at": latest_confirmed_ts.isoformat() if latest_confirmed_ts else None,
+            "latest_snapshot_confirmed_at": (
+                latest_confirmed_ts.isoformat() if latest_confirmed_ts else None
+            ),
+            "latest_integrity_verified_at": (
+                latest_integrity_verified_at.isoformat() if latest_integrity_verified_at else None
+            ),
+            "last_tested_restore_at": (
+                self.last_tested_restore_at.isoformat() if self.last_tested_restore_at else None
+            ),
+            "latest_attempt_status": latest_attempt_status,
+            "latest_attempt_at": latest_attempt_at,
             "backup_stale": stale,
             "max_age_hours": max_age_hours,
         }

@@ -202,12 +202,21 @@ def main() -> int:
         except Exception as exc:
             all_errors.append(f"compose.coolify.yml: {exc}")
 
+    workflow_files = sorted((root / ".github" / "workflows").glob("*.yml"))
+    for wfile in workflow_files:
+        try:
+            parse_strict_yaml(wfile)
+        except Exception as exc:
+            all_errors.append(f".github/workflows/{wfile.name}: {exc}")
+
     if all_errors:
         for err in all_errors:
             print(f"ERRO COMPOSE: {err}", file=sys.stderr)
         return 1
 
-    print(f"OK: {len(compose_files)} arquivos Compose validados com YAML estrito e regras de segurança.")
+    print(
+        f"OK: {len(compose_files)} arquivos Compose e {len(workflow_files)} workflows validados com YAML estrito e regras de segurança."
+    )
     return 0
 
 

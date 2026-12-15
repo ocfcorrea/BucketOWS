@@ -243,7 +243,7 @@ services:
       - SURREAL_AUTH_SCOPE=database
       - RUN_MIGRATIONS_ON_API_STARTUP=false
       - ENABLE_LEGACY_UNSCOPED_ROUTERS=false
-      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32}
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-127.0.0.1/32}
       - BOOTSTRAP_TOKEN=${BOOTSTRAP_TOKEN:?Defina BOOTSTRAP_TOKEN}
       - BOOTSTRAP_TOKEN_TTL_HOURS=${BOOTSTRAP_TOKEN_TTL_HOURS:-24}
       - APP_SECRET=${APP_SECRET:?Defina APP_SECRET}
@@ -252,6 +252,9 @@ services:
       - OPEN_NOTEBOOK_ENCRYPTION_KEY_ID=${OPEN_NOTEBOOK_ENCRYPTION_KEY_ID:-k1}
       - OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS=${OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS:-}
       - BACKUP_COORD_TOKEN=${BACKUP_COORD_TOKEN:?Defina BACKUP_COORD_TOKEN}
+      - BACKUP_ENABLED=${BACKUP_ENABLED:-false}
+      - BACKUP_MAX_AGE_HOURS=${BACKUP_MAX_AGE_HOURS:-36}
+      - BACKUP_MANIFESTS_DIR=/backup/manifests
       - STORAGE_ROOT=/data/vault
       - OLLAMA_URL=http://bucketows-ollama:11434
       - OLLAMA_BASE_URL=http://bucketows-ollama:11434
@@ -279,6 +282,7 @@ services:
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/transcripts:/data/vault/transcripts:ro
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/previews:/data/vault/previews:ro
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/backups/manifests:/backup/manifests:ro
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/logs:/app/logs
     networks:
       - bucketows-edge-net

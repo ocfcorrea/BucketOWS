@@ -4,7 +4,9 @@ set -euo pipefail
 # Backup consistente SurrealDB + Vault com quiesce coordenado, manifesto SHA-256 completo e Restic
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 STAGING="/backup/staging/${STAMP}"
+STAGED_MANIFEST="${STAGING}/manifest-${STAMP}.json"
 MANIFEST="/backup/manifests/manifest-${STAMP}.json"
+STATUS_FILE="/backup/manifests/.backup_status.json"
 
 : "${SURREAL_HTTP_URL:?Defina SURREAL_HTTP_URL}"
 : "${SURREAL_NAMESPACE:?Defina SURREAL_NAMESPACE}"
@@ -54,6 +56,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 mkdir -p "$STAGING" /backup/manifests
+jq -n --arg stamp "$STAMP" '{stage: "attempt_started", status: "running", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
 
 # 1. Coordenação exclusiva de gravações (quiesce) com fencing token e renovação contínua durante o snapshot
 if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
@@ -275,6 +279,9 @@ jq -n \
     app: "BucketOWS",
     schema_version: ($counts.schema_version // 0),
     consistent: true,
+    restic_snapshot_confirmed: false,
+    integrity_verified: false,
+    restore_tested: false,
     quiesce_coordinated: ($quiesce == "true"),
     quiesce_holder: (if $quiesce == "true" then $holder else null end),
     surreal_namespace: $ns,
@@ -283,40 +290,60 @@ jq -n \
     vault_originals_count: $vcount,
     file_hashes: $hashes,
     entity_counts: $counts
-  }' > "$MANIFEST"
+  }' > "$STAGED_MANIFEST"
 
-MAN_SHA="$(sha256sum "$MANIFEST" | awk '{print $1}')"
-jq --arg msha "$MAN_SHA" '. + {manifest_file_sha256: $msha}' "$MANIFEST" > "${MANIFEST}.tmp"
-mv "${MANIFEST}.tmp" "$MANIFEST"
+MAN_SHA="$(sha256sum "$STAGED_MANIFEST" | awk '{print $1}')"
+jq --arg msha "$MAN_SHA" '. + {manifest_file_sha256: $msha}' "$STAGED_MANIFEST" > "${STAGED_MANIFEST}.tmp"
+mv "${STAGED_MANIFEST}.tmp" "$STAGED_MANIFEST"
 
 if [[ -f "$QUIESCE_LOST_FILE" ]]; then
-  rm -f "$MANIFEST"
   echo "ERRO CRÍTICO: Trava de quiesce perdida antes do envio ao Restic; snapshot abortado." >&2
+  jq -n --arg stamp "$STAMP" '{stage: "failed_quiesce_lost", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
   exit 1
 fi
 
+jq -n --arg stamp "$STAMP" '{stage: "capture_ready", status: "running", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+
 echo "[BucketOWS Backup] Inicializando/enviando snapshot criptografado Restic..."
 restic snapshots >/dev/null 2>&1 || restic init
-restic backup \
+if ! restic backup \
   --tag "bucketows" \
   --tag "stamp:${STAMP}" \
   "$STAGING/database.surql" \
-  "$MANIFEST" \
+  "$STAGED_MANIFEST" \
   "$STAGING/vault/originals" \
   "$STAGING/vault/extracted" \
-  "$STAGING/vault/transcripts"
+  "$STAGING/vault/transcripts"; then
+  echo "ERRO CRÍTICO: restic backup falhou; manifesto definitivo não será publicado." >&2
+  jq -n --arg stamp "$STAMP" '{stage: "failed_restic_backup", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+  exit 1
+fi
 
 if [[ -f "$QUIESCE_LOST_FILE" ]]; then
-  rm -f "$MANIFEST"
-  echo "ERRO CRÍTICO: Trava de quiesce expirou durante a captura Restic; snapshot marcado como inconsistente." >&2
+  echo "ERRO CRÍTICO: Trava de quiesce expirou durante a captura Restic; snapshot não confirmado." >&2
+  jq -n --arg stamp "$STAMP" '{stage: "failed_quiesce_during_restic", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
   exit 1
 fi
 
 # Libera a trava de quiesce imediatamente após a captura consistente antes do check/prune lento
 release_quiesce
 
+# Publica manifesto operacional somente após confirmação efetiva do snapshot Restic
+jq '. + {restic_snapshot_confirmed: true}' "$STAGED_MANIFEST" > "${MANIFEST}.tmp"
+mv "${MANIFEST}.tmp" "$MANIFEST"
+jq -n --arg stamp "$STAMP" '{stage: "snapshot_confirmed", status: "success", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+
 echo "[BucketOWS Backup] Validando integridade imediata do repositório Restic..."
 restic check --read-data-subset=5%
+jq '. + {integrity_verified: true}' "$MANIFEST" > "${MANIFEST}.tmp"
+mv "${MANIFEST}.tmp" "$MANIFEST"
+jq -n --arg stamp "$STAMP" '{stage: "integrity_verified", status: "success", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
 
 echo "[BucketOWS Backup] Aplicando política de retenção (14d / 8w / 12m)..."
 restic forget \

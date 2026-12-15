@@ -73,9 +73,18 @@ if [[ -z "$MANIFEST_FILE" || ! -f "$MANIFEST_FILE" ]]; then
   echo "ERRO CRÍTICO: Manifesto JSON obrigatório ausente no snapshot restaurado." >&2
   exit 1
 fi
-if ! jq -e '.database_dump_sha256 and (.schema_version | tonumber >= 30)' "$MANIFEST_FILE" >/dev/null 2>&1; then
-  echo "ERRO CRÍTICO: Manifesto JSON inválido ou versão de schema incompatível (${MANIFEST_FILE})." >&2
+if ! jq -e '.database_dump_sha256 and .timestamp_utc' "$MANIFEST_FILE" >/dev/null 2>&1; then
+  echo "ERRO CRÍTICO: Manifesto JSON sem database_dump_sha256 ou timestamp_utc (${MANIFEST_FILE})." >&2
   exit 1
+fi
+SCHEMA_VER_RAW="$(jq -r '.schema_version // empty' "$MANIFEST_FILE")"
+if [[ -n "$SCHEMA_VER_RAW" ]]; then
+  if ! jq -e '(.schema_version | tonumber >= 30)' "$MANIFEST_FILE" >/dev/null 2>&1; then
+    echo "ERRO CRÍTICO: Versão de schema incompatível no manifesto (${SCHEMA_VER_RAW} < 30)." >&2
+    exit 1
+  fi
+else
+  echo "AVISO [BucketOWS Restore]: Manifesto legado sem 'schema_version'; validando dump e integridade SHA-256." >&2
 fi
 
 STAMP_FROM_MANIFEST="$(jq -r '.timestamp_utc // empty' "$MANIFEST_FILE")"
