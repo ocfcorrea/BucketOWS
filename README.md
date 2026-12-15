@@ -16,7 +16,7 @@
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/Licen%C3%A7a-MIT-10B981?style=flat-square" alt="Licença MIT" /></a>
     <img src="https://img.shields.io/badge/Status-Alpha-F59E0B?style=flat-square" alt="Status Alpha" />
-    <img src="https://img.shields.io/badge/Vers%C3%A3o-0.1.0--alpha-2563EB?style=flat-square" alt="Versão 0.1.0-alpha" />
+    <img src="https://img.shields.io/badge/Vers%C3%A3o-0.1.1--alpha-2563EB?style=flat-square" alt="Versão 0.1.1-alpha" />
     <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12" />
     <img src="https://img.shields.io/badge/FastAPI-0.136-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
     <img src="https://img.shields.io/badge/Next.js-16-0F172A?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js 16" />
@@ -52,7 +52,7 @@ Diferente de soluções single-user ou dependentes de nuvem, o BucketOWS separa 
 ## Funcionalidades
 
 ### Biblioteca Inteligente
-- **Validada ponta a ponta (Docker Desktop):** Bibliotecas privadas, compartilhadas, por grupo e restritas; diretórios e subdiretórios aninhados; upload com caminhos físicos opacos (UUID/SHA-256); deduplicação segura; versionamento; classificação da informação (`Pública`, `Interna`, `Confidencial`, `Restrita`); persistência integral em SurrealDB v2 (migrations `1..34`), configurações isoladas em `system_setting:*` e trava distribuída com fencing tokens (`backup_lock:singleton`) validada em `1.000+` rodadas concorrentes (Memory e RocksDB) e recriação de containers; lixeira com retenção de 30 dias e `DeletionTombstone`.
+- **Validada ponta a ponta (Docker Desktop + Playwright):** Bibliotecas privadas, compartilhadas, por grupo e restritas; diretórios e subdiretórios aninhados; upload em streaming com limites configuráveis (`413`) e caminhos físicos opacos (UUID/SHA-256); deduplicação segura; versionamento; classificação da informação (`Pública`, `Interna`, `Confidencial`, `Restrita`); persistência integral em SurrealDB v2 (`migrations 1..35`, `RocksDB` obrigatório em produção), `system_setting:*` e trava distribuída (`backup_lock:singleton` + `processing_job.fencing_token`) validada em `1.000+` rodadas concorrentes e recriação de containers; `purge` fail-closed com tombstones e lixeira com retenção de 30 dias.
 - **Em desenvolvimento:** Interface avançada de arrastar/soltar em lote e upload retomável chunked na UI web.
 
 ### Inteligência Artificial e RAG Isolado
@@ -64,11 +64,11 @@ Diferente de soluções single-user ou dependentes de nuvem, o BucketOWS separa 
 - **Validada ponta a ponta (perfil CPU) / Testada unitariamente:** Extração estruturada preservando página, capítulo e seção (PDF, EPUB, DOCX, XLSX, ODT, HTML, RTF, CSV, JSON, XML, TXT, Markdown); rejeição de MOBI DRM e conversão isolada via Calibre; transcrição offline via FFmpeg + Faster Whisper (`bucketows-whisper-init` automático em volume compartilhado e `bucketows-transcriber` sem internet) validada com **fala inteligível em português brasileiro** e caso adicional de áudio silencioso, com timestamps `[HH:MM:SS – HH:MM:SS]` e exportação `TXT`/`Markdown`/`SRT`/`VTT`.
 
 ### Administração e Governança
-- **Validada ponta a ponta / Implementada:** Gestão de usuários, papéis padrão (`DEC-027` impedindo leitura privada por `SystemAdmin`/`Auditor`) e personalizados; matriz/simulador de permissões; bloqueio padrão dos routers legados sem escopo (`ENABLE_LEGACY_UNSCOPED_ROUTERS=false`) e inventário `/api/v1/admin/security/routes-inventory`.
+- **Validada ponta a ponta / Implementada:** Gestão de usuários, hierarquia administrativa com *step-up* (`system_admin` bloqueado sobre `superadmin`), `service_account` com zero bibliotecas por padrão, papéis (`DEC-027`) e bloqueio padrão/produção de routers legados (`ENABLE_LEGACY_UNSCOPED_ROUTERS=false`).
 - **Implementada parcialmente / Planejada:** Ativação em produção do Google OIDC (`UserIdentity`, `sub`, PKCE), WebAuthn e integração operacional com OpenBao (`SecretProvider`).
 
 ### Segurança e Continuidade
-- **Validada ponta a ponta:** Argon2id (mín. 15 chars), bootstrap único protegido por `BOOTSTRAP_TOKEN` (com expiração e rate limit), cookies `HttpOnly` + CSRF, quarentena com assinatura binária + anti-ZIP bomb + ClamAV (`1.5.5-debian13-slim`, scanner isolado e updater separado, teste real EICAR), auditoria SHA-256 encadeada persistida no SurrealDB, isolamento estrito de rede (`internal: true`) e backup/restauração real com Restic + `surreal export`/`import` em banco isolado.
+- **Validada ponta a ponta:** Argon2id (mín. 15 chars), bootstrap único protegido por `BOOTSTRAP_TOKEN`, cookies `HttpOnly` + CSRF vinculado à sessão + CSP com nonce por requisição, sanitização SVG Mermaid, quarentena streaming + ClamAV (`1.5.5-debian13-slim`, teste real EICAR), auditoria SHA-256 encadeada, isolamento `internal: true` + `TRUSTED_PROXY_IPS` explícito e backup agendado/restauração real com Restic + `surreal export`/`import` em 2ª stack isolada (`0` CVEs em `pip-audit` e `npm audit`).
 - **Pendente para produção:** Configuração de repositório remoto off-site 3-2-1 pelo operador.
 
 ---

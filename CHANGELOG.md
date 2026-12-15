@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-15 (Release Gate 05 — Hardening)
+
+### Security
+- **Hierarquia administrativa, *step-up* e governança `service_account` (`RG05-001`, `RG05-002`):** Impedida recuperação/alteração de contas privilegiadas por operadores inferiores (`role:system_admin` bloqueado sobre `role:superadmin`), exigida reautenticação recente (`user_session.last_step_up_at`), validada política de senha antes do consumo atômico de tokens de recuperação e imposto acesso a **zero** bibliotecas por padrão para `service_account`.
+- **CSP com nonce por requisição, sanitização SVG Mermaid, proxy e CSRF (`RG05-011`–`RG05-013`, `RG05-015`):** Implementado nonce criptográfico por requisição em `frontend/src/proxy.ts` + `RootLayout` (eliminando `unsafe-inline`/`unsafe-eval` de scripts em produção), sanitização SVG `sanitizeMermaidSvg`, bloqueio `403` no proxy web para `/api/*/internal/*`, validação estrita de `TRUSTED_PROXY_IPS` (rejeita `*`, habilitando `X-Forwarded-For` e `X-Forwarded-Host` apenas de proxies explícitos), vinculação CSRF a `UserSession.csrf_token`, `KeyRing` AES-256-GCM com rotação e redação automática de segredos em logs.
+- **Egress, anti-SSRF e revalidação ao vivo RAG (`RG05-004`, `RG05-016`):** Bloqueio SSRF para IPs decimais/octais/hexadecimais, escapamento de contexto RAG em tags XML e revalidação ao vivo de classificação (`RESTRICTED`) e `indexing_allowed` mesmo em *cache hit*.
+- **Cadeia de suprimentos limpa (`RG05-017`):** Atualizados `langgraph-sdk >= 0.4.17` e `langsmith >= 0.16.12`, removendo `orjson` da árvore (`0` CVEs conhecidas no `pip-audit` e no `npm audit`), além de fixação de revisões HuggingFace com `SHA256SUMS` em `scripts/prepare-whisper-model`.
+
+### Fixed & Changed
+- **Streaming upload, download seguro, SSE chat e `purge_document` (`RG05-003`, `RG05-005`, `RG05-006`, `RG05-014`):** Corrigido cálculo `size_bytes=content_size` em uploads via `quarantined_file`, `MaxBodySizeMiddleware` unificado por `MAX_UPLOAD_SIZE_MB`, endpoint `POST /api/v1/chats/execute/stream` (SSE real + cancelamento no `/library`), download com `Content-Type: application/octet-stream` e correção de `validate_single_record` em `purge_document` (fail-closed com `deletion_tombstone`).
+- **Fencing monotônico de workers, `RocksDB` obrigatório em produção e backup operacional (`RG05-007`–`RG05-010`, `RG05-021`, `RG05-022`):** Adicionada migration `35.surrealql`, barreira pré-publicação `verify_ownership` + heartbeat assíncrono em `bucketows_worker` e `transcriber_worker`, `SURREAL_STORAGE_ENGINE=rocksdb` obrigatório em `production`/`staging`, saúde real nos containers (corrigido `HEALTHCHECK` sem `python3` em `bucketows-backup`), headers `X-Backup-Owner-Token`/`X-Backup-Fencing-Token` (proibidos em query string), `schema_version` no manifesto Restic, agendador `scripts/backup-loop` + `/api/v1/admin/backup/status`, `scripts/restore` sem `rm -rf` destrutivo e CLI `open_notebook.cli.db rotate-users`.
+- **Frontend sem ruído legado:** Condicionada a montagem de diálogos legados em `use-create-dialogs.tsx` e `useNotebooks(..., open)` em `CommandPalette.tsx`, zerando chamadas `404` em segundo plano nas rotas `/library`, `/admin/security` e `/transcripts`.
+
+### Tests & CI (`RG05-018`–`RG05-020`, `RG05-023`, `RG05-024`)
+- Adicionada suíte `tests/security/test_rg05_hardening.py`, movidos `34` testes legados exclusivamente dependentes de routers desabilitados para `tests/legacy_upstream/` e criado teste E2E real de navegador (`tests/e2e/playwright_rg05_browser.mjs`), atingindo `836` testes Python aplicáveis + `605` testes Vitest + `2` testes `test_coolify_production_gate.py` + `test_full_stack_persistence.py` + `PLAYWRIGHT_RG05_E2E_OK`.
+
 ## [Unreleased] — Release Gate 04
 
 ### Fixed
