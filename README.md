@@ -155,7 +155,7 @@ Guia completo: [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
 # Backend: lint, typecheck e suíte de segurança/isolamento
 uv sync --frozen
 uv run ruff check .
-uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/backup open_notebook/cli api/v1 api/bucketows_app.py
+uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py
 uv run pytest tests/security/ -v
 
 # Frontend: lint, testes unitários e build
