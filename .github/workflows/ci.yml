@@ -33,18 +33,95 @@ jobs:
       - name: Instalar dependências Python
         run: uv sync --frozen
 
+      - name: Verificar ausência de arquivos de agentes e segredos rastreados
+        run: |
+          if git ls-files | grep -E '(^|/)(AGENTS|CLAUDE|GEMINI)\.md$|^\.ai-local/|^\.env($|\.)' | grep -vE '^\.env\.(example|template|test\.example)$'; then
+            echo "ERRO: Arquivo proibido (agente ou .env real) rastreado no Git." >&2
+            exit 1
+          fi
+          if git grep -nE 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|ghp_[A-Za-z0-9]{36}|AKIA[0-9A-Z]{16}' -- ':!.github/workflows/ci.yml'; then
+            echo "ERRO: Possível segredo ou chave privada detectada no repositório." >&2
+            exit 1
+          fi
+
       - name: Validar integridade documental
         run: |
           uv run python scripts/validate_docs.py
           uv run pytest tests/test_docs_integrity.py -v
 
+      - name: Validação YAML estrita e Compose oficial
+        run: |
+          uv run python scripts/validate_compose.py
+          APP_BASE_URL=https://ci.bucketows.invalid \
+          SURREAL_ROOT_USER=root \
+          SURREAL_ROOT_PASSWORD=ci-root-password-0123456789 \
+          SURREAL_MIGRATION_PASSWORD=ci-migrator-password-0123456789 \
+          SURREAL_USER=bucketows_app \
+          SURREAL_PASSWORD=ci-app-password-0123456789 \
+          SURREAL_BACKUP_PASSWORD=ci-backup-password-0123456789 \
+          BOOTSTRAP_TOKEN=ci-bootstrap-token-0123456789 \
+          APP_SECRET=ci-app-secret-0123456789abcdef \
+          SESSION_SECRET=ci-session-secret-0123456789ab \
+          OPEN_NOTEBOOK_ENCRYPTION_KEY=ci-enc-key-0123456789abcdef \
+          RESTIC_REPOSITORY=/backup/restic-repo \
+          RESTIC_PASSWORD=ci-restic-pass-0123456789abcdef \
+          BACKUP_COORD_TOKEN=ci-backup-coord-token-01234567 \
+          EGRESS_SHARED_TOKEN=ci-egress-token-0123456789abcdef \
+          STORAGE_HOST_ROOT=/tmp/bucketows-ci-storage \
+          bash -c '
+            for f in deploy/compose*.yml; do
+              [[ "$f" == "deploy/compose.cpu.yml" || "$f" == "deploy/compose.coolify.test-override.yml" ]] && continue
+              docker compose -f "$f" config --quiet
+            done
+            docker compose -f deploy/compose.coolify.yml -f deploy/compose.coolify.test-override.yml config --quiet
+            docker compose -f deploy/compose.development.yml -f deploy/compose.cpu.yml config --quiet
+          '
+
       - name: Lint e tipagem Python (módulos BucketOWS)
         run: |
-          uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli api/bucketows_app.py api/v1 scripts/validate_docs.py tests/security tests/test_docs_integrity.py
-          uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli api/bucketows_app.py api/v1 scripts/validate_docs.py
+          uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py tests/security tests/test_docs_integrity.py tests/test_encryption.py
+          uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py
 
-      - name: Suíte de testes de segurança e criptografia
+      - name: Suíte de testes de segurança, criptografia e Release Gate
         run: uv run pytest tests/test_encryption.py tests/security/ -v
+
+  surrealdb-persistence:
+    name: Integração e Concorrência Real SurrealDB v2.7.0
+    runs-on: ubuntu-latest
+    needs: docs-and-python
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Instalar dependências Python
+        run: uv sync --frozen
+
+      - name: Iniciar SurrealDB v2.7.0 e executar bootstrap/integração/concorrência
+        run: |
+          docker rm -f ci-surrealdb || true
+          docker run -d --name ci-surrealdb -p 127.0.0.1:18000:8000 surrealdb/surrealdb:v2.7.0 \
+            start --log warn --user int_root --pass int_root_password_change memory
+          for i in $(seq 1 20); do
+            docker exec ci-surrealdb /surreal isready --conn http://127.0.0.1:8000 && break
+            sleep 1
+          done
+          SURREAL_URL=ws://127.0.0.1:18000/rpc \
+          SURREAL_NAMESPACE=bucketows_int \
+          SURREAL_DATABASE=bucketows_int \
+          SURREAL_USER=int_root \
+          SURREAL_PASSWORD=int_root_password_change \
+          SURREAL_MIGRATION_USER=bucketows_migrator \
+          SURREAL_MIGRATION_PASSWORD=int_migrator_password_change \
+          SURREAL_APP_USER=bucketows_app \
+          SURREAL_APP_PASSWORD=int_app_password_change \
+          SURREAL_BACKUP_USER=bucketows_backup \
+          SURREAL_BACKUP_PASSWORD=int_backup_password_change \
+            uv run python -m open_notebook.cli.db bootstrap
+          uv run pytest tests/integration/test_surrealdb_migrations_and_rag.py -v
+          docker rm -f ci-surrealdb || true
 
   frontend:
     name: Frontend Lint, Testes e Build
