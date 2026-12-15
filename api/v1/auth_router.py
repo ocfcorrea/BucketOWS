@@ -375,7 +375,15 @@ async def update_auth_provider_settings(
         if payload.client_id is not None
         else gs.client_id
     )
-    target_has_secret = bool(payload.client_secret) or bool(gs.client_secret_encrypted)
+    cleaned_secret: Optional[str] = None
+    if payload.client_secret is not None:
+        cleaned_secret = payload.client_secret.strip()
+        if not cleaned_secret:
+            raise HTTPException(
+                status_code=400,
+                detail="client_secret explícito não pode ser vazio ou conter apenas espaços.",
+            )
+    target_has_secret = bool(cleaned_secret) or bool(gs.client_secret_encrypted)
     target_domains = (
         payload.allowed_domains
         if payload.allowed_domains is not None
@@ -411,9 +419,9 @@ async def update_auth_provider_settings(
         gs.mode = payload.mode
     if payload.client_id is not None:
         gs.client_id = payload.client_id.strip() or None
-    if payload.client_secret is not None:
+    if cleaned_secret is not None:
         gs.client_secret_encrypted = rt.cipher.encrypt(
-            payload.client_secret, context="google_oidc_secret"
+            cleaned_secret, context="google_oidc_secret"
         )
     if payload.allowed_domains is not None:
         gs.allowed_domains = payload.allowed_domains

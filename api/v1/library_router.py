@@ -206,6 +206,7 @@ async def upload_document(
             actor_id=actor.actor_id,
             library_id=library_id,
             folder_id=folder_id,
+            token_scopes=actor.token_scopes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -230,6 +231,7 @@ async def upload_document(
             quarantined_file=q_file,
             title=title,
             classification=classification,
+            token_scopes=actor.token_scopes,
         )
     except UploadLimitExceededError as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
@@ -287,7 +289,10 @@ async def download_document(
 ):
     try:
         data, doc = rt.library.read_document_bytes(
-            actor_id=actor.actor_id, document_id=document_id, for_download=True
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            for_download=True,
+            token_scopes=actor.token_scopes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -316,7 +321,10 @@ async def preview_document(
 ):
     try:
         data, doc = rt.library.read_document_bytes(
-            actor_id=actor.actor_id, document_id=document_id, for_download=False
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            for_download=False,
+            token_scopes=actor.token_scopes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

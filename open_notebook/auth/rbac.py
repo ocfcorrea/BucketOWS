@@ -441,7 +441,12 @@ class PolicyDecisionPoint:
                 d_node = library_service.document_node(did)  # type: ignore[attr-defined]
             except Exception:
                 continue
-            for perm in (P.DOCUMENTS_READ, P.DOCUMENTS_DOWNLOAD, P.DOCUMENTS_READ_METADATA):
+            for perm in (
+                P.DOCUMENTS_READ,
+                P.DOCUMENTS_DOWNLOAD,
+                P.DOCUMENTS_READ_METADATA,
+                P.DOCUMENTS_EXPORT,
+            ):
                 if (
                     self.evaluate(target_user_id, perm, d_node).allowed
                     and not self.evaluate(actor_id, perm, d_node).allowed

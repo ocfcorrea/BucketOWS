@@ -6,7 +6,7 @@ import os
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 from uuid import uuid4
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request
@@ -71,6 +71,12 @@ class AuthenticatedActor:
     session: Optional[UserSession] = None
     service_account: Optional[ServiceAccount] = None
     api_token: Optional[ApiToken] = None
+
+    @property
+    def token_scopes(self) -> Optional[Set[str]]:
+        if self.is_service_account and self.api_token:
+            return set(self.api_token.scopes)
+        return None
 
 
 class BucketOWSRuntime:
@@ -555,12 +561,11 @@ def require_permission(
     permission: str,
     node: Optional[ResourceNode] = None,
 ) -> None:
-    token_scopes = actor.api_token.scopes if (actor.is_service_account and actor.api_token) else None
     decision = rt.pdp.evaluate(
         actor.actor_id,
         permission,
         node,
-        token_scopes=token_scopes,
+        token_scopes=actor.token_scopes,
     )
     if not decision.allowed:
         rt.audit.record(

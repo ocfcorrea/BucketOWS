@@ -1,3 +1,4 @@
+import math
 import os
 
 from loguru import logger
@@ -19,15 +20,15 @@ def get_max_upload_size_bytes() -> int:
         or os.environ.get("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "").strip()
     )
     try:
-        mb = float(raw) if raw else DEFAULT_MAX_UPLOAD_SIZE_MB
-    except ValueError:
-        mb = DEFAULT_MAX_UPLOAD_SIZE_MB
-    if mb <= 0:
+        mb = float(raw) if raw else float(DEFAULT_MAX_UPLOAD_SIZE_MB)
+    except (ValueError, OverflowError):
+        mb = float(DEFAULT_MAX_UPLOAD_SIZE_MB)
+    if not math.isfinite(mb) or mb <= 0:
         logger.warning(
-            f"MAX_UPLOAD_SIZE_MB={raw!r} is not a positive size; "
+            f"MAX_UPLOAD_SIZE_MB={raw!r} is not a valid finite positive size; "
             f"using the default of {DEFAULT_MAX_UPLOAD_SIZE_MB}MB"
         )
-        mb = DEFAULT_MAX_UPLOAD_SIZE_MB
+        mb = float(DEFAULT_MAX_UPLOAD_SIZE_MB)
     return int(mb * 1024 * 1024)
 
 

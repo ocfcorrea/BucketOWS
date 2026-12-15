@@ -41,6 +41,7 @@ class StoredFileMetadata(BaseModel):
     size_bytes: int
     mime_type: str
     ref_count: int = 1
+    quarantine_status: str = "approved"
 
 
 class VaultStorage:

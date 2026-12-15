@@ -80,11 +80,6 @@ def resolve_client_ip(request: Request) -> str:
             if any(hop_addr in net for net in trusted):
                 continue
             return str(hop_addr)
-        if hops:
-            try:
-                return str(ipaddress.ip_address(hops[0]))
-            except ValueError:
-                pass
 
     x_real = request.headers.get("x-real-ip", "").strip()
     if x_real:
@@ -245,6 +240,14 @@ class CSRFProtectionMiddleware(BaseHTTPMiddleware):
         # Só exige CSRF quando a autenticação utiliza cookie (tokens Bearer/API não sofrem CSRF)
         session_cookie = request.cookies.get(self.cookie_name)
         if session_cookie:
+            expected_csrf: Optional[str] = None
+            if self.session_csrf_resolver is not None:
+                expected_csrf = self.session_csrf_resolver(session_cookie)
+                if not expected_csrf:
+                    return JSONResponse(
+                        status_code=401,
+                        content={"detail": "Sessão inválida, expirada ou revogada."},
+                    )
             csrf_cookie = request.cookies.get("bucketows_csrf")
             csrf_header = request.headers.get("X-CSRF-Token")
             if (
@@ -256,13 +259,11 @@ class CSRFProtectionMiddleware(BaseHTTPMiddleware):
                     status_code=403,
                     content={"detail": "Falha na validação CSRF da requisição."},
                 )
-            if self.session_csrf_resolver is not None:
-                expected_csrf = self.session_csrf_resolver(session_cookie)
-                if not expected_csrf or not hmac.compare_digest(csrf_header, expected_csrf):
-                    return JSONResponse(
-                        status_code=403,
-                        content={"detail": "Token CSRF inválido ou não vinculado à sessão atual."},
-                    )
+            if expected_csrf is not None and not hmac.compare_digest(csrf_header, expected_csrf):
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Token CSRF inválido ou não vinculado à sessão atual."},
+                )
         return await call_next(request)
 
 

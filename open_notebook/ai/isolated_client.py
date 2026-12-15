@@ -7,7 +7,7 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Dict, List, MutableMapping, Optional
+from typing import Any, AsyncGenerator, Dict, List, MutableMapping, Optional
 from uuid import uuid4
 
 import httpx
@@ -140,8 +140,12 @@ class IsolatedAIClientService:
         actor_id: Optional[str] = None,
     ) -> ProviderCredentialRecord:
         provider_norm = provider.strip().lower()
+        if provider_norm in ("local_whisper", "local_embeddings"):
+            raise ValueError(
+                f"Provedor '{provider_norm}' é exclusivo para pipelines locais de mídia/embeddings e não pode ser cadastrado como provedor de chat."
+            )
         # Localidade determinada exclusivamente pelo servidor (RG05-004): nunca confiar em is_local arbitrário
-        derived_is_local = provider_norm in EgressPolicyGuard.LOCAL_PROVIDERS
+        derived_is_local = provider_norm == "ollama"
         validated_base_url: Optional[str] = None
         if base_url and base_url.strip():
             if provider_norm == "ollama":
@@ -197,7 +201,11 @@ class IsolatedAIClientService:
             raise PermissionError("Provedor ou credencial inexistente ou desabilitada.")
 
         provider_norm = cred.provider.strip().lower()
-        derived_is_local = provider_norm in EgressPolicyGuard.LOCAL_PROVIDERS
+        if provider_norm in ("local_whisper", "local_embeddings"):
+            raise ValueError(
+                f"Provedor '{provider_norm}' não suporta execução de chat."
+            )
+        derived_is_local = provider_norm == "ollama"
         if cred.base_url:
             if provider_norm == "ollama":
                 validate_ollama_url(cred.base_url)
@@ -222,9 +230,9 @@ class IsolatedAIClientService:
             )
         )
 
-        # Descriptografia apenas em memória local da chamada (nunca em os.environ!)
+        # Descriptografia preservando o contexto armazenado originalmente (compatível com registros legados sem trim)
         plain_key = (
-            self.cipher.decrypt(cred.api_key_encrypted, context=f"provider:{provider_norm}")
+            self.cipher.decrypt(cred.api_key_encrypted, context=f"provider:{cred.provider}")
             if cred.api_key_encrypted
             else None
         )
@@ -431,13 +439,14 @@ class IsolatedAIClientService:
         user_id: str = "system",
         num_ctx: int = 4096,
         timeout_seconds: float = 180.0,
-    ) -> AsyncIterator[str]:
+    ) -> AsyncGenerator[str, None]:
         """Executa streaming SSE real token-a-token no Ollama sem bufferizar a resposta completa."""
         safe_ollama_base = validate_ollama_url(base_url)
         t0 = time.monotonic()
         url = f"{safe_ollama_base}/api/generate"
         prompt_eval_count = 0
         eval_count = 0
+        saw_done = False
 
         async with self.gpu_controller.hold_exclusive(f"ollama-stream:{model}") as lease_lost:
             try:
@@ -462,12 +471,19 @@ class IsolatedAIClientService:
                                 chunk = json.loads(line)
                             except ValueError:
                                 continue
+                            if chunk.get("error"):
+                                raise RuntimeError(f"Erro no stream Ollama: {chunk['error']}")
                             delta = str(chunk.get("response", ""))
                             if delta:
                                 yield delta
-                            if chunk.get("done"):
+                            if chunk.get("done") is True:
+                                saw_done = True
                                 prompt_eval_count = int(chunk.get("prompt_eval_count", 0))
                                 eval_count = int(chunk.get("eval_count", 0))
+                        if not saw_done:
+                            raise RuntimeError(
+                                "Stream Ollama encerrado sem confirmação terminal ('done: true')."
+                            )
                 self._record_usage(
                     user_id=user_id,
                     provider="ollama",

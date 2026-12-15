@@ -120,6 +120,12 @@ async def _regenerate_bootstrap_token(ttl_hours: int) -> int:
         )
         return 1
     backend = build_backend_from_env(require_for_prod=True)
+    if backend is None:
+        print(
+            "ERRO: Backend SurrealDB persistente obrigatório (defina SURREAL_URL) para regenerar o token de bootstrap.",
+            file=sys.stderr,
+        )
+        return 1
     enc_key = (load_secret_env("OPEN_NOTEBOOK_ENCRYPTION_KEY") or "").strip()
     sess_sec = (load_secret_env("SESSION_SECRET") or "").strip()
     if len(enc_key) < 16 or len(sess_sec) < 16:

@@ -137,6 +137,8 @@ class Document(BaseModel):
     quarantine_reason: Optional[str] = None
     deleted_at: Optional[datetime] = None
     purge_after: Optional[datetime] = None
+    active_generation_id: Optional[str] = None
+    last_fencing_token: int = 0
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -200,8 +202,15 @@ class LibraryService:
             order_by="deleted_at",
         )
 
-    def _require(self, user_id: str, permission: str, node: Optional[ResourceNode] = None) -> None:
-        decision = self.pdp.evaluate(user_id, permission, node)
+    def _require(
+        self,
+        user_id: str,
+        permission: str,
+        node: Optional[ResourceNode] = None,
+        *,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> None:
+        decision = self.pdp.evaluate(user_id, permission, node, token_scopes=token_scopes)
         if not decision.allowed:
             self.audit.record(
                 action=f"authz.denied.{permission}",
@@ -407,6 +416,7 @@ class LibraryService:
         library_id: str,
         folder_id: Optional[str] = None,
         existing_document_id: Optional[str] = None,
+        token_scopes: Optional[Set[str]] = None,
     ) -> Optional[Document]:
         """Valida autorização e invariantes estruturais antes de qualquer escrita em disco."""
         lib = self.libraries.get(library_id)
@@ -421,7 +431,7 @@ class LibraryService:
             target_node = self.folder_node(folder_id)
         else:
             target_node = self.library_node(library_id)
-        self._require(actor_id, PermissionCatalog.DOCUMENTS_UPLOAD, target_node)
+        self._require(actor_id, PermissionCatalog.DOCUMENTS_UPLOAD, target_node, token_scopes=token_scopes)
 
         if existing_document_id:
             existing_doc = self.documents.get(existing_document_id)
@@ -435,6 +445,7 @@ class LibraryService:
                 actor_id,
                 PermissionCatalog.DOCUMENTS_MANAGE_VERSIONS,
                 self.document_node(existing_doc.id),
+                token_scopes=token_scopes,
             )
             return existing_doc
         return None
@@ -452,12 +463,14 @@ class LibraryService:
         classification: Optional[DataClassification] = None,
         tags: Optional[List[str]] = None,
         existing_document_id: Optional[str] = None,
+        token_scopes: Optional[Set[str]] = None,
     ) -> Tuple[Document, ScanVerdict]:
         self.prevalidate_upload(
             actor_id=actor_id,
             library_id=library_id,
             folder_id=folder_id,
             existing_document_id=existing_document_id,
+            token_scopes=token_scopes,
         )
 
         if quarantined_file is not None:
@@ -585,7 +598,14 @@ class LibraryService:
         )
         return doc, verdict
 
-    def read_document_bytes(self, *, actor_id: str, document_id: str, for_download: bool = False) -> Tuple[bytes, Document]:
+    def read_document_bytes(
+        self,
+        *,
+        actor_id: str,
+        document_id: str,
+        for_download: bool = False,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> Tuple[bytes, Document]:
         if document_id not in self.documents:
             raise KeyError("Documento não encontrado.")
         doc = self.documents[document_id]
@@ -593,7 +613,7 @@ class LibraryService:
             raise PermissionError("Documento indisponível (em quarentena ou na lixeira).")
 
         perm = PermissionCatalog.DOCUMENTS_DOWNLOAD if for_download else PermissionCatalog.DOCUMENTS_PREVIEW
-        self._require(actor_id, perm, self.document_node(document_id))
+        self._require(actor_id, perm, self.document_node(document_id), token_scopes=token_scopes)
 
         policy = self.effective_privacy_policy(document_id)
         if for_download and not policy.download_allowed:
@@ -798,6 +818,22 @@ class LibraryService:
         )
         return doc
 
+    def cleanup_pending_unlinks(self) -> int:
+        """Executa limpeza durável de arquivos físicos marcados como `pending_delete` sem versões ativas."""
+        removed = 0
+        referenced_ids = {v.file_object_id for v in self.versions.values()}
+        for fobj in list(self.file_objects_by_id.values()):
+            if fobj.quarantine_status != QuarantineStatus.PENDING_DELETE:
+                continue
+            if int(fobj.ref_count) > 0 or fobj.id in referenced_ids:
+                continue
+            self.storage.delete_original_if_unreferenced(fobj.storage_key, 0)
+            self.file_objects_by_id.pop(fobj.id, None)
+            if self.backend is None:
+                self.file_objects_by_sha.pop(fobj.sha256, None)
+            removed += 1
+        return removed
+
     def purge_document(self, *, actor_id: str, document_id: str, confirmed: bool = False) -> None:
         if not confirmed:
             raise ValueError("Exclusão definitiva exige confirmação explícita.")
@@ -825,39 +861,43 @@ class LibraryService:
                     )
                 )
 
-            files_to_unlink: List[StoredFileMetadata] = []
+            # Drena eventuais limpezas físicas pendentes de tentativas anteriores interrompidas
+            self.cleanup_pending_unlinks()
+
             for ver_id in list(doc.version_ids):
                 ver = self.versions.get(ver_id)
                 if not ver:
                     continue
                 fobj = self.file_objects_by_id.get(ver.file_object_id)
                 if fobj:
-                    remaining_other_versions = [
-                        v
-                        for v in self.versions.values()
-                        if v.id != ver_id and v.file_object_id == fobj.id
-                    ]
                     if self.backend is not None:
                         from open_notebook.database.state_store import (
-                            _normalize_from_surreal,
                             to_record_id,
-                            validate_single_record,
                         )
 
-                        expected_rid = to_record_id("file_object", fobj.id)
-                        rows = self.backend.query_with_retry(
-                            "UPDATE $rid SET ref_count = math::max([0, ref_count - 1]) "
-                            "WHERE ref_count >= 1 RETURN AFTER;",
-                            {"rid": expected_rid},
-                        )
+                        vrid = to_record_id("document_version", ver_id)
+                        frid = to_record_id("file_object", fobj.id)
                         try:
-                            row = validate_single_record(rows, expected_id=str(expected_rid))
-                            if row is None:
-                                raise ValueError("Registro file_object não retornado ou ref_count inválido.")
-                            norm = _normalize_from_surreal(row)
-                            if "ref_count" not in norm:
-                                raise ValueError("Resposta sem campo ref_count")
-                            new_rc = int(norm["ref_count"])
+                            self.backend.query_with_retry(
+                                """
+                                BEGIN TRANSACTION;
+                                LET $dv = (DELETE $vrid RETURN BEFORE);
+                                IF array::len($dv) == 1 {
+                                    LET $fo = (
+                                        UPDATE $frid SET
+                                            ref_count = math::max([0, ref_count - 1]),
+                                            quarantine_status = IF ref_count <= 1 THEN 'pending_delete' ELSE quarantine_status END
+                                        WHERE ref_count >= 1
+                                        RETURN AFTER
+                                    );
+                                    IF array::len($fo) != 1 {
+                                        THROW "REF_COUNT_INVALID";
+                                    };
+                                };
+                                COMMIT TRANSACTION;
+                                """,
+                                {"vrid": vrid, "frid": frid},
+                            )
                         except Exception as exc:
                             self.audit.record(
                                 action="documents.purge.integrity_abort",
@@ -865,7 +905,7 @@ class LibraryService:
                                 resource_id=fobj.id,
                                 outcome="denied",
                                 actor_id=actor_id,
-                                reason=f"Abortado por falha ao validar ref_count no banco: {exc}",
+                                reason=f"Abortado por falha atômica ao remover versão e decrementar ref_count: {exc}",
                             )
                             raise RuntimeError(
                                 "Exclusão física abortada (fail-closed): não foi possível confirmar ref_count no banco."
@@ -875,27 +915,19 @@ class LibraryService:
                             raise RuntimeError(
                                 "Exclusão física abortada (fail-closed): ref_count inválido no registro de arquivo."
                             )
-                        fobj.ref_count -= 1
-                        new_rc = fobj.ref_count
-                        self.file_objects_by_id[fobj.id] = fobj
+                        # Atualiza file_object e remove versão de forma consistente em memória
+                        if ver_id in self.versions:
+                            fobj.ref_count -= 1
+                            if fobj.ref_count == 0:
+                                fobj.quarantine_status = QuarantineStatus.PENDING_DELETE
+                            self.file_objects_by_id[fobj.id] = fobj
+                            self.versions.pop(ver_id, None)
+                else:
+                    self.versions.pop(ver_id, None)
 
-                    if new_rc == 0 and not remaining_other_versions:
-                        files_to_unlink.append(fobj)
-
-                self.versions.pop(ver_id, None)
-
-            # Remove metadado do documento antes de desvincular blocos físicos sem referências
+            # Remove metadado do documento antes de executar a fila durável de unlink físico
             self.documents.pop(document_id, None)
-
-            for fobj in files_to_unlink:
-                # Reconfirma ausência de versões referenciando o mesmo arquivo antes do unlink
-                still_ref = any(v.file_object_id == fobj.id for v in self.versions.values())
-                if still_ref:
-                    continue
-                self.storage.delete_original_if_unreferenced(fobj.storage_key, 0)
-                self.file_objects_by_id.pop(fobj.id, None)
-                if self.backend is None:
-                    self.file_objects_by_sha.pop(fobj.sha256, None)
+            self.cleanup_pending_unlinks()
 
             self.audit.record(
                 action="documents.purge",
@@ -997,6 +1029,7 @@ class LibraryService:
         document_ids: Optional[List[str]] = None,
         tags: Optional[List[str]] = None,
         require_indexable: bool = True,
+        token_scopes: Optional[Set[str]] = None,
     ) -> List[str]:
         """Resolve no backend a lista exata de documentos legíveis e não-excluídos pelo usuário."""
         allowed_folders: Optional[Set[str]] = None
@@ -1047,6 +1080,11 @@ class LibraryService:
                 )
                 continue
 
-            if self.pdp.evaluate(user_id, PermissionCatalog.DOCUMENTS_READ, node).allowed:
+            if self.pdp.evaluate(
+                user_id,
+                PermissionCatalog.DOCUMENTS_READ,
+                node,
+                token_scopes=token_scopes,
+            ).allowed:
                 result.append(doc_id)
         return result

@@ -200,6 +200,7 @@ class AuthService:
             max_lockout_seconds=900,
         )
         self._bootstrap_lock = threading.Lock()
+        self._recovery_issue_lock = threading.Lock()
         self._recovery_consume_lock = threading.Lock()
         self.totp = TOTPManager(cipher)
 
@@ -953,8 +954,13 @@ class AuthService:
         )
         if not target_sess or target_sess.revoked or target_sess.expires_at <= now:
             raise AuthenticationFailure("Sessão inválida para step-up.")
-        target_sess.last_step_up_at = now
-        self.sessions_by_hash[target_sess.token_hash] = target_sess
+        updated_sess = self.sessions_by_hash.patch(
+            target_sess.token_hash,
+            {"last_step_up_at": now},
+            where="revoked = false AND expires_at > time::now()",
+        )
+        if not updated_sess or updated_sess.revoked or updated_sess.expires_at <= now:
+            raise AuthenticationFailure("Sessão revogada ou expirada durante reautenticação step-up.")
         self.audit.record(
             action="auth.step_up",
             resource_type="user",
@@ -962,7 +968,7 @@ class AuthService:
             outcome="success",
             actor_id=user_id,
         )
-        return target_sess
+        return updated_sess
 
     def _ensure_recent_step_up(
         self,
@@ -977,8 +983,14 @@ class AuthService:
             cred = self.credentials_by_user.get(actor_id)
             if cred and self.passwords.verify_password(step_up_password, cred.password_hash):
                 if session is not None:
-                    session.last_step_up_at = now
-                    self.sessions_by_hash[session.token_hash] = session
+                    updated_sess = self.sessions_by_hash.patch(
+                        session.token_hash,
+                        {"last_step_up_at": now},
+                        where="revoked = false AND expires_at > time::now()",
+                    )
+                    if not updated_sess or updated_sess.revoked or updated_sess.expires_at <= now:
+                        raise AuthenticationFailure("Sessão revogada ou expirada para step-up.")
+                    session.last_step_up_at = updated_sess.last_step_up_at
                 return
             raise AuthenticationFailure("Reautenticação step-up inválida.")
         if session is not None and session.last_step_up_at is not None:
@@ -1170,36 +1182,59 @@ class AuthService:
                 )
                 raise
 
-        # Invalida tokens de recuperação anteriores ainda não utilizados deste usuário
-        if self._backend is not None:
-            from open_notebook.database.state_store import to_record_id
-
-            self._backend.query_with_retry(
-                "UPDATE recovery_token SET used = true WHERE user_id = $uid AND used = false;",
-                {"uid": to_record_id("user", target_user_id)},
+        # Substituição atômica serializada por usuário: falha preserva token anterior; sucesso invalida os anteriores
+        with self._recovery_issue_lock:
+            raw = secrets.token_urlsafe(32)
+            t_hash = hash_token(raw, pepper=self.session_pepper)
+            rec = RecoveryToken(
+                user_id=target_user_id,
+                token_hash=t_hash,
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes),
+                created_by=created_by,
             )
-        for th, old_rec in list(self.recovery_tokens_by_hash.items()):
-            if old_rec.user_id == target_user_id and not old_rec.used:
-                old_rec.used = True
-                self.recovery_tokens_by_hash[th] = old_rec
+            if self._backend is not None:
+                from open_notebook.database.state_store import (
+                    _prepare_payload,
+                    to_record_id,
+                )
 
-        raw = secrets.token_urlsafe(32)
-        t_hash = hash_token(raw, pepper=self.session_pepper)
-        rec = RecoveryToken(
-            user_id=target_user_id,
-            token_hash=t_hash,
-            expires_at=datetime.now(timezone.utc) + timedelta(minutes=ttl_minutes),
-            created_by=created_by,
-        )
-        self.recovery_tokens_by_hash[t_hash] = rec
-        self.audit.record(
-            action="auth.recovery_token.create",
-            resource_type="user",
-            resource_id=target_user_id,
-            outcome="success",
-            actor_id=created_by,
-        )
-        return raw
+                uid_rid = to_record_id("user", target_user_id)
+                rec_rid = to_record_id("recovery_token", rec.id)
+                rec_data = _prepare_payload("recovery_token", rec.model_dump(mode="python"))
+                self._backend.query_with_retry(
+                    """
+                    BEGIN TRANSACTION;
+                    UPDATE recovery_token SET used = true WHERE user_id = $uid AND used = false;
+                    UPSERT $rid CONTENT $data;
+                    COMMIT TRANSACTION;
+                    """,
+                    {"uid": uid_rid, "rid": rec_rid, "data": rec_data},
+                )
+            else:
+                changed_keys: list[tuple[str, RecoveryToken]] = []
+                try:
+                    for th, old_rec in list(self.recovery_tokens_by_hash.items()):
+                        if old_rec.user_id == target_user_id and not old_rec.used:
+                            changed_keys.append((th, old_rec))
+                            self.recovery_tokens_by_hash[th] = old_rec.model_copy(
+                                update={"used": True}
+                            )
+                    self.recovery_tokens_by_hash[t_hash] = rec
+                except Exception:
+                    mem = getattr(self.recovery_tokens_by_hash, "_mem", None)
+                    if isinstance(mem, dict):
+                        for th, prev_rec in changed_keys:
+                            mem[th] = prev_rec
+                        mem.pop(t_hash, None)
+                    raise
+            self.audit.record(
+                action="auth.recovery_token.create",
+                resource_type="user",
+                resource_id=target_user_id,
+                outcome="success",
+                actor_id=created_by,
+            )
+            return raw
 
     def consume_recovery_token(
         self,
@@ -1237,21 +1272,29 @@ class AuthService:
                 )
                 raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
 
-            # Revalida elegibilidade do emissor no momento do consumo (RG05-001)
+            # Revalida elegibilidade e permissão efetiva do emissor no momento do consumo (RG05-001)
             if rec.created_by and rec.created_by != rec.user_id:
                 creator = self.users.get(rec.created_by)
                 creator_active = bool(creator and creator.status == UserStatus.ACTIVE)
-                still_allowed, deny_reason = (
-                    self.pdp.can_administer_target(
+                creator_has_reset = bool(
+                    creator_active
+                    and self.pdp.evaluate(rec.created_by, PermissionCatalog.USERS_RESET_PASSWORD).allowed
+                )
+                if not creator_active:
+                    still_allowed, deny_reason = False, "Emissor do token inativo"
+                elif not creator_has_reset:
+                    still_allowed, deny_reason = (
+                        False,
+                        "Emissor não possui mais permissão efetiva USERS_RESET_PASSWORD.",
+                    )
+                else:
+                    still_allowed, deny_reason = self.pdp.can_administer_target(
                         rec.created_by,
                         rec.user_id,
                         action="recovery_token",
                         library_service=library_service,
                         target_is_emergency_admin=user.is_emergency_admin,
                     )
-                    if creator_active
-                    else (False, "Emissor do token inativo")
-                )
                 if not still_allowed:
                     self.audit.record(
                         action="auth.recovery_token.consume",
@@ -1412,8 +1455,6 @@ class AuthService:
             for sc in scopes:
                 if sc in (
                     PermissionCatalog.MCP_ACCESS,
-                    PermissionCatalog.AI_SEARCH,
-                    PermissionCatalog.AI_CHAT_LOCAL,
                     PermissionCatalog.SYSTEM_HEALTH_READ,
                     PermissionCatalog.JOBS_READ,
                 ):
@@ -1428,6 +1469,17 @@ class AuthService:
                         raise PermissionError(
                             f"Operador não possui autorização sobre a biblioteca '{lid}'."
                         )
+                    for sc in scopes:
+                        if sc in (
+                            PermissionCatalog.MCP_ACCESS,
+                            PermissionCatalog.SYSTEM_HEALTH_READ,
+                            PermissionCatalog.JOBS_READ,
+                        ):
+                            continue
+                        if not self.pdp.evaluate(created_by, sc, node).allowed:
+                            raise PermissionError(
+                                f"Operador não possui permissão delegável '{sc}' na biblioteca '{lid}'."
+                            )
 
         svc = ServiceAccount(
             name=name,
@@ -1470,6 +1522,9 @@ class AuthService:
         svc = self.service_accounts.get(service_account_id)
         if not svc:
             raise KeyError("Conta de serviço não encontrada.")
+
+        # 1. Valida integralmente TODOS os campos antes de qualquer mutação (tudo ou nada)
+        next_scopes = set(svc.scopes)
         if scopes is not None:
             if not scopes:
                 raise ValueError("Escopos não podem ficar vazios.")
@@ -1478,35 +1533,123 @@ class AuthService:
                 raise ValueError(f"Escopos desconhecidos: {sorted(unknown)}")
             if set(scopes) & SERVICE_ACCOUNT_FORBIDDEN_SCOPES:
                 raise PermissionError("Escopos administrativos não permitidos em conta de serviço.")
-            svc.scopes = set(scopes)
-            for t_hash, tok in list(self.api_tokens_by_hash.items()):
-                if tok.service_account_id == service_account_id:
-                    tok.scopes &= set(scopes)
-                    self.api_tokens_by_hash[t_hash] = tok
+            next_scopes = set(scopes)
+
+        next_libs = set(svc.library_ids)
         if library_ids is not None:
-            clean_libs = {lid for lid in library_ids if lid}
-            if library_service is not None and clean_libs:
+            next_libs = {lid for lid in library_ids if lid}
+            if library_service is not None and next_libs:
                 libs = getattr(library_service, "libraries", {}) or {}
-                for lid in clean_libs:
+                for lid in next_libs:
                     lib = libs.get(lid)
                     if lib is None or getattr(lib, "deleted_at", None) is not None:
                         raise ValueError(f"Biblioteca inexistente: {lid}")
-            svc.library_ids = clean_libs
-        if active is not None:
-            svc.active = bool(active)
-            if not svc.active:
-                self.revoke_service_account(service_account_id, actor_id=actor_id)
-                return self.service_accounts[service_account_id]
-        self.service_accounts[svc.id] = svc
+
+        next_active = svc.active if active is None else bool(active)
+
+        # 2. Validação de delegação pelo operador (para escopos ou bibliotecas adicionadas/alteradas)
+        actor_is_super = self.pdp.is_superadmin(actor_id)
+        if not actor_is_super:
+            if not self.pdp.evaluate(actor_id, PermissionCatalog.API_TOKENS_CREATE).allowed:
+                raise PermissionError("Operador não possui permissão para gerenciar contas de serviço.")
+            added_libs = next_libs - set(svc.library_ids)
+            check_libs = next_libs if (scopes is not None or added_libs) else set()
+            for sc in next_scopes:
+                if sc in (
+                    PermissionCatalog.MCP_ACCESS,
+                    PermissionCatalog.SYSTEM_HEALTH_READ,
+                    PermissionCatalog.JOBS_READ,
+                ):
+                    if not self.pdp.evaluate(actor_id, sc).allowed:
+                        raise PermissionError(
+                            f"Operador não possui permissão delegável '{sc}' no sistema."
+                        )
+            for lid in check_libs:
+                if library_service is not None:
+                    node = library_service.library_node(lid)  # type: ignore[attr-defined]
+                    if not self.pdp.evaluate(actor_id, PermissionCatalog.LIBRARIES_READ, node).allowed:
+                        raise PermissionError(
+                            f"Operador não possui autorização sobre a biblioteca '{lid}'."
+                        )
+                    for sc in next_scopes:
+                        if sc in (
+                            PermissionCatalog.MCP_ACCESS,
+                            PermissionCatalog.SYSTEM_HEALTH_READ,
+                            PermissionCatalog.JOBS_READ,
+                        ):
+                            continue
+                        if not self.pdp.evaluate(actor_id, sc, node).allowed:
+                            raise PermissionError(
+                                f"Operador não pode delegar '{sc}' na biblioteca '{lid}'."
+                            )
+
+        # 3. Persiste conta e tokens juntos de forma consistente (incluindo revogação quando active=False)
+        will_deactivate = active is not None and not next_active
+        updated_svc = svc.model_copy(
+            update={
+                "scopes": next_scopes,
+                "library_ids": next_libs,
+                "active": next_active,
+            }
+        )
+        matching_tokens = [
+            tok
+            for tok in self.api_tokens_by_hash.values()
+            if tok.service_account_id == service_account_id
+        ]
+        revoked_count = 0
+        updated_tokens: list[ApiToken] = []
+        for tok in matching_tokens:
+            new_tok_scopes = tok.scopes & next_scopes if scopes is not None else set(tok.scopes)
+            new_revoked = True if will_deactivate else tok.revoked
+            if will_deactivate and not tok.revoked:
+                revoked_count += 1
+            if new_tok_scopes != tok.scopes or new_revoked != tok.revoked:
+                updated_tokens.append(
+                    tok.model_copy(update={"scopes": new_tok_scopes, "revoked": new_revoked})
+                )
+
+        if self._backend is not None:
+            from open_notebook.database.state_store import (
+                _prepare_payload,
+                to_record_id,
+            )
+
+            srid = to_record_id("service_account", updated_svc.id)
+            sdata = _prepare_payload("service_account", updated_svc.model_dump(mode="python"))
+            params: Dict[str, Any] = {"srid": srid, "sdata": sdata}
+            stmts = ["BEGIN TRANSACTION;", "UPSERT $srid CONTENT $sdata;"]
+            for idx, utok in enumerate(updated_tokens):
+                trid_key = f"trid_{idx}"
+                tdata_key = f"tdata_{idx}"
+                params[trid_key] = to_record_id("api_token", utok.id)
+                params[tdata_key] = _prepare_payload("api_token", utok.model_dump(mode="python"))
+                stmts.append(f"UPSERT ${trid_key} CONTENT ${tdata_key};")
+            stmts.append("COMMIT TRANSACTION;")
+            self._backend.query_with_retry("\n".join(stmts), params)
+        else:
+            for utok in updated_tokens:
+                self.api_tokens_by_hash[utok.token_hash] = utok
+            self.service_accounts[updated_svc.id] = updated_svc
+
+        if will_deactivate:
+            self.audit.record(
+                action="integrations.service_account.revoke",
+                resource_type="service_account",
+                resource_id=service_account_id,
+                outcome="success",
+                actor_id=actor_id,
+                details={"revoked_tokens": revoked_count},
+            )
         self.audit.record(
             action="integrations.service_account.update",
             resource_type="service_account",
-            resource_id=svc.id,
+            resource_id=updated_svc.id,
             outcome="success",
             actor_id=actor_id,
-            details={"library_ids": sorted(svc.library_ids), "active": svc.active},
+            details={"library_ids": sorted(updated_svc.library_ids), "active": updated_svc.active},
         )
-        return svc
+        return updated_svc
 
     def revoke_service_account(self, service_account_id: str, *, actor_id: str) -> int:
         svc = self.service_accounts.get(service_account_id)

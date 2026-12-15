@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import aclosing
 from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -91,6 +92,7 @@ async def search_v1(
         tags=payload.tags,
         limit=payload.limit,
         require_external_compatible=payload.require_external_compatible,
+        token_scopes=actor.token_scopes,
     )
     return {
         "total": len(hits),
@@ -164,6 +166,7 @@ async def execute_chat_v1(
             session_id=payload.session_id,
             question=payload.question,
             query_embedding=query_embedding,
+            token_scopes=actor.token_scopes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -175,7 +178,10 @@ async def execute_chat_v1(
         cred = rt.ai_client.credentials.get(payload.credential_id)
         if not cred:
             raise HTTPException(status_code=404, detail="Credencial de IA não encontrada.")
-        cred_is_local = cred.provider.strip().lower() in rt.egress_guard.LOCAL_PROVIDERS
+        norm_prov = cred.provider.strip().lower()
+        if norm_prov in ("local_whisper", "local_embeddings"):
+            raise HTTPException(status_code=400, detail=f"Provedor '{norm_prov}' não suporta chat.")
+        cred_is_local = norm_prov == "ollama"
         if not cred_is_local:
             require_permission(rt, actor, PermissionCatalog.AI_CHAT_EXTERNAL)
         # RG05-016: revalida classificação e política efetivas no momento do envio
@@ -309,6 +315,7 @@ async def execute_chat_stream_v1(
             session_id=payload.session_id,
             question=payload.question,
             query_embedding=query_embedding,
+            token_scopes=actor.token_scopes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -320,7 +327,10 @@ async def execute_chat_stream_v1(
         cred = rt.ai_client.credentials.get(payload.credential_id)
         if not cred:
             raise HTTPException(status_code=404, detail="Credencial de IA não encontrada.")
-        cred_is_local = cred.provider.strip().lower() in rt.egress_guard.LOCAL_PROVIDERS
+        norm_prov = cred.provider.strip().lower()
+        if norm_prov in ("local_whisper", "local_embeddings"):
+            raise HTTPException(status_code=400, detail=f"Provedor '{norm_prov}' não suporta chat.")
+        cred_is_local = norm_prov == "ollama"
         if not cred_is_local:
             require_permission(rt, actor, PermissionCatalog.AI_CHAT_EXTERNAL)
         classes = [rt.library.effective_classification(h.document_id) for h in hits]
@@ -373,10 +383,15 @@ async def execute_chat_stream_v1(
         )
 
     async def event_generator():
-        nonlocal hits
+        nonlocal hits, grounded_prompt
         has_grounded_evidence = any(
             h.lexical_score > 0.0 or h.vector_score >= 0.35 for h in hits
         )
+        is_library_only = rt.chat.sessions[payload.session_id].mode == "library_only"
+        insufficient_evidence = (not hits or not has_grounded_evidence) and is_library_only
+        if insufficient_evidence:
+            hits = []
+
         yield _sse_event(
             {
                 "type": "metadata",
@@ -389,8 +404,7 @@ async def execute_chat_stream_v1(
         )
 
         collected: List[str] = []
-        if (not hits or not has_grounded_evidence) and rt.chat.sessions[payload.session_id].mode == "library_only":
-            hits = []
+        if insufficient_evidence:
             no_ev = (
                 "As fontes autorizadas selecionadas não contêm evidências suficientes para "
                 "responder a esta pergunta."
@@ -399,52 +413,94 @@ async def execute_chat_stream_v1(
             yield _sse_event({"type": "token", "delta": no_ev})
         elif provider_used == "ollama":
             try:
-                async for delta in rt.ai_client.stream_ollama_chat(
-                    base_url=base_url,
-                    model=model_used,
-                    prompt=grounded_prompt,
-                    user_id=actor.actor_id,
-                ):
-                    if await request.is_disconnected():
-                        return
-                    collected.append(delta)
-                    yield _sse_event({"type": "token", "delta": delta})
+                async with aclosing(
+                    rt.ai_client.stream_ollama_chat(
+                        base_url=base_url,
+                        model=model_used,
+                        prompt=grounded_prompt,
+                        user_id=actor.actor_id,
+                    )
+                ) as stream_it:
+                    async for delta in stream_it:
+                        if await request.is_disconnected():
+                            return
+                        collected.append(delta)
+                        yield _sse_event({"type": "token", "delta": delta})
             except Exception as exc:
                 yield _sse_event(
                     {
                         "type": "error",
                         "status": 503,
-                        "detail": f"Serviço local Ollama indisponível ({type(exc).__name__}).",
+                        "detail": f"Serviço local Ollama indisponível ou interrompido ({type(exc).__name__}).",
                     }
                 )
                 return
         else:
-            if cfg is None:
+            if cfg is None or not payload.credential_id:
                 yield _sse_event({"type": "error", "status": 400, "detail": "Configuração do provedor ausente."})
                 return
             try:
-                # Provedores externos através do gateway síncrono não transmitem chunks parciais
+                # Revalidação estrita no ponto de envio para bloquear reclassificação concorrente (RG05.2 1.8)
+                live_classes = [rt.library.effective_classification(h.document_id) for h in hits]
+                live_ext_allowed = all(
+                    rt.library.effective_privacy_policy(h.document_id).external_query_allowed
+                    for h in hits
+                )
+                cfg_live, dlp_live = rt.ai_client.resolve_isolated_config(
+                    credential_id=payload.credential_id,
+                    model=model_used,
+                    user_id=actor.actor_id,
+                    library_ids=sorted({h.library_id for h in hits}),
+                    classifications=live_classes,
+                    resource_external_allowed=live_ext_allowed,
+                    user_approved_transfer=payload.user_approved_external,
+                    payload_text=grounded_prompt,
+                )
+                prompt_to_send = dlp_live.redacted_text or grounded_prompt
                 ans = await rt.ai_client.execute_external_chat(
-                    cfg,
-                    prompt=grounded_prompt,
+                    cfg_live,
+                    prompt=prompt_to_send,
                     user_id=actor.actor_id,
                 )
                 collected.append(ans)
                 yield _sse_event({"type": "token", "delta": ans})
+            except PermissionError as exc:
+                yield _sse_event({"type": "error", "status": 403, "detail": str(exc)})
+                return
             except Exception as exc:
                 yield _sse_event({"type": "error", "status": 502, "detail": str(exc)})
                 return
 
         answer_text = "".join(collected)
-        u_msg, a_msg = rt.chat.record_turn(
-            actor_id=actor.actor_id,
-            session_id=payload.session_id,
-            question=payload.question,
-            answer=answer_text,
-            hits=hits,
-            provider_used=provider_used,
-            model_used=model_used,
-        )
+        if not answer_text.strip():
+            yield _sse_event(
+                {
+                    "type": "error",
+                    "status": 502,
+                    "detail": "Modelo encerrou geração sem produzir conteúdo útil.",
+                }
+            )
+            return
+
+        try:
+            u_msg, a_msg = rt.chat.record_turn(
+                actor_id=actor.actor_id,
+                session_id=payload.session_id,
+                question=payload.question,
+                answer=answer_text,
+                hits=hits,
+                provider_used=provider_used,
+                model_used=model_used,
+            )
+        except Exception as exc:
+            yield _sse_event(
+                {
+                    "type": "error",
+                    "status": 500,
+                    "detail": f"Falha ao persistir turno da conversa; a resposta não foi salva ({type(exc).__name__}).",
+                }
+            )
+            return
         yield _sse_event(
             {
                 "type": "done",
@@ -457,7 +513,7 @@ async def execute_chat_stream_v1(
         event_generator(),
         media_type="text/event-stream; charset=utf-8",
         headers={
-            "Cache-Control": "no-cache, no-transform",
+            "Cache-Control": "no-store, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },

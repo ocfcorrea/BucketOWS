@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import socket
 import struct
@@ -20,6 +21,7 @@ class QuarantineStatus(str, Enum):
     SUSPICIOUS = "suspicious"
     BLOCKED = "blocked"
     VALIDATION_ERROR = "validation_error"
+    PENDING_DELETE = "pending_delete"
 
 
 class QuarantineSecurityError(ValueError):
@@ -297,8 +299,9 @@ class QuarantinePipeline:
                 or "500"
             )
             try:
-                mb = max(1.0, float(raw_mb))
-            except ValueError:
+                parsed = float(raw_mb)
+                mb = parsed if (math.isfinite(parsed) and parsed > 0) else 500.0
+            except (ValueError, OverflowError):
                 mb = 500.0
             self.max_upload_bytes = int(mb * 1024 * 1024)
         else:
