@@ -16,10 +16,10 @@ RUN python -m venv /app/.venv \
     pydantic==2.12.5 \
     httpx==0.28.1 \
     argon2-cffi==25.1.0 \
-    cryptography==46.0.5 \
-    pyotp==2.9.0 \
+    cryptography==50.0.0 \
+    pyotp==2.12.5 \
     beautifulsoup4==4.14.3 \
-    python-dotenv==1.2.1 \
+    python-dotenv==1.2.2 \
     surrealdb==1.0.8 \
     loguru==0.7.3
 
