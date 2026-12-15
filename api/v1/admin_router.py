@@ -650,18 +650,21 @@ async def backup_quiesce_acquire(
     x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
     ttl_seconds: int = Query(default=180, ge=15, le=900),
     holder: str = Query(default="bucketows-backup"),
+    owner_token: Optional[str] = Query(default=None),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     _verify_backup_coord_token(x_backup_coord_token)
     try:
-        until = rt.acquire_backup_quiesce(holder=holder, ttl_seconds=ttl_seconds)
+        lease = rt.acquire_backup_quiesce_lease(
+            holder=holder, ttl_seconds=ttl_seconds, owner_token=owner_token
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except BackupLockConflictError as exc:
         rt.audit.record(
             action="backup.quiesce.conflict",
-            resource_type="system_flag",
-            resource_id="system_flag:singleton",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
             outcome="denied",
             actor_id=holder,
             reason=str(exc),
@@ -669,16 +672,19 @@ async def backup_quiesce_acquire(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     rt.audit.record(
         action="backup.quiesce.acquire",
-        resource_type="system_flag",
-        resource_id="system_flag:singleton",
+        resource_type="backup_lock",
+        resource_id="backup_lock:singleton",
         outcome="success",
         actor_id=holder,
-        details={"ttl_seconds": ttl_seconds},
+        details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
     )
     return {
         "quiesce_active": True,
-        "holder": holder,
-        "until": until.isoformat(),
+        "holder": lease.holder,
+        "owner_token": lease.owner_token,
+        "fencing_token": lease.fencing_token,
+        "version": lease.version,
+        "until": lease.expires_at.isoformat(),
     }
 
 
@@ -687,18 +693,25 @@ async def backup_quiesce_renew(
     x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
     ttl_seconds: int = Query(default=180, ge=15, le=900),
     holder: str = Query(default="bucketows-backup"),
+    owner_token: Optional[str] = Query(default=None),
+    fencing_token: Optional[int] = Query(default=None),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     _verify_backup_coord_token(x_backup_coord_token)
     try:
-        until = rt.renew_backup_quiesce(holder=holder, ttl_seconds=ttl_seconds)
+        lease = rt.renew_backup_quiesce_lease(
+            holder=holder,
+            ttl_seconds=ttl_seconds,
+            owner_token=owner_token,
+            fencing_token=fencing_token,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except BackupLockConflictError as exc:
         rt.audit.record(
             action="backup.quiesce.renew_failed",
-            resource_type="system_flag",
-            resource_id="system_flag:singleton",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
             outcome="denied",
             actor_id=holder,
             reason=str(exc),
@@ -706,16 +719,19 @@ async def backup_quiesce_renew(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     rt.audit.record(
         action="backup.quiesce.renew",
-        resource_type="system_flag",
-        resource_id="system_flag:singleton",
+        resource_type="backup_lock",
+        resource_id="backup_lock:singleton",
         outcome="success",
         actor_id=holder,
-        details={"ttl_seconds": ttl_seconds},
+        details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
     )
     return {
         "quiesce_active": True,
-        "holder": holder,
-        "until": until.isoformat(),
+        "holder": lease.holder,
+        "owner_token": lease.owner_token,
+        "fencing_token": lease.fencing_token,
+        "version": lease.version,
+        "until": lease.expires_at.isoformat(),
     }
 
 
@@ -723,18 +739,22 @@ async def backup_quiesce_renew(
 async def backup_quiesce_release(
     x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
     holder: str = Query(default="bucketows-backup"),
+    owner_token: Optional[str] = Query(default=None),
+    fencing_token: Optional[int] = Query(default=None),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     _verify_backup_coord_token(x_backup_coord_token)
     try:
-        released = rt.release_backup_quiesce(holder=holder)
+        released = rt.release_backup_quiesce(
+            holder=holder, owner_token=owner_token, fencing_token=fencing_token
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except BackupLockOwnershipError as exc:
         rt.audit.record(
             action="backup.quiesce.release_denied",
-            resource_type="system_flag",
-            resource_id="system_flag:singleton",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
             outcome="denied",
             actor_id=holder,
             reason=str(exc),
@@ -742,10 +762,10 @@ async def backup_quiesce_release(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     rt.audit.record(
         action="backup.quiesce.release",
-        resource_type="system_flag",
-        resource_id="system_flag:singleton",
+        resource_type="backup_lock",
+        resource_id="backup_lock:singleton",
         outcome="success",
         actor_id=holder,
-        details={"released": released},
+        details={"released": released, "fencing_token": fencing_token},
     )
     return {"quiesce_active": False, "released": released, "holder": holder}

@@ -25,6 +25,8 @@ BACKUP_FAIL_ON_BUSY="${BACKUP_FAIL_ON_BUSY:-true}"
 RAND_SUFFIX="$(head -c 4 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' || printf '%08x' "$$")"
 HOLDER_ID="${BACKUP_LOCK_HOLDER:-bucketows-backup-${STAMP}-$$-${RAND_SUFFIX}}"
 QUIESCE_HELD="false"
+OWNER_TOKEN=""
+FENCING_TOKEN=""
 QUIESCE_RENEW_PID=""
 QUIESCE_LOST_FILE="$STAGING/.quiesce_lost"
 
@@ -35,7 +37,7 @@ cleanup() {
     wait "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
   fi
   if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
-    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
+    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}&owner_token=${OWNER_TOKEN}&fencing_token=${FENCING_TOKEN}" \
       -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" >/dev/null 2>&1 || true
   fi
   rm -rf "$STAGING"
@@ -45,7 +47,7 @@ trap cleanup EXIT INT TERM
 
 mkdir -p "$STAGING" /backup/manifests
 
-# 1. Coordenação exclusiva de gravações (quiesce) com renovação contínua durante o snapshot
+# 1. Coordenação exclusiva de gravações (quiesce) com fencing token e renovação contínua durante o snapshot
 if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
   if [[ -z "$BACKUP_COORD_TOKEN" ]]; then
     echo "ERRO CRÍTICO: BACKUP_QUIESCE_URL definido sem BACKUP_COORD_TOKEN." >&2
@@ -56,6 +58,12 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
     "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/quiesce?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
     -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
   if [[ "$QUIESCE_HTTP_CODE" == "200" ]]; then
+    OWNER_TOKEN="$(jq -r '.owner_token // empty' "$STAGING/quiesce_acquire.json")"
+    FENCING_TOKEN="$(jq -r '.fencing_token // empty' "$STAGING/quiesce_acquire.json")"
+    if [[ -z "$OWNER_TOKEN" || -z "$FENCING_TOKEN" ]]; then
+      echo "ERRO CRÍTICO: Resposta de /quiesce sem owner_token ou fencing_token válidos." >&2
+      exit 1
+    fi
     QUIESCE_HELD="true"
     (
       trap 'exit 0' TERM INT
@@ -63,7 +71,7 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
         sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" &
         wait $! || exit 0
         RENEW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&owner_token=${OWNER_TOKEN}&fencing_token=${FENCING_TOKEN}" \
           -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
         if [[ "$RENEW_CODE" != "200" ]]; then
           echo "ERRO CRÍTICO: Renovação da trava de backup falhou (HTTP ${RENEW_CODE}); consistência comprometida." >&2

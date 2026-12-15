@@ -115,6 +115,7 @@ if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
   # Pós-restauração segura: invalida sessões anteriores, limpa lock de quiesce capturado no dump e reaplica tombstones
   printf "%s\n" \
     "UPDATE user_session SET revoked = true, revoked_reason = 'backup_restore' WHERE revoked = false;" \
+    "UPDATE backup_lock:singleton SET lock_state = 'released', holder = NONE, owner_token = NONE, acquired_at = NONE, expires_at = NONE;" \
     "UPDATE system_flag:singleton SET backup_quiesce_until = NONE, backup_quiesce_holder = NONE;" \
     "DELETE FROM document WHERE id IN (SELECT VALUE target_id FROM deletion_tombstone WHERE target_type = 'document');" | \
     surreal sql \

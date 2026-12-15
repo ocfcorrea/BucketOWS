@@ -65,20 +65,38 @@ class BucketOWSTranscriberWorker:
     def _is_backup_quiesce_active(self) -> bool:
         if self.backend is None:
             return False
-        row = self.backend.get_by_id("system_flag:singleton")
-        if not row:
-            return False
-        raw_until = row.get("backup_quiesce_until")
-        if not raw_until:
-            return False
-        until = (
-            datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
-            if not isinstance(raw_until, datetime)
-            else raw_until
-        )
-        if until.tzinfo is None:
-            until = until.replace(tzinfo=timezone.utc)
-        return until > datetime.now(timezone.utc)
+        try:
+            row = self.backend.get_by_id("backup_lock:singleton", table="backup_lock")
+            if row:
+                state = str(row.get("lock_state") or "released")
+                raw_until = row.get("expires_at")
+                if state not in ("active", "pending") or not raw_until:
+                    return False
+                until = (
+                    datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+                    if not isinstance(raw_until, datetime)
+                    else raw_until
+                )
+                if until.tzinfo is None:
+                    until = until.replace(tzinfo=timezone.utc)
+                return until > datetime.now(timezone.utc)
+            legacy = self.backend.get_by_id("system_flag:singleton")
+            if not legacy:
+                return False
+            raw_until = legacy.get("backup_quiesce_until")
+            if not raw_until:
+                return False
+            until = (
+                datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+                if not isinstance(raw_until, datetime)
+                else raw_until
+            )
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=timezone.utc)
+            return until > datetime.now(timezone.utc)
+        except Exception as exc:
+            logger.warning("Erro ao consultar estado de backup_lock no transcriber (falha segura): {}", exc)
+            return True
 
     async def process_one_job(self) -> bool:
         if await asyncio.to_thread(self._is_backup_quiesce_active):
