@@ -40,6 +40,39 @@ export function useAuth() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasHydrated, authRequired])
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const syncLogout = () => {
+      useAuthStore.setState({
+        isAuthenticated: false,
+        user: null,
+        permissions: [],
+        lastAuthCheck: null,
+        authInitialized: true,
+      })
+      router.push('/login')
+    }
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === 'bucketows-auth-sync') {
+        syncLogout()
+      }
+    }
+    window.addEventListener('storage', onStorage)
+    let bc: BroadcastChannel | null = null
+    if ('BroadcastChannel' in window) {
+      bc = new BroadcastChannel('bucketows-auth')
+      bc.onmessage = (ev) => {
+        if (ev.data?.type === 'logout') {
+          syncLogout()
+        }
+      }
+    }
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      bc?.close()
+    }
+  }, [router])
+
   const handleLogin = async (username: string, password: string, totpCode?: string) => {
     const success = await login(username, password, totpCode)
     if (success) {
@@ -69,8 +102,11 @@ export function useAuth() {
   }
 
   const handleLogout = async () => {
-    await logout()
-    router.push('/login')
+    const ok = await logout()
+    if (ok) {
+      router.push('/login')
+    }
+    return ok
   }
 
   return {

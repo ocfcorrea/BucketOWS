@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Dict, Optional
@@ -56,6 +57,44 @@ class KeyRing:
         self.keys[key_id] = derive_aes256_key(master_secret, key_id)
         if make_active:
             self.active_key_id = key_id
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        active_secret: str,
+        active_key_id: Optional[str] = None,
+        previous_raw: Optional[str] = None,
+    ) -> "KeyRing":
+        """Constrói `KeyRing` a partir da chave ativa e chaves anteriores para rotação sem downtime."""
+        kid = (active_key_id or os.environ.get("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID") or "k1").strip() or "k1"
+        raw_prev = (
+            previous_raw
+            if previous_raw is not None
+            else os.environ.get("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS", "")
+        ).strip()
+        prev_map: Dict[str, str] = {}
+        if raw_prev:
+            if raw_prev.startswith("{"):
+                parsed = json.loads(raw_prev)
+                if not isinstance(parsed, dict):
+                    raise ValueError("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS JSON inválido.")
+                for k, v in parsed.items():
+                    if str(k).strip() and str(v).strip():
+                        prev_map[str(k).strip()] = str(v).strip()
+            else:
+                for entry in raw_prev.split(","):
+                    item = entry.strip()
+                    if not item or ":" not in item:
+                        continue
+                    pk, pv = item.split(":", 1)
+                    if pk.strip() and pv.strip():
+                        prev_map[pk.strip()] = pv.strip()
+        return cls.from_master_secret(
+            master_secret=active_secret,
+            active_key_id=kid,
+            previous_secrets=prev_map or None,
+        )
 
 
 class SecretCipher:

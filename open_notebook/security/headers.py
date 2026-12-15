@@ -2,16 +2,142 @@
 
 from __future__ import annotations
 
+import hmac
+import ipaddress
 import os
+import re
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass
-from typing import Deque, Dict, Optional, Tuple
+from typing import Callable, Deque, Dict, Iterable, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 from fastapi import Request
+from loguru import logger
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
+
+_SENSITIVE_PARAM_RE = re.compile(
+    r"(?i)\b(owner_token|fencing_token|csrf_token|bootstrap_token|access_token|refresh_token|password|secret|token)=([^&\s]+)"
+)
+_AUTH_HEADER_RE = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+")
+
+
+def redact_sensitive_text(value: str) -> str:
+    """Remove segredos comuns (tokens em query string, Bearer, senhas) antes de gravar logs."""
+    masked = _SENSITIVE_PARAM_RE.sub(r"\1=[REDACTED]", value)
+    return _AUTH_HEADER_RE.sub(r"\1[REDACTED]", masked)
+
+
+def _parse_trusted_proxy_networks(raw: Optional[str] = None) -> List[ipaddress._BaseNetwork]:
+    spec = (raw if raw is not None else os.environ.get("TRUSTED_PROXY_IPS", "")).strip()
+    if not spec:
+        return []
+    networks: List[ipaddress._BaseNetwork] = []
+    for item in spec.split(","):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        if candidate in ("*", "0.0.0.0/0", "::/0"):
+            logger.warning("TRUSTED_PROXY_IPS não aceita wildcard '{}'; ignorado por segurança.", candidate)
+            continue
+        try:
+            networks.append(ipaddress.ip_network(candidate, strict=False))
+        except ValueError:
+            logger.warning("Entrada inválida em TRUSTED_PROXY_IPS ignorada: '{}'.", candidate)
+    return networks
+
+
+def _is_trusted_proxy_peer(request: Request, trusted: List[ipaddress._BaseNetwork]) -> bool:
+    if not trusted:
+        return False
+    peer = request.client.host if request.client and request.client.host else ""
+    if not peer:
+        return False
+    try:
+        peer_addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return False
+    return any(peer_addr in net for net in trusted)
+
+
+def resolve_client_ip(request: Request) -> str:
+    """Resolve IP real do cliente confiando em X-Forwarded-For somente de proxies confiáveis explícitos."""
+    peer = request.client.host if request.client and request.client.host else "127.0.0.1"
+    trusted = _parse_trusted_proxy_networks()
+    if not _is_trusted_proxy_peer(request, trusted):
+        return peer
+
+    xff = request.headers.get("x-forwarded-for", "")
+    if xff:
+        hops = [h.strip() for h in xff.split(",") if h.strip()]
+        for raw_hop in reversed(hops):
+            try:
+                hop_addr = ipaddress.ip_address(raw_hop)
+            except ValueError:
+                continue
+            if any(hop_addr in net for net in trusted):
+                continue
+            return str(hop_addr)
+        if hops:
+            try:
+                return str(ipaddress.ip_address(hops[0]))
+            except ValueError:
+                pass
+
+    x_real = request.headers.get("x-real-ip", "").strip()
+    if x_real:
+        try:
+            return str(ipaddress.ip_address(x_real))
+        except ValueError:
+            pass
+    return peer
+
+
+def _extract_origin(value: Optional[str]) -> Optional[str]:
+    if not value:
+        return None
+    parsed = urlparse(value.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+
+def _allowed_origins_for_request(
+    request: Request,
+    extra_origins: Iterable[str] = (),
+) -> Set[str]:
+    allowed: Set[str] = set()
+    for env_name in ("PUBLIC_ORIGIN", "APP_BASE_URL", "ALLOWED_ORIGINS"):
+        raw = os.environ.get(env_name, "").strip()
+        if not raw:
+            continue
+        for part in raw.split(","):
+            origin = _extract_origin(part)
+            if origin:
+                allowed.add(origin)
+    for item in extra_origins:
+        origin = _extract_origin(item)
+        if origin:
+            allowed.add(origin)
+    host = request.headers.get("host", "").strip().lower()
+    if host:
+        scheme = request.url.scheme.lower()
+        if scheme in ("http", "https"):
+            allowed.add(f"{scheme}://{host}")
+        # Permite https quando proxy termina TLS externamente
+        allowed.add(f"https://{host}")
+    if _is_trusted_proxy_peer(request, _parse_trusted_proxy_networks()):
+        xf_host = request.headers.get("x-forwarded-host", "").split(",", 1)[0].strip().lower()
+        xf_proto = request.headers.get("x-forwarded-proto", "").split(",", 1)[0].strip().lower()
+        if xf_host:
+            proto = xf_proto if xf_proto in ("http", "https") else request.url.scheme.lower()
+            if proto in ("http", "https"):
+                extracted = _extract_origin(f"{proto}://{xf_host}")
+                if extracted:
+                    allowed.add(extracted)
+    return allowed
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -56,7 +182,7 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 
 class CSRFProtectionMiddleware(BaseHTTPMiddleware):
-    """Proteção CSRF para requisições autenticadas por cookie em métodos mutáveis."""
+    """Proteção CSRF vinculada à sessão + validação de Origin/Referer em métodos mutáveis."""
 
     SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
     EXEMPT_PATHS = frozenset(
@@ -67,26 +193,76 @@ class CSRFProtectionMiddleware(BaseHTTPMiddleware):
         }
     )
 
-    def __init__(self, app: ASGIApp, cookie_name: str = "bucketows_session") -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        cookie_name: str = "bucketows_session",
+        *,
+        session_csrf_resolver: Optional[Callable[[str], Optional[str]]] = None,
+        allowed_origins: Iterable[str] = (),
+    ) -> None:
         super().__init__(app)
         self.cookie_name = cookie_name
+        self.session_csrf_resolver = session_csrf_resolver
+        self.allowed_origins = tuple(allowed_origins)
+
+    def _origin_is_forbidden(self, request: Request) -> bool:
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return True
+
+        allowed = _allowed_origins_for_request(request, self.allowed_origins)
+        raw_origin = request.headers.get("origin")
+        if raw_origin is not None:
+            if raw_origin.strip().lower() == "null":
+                return True
+            parsed_origin = _extract_origin(raw_origin)
+            if not parsed_origin or parsed_origin not in allowed:
+                return True
+
+        raw_referer = request.headers.get("referer")
+        if raw_origin is None and raw_referer:
+            parsed_ref = _extract_origin(raw_referer)
+            if not parsed_ref or parsed_ref not in allowed:
+                return True
+        return False
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
-        if request.method in self.SAFE_METHODS or request.url.path in self.EXEMPT_PATHS:
+        if request.method in self.SAFE_METHODS:
+            return await call_next(request)
+
+        if self._origin_is_forbidden(request):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Origem da requisição mutável não autorizada (CSRF/Origin)."},
+            )
+
+        if request.url.path in self.EXEMPT_PATHS:
             return await call_next(request)
 
         # Só exige CSRF quando a autenticação utiliza cookie (tokens Bearer/API não sofrem CSRF)
-        has_session_cookie = bool(request.cookies.get(self.cookie_name))
-        if has_session_cookie:
+        session_cookie = request.cookies.get(self.cookie_name)
+        if session_cookie:
             csrf_cookie = request.cookies.get("bucketows_csrf")
             csrf_header = request.headers.get("X-CSRF-Token")
-            if not csrf_cookie or not csrf_header or csrf_cookie != csrf_header:
+            if (
+                not csrf_cookie
+                or not csrf_header
+                or not hmac.compare_digest(csrf_cookie, csrf_header)
+            ):
                 return JSONResponse(
                     status_code=403,
                     content={"detail": "Falha na validação CSRF da requisição."},
                 )
+            if self.session_csrf_resolver is not None:
+                expected_csrf = self.session_csrf_resolver(session_cookie)
+                if not expected_csrf or not hmac.compare_digest(csrf_header, expected_csrf):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"detail": "Token CSRF inválido ou não vinculado à sessão atual."},
+                    )
         return await call_next(request)
 
 
@@ -126,6 +302,22 @@ class LoginRateLimiter:
         while rec.timestamps and rec.timestamps[0] < cutoff:
             rec.timestamps.popleft()
 
+    def _prune_stale_maps(self, now: float) -> None:
+        if len(self._ip_attempts) > 4096:
+            stale_ips = [
+                k for k, rec in self._ip_attempts.items()
+                if rec.locked_until <= now and not rec.timestamps
+            ]
+            for k in stale_ips:
+                self._ip_attempts.pop(k, None)
+        if len(self._account_attempts) > 8192:
+            stale_accs = [
+                k for k, rec in self._account_attempts.items()
+                if rec.locked_until <= now and not rec.timestamps
+            ]
+            for k in stale_accs:
+                self._account_attempts.pop(k, None)
+
     def check_allowed(self, username: str, source_ip: str) -> Tuple[bool, int]:
         now = time.monotonic()
         ip_rec = self._ip_attempts[source_ip]
@@ -134,6 +326,7 @@ class LoginRateLimiter:
 
         self._prune(ip_rec, now)
         self._prune(acc_rec, now)
+        self._prune_stale_maps(now)
 
         if ip_rec.locked_until > now:
             return False, int(ip_rec.locked_until - now) + 1

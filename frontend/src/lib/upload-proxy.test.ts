@@ -68,14 +68,14 @@ describe('frontend-proxy probe route', () => {
 })
 
 describe('filesTooLargeForProxy', () => {
-  const big = fileOfSize('lecture.mp3', 150 * 1024 * 1024)
+  const big = fileOfSize('lecture.mp3', 550 * 1024 * 1024)
   const atLimit = fileOfSize('exact.mp3', PROXY_MAX_UPLOAD_BYTES)
   const justUnder = fileOfSize('under.mp3', PROXY_MAX_UPLOAD_BYTES - 2 * 1024 * 1024)
   const small = fileOfSize('notes.pdf', 2 * 1024 * 1024)
 
   it('keeps the limit in one place, matching next.config.ts', () => {
-    expect(PROXY_MAX_UPLOAD_MB).toBe(100)
-    expect(PROXY_MAX_UPLOAD_BYTES).toBe(100 * 1024 * 1024)
+    expect(PROXY_MAX_UPLOAD_MB).toBe(500)
+    expect(PROXY_MAX_UPLOAD_BYTES).toBe(500 * 1024 * 1024)
   })
 
   it('returns the files over the limit', () => {

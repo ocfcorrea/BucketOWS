@@ -1,5 +1,5 @@
 import apiClient from './client'
-import { getAuthToken } from '@/lib/auth-token'
+import { getCsrfToken } from '@/lib/auth-token'
 import {
   NotebookChatSession,
   NotebookChatSessionWithMessages,
@@ -98,13 +98,14 @@ export const chatApi = {
     data: SendNotebookChatMessageRequest,
     signal?: AbortSignal
   ) => {
-    const token = getAuthToken()
+    const csrf = getCsrfToken()
 
-    const response = await fetch('/api/chat/execute/stream', {
+    const response = await fetch('/api/v1/chats/execute/stream', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        ...(token && { Authorization: `Bearer ${token}` }),
+        ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
       },
       body: JSON.stringify(data),
       signal,

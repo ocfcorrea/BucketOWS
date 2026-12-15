@@ -1,31 +1,37 @@
 import apiClient from './client'
-import { getAuthToken } from '@/lib/auth-token'
+import { getCsrfToken } from '@/lib/auth-token'
 import { SearchRequest, SearchResponse, AskRequest } from '@/lib/types/search'
 
 export const searchApi = {
-  // Standard search (non-streaming)
+  // Standard search (API v1 isolada)
   search: async (params: SearchRequest) => {
-    const response = await apiClient.post<SearchResponse>('/search', params)
+    const response = await apiClient.post<SearchResponse>('/v1/search', params)
     return response.data
   },
 
-  // Ask with streaming (uses relative URL for Docker compatibility)
-  askKnowledgeBase: async (params: AskRequest, signal?: AbortSignal) => {
-    // Get auth token using the same logic as apiClient interceptor
-    const token = getAuthToken()
+  // Pergunta com streaming via sessão v1
+  askKnowledgeBase: async (params: AskRequest & { session_id?: string }, signal?: AbortSignal) => {
+    const csrf = getCsrfToken()
+    let sessionId = params.session_id
+    if (!sessionId) {
+      const sessResp = await apiClient.post<{ id: string }>('/v1/chats', {
+        title: (params.question || 'Consulta RAG').slice(0, 80),
+        mode: 'library_only',
+      })
+      sessionId = sessResp.data.id
+    }
 
-    // Use relative URL to leverage Next.js rewrites
-    // This works both in dev (Next.js proxy) and production (Docker network)
-    const url = '/api/search/ask'
-
-    // Use fetch with ReadableStream for SSE
-    const response = await fetch(url, {
+    const response = await fetch('/api/v1/chats/execute/stream', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        ...(token && { Authorization: `Bearer ${token}` })
+        ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
       },
-      body: JSON.stringify(params),
+      body: JSON.stringify({
+        session_id: sessionId,
+        question: params.question,
+      }),
       signal
     })
 

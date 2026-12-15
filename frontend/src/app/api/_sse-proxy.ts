@@ -1,6 +1,7 @@
 import type { NextRequest } from 'next/server'
 
 const INTERNAL_API_URL = process.env.INTERNAL_API_URL || 'http://localhost:5055'
+export const MAX_SSE_REQUEST_BYTES = Number(process.env.SSE_MAX_BODY_BYTES || 128 * 1024)
 
 const SSE_HEADERS = {
   'Content-Type': 'text/event-stream; charset=utf-8',
@@ -9,9 +10,63 @@ const SSE_HEADERS = {
   'X-Accel-Buffering': 'no',
 }
 
+class PayloadTooLargeError extends Error {}
+
+async function readBoundedBody(req: NextRequest, maxBytes: number): Promise<string> {
+  const declaredLen = req.headers.get('content-length')
+  if (declaredLen !== null) {
+    const n = Number(declaredLen)
+    if (Number.isFinite(n) && n > maxBytes) {
+      throw new PayloadTooLargeError(`Payload SSE excede o limite de ${maxBytes} bytes.`)
+    }
+  }
+  if (!req.body) {
+    return ''
+  }
+  const reader = req.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value) {
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined)
+          throw new PayloadTooLargeError(`Payload chunked SSE excede o limite de ${maxBytes} bytes.`)
+        }
+        chunks.push(value)
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const ch of chunks) {
+    merged.set(ch, offset)
+    offset += ch.byteLength
+  }
+  return new TextDecoder().decode(merged)
+}
+
 export async function sseProxy(req: NextRequest, upstreamPath: string) {
-  const body = await req.text()
+  let body: string
+  try {
+    body = await readBoundedBody(req, MAX_SSE_REQUEST_BYTES)
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return Response.json({ detail: err.message }, { status: 413 })
+    }
+    throw err
+  }
+
+  const cookie = req.headers.get('cookie')
+  const csrf = req.headers.get('x-csrf-token')
   const auth = req.headers.get('authorization')
+  const origin = req.headers.get('origin')
+  const referer = req.headers.get('referer')
 
   let upstream: Response
   try {
@@ -19,19 +74,18 @@ export async function sseProxy(req: NextRequest, upstreamPath: string) {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
+        ...(cookie ? { Cookie: cookie } : {}),
+        ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
         ...(auth ? { Authorization: auth } : {}),
+        ...(origin ? { Origin: origin } : {}),
+        ...(referer ? { Referer: referer } : {}),
         Accept: 'text/event-stream',
       },
       body,
       cache: 'no-store',
-      // Forward the browser's abort signal: without it, clicking Stop during
-      // the model's prefill (before the first byte) leaves the upstream request
-      // — and the generation behind it — running.
       signal: req.signal,
     })
   } catch (err) {
-    // A Stop during prefill aborts the fetch itself; the stream is over, not a
-    // route error. An empty body ends the client's reader quietly.
     if (req.signal.aborted) {
       return new Response('', { status: 200, headers: SSE_HEADERS })
     }

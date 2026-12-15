@@ -1,5 +1,5 @@
 import apiClient from './client'
-import { getAuthToken } from '@/lib/auth-token'
+import { getCsrfToken } from '@/lib/auth-token'
 import {
   SourceChatSession,
   SourceChatSessionWithMessages,
@@ -46,23 +46,20 @@ export const sourceChatApi = {
     await apiClient.delete(`/sources/${sourceId}/chat/sessions/${sessionId}`)
   },
 
-  // Messaging with streaming
+  // Messaging with streaming (via API v1 isolada)
   sendMessage: (sourceId: string, sessionId: string, data: SendMessageRequest) => {
-    // Get auth token using the same logic as apiClient interceptor
-    const token = getAuthToken()
-
-    // Use relative URL to leverage Next.js rewrites
-    // This works both in dev (Next.js proxy) and production (Docker network)
-    const url = `/api/sources/${sourceId}/chat/sessions/${sessionId}/messages`
-
-    // Use fetch with ReadableStream for SSE
-    return fetch(url, {
+    const csrf = getCsrfToken()
+    return fetch('/api/v1/chats/execute/stream', {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
-        ...(token && { 'Authorization': `Bearer ${token}` })
+        ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
       },
-      body: JSON.stringify(data)
+      body: JSON.stringify({
+        session_id: sessionId,
+        question: data.message,
+      })
     }).then(response => {
       if (!response.ok) {
         throw new Error(`HTTP error! status: ${response.status}`)

@@ -16,6 +16,8 @@ describe('GET /config', () => {
     process.env = { ...originalEnv }
     delete process.env.API_URL
     delete process.env.NEXT_PUBLIC_API_URL
+    process.env.ALLOW_DIRECT_API_PORT_AUTODETECT = 'true'
+    ;(process.env as Record<string, string | undefined>).NODE_ENV = 'test'
   })
 
   afterEach(() => {
@@ -25,6 +27,26 @@ describe('GET /config', () => {
   function makeRequest(headers: Record<string, string>) {
     return new NextRequest('http://ignored.example/config', { headers })
   }
+
+  it('defaults to same-origin /api when API_URL is unset and direct port autodetect is disabled', async () => {
+    delete process.env.ALLOW_DIRECT_API_PORT_AUTODETECT
+    const request = makeRequest({ host: 'notebook.example.com', 'x-forwarded-proto': 'https' })
+
+    const response = await GET(request)
+    const body = await response.json()
+
+    expect(body.apiUrl).toBe('/api')
+  })
+
+  it('never redirects to :5055 in production even if ALLOW_DIRECT_API_PORT_AUTODETECT=true', async () => {
+    ;(process.env as Record<string, string | undefined>).NODE_ENV = 'production'
+    const request = makeRequest({ host: 'notebook.example.com', 'x-forwarded-proto': 'https' })
+
+    const response = await GET(request)
+    const body = await response.json()
+
+    expect(body.apiUrl).toBe('/api')
+  })
 
   it('uses API_URL env var when explicitly set, ignoring headers', async () => {
     process.env.API_URL = 'https://configured.example.com'

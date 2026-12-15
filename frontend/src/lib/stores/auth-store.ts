@@ -34,7 +34,7 @@ interface AuthState {
     bootstrapToken?: string
   ) => Promise<boolean>
   login: (username: string, password: string, totpCode?: string) => Promise<boolean>
-  logout: () => Promise<void>
+  logout: () => Promise<boolean>
   checkAuth: () => Promise<boolean>
 }
 
@@ -169,12 +169,17 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
     try {
       const apiUrl = await getApiUrl()
       const csrf = getCsrfToken()
-      await fetch(`${apiUrl}/api/v1/auth/logout`, {
+      const resp = await fetch(`${apiUrl}/api/v1/auth/logout`, {
         method: 'POST',
         credentials: 'include',
         headers: csrf ? { 'X-CSRF-Token': csrf } : {},
       })
-    } finally {
+      if (!resp.ok && resp.status !== 401) {
+        set({
+          error: 'Não foi possível encerrar a sessão no servidor. Tente novamente.',
+        })
+        return false
+      }
       set({
         isAuthenticated: false,
         user: null,
@@ -183,6 +188,24 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
         error: null,
         authInitialized: true,
       })
+      if (typeof window !== 'undefined') {
+        try {
+          if ('BroadcastChannel' in window) {
+            const ch = new BroadcastChannel('bucketows-auth')
+            ch.postMessage({ type: 'logout', at: Date.now() })
+            ch.close()
+          }
+          window.localStorage?.setItem('bucketows-auth-sync', String(Date.now()))
+        } catch {
+          // Ignora indisponibilidade de BroadcastChannel/storage
+        }
+      }
+      return true
+    } catch {
+      set({
+        error: 'Erro de comunicação ao encerrar sessão; sua sessão pode continuar ativa.',
+      })
+      return false
     }
   },
 
