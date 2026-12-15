@@ -107,7 +107,7 @@ services:
 
   bucketows-web:
     ports:
-      - "127.0.0.1:${COOLIFY_TEST_WEB_PORT:-24000}:3000"
+      - "127.0.0.1:${COOLIFY_TEST_WEB_PORT:-24000}:${WEB_PORT:-3010}"
 
 volumes:
   test_db_data:

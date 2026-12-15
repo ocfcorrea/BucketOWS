@@ -1,6 +1,6 @@
 # BucketOWS — Implantação Integrada Completa para Coolify
 # Provisiona automaticamente todos os 14 serviços sem depender de redes externas manuais
-# ou banco externo pré-criado. Publicar EXCLUSIVAMENTE `bucketows-web` (porta 3000) no proxy do Coolify.
+# ou banco externo pré-criado. Publicar EXCLUSIVAMENTE `bucketows-web` (porta 3010, configurável via WEB_PORT) no proxy do Coolify.
 # NUNCA habilitar "Connect to Predefined Network" nos serviços internos.
 
 services:
@@ -318,7 +318,8 @@ services:
         - INTERNAL_API_URL=http://bucketows-api:5055
     environment:
       - NODE_ENV=production
-      - PORT=3000
+      - WEB_PORT=${WEB_PORT:-3010}
+      - PORT=${WEB_PORT:-3010}
       - API_URL=/api
       - INTERNAL_API_URL=http://bucketows-api:5055
       - APP_LOCALE=${APP_LOCALE:-pt-BR}
@@ -338,7 +339,7 @@ services:
       - /tmp:noexec,nosuid,size=64m
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "const port = process.env.PORT || process.env.WEB_PORT || '3010'; fetch('http://127.0.0.1:' + port + '/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 15s
       timeout: 5s
       retries: 10

@@ -22,7 +22,7 @@ Antes do **primeiro** deploy em produção (nunca executada automaticamente pelo
    ```
    O serviço `bucketows-init` utiliza bind mount com `create_host_path: false`, valida em `/proc/self/mountinfo` que `/storage-root` é um dispositivo distinto de `/`, confirma a existência de `.bucketows-storage-identity` e exige correspondência exata com `EXPECTED_STORAGE_ID` (falha segura caso o disco esteja desmontado).
 3. **Driver NVIDIA e NVIDIA Container Toolkit:** instalados no host para reserva da GPU NVIDIA T1000 (`4 GB VRAM`).
-4. **Isolamento de rede no Coolify:** **não** habilitar *Connect to Predefined Network* nos serviços internos (`api`, `db`, `ollama`, `clamav`, `worker`, `transcriber`, `egress`, `backup`); publicar no proxy reverso **exclusivamente** `bucketows-web` (porta interna `3000`).
+4. **Isolamento de rede no Coolify:** **não** habilitar *Connect to Predefined Network* nos serviços internos (`api`, `db`, `ollama`, `clamav`, `worker`, `transcriber`, `egress`, `backup`); publicar no proxy reverso HTTPS **exclusivamente** `bucketows-web` encaminhando para a porta interna `3010` (configurável via `WEB_PORT`).
 
 ## Segredos Obrigatórios e Independentes (`RELEASE-009`)
 

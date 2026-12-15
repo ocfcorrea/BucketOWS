@@ -105,7 +105,7 @@ O BucketOWS desacopla interface, API, workers de processamento, banco de dados, 
 ```mermaid
 flowchart LR
     U["Navegador (HTTPS)"] --> P["Proxy Reverso Coolify"]
-    P --> W["bucketows-web (Next.js 16 · :3000)"]
+    P --> W["bucketows-web (Next.js 16 · :3010)"]
     W -->|"rede edge-net"| A["bucketows-api (FastAPI · :5055)"]
     A -->|"bucketows-db-net (internal)"| D[("bucketows-db · SurrealDB v2.7.0")]
     A -->|"bucketows-ai-net (internal)"| O["bucketows-ollama (GPU / CPU)"]
@@ -139,7 +139,7 @@ docker context show
 docker compose -p bucketows-dev -f deploy/compose.development.yml up -d
 ```
 
-Acesse `http://localhost:3000` após concluir o bootstrap inicial. Passo a passo completo em [docs/getting-started/quickstart.md](docs/getting-started/quickstart.md) e [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md).
+Acesse `http://localhost:3010` (ou a porta configurada em `WEB_PORT`) após concluir o bootstrap inicial. Passo a passo completo em [docs/getting-started/quickstart.md](docs/getting-started/quickstart.md) e [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md).
 
 ### Produção Self-Hosted (Coolify)
 

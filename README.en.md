@@ -70,11 +70,11 @@ docker context show
 docker compose -p bucketows-dev -f deploy/compose.development.yml up -d
 ```
 
-See [docs/getting-started/quickstart.md](docs/getting-started/quickstart.md) and [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md) (`pt-BR`).
+Access `http://localhost:3010` (or the port configured via `WEB_PORT`) after bootstrap. See [docs/getting-started/quickstart.md](docs/getting-started/quickstart.md) and [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md) (`pt-BR`).
 
 ### Production Self-Hosting (Coolify)
 
-Use [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), configure independent secrets based on [`.env.example`](.env.example), prepare the persistent host storage identity sentinel, and expose only `bucketows-web` behind HTTPS. See [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
+Use [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), configure independent secrets based on [`.env.example`](.env.example), prepare the persistent host storage identity sentinel, and expose only `bucketows-web` (internal port `3010`, configurable via `WEB_PORT`) behind HTTPS. See [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
 
 ---
 

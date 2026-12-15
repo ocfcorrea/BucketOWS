@@ -135,6 +135,11 @@ def validate_coolify_compose(path: pathlib.Path) -> list[str]:
     web_deps = web.get("depends_on") or {}
     if not isinstance(web_deps, dict) or web_deps.get("bucketows-api", {}).get("condition") != "service_healthy":
         errors.append("bucketows-web deve depender de bucketows-api com condition: service_healthy")
+    if web.get("ports"):
+        errors.append("bucketows-web em deploy/compose.coolify.yml não deve publicar portas diretas no host")
+    web_env = _env_to_dict(web.get("environment"))
+    if web_env.get("PORT") != "${WEB_PORT:-3010}":
+        errors.append("bucketows-web deve configurar PORT=${WEB_PORT:-3010}")
 
     init_svc = services.get("bucketows-init", {})
     init_vols = init_svc.get("volumes") or []

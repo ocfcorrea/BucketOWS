@@ -48,7 +48,7 @@ uv run python -m open_notebook.cli.auth create-superadmin --username admin.inici
 
 ## 5. Acessar a interface
 
-Abra `http://localhost:3000` (ou a porta configurada em `WEB_PORT`). Somente a interface web precisa estar publicada.
+Abra `http://localhost:3010` (ou a porta configurada em `WEB_PORT`). Somente a interface web precisa estar publicada.
 
 ## Referências Relacionadas
 
