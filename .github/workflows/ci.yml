@@ -51,9 +51,10 @@ jobs:
           uv run python scripts/validate_docs.py
           uv run pytest tests/test_docs_integrity.py -v
 
-      - name: Validação YAML estrita e Compose oficial
+      - name: Validação YAML estrita, schema declarativo e Compose oficial
         run: |
           uv run python scripts/validate_compose.py
+          uv run python scripts/coolify/validate.py
           APP_BASE_URL=https://ci.bucketows.invalid \
           SURREAL_ROOT_USER=root \
           SURREAL_ROOT_PASSWORD=ci-root-password-0123456789 \
@@ -81,8 +82,8 @@ jobs:
 
       - name: Lint e tipagem Python (módulos BucketOWS)
         run: |
-          uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py tests/security tests/test_docs_integrity.py tests/test_encryption.py
-          uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py
+          uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/coolify tests/security tests/test_docs_integrity.py tests/test_encryption.py
+          uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/coolify
 
       - name: Auditoria de vulnerabilidades Python (pip-audit)
         run: uv run --with pip-audit pip-audit
@@ -203,3 +204,25 @@ jobs:
 
       - name: Build Next.js
         run: npm run build
+
+  coolify-deploy-gate:
+    name: Release Gate Deployment Não-Root (Coolify Init + SurrealDB UID 10001 + RocksDB)
+    runs-on: ubuntu-latest
+    needs: docs-and-python
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Instalar dependências Python
+        run: uv sync --frozen
+
+      - name: Executar Release Gate Não-Root (inicializadores autocontidos e RocksDB UID 10001)
+        env:
+          BUCKETOWS_RUN_DEPLOY_RELEASE_GATE: "1"
+        run: uv run pytest tests/e2e/test_coolify_release_gate_nonroot.py -v
