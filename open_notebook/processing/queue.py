@@ -651,6 +651,7 @@ class ProcessingQueue:
                 [
                     "UPDATE $drid SET status = 'ready', active_generation_id = $gen_id, last_fencing_token = $fence, updated_at = $now;",
                     "UPDATE $jrid SET status = $st, progress_pct = 100.0, result = $res, worker_id = NONE, claim_token = NONE, lease_until = NONE, updated_at = $now;",
+                    "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = $now;",
                     "COMMIT TRANSACTION;",
                 ]
             )
@@ -671,7 +672,8 @@ class ProcessingQueue:
                         ) from exc
                 raise
             if rag_engine is not None:
-                rag_engine.invalidate_cache()
+                # A época compartilhada já foi incrementada atomicamente dentro da transação acima.
+                rag_engine.invalidate_cache(bump_epoch=False)
             updated = self.jobs.get(job_id)
             if updated is None:
                 raise JobOwnershipError(f"Job {job_id} ausente após publicação.")
@@ -722,6 +724,8 @@ class ProcessingQueue:
             job.lease_until = None
             job.updated_at = now
             self.jobs[job.id] = job
+            if rag_engine is not None:
+                rag_engine.invalidate_cache(bump_epoch=True)
             return job
 
     def quarantine_and_fail(

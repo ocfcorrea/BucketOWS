@@ -22,6 +22,7 @@ class QuarantineStatus(str, Enum):
     BLOCKED = "blocked"
     VALIDATION_ERROR = "validation_error"
     PENDING_DELETE = "pending_delete"
+    DELETING = "deleting"
 
 
 class QuarantineSecurityError(ValueError):
