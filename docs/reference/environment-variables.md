@@ -22,6 +22,7 @@
 | Variável | Tipo | Obrigatória | Padrão | Classificação | Descrição |
 |---|---|---|---|---|---|
 | `SURREAL_URL` | URI | Sim | `ws://bucketows-db:8000/rpc` | Interna | Endpoint WebSocket RPC do SurrealDB |
+| `SURREAL_LOG_LEVEL` | enum | Não | `info` | Operacional | Nível de log do servidor SurrealDB (`error`, `warn`, `info`, `debug`, `trace`) |
 | `SURREAL_STORAGE_ENGINE` | enum | Não | `rocksdb` | Operacional | Engine de armazenamento (`rocksdb` obrigatório em produção/staging; `memory` permitido apenas em testes) |
 | `SURREAL_NAMESPACE` | string | Sim | `bucketows` | Interna | Namespace lógico no banco |
 | `SURREAL_DATABASE` | string | Sim | `bucketows` | Interna | Database lógico no banco |
@@ -67,6 +68,7 @@
 | `CLAMAV_HOST` | host | Sim | `bucketows-clamav` | Interna | Host do daemon ClamAV |
 | `CLAMAV_PORT` | int | Sim | `3310` | Interna | Porta TCP do ClamAV (`INSTREAM`) |
 | `CLAMAV_REQUIRED` | bool | Sim | `true` | Segurança | Se `true`, falha/indisponibilidade mantém arquivo em quarentena |
+| `FRESHCLAM_CHECKS` | int | Não | `4` | Operacional | Frequência diária de atualização de assinaturas pelo `bucketows-clamav-updater` |
 | `WORKER_CONCURRENCY` | int | Não | `1` | Operacional | Concorrência do worker de extração |
 | `GPU_CONCURRENCY` | int | Não | `1` | Operacional | Concorrência máxima em GPU (`DEC-025`) |
 | `MAX_UPLOAD_SIZE_MB` | int | Não | `500` | Operacional | Limite máximo de upload por arquivo |
@@ -80,6 +82,10 @@
 | `OLLAMA_CONTEXT_LENGTH` | int | Não | `4096` | Operacional | Janela de contexto padrão dos modelos locais Ollama (`4096` ou `2048` na T1000) |
 | `DEFAULT_CHAT_MODEL` | string | Não | `gemma4:e2b-it-qat` | Operacional | Modelo padrão de chat local |
 | `DEFAULT_EMBEDDING_MODEL` | string | Não | `embeddinggemma` | Operacional | Modelo padrão de embeddings |
+| `OLLAMA_EXTRA_MODELS` | string | Não | *(vazio)* | Operacional | Modelos Ollama extras para pull automático em `bucketows-model-init` |
+| `AUTO_PREPARE_MODELS` | bool | Não | `true` | Operacional | Habilita preparo automático de modelos Ollama e Whisper no startup |
+| `OLLAMA_ALLOW_MODEL_DOWNLOAD` | bool | Não | `true` | Operacional | Permite pull automático no `bucketows-model-init` |
+| `WHISPER_ALLOW_MODEL_DOWNLOAD` | bool | Não | `true` | Operacional | Permite download em staging de pesos Whisper no `bucketows-whisper-init` |
 | `PREPARE_MODELS_STRICT` | bool | Não | `false` | Operacional | Se `true`, aborta startup se download automático falhar após retries |
 | `MODEL_PREP_RETRIES` | int | Não | `3` | Operacional | Número de tentativas em `bucketows-model-init` e `bucketows-whisper-init` |
 | `WHISPER_MODEL` | string | Não | `small` | Operacional | Modelo Faster Whisper (preparado por staging atômico com `.model_meta.json` e `SHA256SUMS` local pós-download) |
@@ -100,6 +106,7 @@
 | `EGRESS_PROXY_URL` | URL | Sim | `http://bucketows-egress:8080` | Interna | Gateway de saída auditado (alias legado) |
 | `EGRESS_GATEWAY_URL` | URL | Sim | `http://bucketows-egress:8080` | Interna | URL oficial do gateway controlado `bucketows-egress` |
 | `EGRESS_SHARED_TOKEN` | segredo | Produção | *(vazio)* | Confidencial | Token interno autenticado entre `api` e `bucketows-egress` |
+| `EGRESS_ALLOWED_DOMAINS` | string | Não | *(vazio)* | Privacidade | Lista CSV de domínios permitidos no egresso quando `ALLOW_EXTERNAL_AI=true` |
 | `GOOGLE_AUTH_ENABLED` | bool | Não | `false` | Segurança | Habilita login OIDC Google |
 | `GOOGLE_CLIENT_ID` | string | Se Google | *(vazio)* | Restrita | Client ID OAuth 2.0 |
 | `GOOGLE_CLIENT_SECRET` | segredo | Se Google | *(vazio)* | Confidencial | Client Secret OAuth 2.0 |
@@ -111,5 +118,6 @@
 | `BACKUP_ENABLED` | bool | Não | `false` | Operacional | Ativa rotina automatizada de backup |
 | `BACKUP_INTERVAL_HOURS` | int | Não | `24` | Operacional | Intervalo entre execuções agendadas em `bucketows-backup` |
 | `BACKUP_MAX_AGE_HOURS` | int | Não | `36` | Segurança | Idade máxima permitida do último snapshot bem-sucedido antes de alerta operacional |
+| `BACKUP_REQUIRE_QUIESCE` | bool | Não | `true` | Segurança | Exige trava exclusiva `backup_lock` na API antes de exportar o banco |
 | `RESTIC_REPOSITORY` | URI | Se Backup | *(vazio)* | Restrita | Repositório destino criptografado |
 | `RESTIC_PASSWORD` | segredo | Se Backup | *(vazio)* | Confidencial | Chave do repositório Restic (armazenar separadamente) |

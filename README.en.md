@@ -74,7 +74,7 @@ Access `http://localhost:3010` (or the port configured via `WEB_PORT`) after boo
 
 ### Production Self-Hosting (Coolify)
 
-Use [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), configure independent secrets based on [`.env.example`](.env.example), prepare the persistent host storage identity sentinel, and expose only `bucketows-web` (internal port `3010`, configurable via `WEB_PORT`) behind HTTPS. See [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
+Use [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), configure independent secrets automatically with `uv run python scripts/coolify/configure.py` (declarative schema in [`deploy/coolify/`](deploy/coolify/README.md) synced with [`.env.example`](.env.example)), prepare the persistent host storage identity sentinel, and expose only `bucketows-web` (internal port `3010`, configurable via `WEB_PORT`) behind HTTPS. See [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
 
 ---
 

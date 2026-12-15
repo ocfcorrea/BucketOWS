@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-15 (`COOLIFY-OPS-02` — Provisionamento Declarativo e Hardening Deployment)
+
+### Added & Security
+- **Schema declarativo e assistente oficial Coolify (`COOLIFY-OPS-02.1`–`02.9`):**
+  - Criados [`deploy/coolify/variables.schema.json`](deploy/coolify/variables.schema.json), [`deploy/coolify/application.defaults.json`](deploy/coolify/application.defaults.json), [`deploy/coolify/defaults.env`](deploy/coolify/defaults.env) e [`deploy/coolify/README.md`](deploy/coolify/README.md) sincronizados com `deploy/compose.coolify.yml`, `.env.example`, `docker/*.Dockerfile` e `docs/reference/environment-variables.md` (validados via [`scripts/coolify/validate.py`](scripts/coolify/validate.py) na CI).
+  - Criado assistente [`scripts/coolify/configure.py`](scripts/coolify/configure.py) (`generate`, `plan`, `apply`, `verify`/`preflight` e menu interativo `1..6`) + [`scripts/coolify/generate_env.py`](scripts/coolify/generate_env.py) + [`scripts/coolify/client.py`](scripts/coolify/client.py) para gerar os 11 segredos independentes com `secrets.token_hex(32)`, exportar bloco oficial **Developer View** (`# coolify: literal buildtime=false runtime=true`), preservar segredos existentes/trancados (`is_shown_once=true`), isolar **Production** de **Preview**, configurar flags de aplicação via API oficial (`/api/v1/applications/{uuid}` e `/envs/bulk` com fallback unitário) sem jamais disparar deploy automático, e emitir relatório preflight (`PASS`/`WARN`/`FAIL`/`NOT VERIFIED`/`UNSUPPORTED`).
+- **Pendências da PR #16 (`FIX-08`–`FIX-12`) e Release Gate não-root (`COOLIFY-OPS-02.10`):**
+  - `scripts/init-stack`: iteração segura por quebra de linha preservando caminhos com espaços/apóstrofos (`FIX-08`) e sondagem `verify_uid_rw` dentro do próprio diretório-alvo sem depender de travessia em raiz `chmod 700` (`FIX-09`).
+  - `open_notebook/transcriber/model_store.py` & `scripts/prepare-whisper-model`: `prepare_whisper_model` exige `SHA256SUMS` na verificação de reuso (`require_checksums=True`) para encaminhar diretórios legados incompletos à recuperação em staging preservando a cópia anterior em falha (`FIX-10`).
+  - `scripts/validate_compose.py`: normalização de separadores e componentes de caminhos antes de rejeitar bind mounts de checkout (`FIX-11`).
+  - Adicionados [`tests/security/test_coolify_provisioner.py`](tests/security/test_coolify_provisioner.py), [`tests/e2e/test_coolify_release_gate_nonroot.py`](tests/e2e/test_coolify_release_gate_nonroot.py) e job obrigatório `coolify-deploy-gate` em [`.github/workflows/ci.yml`](.github/workflows/ci.yml) executando `bucketows-init`, inicializadores autocontidos, `bucketows-db-migrate` e SurrealDB `v2.7.0` RocksDB estritamente em **UID `10001:10001` não-root**.
+  - Atualizados [`docs/DEPLOYMENT-COOLIFY.md`](docs/DEPLOYMENT-COOLIFY.md) (`FIX-12`: ativação explícita de `BACKUP_ENABLED=true` após homologação), [`docs/TESTING.md`](docs/TESTING.md), [`docs/RISKS.md`](docs/RISKS.md) (`R-11`), [`.env.example`](.env.example), [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) e [`.gitignore`](.gitignore).
+
 ## [0.1.1-alpha] — 2026-12-15 (Coolify Deployment Fix 01 + Porta Web 3010)
 
 ### Fixed & Security

@@ -146,7 +146,7 @@ Acesse `http://localhost:3010` (ou a porta configurada em `WEB_PORT`) após conc
 O arquivo oficial [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) provisiona toda a stack integrada (`web`, `api`, `worker`, `transcriber`, `db`, `db-migrate`, `init`, `model-init`, `whisper-init`, `ollama`, `clamav`, `clamav-updater`, `egress` e `backup`), expondo exclusivamente `bucketows-web` via proxy HTTPS.
 
 1. Monte o armazenamento persistente dedicado no host e crie o arquivo sentinela de identidade física do disco.
-2. Preencha os segredos independentes no Coolify conforme [`.env.example`](.env.example).
+2. Gere ou aplique os segredos e configurações automaticamente via `uv run python scripts/coolify/configure.py` (schema declarativo em [`deploy/coolify/`](deploy/coolify/README.md) sincronizado com [`.env.example`](.env.example)).
 3. Implante [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) e finalize o primeiro acesso via `/login` com `BOOTSTRAP_TOKEN`.
 
 Instruções detalhadas e checklist de produção: [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).

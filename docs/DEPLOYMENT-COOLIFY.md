@@ -36,27 +36,43 @@ Configure no Coolify como variáveis **exclusivamente de runtime** (*nunca* marq
 - `TRUSTED_PROXY_IPS` (IP/CIDR exato do Traefik/Coolify na borda; nunca `*` nem faixas RFC1918 amplas) e `TRUSTED_PROXY_HOSTS=bucketows-web` (padrão interno da cadeia `Coolify/Traefik -> Next.js -> FastAPI`)
 - `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS` (opcional durante rotação; preferir formato JSON `{"k0":"segredo exato"}` para preservar espaços e caracteres especiais)
 
-## Primeiro Deploy
+## Primeiro Deploy (Provisionamento Declarativo e Automatizado)
+
+Para evitar o cadastro manual repetitivo das dezenas de variáveis de ambiente, utilize o assistente oficial descrito em [`deploy/coolify/README.md`](../deploy/coolify/README.md) (`scripts/coolify/configure.py` apoiado por [`deploy/coolify/variables.schema.json`](../deploy/coolify/variables.schema.json) e [`deploy/coolify/application.defaults.json`](../deploy/coolify/application.defaults.json)):
 
 1. Confirme a preparação única do storage físico e a criação de `.bucketows-storage-identity`.
-2. Cadastre o recurso Docker Compose apontando para `deploy/compose.coolify.yml` com todas as variáveis **Runtime only**.
-3. Publique **apenas** o domínio HTTPS apontando para `bucketows-web` na porta interna `3010`.
-4. Recomenda-se na primeira implantação definir `PREPARE_MODELS_STRICT=true` caso queira garantir que a stack só suba após baixar e validar todos os modelos locais (`gemma4:e2b-it-qat`, `embeddinggemma` e Faster Whisper `small`).
-5. Execute o deploy e acompanhe a transição dos `4` inicializadores (`Exited 0`) e dos `10` serviços permanentes (`healthy`).
-6. Conclua o primeiro acesso em `https://<seu-dominio>/login` utilizando `BOOTSTRAP_TOKEN`.
+2. Cadastre o recurso **Docker Compose** no Coolify apontando `Base directory` = `/deploy`, `Docker Compose location` = `/compose.coolify.yml`, `Branch` = `main`.
+3. Escolha o modo de provisionamento:
+   - **Modo API oficial (recomendado):** gere/importe variáveis, revise com `plan`, aplique com `apply` e audite com `verify` (o token Bearer é lido sem eco via prompt ou `--token-file` `chmod 600`; nenhum segredo recebe `is_buildtime=true` e nenhum deploy é disparado automaticamente):
+     ```bash
+     uv run python scripts/coolify/configure.py plan --coolify-url https://coolify.example.com --app-name bucketows-prod --mode new
+     uv run python scripts/coolify/configure.py apply --coolify-url https://coolify.example.com --app-name bucketows-prod --mode new
+     uv run python scripts/coolify/configure.py verify --coolify-url https://coolify.example.com --app-name bucketows-prod
+     ```
+   - **Modo Developer View (manual assistido):** caso prefira não habilitar token da API do Coolify, gere o bloco completo com diretivas `# coolify: literal buildtime=false runtime=true` (nunca inserir linhas em branco/comentários entre `# coolify:` e `KEY=value`) e cole no editor **Developer View** da aba *Environment Variables*:
+     ```bash
+     uv run python scripts/coolify/configure.py generate --mode new --output .coolify.local.env
+     ```
+     > **Limites do Developer View:** colar o bloco no editor preenche valores e flags `literal`/`buildtime=false`/`runtime=true` de **Production**; as propriedades da aplicação no painel (*Build strategy*, *Base directory*, *Compose location*, *Hide all env values in logs*, *Auto Deploy = false*, *Preview Deployments = false*, *Connect to Predefined Network = false*, domínio exclusivo em `bucketows-web:3010` e lock `is_shown_once` dos segredos) devem ser conferidas no painel do Coolify.
+4. Publique **apenas** o domínio HTTPS apontando para `bucketows-web` na porta interna `3010`.
+5. Recomenda-se na primeira implantação definir `PREPARE_MODELS_STRICT=true` caso queira garantir que a stack só suba após baixar e validar todos os modelos locais (`gemma4:e2b-it-qat`, `embeddinggemma` e Faster Whisper `small`).
+6. Execute o **Deploy** manualmente no Coolify e acompanhe a transição dos `4` inicializadores (`Exited 0`) e dos `10` serviços permanentes (`healthy`).
+7. Conclua o primeiro acesso em `https://<seu-dominio>/login` utilizando `BOOTSTRAP_TOKEN`.
 
-## Redeploy
+## Atualização de Instalação Existente e Redeploy
 
 - Cada redeploy reconstrói/reaproveita as imagens e executa novamente `bucketows-init`, `bucketows-model-init`, `bucketows-whisper-init` e `bucketows-db-migrate` de forma **idempotente**.
-- Dados em `database/`, `vault/`, `backups/`, `models/` e `clamav/` não são apagados nem sobrescritos; modelos já válidos são reutilizados sem novo download.
+- Antes de atualizar uma instalação existente via automação, execute sempre `configure.py plan --mode update` e `configure.py apply --mode update` para incorporar novas variáveis sem regenerar credenciais, chaves AES-256-GCM ou `RESTIC_PASSWORD`.
+- Dados em `database/`, `vault/`, `backups/`, `models/` e `clamav/` não são apagados nem sobrescritos; modelos já válidos são reutilizados sem novo download. Diretórios Whisper legados sem `SHA256SUMS` são revalidados e recuperados automaticamente em `.staging-*` preservando a cópia anterior até confirmação offline (`FIX-10`).
 
 ## Recuperação de Deploy Interrompido
 
-Se uma tentativa anterior tiver falhado e deixado subdiretórios vazios ou parcialmente criados como `root:root` (por exemplo `database/`, `clamav/`, `vault/` ou `models/whisper/`):
+Se uma tentativa anterior tiver falhado e deixado subdiretórios vazios ou parcialmente criados como `root:root` (por exemplo `database/`, `clamav/`, `vault/` ou `models/whisper/`) ou flags incorretas de ambiente:
 
-1. **Não apague** `/mnt/storage-dockers/SISTEMAS/bucketows` nem use `chmod 777` manualmente.
-2. Corrija a configuração ausente (por exemplo `EXPECTED_STORAGE_ID` ou atualização para o Compose com inicializadores autocontidos) e dispare um novo deploy no Coolify.
-3. O container `bucketows-init` executará `mkdir -p`, `chown -R 10001:10001` (dados/aplicação/Whisper/OCR), `chown -R 1000:1000` (`clamav/`), `chmod 750` nos diretórios e validará escrita efetiva como UID `10001` e UID `1000` antes de liberar o `bucketows-db` (que roda como `10001:10001`), preservando integralmente eventuais dados já gravados.
+1. **Não apague** `/mnt/storage-dockers/SISTEMAS/bucketows`, não rotacione `OPEN_NOTEBOOK_ENCRYPTION_KEY`/`RESTIC_PASSWORD` e não use `chmod 777` manualmente.
+2. Execute o fluxo de recuperação no assistente (`uv run python scripts/coolify/configure.py` → opção **2. Recuperar implantação interrompida**, ou `configure.py plan/apply --mode recover`): ele preserva segredos e identidade física existentes, corrige apenas flags (`is_buildtime=false`, `is_runtime=true`, `is_literal=true`) e propriedades do recurso, sem sobrescrever segredos trancados (`is_shown_once=true`).
+3. Confirme os pré-requisitos ausentes (ex.: `EXPECTED_STORAGE_ID`) com `configure.py verify` e dispare um novo **Redeploy** autorizado no Coolify.
+4. O container `bucketows-init` executará `mkdir -p`, `chown -R 10001:10001` (dados/aplicação/Whisper/OCR), `chown -R 1000:1000` (`clamav/`), `chmod 750` nos diretórios e validará escrita efetiva como UID `10001` e UID `1000` dentro dos diretórios-alvo (`FIX-09`) antes de liberar o `bucketows-db` (que roda como `10001:10001`), preservando integralmente eventuais dados já gravados.
 
 ## Fluxo Automático da Stack e Estados Esperados dos Containers
 
@@ -115,7 +131,12 @@ Antes de liberar o ambiente para usuários finais, confirme:
 - `https://<seu-dominio>/api/config` retorna HTTP `200` com `dbStatus: "online"`.
 - Bootstrap realizado via `/login` (e tentativa subsequente de bootstrap rejeitada com `403`).
 - Upload, varredura ClamAV, indexação no `worker`, busca semântica e streaming SSE validados com conta não privilegiada.
-- Destino Restic off-site (3-2-1) configurado e teste de backup (`scripts/verify-backup`) + restore validados.
+- **Homologação explícita de backup (5 níveis distintos — `FIX-12`):**
+  1. `bucketows-backup` `healthy`: indica apenas heartbeat do processo `scripts/backup-loop` (com padrão `BACKUP_ENABLED=false`, o loop permanece ocioso e **não** gera snapshots).
+  2. Backup manual validado: execução bem-sucedida de `scripts/backup` seguida de `scripts/verify-backup` e verificação de manifesto `restic_snapshot_confirmed=true`.
+  3. Backup periódico habilitado: somente **após** aprovar o destino e testar o procedimento manual, configure explicitamente `BACKUP_ENABLED=true` no Coolify e confirme nos logs de `scripts/backup-loop` + `/backup/manifests` a criação periódica efetiva de novos snapshots.
+  4. Cópia independente (3-2-1): destino externo/disco separado (`RESTIC_REPOSITORY`, ex.: armazenamento dedicado de backup em `/mnt/storage-backup` ou off-site) verificado fora do volume principal.
+  5. Restore comprovado: restauração integral e login/SHA-256 testados em ambiente isolado sem sobrescrever produção.
 
 ## Troubleshooting
 
