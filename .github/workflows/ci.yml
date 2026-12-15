@@ -25,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -82,8 +84,11 @@ jobs:
           uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py tests/security tests/test_docs_integrity.py tests/test_encryption.py
           uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py
 
-      - name: Suíte de testes de segurança, criptografia e Release Gate
-        run: uv run pytest tests/test_encryption.py tests/security/ -v
+      - name: Auditoria de vulnerabilidades Python (pip-audit)
+        run: uv run --with pip-audit pip-audit
+
+      - name: Suíte Python completa aplicável (segurança, criptografia e unitários)
+        run: uv run pytest --ignore=tests/e2e --ignore=tests/integration -v
 
   surrealdb-persistence:
     name: Integração e Concorrência SurrealDB v2.7.0 (${{ matrix.engine }})
@@ -101,6 +106,8 @@ jobs:
             volume_name: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -134,6 +141,8 @@ jobs:
             exit 1
           fi
           SURREAL_URL=ws://127.0.0.1:18000/rpc \
+          SURREAL_STORAGE_ENGINE=${{ matrix.engine }} \
+          BUCKETOWS_REQUIRE_INTEGRATION=1 \
           SURREAL_NAMESPACE=bucketows_int \
           SURREAL_DATABASE=bucketows_int \
           SURREAL_USER=int_root \
@@ -145,7 +154,10 @@ jobs:
           SURREAL_BACKUP_USER=bucketows_backup \
           SURREAL_BACKUP_PASSWORD=int_backup_password_change \
             uv run python -m open_notebook.cli.db bootstrap
-          uv run pytest tests/integration/test_surrealdb_migrations_and_rag.py -v
+          APP_ENV=test \
+          SURREAL_STORAGE_ENGINE=${{ matrix.engine }} \
+          BUCKETOWS_REQUIRE_INTEGRATION=1 \
+            uv run pytest tests/integration/test_surrealdb_migrations_and_rag.py -v
 
       - name: Limpar container e volume temporário SurrealDB
         if: always()
@@ -163,6 +175,8 @@ jobs:
         working-directory: frontend
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -175,6 +189,9 @@ jobs:
 
       - name: Auditoria de segurança de runtime (NPM)
         run: npm audit --omit=dev --audit-level=high
+
+      - name: Typecheck TypeScript (tsc)
+        run: npx tsc --noEmit
 
       - name: ESLint
         run: npm run lint

@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BACKUP_ENABLED="${BACKUP_ENABLED:-false}"
+BACKUP_INTERVAL_HOURS="${BACKUP_INTERVAL_HOURS:-24}"
+BACKUP_MAX_AGE_HOURS="${BACKUP_MAX_AGE_HOURS:-36}"
+BACKUP_HEARTBEAT_FILE="${BACKUP_HEARTBEAT_FILE:-/tmp/bucketows-backup.heartbeat}"
+
+touch "$BACKUP_HEARTBEAT_FILE"
+
+if [[ "${BACKUP_ENABLED,,}" != "true" ]]; then
+  echo "[BucketOWS Backup] Agendamento automático desabilitado (BACKUP_ENABLED=${BACKUP_ENABLED}). Container em espera operacional."
+  while true; do
+    date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BACKUP_HEARTBEAT_FILE"
+    sleep 300
+  done
+fi
+
+INTERVAL_SEC=$(( BACKUP_INTERVAL_HOURS * 3600 ))
+if (( INTERVAL_SEC < 60 )); then
+  INTERVAL_SEC=60
+fi
+
+echo "[BucketOWS Backup] Agendador Restic ativo (intervalo=${BACKUP_INTERVAL_HOURS}h, alerta_stale=${BACKUP_MAX_AGE_HOURS}h)."
+while true; do
+  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BACKUP_HEARTBEAT_FILE"
+  if /usr/local/bin/bucketows-backup; then
+    echo "[BucketOWS Backup] Execução periódica concluída com sucesso."
+  else
+    echo "ERRO [BucketOWS Backup]: Execução periódica falhou; tentando novamente no próximo ciclo." >&2
+  fi
+  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$BACKUP_HEARTBEAT_FILE"
+  sleep "$INTERVAL_SEC"
+done

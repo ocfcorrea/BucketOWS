@@ -30,16 +30,24 @@ FENCING_TOKEN=""
 QUIESCE_RENEW_PID=""
 QUIESCE_LOST_FILE="$STAGING/.quiesce_lost"
 
-cleanup() {
-  local exit_code=$?
+release_quiesce() {
   if [[ -n "$QUIESCE_RENEW_PID" ]]; then
     kill "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
     wait "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
+    QUIESCE_RENEW_PID=""
   fi
   if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
-    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}&owner_token=${OWNER_TOKEN}&fencing_token=${FENCING_TOKEN}" \
-      -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" >/dev/null 2>&1 || true
+    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
+      -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+      -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+      -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" >/dev/null 2>&1 || true
+    QUIESCE_HELD="false"
   fi
+}
+
+cleanup() {
+  local exit_code=$?
+  release_quiesce
   rm -rf "$STAGING"
   exit "$exit_code"
 }
@@ -71,8 +79,10 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
         sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" &
         wait $! || exit 0
         RENEW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&owner_token=${OWNER_TOKEN}&fencing_token=${FENCING_TOKEN}" \
-          -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
+          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+          -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+          -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+          -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
         if [[ "$RENEW_CODE" != "200" ]]; then
           echo "ERRO CRÍTICO: Renovação da trava de backup falhou (HTTP ${RENEW_CODE}); consistência comprometida." >&2
           touch "$QUIESCE_LOST_FILE"
@@ -222,7 +232,7 @@ while IFS=$'\t' read -r key expected_sha; do
 done <<< "$FILE_OBJECT_ROWS"
 
 # 5. Coleta contagens críticas do banco para auditoria e verificação pós-restauração
-COUNTS_SQL="RETURN { users: (SELECT count() AS c FROM user GROUP ALL)[0].c ?? 0, roles: (SELECT count() AS c FROM role GROUP ALL)[0].c ?? 0, libraries: (SELECT count() AS c FROM library GROUP ALL)[0].c ?? 0, folders: (SELECT count() AS c FROM folder GROUP ALL)[0].c ?? 0, documents: (SELECT count() AS c FROM document GROUP ALL)[0].c ?? 0, document_versions: (SELECT count() AS c FROM document_version GROUP ALL)[0].c ?? 0, transcripts: (SELECT count() AS c FROM transcript GROUP ALL)[0].c ?? 0, chat_sessions: (SELECT count() AS c FROM bucket_chat_session GROUP ALL)[0].c ?? 0, chat_messages: (SELECT count() AS c FROM bucket_chat_message GROUP ALL)[0].c ?? 0, audit_events: (SELECT count() AS c FROM audit_event GROUP ALL)[0].c ?? 0, ai_credentials: (SELECT count() AS c FROM ai_provider_credential GROUP ALL)[0].c ?? 0, egress_policies: (SELECT count() AS c FROM egress_policy GROUP ALL)[0].c ?? 0 };"
+COUNTS_SQL="RETURN { schema_version: (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1)[0] ?? 0, users: (SELECT count() AS c FROM user GROUP ALL)[0].c ?? 0, roles: (SELECT count() AS c FROM role GROUP ALL)[0].c ?? 0, libraries: (SELECT count() AS c FROM library GROUP ALL)[0].c ?? 0, folders: (SELECT count() AS c FROM folder GROUP ALL)[0].c ?? 0, documents: (SELECT count() AS c FROM document GROUP ALL)[0].c ?? 0, document_versions: (SELECT count() AS c FROM document_version GROUP ALL)[0].c ?? 0, transcripts: (SELECT count() AS c FROM transcript GROUP ALL)[0].c ?? 0, chat_sessions: (SELECT count() AS c FROM bucket_chat_session GROUP ALL)[0].c ?? 0, chat_messages: (SELECT count() AS c FROM bucket_chat_message GROUP ALL)[0].c ?? 0, audit_events: (SELECT count() AS c FROM audit_event GROUP ALL)[0].c ?? 0, ai_credentials: (SELECT count() AS c FROM ai_provider_credential GROUP ALL)[0].c ?? 0, egress_policies: (SELECT count() AS c FROM egress_policy GROUP ALL)[0].c ?? 0 };"
 if ! COUNTS_JSON="$(run_surreal_sql "$COUNTS_SQL")"; then
   echo "ERRO CRÍTICO: Falha ao coletar contagens críticas do SurrealDB." >&2
   exit 1
@@ -263,6 +273,7 @@ jq -n \
   '{
     timestamp_utc: $stamp,
     app: "BucketOWS",
+    schema_version: ($counts.schema_version // 0),
     consistent: true,
     quiesce_coordinated: ($quiesce == "true"),
     quiesce_holder: (if $quiesce == "true" then $holder else null end),
@@ -300,6 +311,9 @@ if [[ -f "$QUIESCE_LOST_FILE" ]]; then
   echo "ERRO CRÍTICO: Trava de quiesce expirou durante a captura Restic; snapshot marcado como inconsistente." >&2
   exit 1
 fi
+
+# Libera a trava de quiesce imediatamente após a captura consistente antes do check/prune lento
+release_quiesce
 
 echo "[BucketOWS Backup] Validando integridade imediata do repositório Restic..."
 restic check --read-data-subset=5%

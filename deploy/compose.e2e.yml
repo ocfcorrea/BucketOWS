@@ -95,6 +95,8 @@ services:
     environment:
       - APP_ENV=test
       - APP_LOCALE=pt-BR
+      - APP_BASE_URL=http://127.0.0.1:${E2E_WEB_PORT:-23000}
+      - TRUSTED_PROXY_IPS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
       - SURREAL_URL=ws://bucketows-e2e-db:8000/rpc
       - SURREAL_NAMESPACE=bucketows_e2e
       - SURREAL_DATABASE=bucketows_e2e
