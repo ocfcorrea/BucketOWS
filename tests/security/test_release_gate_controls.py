@@ -236,3 +236,88 @@ def test_rg03_backup_quiesce_endpoints_exclusive_lock_renew_and_script_fail_clos
     assert "/api/v1/internal/backup/renew" in backup_script
     assert "|| echo '0'" not in backup_script
     assert "|| echo '[[]]'" not in backup_script
+
+
+def test_rg04_backup_fencing_token_network_drop_and_writes_blocked(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RG04-006 (#10, #11, #12, #15): valida fencing tokens nos endpoints e abort seguro em scripts/backup."""
+    coord_token = "coord-token-rg04-seguro-0123456789"
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("BACKUP_COORD_TOKEN", coord_token)
+    rt = BucketOWSRuntime(persist=False, storage_root=tmp_path)
+    app = create_bucketows_app(runtime=rt)
+    client = TestClient(app)
+    hdr = {"X-Backup-Coord-Token": coord_token}
+
+    # Aquisição retorna owner_token e fencing_token monotônico
+    acq1 = client.post("/api/v1/internal/backup/quiesce?ttl_seconds=60&holder=bkp-rg04-1", headers=hdr)
+    assert acq1.status_code == 200
+    d1 = acq1.json()
+    assert d1["owner_token"]
+    assert d1["fencing_token"] >= 1
+
+    # Renovação falha com owner_token inválido ou fencing_token desatualizado
+    bad_tok = client.post(
+        f"/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1&owner_token=errado&fencing_token={d1['fencing_token']}",
+        headers=hdr,
+    )
+    assert bad_tok.status_code == 409
+
+    bad_fence = client.post(
+        f"/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1&owner_token={d1['owner_token']}&fencing_token=0",
+        headers=hdr,
+    )
+    assert bad_fence.status_code == 409
+
+    # Renovação com tokens válidos funciona
+    good_renew = client.post(
+        f"/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1&owner_token={d1['owner_token']}&fencing_token={d1['fencing_token']}",
+        headers=hdr,
+    )
+    assert good_renew.status_code == 200
+
+    # Enquanto backup lock está ativo, uploads via API são bloqueados (RG04-006 #15)
+    admin = rt.auth.bootstrap_superadmin(
+        username="admin_rg04",
+        full_name="Admin RG04",
+        password="FraseSuperSeguraAdminRG04!",
+    )
+    lib = rt.library.create_library(actor_id=admin.id, name="Cofre RG04")
+    user_client = TestClient(app)
+    login_resp = user_client.post(
+        "/api/v1/auth/login",
+        json={"username": "admin_rg04", "password": "FraseSuperSeguraAdminRG04!"},
+    )
+    assert login_resp.status_code == 200
+    csrf_tok = login_resp.json().get("csrf_token") or user_client.cookies.get("bucketows_csrf") or ""
+    blocked_upload = user_client.post(
+        "/api/v1/documents/upload",
+        data={"library_id": lib.id},
+        files={"file": ("note.txt", b"teste quiesce", "text/plain")},
+        headers={"X-CSRF-Token": csrf_tok},
+    )
+    assert blocked_upload.status_code in (423, 503)
+
+    # Liberação com owner_token errado é negada (403)
+    wrong_rel = client.post(
+        f"/api/v1/internal/backup/resume?holder=bkp-rg04-1&owner_token=invalido&fencing_token={d1['fencing_token']}",
+        headers=hdr,
+    )
+    assert wrong_rel.status_code == 403
+
+    # Liberação válida encerra quiesce
+    ok_rel = client.post(
+        f"/api/v1/internal/backup/resume?holder=bkp-rg04-1&owner_token={d1['owner_token']}&fencing_token={d1['fencing_token']}",
+        headers=hdr,
+    )
+    assert ok_rel.status_code == 200 and ok_rel.json()["quiesce_active"] is False
+
+    # Garante que scripts/backup valida QUIESCE_LOST_FILE e envia owner_token + fencing_token
+    backup_script = (pathlib.Path(__file__).resolve().parent.parent.parent / "scripts" / "backup").read_text(
+        encoding="utf-8"
+    )
+    assert "OWNER_TOKEN" in backup_script
+    assert "FENCING_TOKEN" in backup_script
+    assert "QUIESCE_LOST_FILE" in backup_script
