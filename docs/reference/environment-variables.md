@@ -14,7 +14,7 @@
 | `APP_LOCALE` | string | Não | `pt-BR` | Pública | Idioma padrão da interface |
 | `APP_TIMEZONE` | string | Não | `America/Sao_Paulo` | Operacional | Fuso horário usado em auditoria e agendas |
 | `APP_BASE_URL` | URL | Produção | *(vazio)* | Operacional | URL pública da interface web no Coolify |
-| `WEB_PORT` | int | Não | `3000` | Desenvolvimento | Porta local do `bucketows-web` |
+| `WEB_PORT` | int | Não | `3010` | Operacional | Porta HTTP do `bucketows-web` (`3010` por padrão no container/Coolify e em desenvolvimento local) |
 | `API_PORT` | int | Não | `5055` | Desenvolvimento | Porta local do `bucketows-api` |
 
 ## Banco de Dados (`SurrealDB v2`)

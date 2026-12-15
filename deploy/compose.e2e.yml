@@ -269,13 +269,14 @@ services:
         - INTERNAL_API_URL=http://bucketows-e2e-api:5055
     environment:
       - NODE_ENV=production
-      - PORT=3000
+      - WEB_PORT=${WEB_PORT:-3010}
+      - PORT=${WEB_PORT:-3010}
       - API_URL=/api
       - INTERNAL_API_URL=http://bucketows-e2e-api:5055
       - APP_LOCALE=pt-BR
       - NEXT_TELEMETRY_DISABLED=1
     ports:
-      - "127.0.0.1:${E2E_WEB_PORT:-23000}:3000"
+      - "127.0.0.1:${E2E_WEB_PORT:-23000}:${WEB_PORT:-3010}"
     networks:
       - e2e-edge-net
       - e2e-public-net

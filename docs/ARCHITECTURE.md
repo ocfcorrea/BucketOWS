@@ -4,8 +4,8 @@
 
 ```mermaid
 flowchart TB
-    Internet(["Internet / HTTPS"]) --> Proxy["Proxy Reverso Coolify (porta única 3000)"]
-    Proxy --> Web["bucketows-web (Next.js 16)"]
+    Internet(["Internet / HTTPS"]) --> Proxy["Proxy Reverso Coolify (porta única 3010)"]
+    Proxy --> Web["bucketows-web (Next.js 16 · :3010)"]
     Web -->|rede web-api| API["bucketows-api (FastAPI /api/v1)"]
     API -->|bucketows-db-net| DB[("bucketows-db (SurrealDB v2)")]
     API -->|bucketows-ai-net| Ollama["bucketows-ollama (Ollama / T1000)"]
