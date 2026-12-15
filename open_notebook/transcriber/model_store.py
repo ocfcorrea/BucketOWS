@@ -297,6 +297,7 @@ def prepare_whisper_model(
     revision: Optional[str] = None,
     allow_download: bool = True,
     strict: bool = False,
+    require_checksums: bool = True,
     downloader: Optional[Callable[[Path, str, str], None]] = None,
     verify_load: Optional[Callable[[Path], None]] = _default_verify_whisper_load,
 ) -> Path:
@@ -311,13 +312,13 @@ def prepare_whisper_model(
             f"WHISPER_MODEL='{model_name}' exige revisão HF fixada em modo estrito (sem ref mutável 'main')."
         )
 
-    # 1. Reutilização offline segura: se o modelo ativo já estiver válido na revisão desejada, retorna imediatamente.
+    # 1. Reutilização offline segura: se o modelo ativo já satisfaz integralmente os requisitos (inclusive SHA256SUMS quando exigido), retorna imediatamente.
     try:
         validate_local_model_dir(
             active_dir,
             expected_model_name=model_name,
             expected_revision=resolved_rev or None,
-            require_checksums=False,
+            require_checksums=require_checksums,
             verify_load=verify_load,
         )
         return active_dir

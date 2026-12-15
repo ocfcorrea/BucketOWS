@@ -31,7 +31,7 @@ if [ "${REQUIRE_DEDICATED_MOUNT}" = "true" ]; then
   FOUND_MOUNT="false"
   while IFS= read -r line; do
     set -- $line
-    mp="$5"
+    mp="$(printf '%b' "${5:-}")"
     if [ "${mp}" = "${STORAGE_ROOT}" ] && [ "${mp}" != "/" ]; then
       FOUND_MOUNT="true"
       break
@@ -78,37 +78,40 @@ if [ -z "${AVAIL_MB}" ] || [ "${AVAIL_MB}" -lt "${MIN_FREE_SPACE_MB}" ]; then
   exit 1
 fi
 
-BUCKETOWS_DIRS="
-  ${STORAGE_ROOT}/database
-  ${STORAGE_ROOT}/vault
-  ${STORAGE_ROOT}/vault/originals
-  ${STORAGE_ROOT}/vault/quarantine
-  ${STORAGE_ROOT}/vault/derivatives
-  ${STORAGE_ROOT}/vault/extracted
-  ${STORAGE_ROOT}/vault/transcripts
-  ${STORAGE_ROOT}/vault/previews
-  ${STORAGE_ROOT}/vault/exports
-  ${STORAGE_ROOT}/vault/tmp
-  ${STORAGE_ROOT}/models/whisper
-  ${STORAGE_ROOT}/models/embeddings
-  ${STORAGE_ROOT}/models/ocr
-  ${STORAGE_ROOT}/backups
-  ${STORAGE_ROOT}/backups/staging
-  ${STORAGE_ROOT}/backups/manifests
-  ${STORAGE_ROOT}/backups/restic-repo
-  ${STORAGE_ROOT}/config
-  ${STORAGE_ROOT}/logs
+BUCKETOWS_REL_DIRS="
+database
+vault
+vault/originals
+vault/quarantine
+vault/derivatives
+vault/extracted
+vault/transcripts
+vault/previews
+vault/exports
+vault/tmp
+models/whisper
+models/embeddings
+models/ocr
+backups
+backups/staging
+backups/manifests
+backups/restic-repo
+config
+logs
 "
 
-ALL_DIRS="${BUCKETOWS_DIRS}
-  ${STORAGE_ROOT}/models
-  ${STORAGE_ROOT}/models/ollama
-  ${STORAGE_ROOT}/clamav
+ALL_REL_DIRS="${BUCKETOWS_REL_DIRS}
+models
+models/ollama
+clamav
 "
 
-for dir in ${ALL_DIRS}; do
-  mkdir -p "${dir}"
-done
+while IFS= read -r rel_dir; do
+  [ -n "${rel_dir}" ] || continue
+  mkdir -p "${STORAGE_ROOT}/${rel_dir}"
+done <<EOF
+${ALL_REL_DIRS}
+EOF
 
 # Corrige propriedade e diretórios parcialmente criados por deploys interrompidos sem apagar dados existentes
 chown -R 10001:10001 \
@@ -167,9 +170,12 @@ verify_dir_contract() {
   fi
 }
 
-for dir in ${BUCKETOWS_DIRS}; do
-  verify_dir_contract "${dir}" "10001:10001" "750"
-done
+while IFS= read -r rel_dir; do
+  [ -n "${rel_dir}" ] || continue
+  verify_dir_contract "${STORAGE_ROOT}/${rel_dir}" "10001:10001" "750"
+done <<EOF
+${BUCKETOWS_REL_DIRS}
+EOF
 verify_dir_contract "${STORAGE_ROOT}/clamav" "1000:1000" "750"
 
 if [ ! -d "${STORAGE_ROOT}/models/ollama" ] || [ ! -w "${STORAGE_ROOT}/models/ollama" ]; then
@@ -180,17 +186,24 @@ fi
 verify_uid_rw() {
   target_user="$1"
   target_dir="$2"
-  probe="${target_dir}/.bucketows-write-check.$$"
+  probe_name=".bucketows-write-check.$$"
   if [ "${IS_ROOT}" = "true" ] && id "${target_user}" >/dev/null 2>&1; then
-    if ! su -s /bin/sh "${target_user}" -c "touch '${probe}' && test -r '${probe}' && test -w '${probe}' && rm -f '${probe}'"; then
+    # Executa a partir do próprio diretório-alvo já montado para não depender de travessia da raiz (/storage-root 700)
+    if ! (
+      cd "${target_dir}" &&
+      su -s /bin/sh "${target_user}" -c 'touch "$1" && test -r "$1" && test -w "$1" && rm -f "$1"' -- sh "${probe_name}"
+    ); then
       echo "ERRO CRÍTICO: Usuário '${target_user}' não possui permissão efetiva de leitura/escrita em '${target_dir}'." >&2
-      rm -f "${probe}" >/dev/null 2>&1 || true
+      rm -f "${target_dir}/${probe_name}" >/dev/null 2>&1 || true
       exit 1
     fi
   else
-    if ! (touch "${probe}" && test -r "${probe}" && test -w "${probe}" && rm -f "${probe}"); then
+    if ! (
+      cd "${target_dir}" &&
+      touch "${probe_name}" && test -r "${probe_name}" && test -w "${probe_name}" && rm -f "${probe_name}"
+    ); then
       echo "ERRO CRÍTICO: Sem permissão efetiva de leitura/escrita em '${target_dir}'." >&2
-      rm -f "${probe}" >/dev/null 2>&1 || true
+      rm -f "${target_dir}/${probe_name}" >/dev/null 2>&1 || true
       exit 1
     fi
   fi

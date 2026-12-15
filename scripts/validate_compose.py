@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import posixpath
 import sys
 from typing import Any
 
@@ -110,6 +111,36 @@ def _env_to_dict(env_spec: Any) -> dict[str, str]:
     return out
 
 
+FORBIDDEN_CHECKOUT_ROOT_COMPONENTS = frozenset(
+    {"scripts", "api", "open_notebook", "commands", "frontend"}
+)
+
+
+def is_forbidden_runtime_source_mount(vol_src: str) -> bool:
+    """Detecta bind mounts de código-fonte/scripts do checkout normalizando separadores e componentes."""
+    cleaned = vol_src.strip().replace("\\", "/")
+    if not cleaned or "://" in cleaned:
+        return False
+    # Remove prefixo de variável Compose apenas se precedido de '/', mantendo detecção para caminhos relativos
+    normalized = posixpath.normpath(cleaned)
+    parts = [part for part in normalized.split("/") if part and part != "."]
+    if not parts:
+        return False
+    for idx, part in enumerate(parts):
+        if part in FORBIDDEN_CHECKOUT_ROOT_COMPONENTS:
+            if idx == 0 or parts[idx - 1] == "..":
+                return True
+            if part == "scripts" and idx > 0:
+                return True
+    return False
+
+
+def _extract_volume_source(vol: Any) -> str:
+    if isinstance(vol, dict):
+        return str(vol.get("source") or "")
+    return str(vol).split(":", 1)[0]
+
+
 def validate_coolify_compose(path: pathlib.Path) -> list[str]:
     errors: list[str] = []
     data = parse_strict_yaml(path)
@@ -142,11 +173,10 @@ def validate_coolify_compose(path: pathlib.Path) -> list[str]:
         errors.append("bucketows-web deve configurar PORT=${WEB_PORT:-3010}")
 
     # Inicializadores e demais serviços de produção não podem depender de bind mounts de scripts/código-fonte do checkout
-    forbidden_source_prefixes = ("../scripts", "./scripts", "../api", "../open_notebook", "../commands", "../frontend")
     for svc_name, svc_cfg in services.items():
         for vol in (svc_cfg.get("volumes") or []):
-            vol_src = str(vol.get("source") or "") if isinstance(vol, dict) else str(vol).split(":", 1)[0]
-            if any(vol_src.startswith(prefix) for prefix in forbidden_source_prefixes):
+            vol_src = _extract_volume_source(vol)
+            if is_forbidden_runtime_source_mount(vol_src):
                 errors.append(
                     f"Serviço '{svc_name}' em {path.name} não pode montar script/código-fonte do host via volume ({vol_src})"
                 )
@@ -217,10 +247,10 @@ def main() -> int:
             parsed = parse_strict_yaml(cfile)
             for svc_name, svc_cfg in (parsed.get("services") or {}).items():
                 for vol in (svc_cfg.get("volumes") or []):
-                    vol_src = str(vol.get("source") or "") if isinstance(vol, dict) else str(vol).split(":", 1)[0]
-                    if "../scripts" in vol_src or vol_src.startswith("./scripts"):
+                    vol_src = _extract_volume_source(vol)
+                    if is_forbidden_runtime_source_mount(vol_src):
                         all_errors.append(
-                            f"{cfile.name} ({svc_name}): bind mount de script do host proibido em runtime ({vol_src})"
+                            f"{cfile.name} ({svc_name}): bind mount de script/código-fonte do host proibido em runtime ({vol_src})"
                         )
         except Exception as exc:
             all_errors.append(f"{cfile.name}: {exc}")
