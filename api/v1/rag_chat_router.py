@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
-from typing import List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from api.v1.runtime import (
@@ -173,9 +175,11 @@ async def execute_chat_v1(
         cred = rt.ai_client.credentials.get(payload.credential_id)
         if not cred:
             raise HTTPException(status_code=404, detail="Credencial de IA não encontrada.")
-        if not cred.is_local:
+        cred_is_local = cred.provider.strip().lower() in rt.egress_guard.LOCAL_PROVIDERS
+        if not cred_is_local:
             require_permission(rt, actor, PermissionCatalog.AI_CHAT_EXTERNAL)
-        classes = [h.classification for h in hits]
+        # RG05-016: revalida classificação e política efetivas no momento do envio
+        classes = [rt.library.effective_classification(h.document_id) for h in hits]
         ext_allowed = all(
             rt.library.effective_privacy_policy(h.document_id).external_query_allowed
             for h in hits
@@ -198,6 +202,8 @@ async def execute_chat_v1(
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         provider_used = cfg.provider
         model_used = cfg.model
         base_url = cfg.base_url or (
@@ -279,6 +285,183 @@ async def execute_chat_v1(
         "user_message": u_msg.model_dump(mode="json"),
         "assistant_message": a_msg.model_dump(mode="json"),
     }
+
+
+def _sse_event(data: Dict[str, Any]) -> str:
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@router.post("/chats/execute/stream")
+async def execute_chat_stream_v1(
+    payload: ExecuteChatV1Request,
+    request: Request,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Streaming SSE autenticado na API v1 com cancelamento real, citações e persistência."""
+    require_permission(rt, actor, PermissionCatalog.AI_CHAT_LOCAL)
+    epoch = actor.user.permission_epoch if actor.user else 1
+    query_embedding = await _try_query_embedding(rt, payload.question)
+    try:
+        hits, grounded_prompt = rt.chat.build_server_context(
+            actor_id=actor.actor_id,
+            permission_epoch=epoch,
+            session_id=payload.session_id,
+            question=payload.question,
+            query_embedding=query_embedding,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    cfg = None
+    if payload.credential_id:
+        cred = rt.ai_client.credentials.get(payload.credential_id)
+        if not cred:
+            raise HTTPException(status_code=404, detail="Credencial de IA não encontrada.")
+        cred_is_local = cred.provider.strip().lower() in rt.egress_guard.LOCAL_PROVIDERS
+        if not cred_is_local:
+            require_permission(rt, actor, PermissionCatalog.AI_CHAT_EXTERNAL)
+        classes = [rt.library.effective_classification(h.document_id) for h in hits]
+        ext_allowed = all(
+            rt.library.effective_privacy_policy(h.document_id).external_query_allowed
+            for h in hits
+        )
+        try:
+            cfg, dlp_res = rt.ai_client.resolve_isolated_config(
+                credential_id=payload.credential_id,
+                model=(
+                    payload.model
+                    or (cred.models[0] if cred.models else None)
+                    or os.environ.get("DEFAULT_CHAT_MODEL")
+                    or "gemma4:e2b-it-qat"
+                ),
+                user_id=actor.actor_id,
+                library_ids=sorted({h.library_id for h in hits}),
+                classifications=classes,
+                resource_external_allowed=ext_allowed,
+                user_approved_transfer=payload.user_approved_external,
+                payload_text=grounded_prompt,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        provider_used = cfg.provider
+        model_used = cfg.model
+        base_url = cfg.base_url or (
+            os.environ.get("OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("OLLAMA_API_BASE")
+            or "http://bucketows-ollama:11434"
+        )
+        if dlp_res.redacted_text:
+            grounded_prompt = dlp_res.redacted_text
+    else:
+        provider_used = "ollama"
+        model_used = (
+            payload.model
+            or os.environ.get("DEFAULT_CHAT_MODEL")
+            or "gemma4:e2b-it-qat"
+        )
+        base_url = (
+            os.environ.get("OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("OLLAMA_API_BASE")
+            or "http://bucketows-ollama:11434"
+        )
+
+    async def event_generator():
+        nonlocal hits
+        has_grounded_evidence = any(
+            h.lexical_score > 0.0 or h.vector_score >= 0.35 for h in hits
+        )
+        yield _sse_event(
+            {
+                "type": "metadata",
+                "session_id": payload.session_id,
+                "provider": provider_used,
+                "model": model_used,
+                "embedding_used": query_embedding is not None,
+                "citations": [h.model_dump(mode="json") for h in hits],
+            }
+        )
+
+        collected: List[str] = []
+        if (not hits or not has_grounded_evidence) and rt.chat.sessions[payload.session_id].mode == "library_only":
+            hits = []
+            no_ev = (
+                "As fontes autorizadas selecionadas não contêm evidências suficientes para "
+                "responder a esta pergunta."
+            )
+            collected.append(no_ev)
+            yield _sse_event({"type": "token", "delta": no_ev})
+        elif provider_used == "ollama":
+            try:
+                async for delta in rt.ai_client.stream_ollama_chat(
+                    base_url=base_url,
+                    model=model_used,
+                    prompt=grounded_prompt,
+                    user_id=actor.actor_id,
+                ):
+                    if await request.is_disconnected():
+                        return
+                    collected.append(delta)
+                    yield _sse_event({"type": "token", "delta": delta})
+            except Exception as exc:
+                yield _sse_event(
+                    {
+                        "type": "error",
+                        "status": 503,
+                        "detail": f"Serviço local Ollama indisponível ({type(exc).__name__}).",
+                    }
+                )
+                return
+        else:
+            if cfg is None:
+                yield _sse_event({"type": "error", "status": 400, "detail": "Configuração do provedor ausente."})
+                return
+            try:
+                # Provedores externos através do gateway síncrono não transmitem chunks parciais
+                ans = await rt.ai_client.execute_external_chat(
+                    cfg,
+                    prompt=grounded_prompt,
+                    user_id=actor.actor_id,
+                )
+                collected.append(ans)
+                yield _sse_event({"type": "token", "delta": ans})
+            except Exception as exc:
+                yield _sse_event({"type": "error", "status": 502, "detail": str(exc)})
+                return
+
+        answer_text = "".join(collected)
+        u_msg, a_msg = rt.chat.record_turn(
+            actor_id=actor.actor_id,
+            session_id=payload.session_id,
+            question=payload.question,
+            answer=answer_text,
+            hits=hits,
+            provider_used=provider_used,
+            model_used=model_used,
+        )
+        yield _sse_event(
+            {
+                "type": "done",
+                "user_message": u_msg.model_dump(mode="json"),
+                "assistant_message": a_msg.model_dump(mode="json"),
+            }
+        )
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream; charset=utf-8",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/mcp/tools")

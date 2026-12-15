@@ -97,11 +97,21 @@ class RegisterCredentialRequest(BaseModel):
     models: List[str] = Field(default_factory=list)
 
 
+class AdminRecoveryTokenRequest(BaseModel):
+    step_up_password: Optional[str] = None
+
+
 class CreateServiceTokenRequest(BaseModel):
     name: str
     scopes: Set[str]
     library_ids: Set[str] = Field(default_factory=set)
     expires_days: int = Field(default=90, ge=1, le=365)
+
+
+class UpdateServiceAccountRequest(BaseModel):
+    library_ids: Optional[Set[str]] = None
+    scopes: Optional[Set[str]] = None
+    active: Optional[bool] = None
 
 
 class EmergencyToggleRequest(BaseModel):
@@ -180,10 +190,17 @@ async def update_user_status(
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_DISABLE)
     try:
-        user = rt.auth.set_user_status(user_id, payload.status, actor_id=actor.actor_id)
+        user = rt.auth.set_user_status(
+            user_id,
+            payload.status,
+            actor_id=actor.actor_id,
+            library_service=rt.library,
+        )
         return {"id": user.id, "status": user.status.value}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -195,6 +212,19 @@ async def admin_revoke_user_sessions(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_REVOKE_SESSIONS)
+    target = rt.auth.users.get(user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado.")
+    try:
+        rt.pdp.ensure_can_administer_target(
+            actor.actor_id,
+            user_id,
+            action="revoke_sessions",
+            library_service=rt.library,
+            target_is_emergency_admin=target.is_emergency_admin,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     count = rt.auth.revoke_all_user_sessions(
         user_id, reason="admin_revoke", actor_id=actor.actor_id
     )
@@ -204,17 +234,28 @@ async def admin_revoke_user_sessions(
 @router.post("/users/{user_id}/recovery-token")
 async def admin_create_recovery_token(
     user_id: str,
+    payload: Optional[AdminRecoveryTokenRequest] = None,
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    from open_notebook.auth.service import AuthenticationFailure
+
     require_permission(rt, actor, PermissionCatalog.USERS_RESET_PASSWORD)
     try:
         token = rt.auth.create_recovery_token(
-            target_user_id=user_id, created_by=actor.actor_id
+            target_user_id=user_id,
+            created_by=actor.actor_id,
+            library_service=rt.library,
+            session=actor.session,
+            step_up_password=payload.step_up_password if payload else None,
         )
         return {"recovery_token": token, "expires_in_minutes": 30}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except AuthenticationFailure as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
 
 
 @router.get("/roles")
@@ -272,6 +313,7 @@ async def assign_role(
 ):
     require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
     try:
+        target_user = rt.auth.users.get(payload.subject_id) if payload.subject_type == "user" else None
         assn = rt.pdp.assign_role(
             RoleAssignment(
                 subject_type=payload.subject_type,
@@ -283,6 +325,8 @@ async def assign_role(
             ),
             actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
             actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
+            actor_id=actor.actor_id,
+            target_is_privileged=bool(target_user and target_user.is_emergency_admin),
         )
         rt.rag.invalidate_cache(bump_epoch=True)
         rt.audit.record(
@@ -307,18 +351,32 @@ async def add_permission_rule(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
-    rule = rt.pdp.add_rule(
-        ResourcePermissionRule(
-            subject_type=payload.subject_type,
-            subject_id=payload.subject_id,
-            scope_type=payload.scope_type,
-            scope_id=payload.scope_id,
-            permission=payload.permission,
-            effect=payload.effect,
-            granted_by=actor.actor_id,
+    node = None
+    if payload.scope_type == ScopeType.LIBRARY and payload.scope_id in rt.library.libraries:
+        node = rt.library.library_node(payload.scope_id)
+    elif payload.scope_type == ScopeType.FOLDER and payload.scope_id in rt.library.folders:
+        node = rt.library.folder_node(payload.scope_id)
+    elif payload.scope_type == ScopeType.DOCUMENT and payload.scope_id in rt.library.documents:
+        node = rt.library.document_node(payload.scope_id)
+    try:
+        rule = rt.pdp.add_rule(
+            ResourcePermissionRule(
+                subject_type=payload.subject_type,
+                subject_id=payload.subject_id,
+                scope_type=payload.scope_type,
+                scope_id=payload.scope_id,
+                permission=payload.permission,
+                effect=payload.effect,
+                granted_by=actor.actor_id,
+            ),
+            actor_id=actor.actor_id,
+            resource=node,
         )
-    )
-    rt.rag.invalidate_cache()
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    rt.rag.invalidate_cache(bump_epoch=True)
     rt.audit.record(
         action="permissions.rule.add",
         resource_type=payload.scope_type.value,
@@ -369,12 +427,24 @@ async def create_group(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+    for uid in payload.member_user_ids:
+        u = rt.auth.users.get(uid)
+        if not u:
+            raise HTTPException(status_code=400, detail=f"Usuário inexistente no grupo: {uid}")
+        if not rt.pdp.is_superadmin(actor.actor_id) and rt.pdp.is_privileged_account(
+            uid, is_emergency_admin=u.is_emergency_admin
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Somente Superadministrador pode incluir conta privilegiada em grupo.",
+            )
     grp = Group(
         name=payload.name,
         description=payload.description,
         member_user_ids=payload.member_user_ids,
     )
     rt.pdp.groups[grp.id] = grp
+    rt.rag.invalidate_cache(bump_epoch=True)
     return grp.model_dump(mode="json")
 
 
@@ -434,24 +504,41 @@ async def register_provider_credential(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    from open_notebook.security.egress import SSRFViolationError
+
     require_permission(rt, actor, PermissionCatalog.AI_CREDENTIALS_MANAGE)
-    rec = rt.ai_client.register_credential(
-        name=payload.name,
-        provider=payload.provider,
-        api_key=payload.api_key,
-        base_url=payload.base_url,
-        is_local=payload.is_local,
-        enabled=payload.enabled,
-        models=payload.models,
-        actor_id=actor.actor_id,
-    )
+    try:
+        # is_local derivado estritamente pelo servidor (nunca do payload do cliente)
+        rec = rt.ai_client.register_credential(
+            name=payload.name,
+            provider=payload.provider,
+            api_key=payload.api_key,
+            base_url=payload.base_url,
+            is_local=False,
+            enabled=payload.enabled,
+            models=payload.models,
+            actor_id=actor.actor_id,
+        )
+    except (SSRFViolationError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "id": rec.id,
         "name": rec.name,
         "provider": rec.provider,
+        "is_local": rec.is_local,
         "has_api_key": bool(rec.api_key_encrypted),
         "enabled": rec.enabled,
     }
+
+
+@router.get("/integrity/report")
+async def integrity_diagnostic_report(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Diagnóstico administrativo somente leitura das invariantes do cofre (RG05-003)."""
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
+    return rt.library.diagnose_integrity()
 
 
 @router.get("/audit")
@@ -543,19 +630,67 @@ async def create_service_token(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
-    svc, raw_tok, tok = rt.auth.create_service_token(
-        name=payload.name,
-        scopes=payload.scopes,
-        library_ids=payload.library_ids,
-        created_by=actor.actor_id,
-        expires_days=payload.expires_days,
-    )
+    try:
+        svc, raw_tok, tok = rt.auth.create_service_token(
+            name=payload.name,
+            scopes=payload.scopes,
+            library_ids=payload.library_ids,
+            created_by=actor.actor_id,
+            expires_days=payload.expires_days,
+            library_service=rt.library,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "service_account_id": svc.id,
         "token_id": tok.id,
         "prefix": tok.prefix,
         "token_once": raw_tok,
     }
+
+
+@router.patch("/tokens/{service_account_id}")
+async def update_service_account(
+    service_account_id: str,
+    payload: UpdateServiceAccountRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
+    try:
+        svc = rt.auth.update_service_account(
+            service_account_id,
+            actor_id=actor.actor_id,
+            library_ids=payload.library_ids,
+            scopes=payload.scopes,
+            active=payload.active,
+            library_service=rt.library,
+        )
+        rt.rag.invalidate_cache(bump_epoch=True)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return svc.model_dump(mode="json")
+
+
+@router.post("/tokens/{service_account_id}/revoke")
+async def revoke_service_account(
+    service_account_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.API_TOKENS_REVOKE)
+    try:
+        revoked = rt.auth.revoke_service_account(service_account_id, actor_id=actor.actor_id)
+        rt.rag.invalidate_cache(bump_epoch=True)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"service_account_id": service_account_id, "revoked_tokens": revoked}
 
 
 @router.get("/system/health")
@@ -620,10 +755,12 @@ async def backup_status(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.BACKUP_READ)
+    max_age = max(1, int(os.environ.get("BACKUP_MAX_AGE_HOURS", "36")))
     return {
         "manifests": [m.model_dump(mode="json") for m in rt.backup.manifests.values()],
         "restores": [r.model_dump(mode="json") for r in rt.backup.restores],
         "backup_quiesce_active": rt.is_backup_quiesce_active(),
+        "operational_health": rt.backup.evaluate_backup_health(max_age_hours=max_age),
         "last_tested_restore_at": (
             rt.backup.last_tested_restore_at.isoformat()
             if rt.backup.last_tested_restore_at
@@ -647,16 +784,27 @@ def _verify_backup_coord_token(token: Optional[str]) -> None:
 
 @internal_backup_router.post("/quiesce")
 async def backup_quiesce_acquire(
+    request: Request,
     x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    x_backup_owner_token: Optional[str] = Header(default=None, alias="X-Backup-Owner-Token"),
     ttl_seconds: int = Query(default=180, ge=15, le=900),
     holder: str = Query(default="bucketows-backup"),
-    owner_token: Optional[str] = Query(default=None),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    if request.headers.get("x-bucketows-via-web-proxy") == "1":
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso externo a endpoints internos de coordenação é proibido.",
+        )
+    if "owner_token" in request.query_params or "fencing_token" in request.query_params:
+        raise HTTPException(
+            status_code=400,
+            detail="Tokens de coordenação não devem ser enviados na query string; utilize cabeçalhos HTTP.",
+        )
     _verify_backup_coord_token(x_backup_coord_token)
     try:
         lease = rt.acquire_backup_quiesce_lease(
-            holder=holder, ttl_seconds=ttl_seconds, owner_token=owner_token
+            holder=holder, ttl_seconds=ttl_seconds, owner_token=x_backup_owner_token
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -690,20 +838,31 @@ async def backup_quiesce_acquire(
 
 @internal_backup_router.post("/renew")
 async def backup_quiesce_renew(
+    request: Request,
     x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    x_backup_owner_token: Optional[str] = Header(default=None, alias="X-Backup-Owner-Token"),
+    x_backup_fencing_token: Optional[int] = Header(default=None, alias="X-Backup-Fencing-Token"),
     ttl_seconds: int = Query(default=180, ge=15, le=900),
     holder: str = Query(default="bucketows-backup"),
-    owner_token: Optional[str] = Query(default=None),
-    fencing_token: Optional[int] = Query(default=None),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    if request.headers.get("x-bucketows-via-web-proxy") == "1":
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso externo a endpoints internos de coordenação é proibido.",
+        )
+    if "owner_token" in request.query_params or "fencing_token" in request.query_params:
+        raise HTTPException(
+            status_code=400,
+            detail="Tokens de coordenação não devem ser enviados na query string; utilize cabeçalhos HTTP.",
+        )
     _verify_backup_coord_token(x_backup_coord_token)
     try:
         lease = rt.renew_backup_quiesce_lease(
             holder=holder,
             ttl_seconds=ttl_seconds,
-            owner_token=owner_token,
-            fencing_token=fencing_token,
+            owner_token=x_backup_owner_token,
+            fencing_token=x_backup_fencing_token,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -737,16 +896,27 @@ async def backup_quiesce_renew(
 
 @internal_backup_router.post("/resume")
 async def backup_quiesce_release(
+    request: Request,
     x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    x_backup_owner_token: Optional[str] = Header(default=None, alias="X-Backup-Owner-Token"),
+    x_backup_fencing_token: Optional[int] = Header(default=None, alias="X-Backup-Fencing-Token"),
     holder: str = Query(default="bucketows-backup"),
-    owner_token: Optional[str] = Query(default=None),
-    fencing_token: Optional[int] = Query(default=None),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    if request.headers.get("x-bucketows-via-web-proxy") == "1":
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso externo a endpoints internos de coordenação é proibido.",
+        )
+    if "owner_token" in request.query_params or "fencing_token" in request.query_params:
+        raise HTTPException(
+            status_code=400,
+            detail="Tokens de coordenação não devem ser enviados na query string; utilize cabeçalhos HTTP.",
+        )
     _verify_backup_coord_token(x_backup_coord_token)
     try:
         released = rt.release_backup_quiesce(
-            holder=holder, owner_token=owner_token, fencing_token=fencing_token
+            holder=holder, owner_token=x_backup_owner_token, fencing_token=x_backup_fencing_token
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -766,6 +936,6 @@ async def backup_quiesce_release(
         resource_id="backup_lock:singleton",
         outcome="success",
         actor_id=holder,
-        details={"released": released, "fencing_token": fencing_token},
+        details={"released": released, "fencing_token": x_backup_fencing_token},
     )
     return {"quiesce_active": False, "released": released, "holder": holder}

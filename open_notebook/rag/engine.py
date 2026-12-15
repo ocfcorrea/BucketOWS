@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import math
 import re
@@ -275,7 +276,34 @@ class IsolatedRAGEngine:
             require_external_compatible=require_external_compatible,
         )
         if cache_key in self._cache:
-            return list(self._cache[cache_key])[:limit]
+            # RG05-016: revalida classificação e política em tempo real mesmo em cache hit
+            revalidated: List[SearchHit] = []
+            allowed_set = set(allowed_doc_ids)
+            for hit in self._cache[cache_key]:
+                if hit.document_id not in allowed_set:
+                    continue
+                doc = self.library_service.documents.get(hit.document_id)
+                if (
+                    not doc
+                    or doc.deleted_at is not None
+                    or doc.status == DocumentStatus.QUARANTINED
+                    or doc.quarantine_status != QuarantineStatus.APPROVED
+                ):
+                    continue
+                live_class = self.library_service.effective_classification(doc.id)
+                live_pol = self.library_service.effective_privacy_policy(doc.id)
+                if not live_pol.indexing_allowed:
+                    continue
+                if require_external_compatible and (
+                    live_class == DataClassification.RESTRICTED or not live_pol.external_query_allowed
+                ):
+                    continue
+                if hit.classification != live_class:
+                    revalidated.append(hit.model_copy(update={"classification": live_class}))
+                else:
+                    revalidated.append(hit)
+            self._cache[cache_key] = revalidated
+            return revalidated[:limit]
 
         q_tokens = set(tokenize_for_bm25(query))
         lexical_ranked: List[Tuple[IndexedChunk, float]] = []
@@ -458,11 +486,16 @@ class IsolatedRAGEngine:
 
             inj = detect_prompt_injection(hit.content)
             inj_flag = " suspeito_prompt_injection=\"true\"" if inj.suspicious else ""
-            # Neutraliza tentativas de fechamento prematuro da tag XML delimitadora
-            safe_text = hit.content.replace("</fonte>", "&lt;/fonte&gt;")
+            # Neutraliza tentativas de quebra de atributos XML ou fechamento de <fonte> (RG05-022.4)
+            safe_id = html.escape(str(hit.chunk_id), quote=True)
+            safe_doc_id = html.escape(str(hit.document_id), quote=True)
+            safe_title = html.escape(str(hit.document_title), quote=True)
+            safe_loc = html.escape(str(loc), quote=True)
+            safe_text = re.sub(r"<\s*/\s*fonte\s*>", "&lt;/fonte&gt;", hit.content, flags=re.IGNORECASE)
+            safe_text = re.sub(r"<\s*fonte\b", "&lt;fonte", safe_text, flags=re.IGNORECASE)
             context_blocks.append(
-                f'<fonte id="{hit.chunk_id}" documento="{hit.document_id}" '
-                f'titulo="{hit.document_title}" localizacao="{loc}"{inj_flag}>\n'
+                f'<fonte id="{safe_id}" documento="{safe_doc_id}" '
+                f'titulo="{safe_title}" localizacao="{safe_loc}"{inj_flag}>\n'
                 f"{safe_text}\n"
                 f"</fonte>"
             )

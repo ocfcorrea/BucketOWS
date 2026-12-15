@@ -15,9 +15,11 @@ from urllib.parse import urlencode
 import pyotp
 
 from open_notebook.auth.models import (
+    SERVICE_ACCOUNT_FORBIDDEN_SCOPES,
     ApiToken,
     AuthProviderType,
     GoogleAuthSettings,
+    PermissionCatalog,
     RecoveryToken,
     RoleAssignment,
     ScopeType,
@@ -198,6 +200,7 @@ class AuthService:
             max_lockout_seconds=900,
         )
         self._bootstrap_lock = threading.Lock()
+        self._recovery_consume_lock = threading.Lock()
         self.totp = TOTPManager(cipher)
 
         self.users: PersistentModelMap[User] = PersistentModelMap(
@@ -238,6 +241,7 @@ class AuthService:
             lookup_field="token_hash",
             key_extractor=lambda t: t.token_hash,
         )
+        self.pdp.set_service_account_lookup(self.service_accounts)
         self._google_settings = self._load_google_settings()
         self.google_oidc = GoogleOIDCPreparation(self._google_settings)
         self._mem_bootstrap_state: Dict[str, object] = {
@@ -296,14 +300,29 @@ class AuthService:
         if state.get("initialized"):
             return
         if not state.get("token_hash"):
-            ttl_min = int(os.environ.get("BOOTSTRAP_TOKEN_TTL_MINUTES", "60"))
+            raw_hours = os.environ.get("BOOTSTRAP_TOKEN_TTL_HOURS", "").strip()
+            raw_minutes = os.environ.get("BOOTSTRAP_TOKEN_TTL_MINUTES", "").strip()
+            if raw_hours:
+                ttl_min = max(1, int(raw_hours) * 60)
+            elif raw_minutes:
+                ttl_min = max(1, int(raw_minutes))
+            else:
+                ttl_min = 24 * 60
             self._save_bootstrap_state(
                 initialized=False,
                 token_hash=hash_token(sec.strip(), pepper=self.session_pepper),
-                expires_at=datetime.now(timezone.utc) + timedelta(minutes=max(1, ttl_min)),
+                expires_at=datetime.now(timezone.utc) + timedelta(minutes=ttl_min),
                 failed_attempts=int(state.get("failed_attempts") or 0),  # type: ignore[arg-type]
                 locked_until=state.get("locked_until"),  # type: ignore[arg-type]
             )
+
+    def regenerate_bootstrap_token(self, raw_token: str, *, ttl_hours: int = 24) -> None:
+        """Substitui o token de bootstrap expirado ou pendente apenas antes da conclusão inicial."""
+        if self.is_bootstrap_completed() or self.has_superadmin():
+            raise BootstrapUnavailableError(
+                "Bootstrap já foi concluído; não é permitido regenerar token inicial."
+            )
+        self.configure_bootstrap_token(raw_token, ttl_minutes=max(1, int(ttl_hours) * 60))
 
     def _get_bootstrap_state(self) -> Dict[str, Any]:
         if self._backend is None:
@@ -913,12 +932,95 @@ class AuthService:
             if s.user_id == user_id and not s.revoked and s.expires_at > now
         ]
 
+    def verify_step_up(self, *, user_id: str, session_id: str, password: str) -> UserSession:
+        """Reautenticação recente (step-up) para operações administrativas sensíveis."""
+        user = self.users.get(user_id)
+        cred = self.credentials_by_user.get(user_id)
+        if not user or not cred or user.status != UserStatus.ACTIVE:
+            raise AuthenticationFailure("Falha na reautenticação.")
+        if not self.passwords.verify_password(password, cred.password_hash):
+            self.audit.record(
+                action="auth.step_up",
+                resource_type="user",
+                resource_id=user_id,
+                outcome="denied",
+                actor_id=user_id,
+                reason="Senha incorreta no step-up",
+            )
+            raise AuthenticationFailure("Senha atual inválida para reautenticação.")
+        now = datetime.now(timezone.utc)
+        target_sess = next(
+            (s for s in self.sessions_by_hash.values() if s.id == session_id and s.user_id == user_id),
+            None,
+        )
+        if not target_sess or target_sess.revoked or target_sess.expires_at <= now:
+            raise AuthenticationFailure("Sessão inválida para step-up.")
+        target_sess.last_step_up_at = now
+        self.sessions_by_hash[target_sess.token_hash] = target_sess
+        self.audit.record(
+            action="auth.step_up",
+            resource_type="user",
+            resource_id=user_id,
+            outcome="success",
+            actor_id=user_id,
+        )
+        return target_sess
+
+    def _ensure_recent_step_up(
+        self,
+        *,
+        actor_id: str,
+        session: Optional[UserSession] = None,
+        step_up_password: Optional[str] = None,
+        max_age_seconds: int = 600,
+    ) -> None:
+        now = datetime.now(timezone.utc)
+        if step_up_password:
+            cred = self.credentials_by_user.get(actor_id)
+            if cred and self.passwords.verify_password(step_up_password, cred.password_hash):
+                if session is not None:
+                    session.last_step_up_at = now
+                    self.sessions_by_hash[session.token_hash] = session
+                return
+            raise AuthenticationFailure("Reautenticação step-up inválida.")
+        if session is not None and session.last_step_up_at is not None:
+            age = (now - session.last_step_up_at).total_seconds()
+            if 0 <= age <= max_age_seconds:
+                return
+        raise AuthenticationFailure(
+            "Operação sobre conta privilegiada exige reautenticação recente (step-up)."
+        )
+
     def set_user_status(
-        self, target_user_id: str, new_status: UserStatus, *, actor_id: str
+        self,
+        target_user_id: str,
+        new_status: UserStatus,
+        *,
+        actor_id: str,
+        library_service: Optional[object] = None,
     ) -> User:
         user = self.users.get(target_user_id)
         if not user:
             raise KeyError("Usuário não encontrado.")
+
+        if actor_id != target_user_id:
+            allowed, reason = self.pdp.can_administer_target(
+                actor_id,
+                target_user_id,
+                action="status_change",
+                library_service=library_service,
+                target_is_emergency_admin=user.is_emergency_admin,
+            )
+            if not allowed:
+                self.audit.record(
+                    action="users.status.change",
+                    resource_type="user",
+                    resource_id=target_user_id,
+                    outcome="denied",
+                    actor_id=actor_id,
+                    reason=reason,
+                )
+                raise PermissionError(reason)
 
         # Impedir desativação ou bloqueio do último superadministrador ativo
         if new_status != UserStatus.ACTIVE and self.pdp.is_superadmin(target_user_id):
@@ -960,6 +1062,7 @@ class AuthService:
         actor_id: str,
         current_password: Optional[str] = None,
         admin_override: bool = False,
+        library_service: Optional[object] = None,
     ) -> None:
         user = self.users.get(user_id)
         cred = self.credentials_by_user.get(user_id)
@@ -971,6 +1074,14 @@ class AuthService:
                 current_password, cred.password_hash
             ):
                 raise AuthenticationFailure("Senha atual inválida.")
+        elif actor_id != user_id:
+            self.pdp.ensure_can_administer_target(
+                actor_id,
+                user_id,
+                action="password_change",
+                library_service=library_service,
+                target_is_emergency_admin=user.is_emergency_admin,
+            )
 
         self.passwords.validate_policy(
             new_password,
@@ -993,10 +1104,87 @@ class AuthService:
         )
 
     def create_recovery_token(
-        self, *, target_user_id: str, created_by: str, ttl_minutes: int = 30
+        self,
+        *,
+        target_user_id: str,
+        created_by: str,
+        ttl_minutes: int = 30,
+        library_service: Optional[object] = None,
+        session: Optional[UserSession] = None,
+        step_up_password: Optional[str] = None,
+        require_step_up_for_privileged: bool = True,
     ) -> str:
-        if target_user_id not in self.users:
+        target = self.users.get(target_user_id)
+        if not target:
             raise KeyError("Usuário não encontrado.")
+        creator = self.users.get(created_by)
+        if not creator or creator.status != UserStatus.ACTIVE:
+            raise PermissionError("Operador inválido ou inativo para emitir recuperação.")
+
+        if target.status in (UserStatus.INACTIVE, UserStatus.BLOCKED, UserStatus.ARCHIVED):
+            self.audit.record(
+                action="auth.recovery_token.create",
+                resource_type="user",
+                resource_id=target_user_id,
+                outcome="denied",
+                actor_id=created_by,
+                reason=f"Conta alvo em estado '{target.status.value}' não permite recuperação.",
+            )
+            raise PermissionError(
+                "Conta desativada, bloqueada ou arquivada não é elegível para recuperação por token."
+            )
+
+        allowed, reason = self.pdp.can_administer_target(
+            created_by,
+            target_user_id,
+            action="recovery_token",
+            library_service=library_service,
+            target_is_emergency_admin=target.is_emergency_admin,
+        )
+        if not allowed:
+            self.audit.record(
+                action="auth.recovery_token.create",
+                resource_type="user",
+                resource_id=target_user_id,
+                outcome="denied",
+                actor_id=created_by,
+                reason=reason,
+            )
+            raise PermissionError(reason)
+
+        if require_step_up_for_privileged and self.pdp.is_privileged_account(
+            target_user_id, is_emergency_admin=target.is_emergency_admin
+        ):
+            try:
+                self._ensure_recent_step_up(
+                    actor_id=created_by,
+                    session=session,
+                    step_up_password=step_up_password,
+                )
+            except AuthenticationFailure as exc:
+                self.audit.record(
+                    action="auth.recovery_token.create",
+                    resource_type="user",
+                    resource_id=target_user_id,
+                    outcome="denied",
+                    actor_id=created_by,
+                    reason=str(exc),
+                )
+                raise
+
+        # Invalida tokens de recuperação anteriores ainda não utilizados deste usuário
+        if self._backend is not None:
+            from open_notebook.database.state_store import to_record_id
+
+            self._backend.query_with_retry(
+                "UPDATE recovery_token SET used = true WHERE user_id = $uid AND used = false;",
+                {"uid": to_record_id("user", target_user_id)},
+            )
+        for th, old_rec in list(self.recovery_tokens_by_hash.items()):
+            if old_rec.user_id == target_user_id and not old_rec.used:
+                old_rec.used = True
+                self.recovery_tokens_by_hash[th] = old_rec
+
         raw = secrets.token_urlsafe(32)
         t_hash = hash_token(raw, pepper=self.session_pepper)
         rec = RecoveryToken(
@@ -1015,19 +1203,109 @@ class AuthService:
         )
         return raw
 
-    def consume_recovery_token(self, *, raw_token: str, new_password: str) -> None:
+    def consume_recovery_token(
+        self,
+        *,
+        raw_token: str,
+        new_password: str,
+        library_service: Optional[object] = None,
+    ) -> None:
         t_hash = hash_token(raw_token, pepper=self.session_pepper)
-        rec = self.recovery_tokens_by_hash.get(t_hash)
         now = datetime.now(timezone.utc)
-        if not rec or rec.used or now >= rec.expires_at:
-            raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
-        rec.used = True
-        self.recovery_tokens_by_hash[t_hash] = rec
+
+        with self._recovery_consume_lock:
+            rec = self.recovery_tokens_by_hash.get(t_hash)
+            if not rec or rec.used or now >= rec.expires_at:
+                self.audit.record(
+                    action="auth.recovery_token.consume",
+                    resource_type="recovery_token",
+                    outcome="denied",
+                    reason="Token ausente, já utilizado ou expirado",
+                )
+                raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
+
+            user = self.users.get(rec.user_id)
+            if not user or user.status in (
+                UserStatus.INACTIVE,
+                UserStatus.BLOCKED,
+                UserStatus.ARCHIVED,
+            ):
+                self.audit.record(
+                    action="auth.recovery_token.consume",
+                    resource_type="user",
+                    resource_id=rec.user_id,
+                    outcome="denied",
+                    reason="Conta alvo indisponível ou desativada no momento do consumo",
+                )
+                raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
+
+            # Revalida elegibilidade do emissor no momento do consumo (RG05-001)
+            if rec.created_by and rec.created_by != rec.user_id:
+                creator = self.users.get(rec.created_by)
+                creator_active = bool(creator and creator.status == UserStatus.ACTIVE)
+                still_allowed, deny_reason = (
+                    self.pdp.can_administer_target(
+                        rec.created_by,
+                        rec.user_id,
+                        action="recovery_token",
+                        library_service=library_service,
+                        target_is_emergency_admin=user.is_emergency_admin,
+                    )
+                    if creator_active
+                    else (False, "Emissor do token inativo")
+                )
+                if not still_allowed:
+                    self.audit.record(
+                        action="auth.recovery_token.consume",
+                        resource_type="user",
+                        resource_id=rec.user_id,
+                        outcome="denied",
+                        actor_id=rec.created_by,
+                        reason=deny_reason,
+                    )
+                    raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
+
+            # Valida política de senha ANTES de consumir o token (não corrompe token em senha inválida)
+            self.passwords.validate_policy(
+                new_password,
+                username=user.username,
+                extra_forbidden=[user.full_name, user.email or ""],
+            )
+
+            # Consumo atômico único
+            if self._backend is not None:
+                from open_notebook.database.state_store import (
+                    _normalize_from_surreal,
+                    to_record_id,
+                )
+
+                rows = self._backend.query(
+                    "UPDATE $rid SET used = true "
+                    "WHERE token_hash = $th AND used = false AND expires_at > time::now() "
+                    "RETURN AFTER;",
+                    {"rid": to_record_id("recovery_token", rec.id), "th": t_hash},
+                )
+                if not rows or not isinstance(rows[0], dict):
+                    raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
+                updated_rec = RecoveryToken.model_validate(_normalize_from_surreal(rows[0]))
+                if not updated_rec.used:
+                    raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
+            else:
+                rec.used = True
+                self.recovery_tokens_by_hash[t_hash] = rec
+
         self.change_password(
             user_id=rec.user_id,
             new_password=new_password,
             actor_id=rec.user_id,
             admin_override=True,
+        )
+        self.audit.record(
+            action="auth.recovery_token.consume",
+            resource_type="user",
+            resource_id=rec.user_id,
+            outcome="success",
+            actor_id=rec.user_id,
         )
 
     def link_google_identity_authenticated(
@@ -1106,11 +1384,57 @@ class AuthService:
         library_ids: set[str],
         created_by: str,
         expires_days: int = 90,
+        library_service: Optional[object] = None,
     ) -> Tuple[ServiceAccount, str, ApiToken]:
+        creator = self.users.get(created_by)
+        if not creator or creator.status != UserStatus.ACTIVE:
+            raise PermissionError("Operador inválido ou inativo para emitir token de serviço.")
+        if not scopes:
+            raise ValueError("Token de serviço exige ao menos um escopo válido.")
+
+        unknown_scopes = set(scopes) - PermissionCatalog.all_permissions()
+        if unknown_scopes:
+            raise ValueError(f"Escopos desconhecidos rejeitados: {sorted(unknown_scopes)}")
+        forbidden = set(scopes) & SERVICE_ACCOUNT_FORBIDDEN_SCOPES
+        if forbidden:
+            raise PermissionError(
+                f"Escopos administrativos não delegáveis a conta de serviço: {sorted(forbidden)}"
+            )
+
+        clean_libs = {lid for lid in library_ids if lid}
+        if library_service is not None and clean_libs:
+            libs = getattr(library_service, "libraries", {}) or {}
+            for lid in clean_libs:
+                lib = libs.get(lid)
+                if lib is None or getattr(lib, "deleted_at", None) is not None:
+                    raise ValueError(f"Biblioteca inexistente no escopo do token: {lid}")
+
+        creator_is_super = self.pdp.is_superadmin(created_by)
+        if not creator_is_super:
+            for sc in scopes:
+                if sc in (
+                    PermissionCatalog.MCP_ACCESS,
+                    PermissionCatalog.AI_SEARCH,
+                    PermissionCatalog.AI_CHAT_LOCAL,
+                    PermissionCatalog.SYSTEM_HEALTH_READ,
+                    PermissionCatalog.JOBS_READ,
+                ):
+                    if not self.pdp.evaluate(created_by, sc).allowed:
+                        raise PermissionError(
+                            f"Operador não possui permissão delegável '{sc}' no sistema."
+                        )
+            for lid in clean_libs:
+                if library_service is not None:
+                    node = library_service.library_node(lid)  # type: ignore[attr-defined]
+                    if not self.pdp.evaluate(created_by, PermissionCatalog.LIBRARIES_READ, node).allowed:
+                        raise PermissionError(
+                            f"Operador não possui autorização sobre a biblioteca '{lid}'."
+                        )
+
         svc = ServiceAccount(
             name=name,
             scopes=set(scopes),
-            library_ids=set(library_ids),
+            library_ids=clean_libs,
             created_by=created_by,
         )
         self.service_accounts[svc.id] = svc
@@ -1131,8 +1455,82 @@ class AuthService:
             resource_id=svc.id,
             outcome="success",
             actor_id=created_by,
+            details={"scopes": sorted(scopes), "library_ids": sorted(clean_libs)},
         )
         return svc, raw, tok
+
+    def update_service_account(
+        self,
+        service_account_id: str,
+        *,
+        actor_id: str,
+        library_ids: Optional[set[str]] = None,
+        scopes: Optional[set[str]] = None,
+        active: Optional[bool] = None,
+        library_service: Optional[object] = None,
+    ) -> ServiceAccount:
+        svc = self.service_accounts.get(service_account_id)
+        if not svc:
+            raise KeyError("Conta de serviço não encontrada.")
+        if scopes is not None:
+            if not scopes:
+                raise ValueError("Escopos não podem ficar vazios.")
+            unknown = set(scopes) - PermissionCatalog.all_permissions()
+            if unknown:
+                raise ValueError(f"Escopos desconhecidos: {sorted(unknown)}")
+            if set(scopes) & SERVICE_ACCOUNT_FORBIDDEN_SCOPES:
+                raise PermissionError("Escopos administrativos não permitidos em conta de serviço.")
+            svc.scopes = set(scopes)
+            for t_hash, tok in list(self.api_tokens_by_hash.items()):
+                if tok.service_account_id == service_account_id:
+                    tok.scopes &= set(scopes)
+                    self.api_tokens_by_hash[t_hash] = tok
+        if library_ids is not None:
+            clean_libs = {lid for lid in library_ids if lid}
+            if library_service is not None and clean_libs:
+                libs = getattr(library_service, "libraries", {}) or {}
+                for lid in clean_libs:
+                    lib = libs.get(lid)
+                    if lib is None or getattr(lib, "deleted_at", None) is not None:
+                        raise ValueError(f"Biblioteca inexistente: {lid}")
+            svc.library_ids = clean_libs
+        if active is not None:
+            svc.active = bool(active)
+            if not svc.active:
+                self.revoke_service_account(service_account_id, actor_id=actor_id)
+                return self.service_accounts[service_account_id]
+        self.service_accounts[svc.id] = svc
+        self.audit.record(
+            action="integrations.service_account.update",
+            resource_type="service_account",
+            resource_id=svc.id,
+            outcome="success",
+            actor_id=actor_id,
+            details={"library_ids": sorted(svc.library_ids), "active": svc.active},
+        )
+        return svc
+
+    def revoke_service_account(self, service_account_id: str, *, actor_id: str) -> int:
+        svc = self.service_accounts.get(service_account_id)
+        if not svc:
+            raise KeyError("Conta de serviço não encontrada.")
+        svc.active = False
+        self.service_accounts[svc.id] = svc
+        revoked_tokens = 0
+        for t_hash, tok in list(self.api_tokens_by_hash.items()):
+            if tok.service_account_id == service_account_id and not tok.revoked:
+                tok.revoked = True
+                self.api_tokens_by_hash[t_hash] = tok
+                revoked_tokens += 1
+        self.audit.record(
+            action="integrations.service_account.revoke",
+            resource_type="service_account",
+            resource_id=service_account_id,
+            outcome="success",
+            actor_id=actor_id,
+            details={"revoked_tokens": revoked_tokens},
+        )
+        return revoked_tokens
 
     def authenticate_api_token(self, raw_token: str) -> Tuple[ServiceAccount, ApiToken]:
         t_hash = hash_token(raw_token, pepper=self.session_pepper)

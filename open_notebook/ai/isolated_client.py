@@ -7,7 +7,7 @@ import os
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, List, MutableMapping, Optional
+from typing import Any, AsyncIterator, Dict, List, MutableMapping, Optional
 from uuid import uuid4
 
 import httpx
@@ -27,6 +27,9 @@ from open_notebook.security.egress import (
     EgressPolicyGuard,
     EgressPolicyViolation,
     EgressRequestContext,
+    get_allowed_internal_test_hosts,
+    resolve_and_validate_external_url,
+    validate_ollama_url,
 )
 
 OPENAI_COMPAT_DEFAULT_URLS: Dict[str, str] = {
@@ -136,16 +139,30 @@ class IsolatedAIClientService:
         models: Optional[List[str]] = None,
         actor_id: Optional[str] = None,
     ) -> ProviderCredentialRecord:
+        provider_norm = provider.strip().lower()
+        # Localidade determinada exclusivamente pelo servidor (RG05-004): nunca confiar em is_local arbitrário
+        derived_is_local = provider_norm in EgressPolicyGuard.LOCAL_PROVIDERS
+        validated_base_url: Optional[str] = None
+        if base_url and base_url.strip():
+            if provider_norm == "ollama":
+                validated_base_url = validate_ollama_url(base_url)
+            else:
+                validated_base_url, _ = resolve_and_validate_external_url(
+                    base_url,
+                    allow_internal_hosts=get_allowed_internal_test_hosts() or None,
+                    resolve_dns=False,
+                )
+
         enc_key = (
-            self.cipher.encrypt(api_key, context=f"provider:{provider}")
+            self.cipher.encrypt(api_key, context=f"provider:{provider_norm}")
             if api_key
             else None
         )
         rec = ProviderCredentialRecord(
             name=name,
-            provider=provider.lower(),
-            is_local=is_local or provider.lower() == "ollama",
-            base_url=base_url,
+            provider=provider_norm,
+            is_local=derived_is_local,
+            base_url=validated_base_url,
             api_key_encrypted=enc_key,
             enabled=enabled,
             models=models or [],
@@ -179,12 +196,24 @@ class IsolatedAIClientService:
         if not cred or not cred.enabled:
             raise PermissionError("Provedor ou credencial inexistente ou desabilitada.")
 
+        provider_norm = cred.provider.strip().lower()
+        derived_is_local = provider_norm in EgressPolicyGuard.LOCAL_PROVIDERS
+        if cred.base_url:
+            if provider_norm == "ollama":
+                validate_ollama_url(cred.base_url)
+            else:
+                resolve_and_validate_external_url(
+                    cred.base_url,
+                    allow_internal_hosts=get_allowed_internal_test_hosts() or None,
+                    resolve_dns=False,
+                )
+
         dlp_res = self.egress_guard.evaluate(
             EgressRequestContext(
                 user_id=user_id,
-                provider=cred.provider,
+                provider=provider_norm,
                 model=model,
-                is_local_provider=cred.is_local,
+                is_local_provider=derived_is_local,
                 library_ids=library_ids,
                 classifications=classifications,
                 resource_external_allowed=resource_external_allowed,
@@ -195,19 +224,19 @@ class IsolatedAIClientService:
 
         # Descriptografia apenas em memória local da chamada (nunca em os.environ!)
         plain_key = (
-            self.cipher.decrypt(cred.api_key_encrypted, context=f"provider:{cred.provider}")
+            self.cipher.decrypt(cred.api_key_encrypted, context=f"provider:{provider_norm}")
             if cred.api_key_encrypted
             else None
         )
         cfg = IsolatedProviderConfig(
-            provider=cred.provider,
+            provider=provider_norm,
             model=model,
-            is_local=cred.is_local,
+            is_local=derived_is_local,
             base_url=cred.base_url,
             api_key=plain_key,
             num_ctx=num_ctx,
         )
-        if not cred.is_local:
+        if not derived_is_local:
             self.audit.record(
                 action="ai.external_transfer",
                 resource_type="ai_provider",
@@ -350,10 +379,11 @@ class IsolatedAIClientService:
         timeout_seconds: float = 180.0,
     ) -> str:
         """Executa inferência local no Ollama sob controle de concorrência da GPU (nunca faz fallback externo)."""
+        safe_ollama_base = validate_ollama_url(base_url)
         t0 = time.monotonic()
 
         async def _invoke() -> str:
-            url = f"{base_url.rstrip('/')}/api/generate"
+            url = f"{safe_ollama_base}/api/generate"
             async with httpx.AsyncClient(timeout=timeout_seconds) as client:
                 resp = await client.post(
                     url,
@@ -392,6 +422,73 @@ class IsolatedAIClientService:
             )
             raise
 
+    async def stream_ollama_chat(
+        self,
+        *,
+        base_url: str,
+        model: str,
+        prompt: str,
+        user_id: str = "system",
+        num_ctx: int = 4096,
+        timeout_seconds: float = 180.0,
+    ) -> AsyncIterator[str]:
+        """Executa streaming SSE real token-a-token no Ollama sem bufferizar a resposta completa."""
+        safe_ollama_base = validate_ollama_url(base_url)
+        t0 = time.monotonic()
+        url = f"{safe_ollama_base}/api/generate"
+        prompt_eval_count = 0
+        eval_count = 0
+
+        async with self.gpu_controller.hold_exclusive(f"ollama-stream:{model}") as lease_lost:
+            try:
+                async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+                    async with client.stream(
+                        "POST",
+                        url,
+                        json={
+                            "model": model,
+                            "prompt": prompt,
+                            "stream": True,
+                            "options": {"num_ctx": num_ctx},
+                        },
+                    ) as resp:
+                        resp.raise_for_status()
+                        async for line in resp.aiter_lines():
+                            if lease_lost.is_set():
+                                raise RuntimeError("Lease de GPU perdido durante streaming.")
+                            if not line:
+                                continue
+                            try:
+                                chunk = json.loads(line)
+                            except ValueError:
+                                continue
+                            delta = str(chunk.get("response", ""))
+                            if delta:
+                                yield delta
+                            if chunk.get("done"):
+                                prompt_eval_count = int(chunk.get("prompt_eval_count", 0))
+                                eval_count = int(chunk.get("eval_count", 0))
+                self._record_usage(
+                    user_id=user_id,
+                    provider="ollama",
+                    model=model,
+                    is_local=True,
+                    status="success",
+                    tokens_in=prompt_eval_count,
+                    tokens_out=eval_count,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+            except Exception:
+                self._record_usage(
+                    user_id=user_id,
+                    provider="ollama",
+                    model=model,
+                    is_local=True,
+                    status="error",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
+                raise
+
     async def execute_external_chat(
         self,
         cfg: IsolatedProviderConfig,
@@ -407,12 +504,10 @@ class IsolatedAIClientService:
             or os.environ.get("EGRESS_PROXY_URL")
             or "http://bucketows-egress:8080"
         ).rstrip("/")
-        egress_token = (
-            os.environ.get("EGRESS_SHARED_TOKEN") or os.environ.get("APP_SECRET") or ""
-        ).strip()
+        egress_token = (os.environ.get("EGRESS_SHARED_TOKEN") or "").strip()
         if not egress_token:
             raise EgressPolicyViolation(
-                "Gateway bucketows-egress sem token compartilhado configurado."
+                "Gateway bucketows-egress sem EGRESS_SHARED_TOKEN independente configurado."
             )
 
         target_url, headers, body = self.build_external_adapter_request(

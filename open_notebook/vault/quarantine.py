@@ -117,6 +117,39 @@ class ClamAVClient:
         # Resposta ambígua, erro interno ou limite excedido no clamd: nunca considerar aprovado
         raise OSError(f"Análise incompleta ou recusada pelo ClamAV: {response or 'sem resposta'}")
 
+    def scan_file(self, file_path: Path, chunk_size: int = 65536) -> Tuple[bool, str]:
+        """Transmite arquivo diretamente do disco para clamd via INSTREAM sem carregar inteiro na RAM."""
+        max_stream = int(os.environ.get("CLAMAV_MAX_STREAM_BYTES", str(512 * 1024 * 1024)))
+        size = file_path.stat().st_size
+        if size > max_stream:
+            raise OSError("Tamanho do arquivo excede stream máximo configurado para ClamAV.")
+
+        with socket.create_connection((self.host, self.port), timeout=self.timeout_seconds) as sock:
+            sock.settimeout(self.timeout_seconds)
+            sock.sendall(b"zINSTREAM\0")
+            with open(file_path, "rb") as fh:
+                while True:
+                    chunk = fh.read(chunk_size)
+                    if not chunk:
+                        break
+                    sock.sendall(struct.pack("!I", len(chunk)) + chunk)
+            sock.sendall(struct.pack("!I", 0))
+            chunks = []
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                chunks.append(part)
+                if b"\0" in part or b"\n" in part:
+                    break
+            response = b"".join(chunks).decode("utf-8", errors="replace").strip("\x00\r\n ")
+
+        if response.endswith("OK") and "ERROR" not in response and "LIMIT EXCEEDED" not in response.upper():
+            return True, response
+        if "FOUND" in response:
+            return False, response
+        raise OSError(f"Análise incompleta ou recusada pelo ClamAV: {response or 'sem resposta'}")
+
     def ping_and_version(self) -> Tuple[bool, str]:
         """Verifica disponibilidade do clamd e versão das assinaturas."""
         with socket.create_connection((self.host, self.port), timeout=min(5.0, self.timeout_seconds)) as sock:
@@ -248,7 +281,7 @@ class QuarantinePipeline:
         *,
         clamav: Optional[ClamAVClient] = None,
         clamav_required: Optional[bool] = None,
-        max_upload_bytes: int = 500 * 1024 * 1024,
+        max_upload_bytes: Optional[int] = None,
     ) -> None:
         self.clamav = clamav or ClamAVClient()
         if clamav_required is None:
@@ -257,7 +290,19 @@ class QuarantinePipeline:
             )
         else:
             self.clamav_required = clamav_required
-        self.max_upload_bytes = max_upload_bytes
+        if max_upload_bytes is None:
+            raw_mb = (
+                os.environ.get("MAX_UPLOAD_SIZE_MB", "").strip()
+                or os.environ.get("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "").strip()
+                or "500"
+            )
+            try:
+                mb = max(1.0, float(raw_mb))
+            except ValueError:
+                mb = 500.0
+            self.max_upload_bytes = int(mb * 1024 * 1024)
+        else:
+            self.max_upload_bytes = max_upload_bytes
 
     def validate_and_scan(self, *, filename: str, file_path: Path) -> ScanVerdict:
         safe_name = os.path.basename(filename or "").strip()
@@ -267,19 +312,22 @@ class QuarantinePipeline:
         if ext not in ALLOWED_EXTENSIONS:
             raise QuarantineSecurityError(f"Extensão '{ext}' não permitida.")
 
-        data = file_path.read_bytes()
-        if not data:
+        file_size = file_path.stat().st_size
+        if file_size <= 0:
             raise QuarantineSecurityError("Arquivo enviado está vazio.")
-        if len(data) > self.max_upload_bytes:
+        if file_size > self.max_upload_bytes:
             raise QuarantineSecurityError("Arquivo excede o tamanho máximo permitido.")
 
-        mime = inspect_magic_and_mime(ext, data[:64], data)
+        with open(file_path, "rb") as fh:
+            head = fh.read(4096)
+
+        mime = inspect_magic_and_mime(ext, head[:64], head)
         if ext in {".docx", ".xlsx", ".odt", ".epub"}:
             validate_zip_container(file_path)
 
-        # Análise antivírus ClamAV obrigatória (DEC-040)
+        # Análise antivírus ClamAV obrigatória em streaming direto do disco (DEC-040)
         try:
-            clean, detail = self.clamav.scan_bytes(data)
+            clean, detail = self.clamav.scan_file(file_path)
         except OSError as exc:
             if self.clamav_required:
                 return ScanVerdict(

@@ -23,6 +23,7 @@ from open_notebook.auth.service import (
     AuthenticationFailure,
     BootstrapUnavailableError,
 )
+from open_notebook.security.headers import resolve_client_ip
 from open_notebook.security.passwords import PasswordPolicyError
 
 router = APIRouter(prefix="/auth", tags=["v1-auth"])
@@ -50,6 +51,10 @@ class ChangePasswordRequest(BaseModel):
 class RecoveryConfirmRequest(BaseModel):
     token: str
     new_password: str = Field(..., min_length=15, max_length=256)
+
+
+class StepUpAuthRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=256)
 
 
 class GoogleConfigUpdateRequest(BaseModel):
@@ -112,7 +117,7 @@ async def bootstrap_superadmin(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     token = payload.bootstrap_token or x_bootstrap_token
-    source_ip = request.client.host if request.client else "127.0.0.1"
+    source_ip = resolve_client_ip(request)
     try:
         user = rt.auth.bootstrap_superadmin(
             username=payload.username,
@@ -148,7 +153,7 @@ async def login(
     if not rt.auth.google_settings.local_auth_enabled:
         raise HTTPException(status_code=403, detail="Autenticação local desabilitada.")
 
-    source_ip = request.client.host if request.client else "127.0.0.1"
+    source_ip = resolve_client_ip(request)
     user_agent = request.headers.get("user-agent", "unknown")
 
     try:
@@ -285,13 +290,39 @@ async def change_password(
     return {"message": "Senha alterada. Todas as sessões anteriores foram revogadas."}
 
 
+@router.post("/step-up")
+async def step_up_auth(
+    payload: StepUpAuthRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    if not actor.session or actor.is_service_account:
+        raise HTTPException(status_code=403, detail="Reautenticação step-up exige sessão humana ativa.")
+    try:
+        sess = rt.auth.verify_step_up(
+            user_id=actor.actor_id,
+            session_id=actor.session.id,
+            password=payload.password,
+        )
+    except AuthenticationFailure as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    return {
+        "step_up_verified": True,
+        "verified_at": sess.last_step_up_at.isoformat() if sess.last_step_up_at else None,
+    }
+
+
 @router.post("/recovery/confirm")
 async def confirm_recovery(
     payload: RecoveryConfirmRequest,
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     try:
-        rt.auth.consume_recovery_token(raw_token=payload.token, new_password=payload.new_password)
+        rt.auth.consume_recovery_token(
+            raw_token=payload.token,
+            new_password=payload.new_password,
+            library_service=rt.library,
+        )
     except AuthenticationFailure as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except PasswordPolicyError as exc:
@@ -329,12 +360,48 @@ async def update_auth_provider_settings(
     require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_UPDATE)
     gs = rt.auth.google_settings
 
-    if payload.local_auth_enabled is False:
-        if not (payload.google_auth_enabled or gs.google_auth_enabled):
-            raise HTTPException(
-                status_code=400,
-                detail="Não é permitido desabilitar autenticação local sem método alternativo ativo.",
-            )
+    target_local = (
+        payload.local_auth_enabled
+        if payload.local_auth_enabled is not None
+        else gs.local_auth_enabled
+    )
+    target_google = (
+        payload.google_auth_enabled
+        if payload.google_auth_enabled is not None
+        else gs.google_auth_enabled
+    )
+    target_client_id = (
+        payload.client_id.strip() or None
+        if payload.client_id is not None
+        else gs.client_id
+    )
+    target_has_secret = bool(payload.client_secret) or bool(gs.client_secret_encrypted)
+    target_domains = (
+        payload.allowed_domains
+        if payload.allowed_domains is not None
+        else gs.allowed_domains
+    )
+    target_emails = (
+        payload.allowed_emails
+        if payload.allowed_emails is not None
+        else gs.allowed_emails
+    )
+
+    if target_google and (not target_client_id or not target_has_secret):
+        raise HTTPException(
+            status_code=400,
+            detail="Para habilitar Google OIDC é obrigatório informar client_id e client_secret.",
+        )
+    if target_google and not target_domains and not target_emails:
+        raise HTTPException(
+            status_code=400,
+            detail="Defina ao menos um domínio ou e-mail permitido em Google OIDC antes de habilitá-lo.",
+        )
+    if target_local is False:
+        raise HTTPException(
+            status_code=400,
+            detail="Não é permitido desabilitar autenticação local neste release enquanto o fluxo OIDC completo não estiver operacional.",
+        )
 
     if payload.local_auth_enabled is not None:
         gs.local_auth_enabled = payload.local_auth_enabled
