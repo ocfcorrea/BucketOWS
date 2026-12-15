@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import time
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Dict, Iterable, List, MutableMapping, Optional
@@ -45,6 +46,7 @@ class ProcessingJob(BaseModel):
     max_attempts: int = 3
     worker_id: Optional[str] = None
     claim_token: Optional[str] = None
+    fencing_token: int = 0
     lease_until: Optional[datetime] = None
     payload: Dict[str, Any] = Field(default_factory=dict)
     result: Optional[Dict[str, Any]] = None
@@ -53,28 +55,48 @@ class ProcessingJob(BaseModel):
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+class GpuLeaseLostError(RuntimeError):
+    """Lease exclusivo de GPU perdido ou revogado durante a execução."""
+
+
+class JobOwnershipError(RuntimeError):
+    """Worker perdeu titularidade, claim_token ou fencing_token da tarefa."""
+
+
 class GPUConcurrencyController:
-    """Controlador de acesso exclusivo à GPU NVIDIA T1000 (4 GB VRAM) entre processos."""
+    """Controlador de acesso exclusivo à GPU NVIDIA T1000 (4 GB VRAM) entre processos do BucketOWS.
+
+    Nota: coordena processos internos do BucketOWS via SurrealDB (`gpu_lease:t1000`);
+    não fornece exclusividade física contra containers de outros projetos no host.
+    """
 
     def __init__(
         self,
         max_gpu_tasks: int = 1,
         *,
         backend: Optional[SurrealBackend] = None,
-        lease_ttl_seconds: int = 300,
+        lease_ttl_seconds: int = 120,
         wait_timeout_seconds: float = 120.0,
+        renew_interval_seconds: Optional[float] = None,
     ) -> None:
         self.max_gpu_tasks = max(1, max_gpu_tasks)
         self._semaphore = asyncio.Semaphore(self.max_gpu_tasks)
         self.active_task_label: Optional[str] = None
         self.backend = backend
-        self.lease_ttl_seconds = lease_ttl_seconds
+        self.lease_ttl_seconds = max(15, lease_ttl_seconds)
         self.wait_timeout_seconds = wait_timeout_seconds
+        self.renew_interval_seconds = (
+            renew_interval_seconds
+            if renew_interval_seconds is not None
+            else max(5.0, self.lease_ttl_seconds / 3.0)
+        )
 
-    async def run_exclusive(self, label: str, coro_fn):
+    @asynccontextmanager
+    async def hold_exclusive(self, label: str):
         async with self._semaphore:
             holder_id = f"{os.getpid()}:{uuid4().hex[:8]}"
             lease_acquired = False
+            lease_lost_event = asyncio.Event()
             if self.backend is not None:
                 lease_acquired = await asyncio.to_thread(
                     self.backend.acquire_gpu_lease,
@@ -87,16 +109,60 @@ class GPUConcurrencyController:
                     raise TimeoutError(
                         "Tempo limite excedido aguardando exclusividade da GPU compartilhada."
                     )
+
+            async def _renew_loop() -> None:
+                while lease_acquired and self.backend is not None:
+                    await asyncio.sleep(self.renew_interval_seconds)
+                    try:
+                        ok = await asyncio.to_thread(
+                            self.backend.renew_gpu_lease,
+                            holder_id,
+                            ttl_seconds=self.lease_ttl_seconds,
+                        )
+                        if not ok:
+                            lease_lost_event.set()
+                            return
+                    except Exception:
+                        lease_lost_event.set()
+                        return
+
+            renew_task = asyncio.create_task(_renew_loop()) if (lease_acquired and self.backend is not None) else None
             self.active_task_label = label
             try:
-                return await coro_fn()
+                yield lease_lost_event
             finally:
+                if renew_task is not None:
+                    renew_task.cancel()
+                    try:
+                        await renew_task
+                    except asyncio.CancelledError:
+                        pass
                 self.active_task_label = None
                 if lease_acquired and self.backend is not None:
                     try:
                         await asyncio.to_thread(self.backend.release_gpu_lease, holder_id)
                     except Exception:
                         pass
+
+    async def run_exclusive(self, label: str, coro_fn):
+        async with self.hold_exclusive(label) as lease_lost_event:
+            coro_task = asyncio.create_task(coro_fn())
+            loss_task = asyncio.create_task(lease_lost_event.wait())
+            done, pending = await asyncio.wait(
+                {coro_task, loss_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+                try:
+                    await p
+                except BaseException:
+                    pass
+            if loss_task in done and lease_lost_event.is_set() and coro_task not in done:
+                raise GpuLeaseLostError(
+                    "Lease de GPU perdido durante a execução; tarefa abortada por segurança."
+                )
+            return await coro_task
 
 
 class ProcessingQueue:
@@ -193,6 +259,7 @@ class ProcessingQueue:
                             status = 'running',
                             worker_id = $wid,
                             claim_token = $ctok,
+                            fencing_token += 1,
                             lease_until = $lease,
                             attempts += 1,
                             updated_at = $now
@@ -217,8 +284,9 @@ class ProcessingQueue:
                 )
                 if claimed is None:
                     continue
-                # Confirma titularidade exclusiva após estabilização curta (evita double-claim em engines sem abort)
-                time.sleep(0.012)
+                # Em engines sem abort transacional (memory), confirma titularidade após estabilização mínima
+                if getattr(self.backend, "is_memory_engine", False):
+                    time.sleep(0.012)
                 verified = self.backend.get_by_id(jid, table="processing_job")
                 if (
                     verified
@@ -241,35 +309,94 @@ class ProcessingQueue:
         job = candidates[0]
         job.status = JobStatus.RUNNING
         job.worker_id = worker_id
+        job.claim_token = uuid4().hex
+        job.fencing_token += 1
         job.lease_until = lease_until
         job.attempts += 1
         job.updated_at = now
-        self.jobs[job.id] = job
-        return job
+        self.jobs[job.id] = job.model_copy(deep=True)
+        return job.model_copy(deep=True)
 
     def next_pending(self) -> Optional[ProcessingJob]:
         return self.claim_next_job(worker_id="api-inline")
 
-    def heartbeat(self, job_id: str, worker_id: str, lease_seconds: int = 180) -> Optional[ProcessingJob]:
+    def verify_ownership(
+        self,
+        job_id: str,
+        worker_id: str,
+        *,
+        claim_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> ProcessingJob:
+        """Confirma titularidade ativa e lease válido antes de publicar resultados finais."""
+        now = datetime.now(timezone.utc)
+        job = self.jobs.get(job_id)
+        if not job:
+            raise JobOwnershipError(f"Tarefa {job_id} não encontrada ao validar titularidade.")
+        if job.status != JobStatus.RUNNING or job.worker_id != worker_id:
+            raise JobOwnershipError(
+                f"Worker '{worker_id}' perdeu titularidade da tarefa {job_id} (status={job.status.value}, holder={job.worker_id})."
+            )
+        if claim_token is not None and job.claim_token != claim_token:
+            raise JobOwnershipError(f"Claim token inválido ou obsoleto para tarefa {job_id}.")
+        if fencing_token is not None and int(job.fencing_token) != int(fencing_token):
+            raise JobOwnershipError(f"Fencing token inválido ou obsoleto para tarefa {job_id}.")
+        if job.lease_until is None or job.lease_until <= now:
+            raise JobOwnershipError(f"Lease expirado para tarefa {job_id}.")
+        return job
+
+    def heartbeat(
+        self,
+        job_id: str,
+        worker_id: str,
+        lease_seconds: int = 180,
+        *,
+        claim_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> Optional[ProcessingJob]:
         now = datetime.now(timezone.utc)
         lease_until = now + timedelta(seconds=lease_seconds)
         if self.backend is not None:
+            where_parts = [
+                "status = 'running'",
+                "worker_id = $wid",
+                "(lease_until = NONE OR lease_until > $now)",
+            ]
+            params: Dict[str, Any] = {
+                "rid": to_record_id("processing_job", job_id),
+                "lease": lease_until,
+                "now": now,
+                "wid": worker_id,
+            }
+            if claim_token is not None:
+                where_parts.append("claim_token = $ctok")
+                params["ctok"] = claim_token
+            if fencing_token is not None:
+                where_parts.append("fencing_token = $fence")
+                params["fence"] = int(fencing_token)
             rows = self.backend.query_with_retry(
-                """
+                f"""
                 UPDATE $rid SET lease_until = $lease, updated_at = $now
-                WHERE status = 'running' AND worker_id = $wid
+                WHERE {' AND '.join(where_parts)}
                 RETURN AFTER;
                 """,
-                {
-                    "rid": to_record_id("processing_job", job_id),
-                    "lease": lease_until,
-                    "now": now,
-                    "wid": worker_id,
-                },
+                params,
             )
-            return ProcessingJob.model_validate(rows[0]) if rows else None
+            expected_id = job_id if ":" in job_id else f"processing_job:{job_id}"
+            req: Dict[str, Any] = {"status": "running", "worker_id": worker_id}
+            if claim_token is not None:
+                req["claim_token"] = claim_token
+            row = validate_single_record(rows, expected_id=expected_id, required_fields=req)
+            return ProcessingJob.model_validate(row) if row else None
         job = self.jobs.get(job_id)
-        if job and job.status == JobStatus.RUNNING and job.worker_id == worker_id:
+        if (
+            job
+            and job.status == JobStatus.RUNNING
+            and job.worker_id == worker_id
+            and (claim_token is None or job.claim_token == claim_token)
+            and (fencing_token is None or int(job.fencing_token) == int(fencing_token))
+            and (job.lease_until is None or job.lease_until > now)
+        ):
             job.lease_until = lease_until
             job.updated_at = now
             self.jobs[job.id] = job
@@ -283,6 +410,8 @@ class ProcessingQueue:
         warnings: bool = False,
         *,
         worker_id: Optional[str] = None,
+        claim_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
     ) -> ProcessingJob:
         now = datetime.now(timezone.utc)
         target_status = (
@@ -290,15 +419,25 @@ class ProcessingQueue:
         )
         if self.backend is not None:
             rid = to_record_id("processing_job", job_id)
-            where_extra = " AND worker_id = $wid" if worker_id else ""
+            if worker_id is not None or claim_token is not None or fencing_token is not None:
+                where_parts = ["status = 'running'"]
+            else:
+                where_parts = ["status IN ['pending', 'running']"]
             params: Dict[str, Any] = {
                 "rid": rid,
                 "st": target_status,
                 "res": result or {},
                 "now": now,
             }
-            if worker_id:
+            if worker_id is not None:
+                where_parts.append("worker_id = $wid")
                 params["wid"] = worker_id
+            if claim_token is not None:
+                where_parts.append("claim_token = $ctok")
+                params["ctok"] = claim_token
+            if fencing_token is not None:
+                where_parts.append("fencing_token = $fence")
+                params["fence"] = int(fencing_token)
             rows = self.backend.query_with_retry(
                 f"""
                 UPDATE $rid SET
@@ -309,31 +448,68 @@ class ProcessingQueue:
                     claim_token = NONE,
                     lease_until = NONE,
                     updated_at = $now
-                WHERE status IN ['pending', 'running']{where_extra}
+                WHERE {' AND '.join(where_parts)}
                 RETURN AFTER;
                 """,
                 params,
             )
-            if not rows:
-                raise RuntimeError(f"Conflito ao concluir tarefa {job_id}: estado ou lease alterado.")
-            return ProcessingJob.model_validate(rows[0])
+            expected_id = job_id if ":" in job_id else f"processing_job:{job_id}"
+            row = validate_single_record(rows, expected_id=expected_id, required_fields={"status": target_status})
+            if row is None:
+                raise JobOwnershipError(f"Conflito ao concluir tarefa {job_id}: titularidade ou estado alterado.")
+            return ProcessingJob.model_validate(row)
 
         job = self.jobs[job_id]
+        if worker_id is not None and job.worker_id != worker_id:
+            raise JobOwnershipError(f"Worker '{worker_id}' não detém a tarefa {job_id}.")
+        if claim_token is not None and job.claim_token != claim_token:
+            raise JobOwnershipError(f"Claim token divergente ao concluir tarefa {job_id}.")
+        if fencing_token is not None and int(job.fencing_token) != int(fencing_token):
+            raise JobOwnershipError(f"Fencing token divergente ao concluir tarefa {job_id}.")
         job.status = JobStatus.COMPLETED_WITH_WARNINGS if warnings else JobStatus.COMPLETED
         job.progress_pct = 100.0
         job.result = result or {}
         job.worker_id = None
+        job.claim_token = None
         job.lease_until = None
         job.updated_at = now
         self.jobs[job.id] = job
         return job
 
-    def fail(self, job_id: str, error_message: str, *, security_block: bool = False) -> ProcessingJob:
+    def fail(
+        self,
+        job_id: str,
+        error_message: str,
+        *,
+        security_block: bool = False,
+        worker_id: Optional[str] = None,
+        claim_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> ProcessingJob:
         now = datetime.now(timezone.utc)
         err = error_message[:500]
         if self.backend is not None:
+            if worker_id is not None or claim_token is not None or fencing_token is not None:
+                where_parts = ["status = 'running'"]
+            else:
+                where_parts = ["status IN ['pending', 'running']"]
+            params: Dict[str, Any] = {
+                "rid": to_record_id("processing_job", job_id),
+                "err": err,
+                "sec": security_block,
+                "now": now,
+            }
+            if worker_id is not None:
+                where_parts.append("worker_id = $wid")
+                params["wid"] = worker_id
+            if claim_token is not None:
+                where_parts.append("claim_token = $ctok")
+                params["ctok"] = claim_token
+            if fencing_token is not None:
+                where_parts.append("fencing_token = $fence")
+                params["fence"] = int(fencing_token)
             rows = self.backend.query_with_retry(
-                """
+                f"""
                 UPDATE $rid SET
                     error_message = $err,
                     status = IF $sec THEN 'blocked_by_security' ELSE IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
@@ -341,16 +517,26 @@ class ProcessingQueue:
                     claim_token = NONE,
                     lease_until = NONE,
                     updated_at = $now
-                WHERE status IN ['pending', 'running']
+                WHERE {' AND '.join(where_parts)}
                 RETURN AFTER;
                 """,
-                {"rid": to_record_id("processing_job", job_id), "err": err, "sec": security_block, "now": now},
+                params,
             )
             if rows:
                 return ProcessingJob.model_validate(rows[0])
+            if worker_id is not None or claim_token is not None or fencing_token is not None:
+                raise JobOwnershipError(
+                    f"Falha rejeitada por perda de titularidade da tarefa {job_id}."
+                )
             return self.jobs[job_id]
 
         job = self.jobs[job_id]
+        if worker_id is not None and job.worker_id != worker_id:
+            raise JobOwnershipError(f"Worker '{worker_id}' não detém a tarefa {job_id}.")
+        if claim_token is not None and job.claim_token != claim_token:
+            raise JobOwnershipError(f"Claim token divergente para tarefa {job_id}.")
+        if fencing_token is not None and int(job.fencing_token) != int(fencing_token):
+            raise JobOwnershipError(f"Fencing token divergente para tarefa {job_id}.")
         job.error_message = err
         if security_block:
             job.status = JobStatus.BLOCKED_BY_SECURITY
@@ -359,6 +545,7 @@ class ProcessingQueue:
         else:
             job.status = JobStatus.ERROR
         job.worker_id = None
+        job.claim_token = None
         job.lease_until = None
         job.updated_at = now
         self.jobs[job.id] = job

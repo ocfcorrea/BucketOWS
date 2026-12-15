@@ -1,0 +1,5 @@
+-- Migration 35: Adiciona fencing_token em processing_job (RG05-008) e last_step_up_at em user_session (RG05-001)
+
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE processing_job TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS last_step_up_at ON TABLE user_session TYPE option<datetime>;
+

@@ -223,6 +223,10 @@ class TranscriberService:
             raise TranscriptionError("Falha ao extrair faixa de áudio com FFmpeg.")
         return output_wav
 
+    def persist_transcript(self, transcript: Transcript) -> Transcript:
+        self._persist_transcript(transcript)
+        return transcript
+
     def transcribe_media(
         self,
         *,
@@ -230,6 +234,7 @@ class TranscriberService:
         document_version_id: str,
         media_path: Path,
         language: Optional[str] = None,
+        persist: bool = True,
     ) -> Transcript:
         with tempfile.TemporaryDirectory(prefix="bucketows_stt_") as tmpdir:
             wav_path = Path(tmpdir) / "audio_16k.wav"
@@ -268,7 +273,8 @@ class TranscriberService:
             model_name=f"faster-whisper-{self.model_size}",
             segments=segments,
         )
-        self._persist_transcript(transcript)
+        if persist:
+            self._persist_transcript(transcript)
         return transcript
 
     def save_manual_transcript(

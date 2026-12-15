@@ -7,6 +7,7 @@ import os
 import signal
 import socket
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, List, Optional
 
 from loguru import logger
@@ -15,7 +16,11 @@ from open_notebook.auth.rbac import PolicyDecisionPoint
 from open_notebook.database.state_store import SurrealBackend, build_backend_from_env
 from open_notebook.processing.chunk_helpers import chunk_segments, embed_texts_ollama
 from open_notebook.processing.extractors import ExtractedSegment
-from open_notebook.processing.queue import GPUConcurrencyController, ProcessingQueue
+from open_notebook.processing.queue import (
+    GPUConcurrencyController,
+    JobOwnershipError,
+    ProcessingQueue,
+)
 from open_notebook.rag.engine import IndexedChunk, IsolatedRAGEngine
 from open_notebook.security.audit import AuditLogger
 from open_notebook.transcriber.service import TranscriberService
@@ -61,6 +66,26 @@ class BucketOWSTranscriberWorker:
             or os.environ.get("DEFAULT_EMBEDDING_MODEL")
             or "embeddinggemma"
         ).strip()
+        self.lease_seconds = max(60, int(os.environ.get("TRANSCRIBER_LEASE_SECONDS", "600")))
+        self.heartbeat_interval_seconds = max(
+            1.0,
+            float(
+                os.environ.get(
+                    "WORKER_HEARTBEAT_INTERVAL_SECONDS",
+                    str(min(60.0, self.lease_seconds / 3.0)),
+                )
+            ),
+        )
+        self.healthcheck_file = Path(
+            os.environ.get("TRANSCRIBER_HEARTBEAT_FILE", "/tmp/bucketows-transcriber.heartbeat")
+        )
+
+    def _touch_healthcheck(self) -> None:
+        try:
+            self.healthcheck_file.parent.mkdir(parents=True, exist_ok=True)
+            self.healthcheck_file.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+        except Exception:
+            pass
 
     def _is_backup_quiesce_active(self) -> bool:
         if self.backend is None:
@@ -105,12 +130,35 @@ class BucketOWSTranscriberWorker:
             self.queue.claim_next_job,
             worker_id=self.worker_id,
             job_types=("transcribe_media",),
-            lease_seconds=600,
+            lease_seconds=self.lease_seconds,
         )
         if job is None:
             return False
 
         logger.info("Transcriber {} iniciou job {} ({})", self.worker_id, job.id, job.document_id)
+        ownership_lost = asyncio.Event()
+
+        async def _heartbeat_loop() -> None:
+            while True:
+                await asyncio.sleep(self.heartbeat_interval_seconds)
+                try:
+                    renewed = await asyncio.to_thread(
+                        self.queue.heartbeat,
+                        job.id,
+                        self.worker_id,
+                        self.lease_seconds,
+                        claim_token=job.claim_token,
+                        fencing_token=job.fencing_token,
+                    )
+                    if renewed is None:
+                        ownership_lost.set()
+                        return
+                    self._touch_healthcheck()
+                except Exception:
+                    ownership_lost.set()
+                    return
+
+        hb_task = asyncio.create_task(_heartbeat_loop())
         try:
             doc = self.library.documents.get(job.document_id)
             if not doc:
@@ -147,6 +195,7 @@ class BucketOWSTranscriberWorker:
                     document_version_id=resolved_ver_id,
                     media_path=media_path,
                     language=language,
+                    persist=False,
                 )
 
             if self.transcriber.device.lower() != "cpu":
@@ -180,6 +229,18 @@ class BucketOWSTranscriberWorker:
                     warnings = True
                     logger.warning("Transcrição sem embeddings vetoriais para {}: {}", doc.id, exc)
 
+            # Barreira de fencing antes de persistir transcrição/chunks ou concluir o documento
+            if ownership_lost.is_set():
+                raise JobOwnershipError(f"Titularidade perdida antes de publicar transcrição de {doc.id}.")
+            await asyncio.to_thread(
+                self.queue.verify_ownership,
+                job.id,
+                self.worker_id,
+                claim_token=job.claim_token,
+                fencing_token=job.fencing_token,
+            )
+
+            await asyncio.to_thread(self.transcriber.persist_transcript, transcript)
             if chunks_seg and policy.indexing_allowed:
                 indexed = [
                     IndexedChunk(
@@ -212,6 +273,8 @@ class BucketOWSTranscriberWorker:
                 },
                 warnings=warnings,
                 worker_id=self.worker_id,
+                claim_token=job.claim_token,
+                fencing_token=job.fencing_token,
             )
             self.audit.record(
                 action="transcriber.completed",
@@ -222,16 +285,34 @@ class BucketOWSTranscriberWorker:
                 details={"segments": len(transcript.segments), "language": transcript.language},
             )
             return True
+        except JobOwnershipError as exc:
+            logger.warning("Transcriber {} abortou publicação zumbi do job {}: {}", self.worker_id, job.id, exc)
+            return True
         except Exception as exc:
             logger.error("Erro na transcrição do job {}: {}", job.id, exc)
-            failed = self.queue.fail(job.id, str(exc))
-            if failed.status.value == "error":
-                doc = self.library.documents.get(job.document_id)
-                if doc:
-                    doc.status = DocumentStatus.FAILED
-                    doc.updated_at = datetime.now(timezone.utc)
-                    self.library.documents[doc.id] = doc
+            try:
+                failed = self.queue.fail(
+                    job.id,
+                    str(exc),
+                    worker_id=self.worker_id,
+                    claim_token=job.claim_token,
+                    fencing_token=job.fencing_token,
+                )
+                if failed.status.value == "error":
+                    doc = self.library.documents.get(job.document_id)
+                    if doc:
+                        doc.status = DocumentStatus.FAILED
+                        doc.updated_at = datetime.now(timezone.utc)
+                        self.library.documents[doc.id] = doc
+            except JobOwnershipError:
+                logger.warning("Falha de job {} ignorada pois o transcriber {} perdeu a titularidade.", job.id, self.worker_id)
             return True
+        finally:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
 
     async def run_forever(self, *, poll_interval: float = 2.0) -> None:
         stop_event = asyncio.Event()
@@ -252,8 +333,10 @@ class BucketOWSTranscriberWorker:
             logger.warning("Recuperadas {} tarefa(s) de transcrição interrompida(s).", recovered)
 
         logger.info("Transcriber {} pronto (device={}).", self.worker_id, self.transcriber.device)
+        self._touch_healthcheck()
         while not stop_event.is_set():
             try:
+                self._touch_healthcheck()
                 did_work = await self.process_one_job()
                 if not did_work:
                     await asyncio.sleep(poll_interval)
