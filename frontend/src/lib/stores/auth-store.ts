@@ -24,7 +24,9 @@ interface AuthState {
   authRequired: boolean | null
   bootstrapRequired: boolean
   bootstrapTokenRequired: boolean
+  authGeneration: number
   setHasHydrated: (state: boolean) => void
+  invalidateAuthGeneration: () => void
   checkAuthRequired: () => Promise<boolean>
   bootstrapSuperadmin: (
     username: string,
@@ -34,7 +36,7 @@ interface AuthState {
     bootstrapToken?: string
   ) => Promise<boolean>
   login: (username: string, password: string, totpCode?: string) => Promise<boolean>
-  logout: () => Promise<void>
+  logout: () => Promise<boolean>
   checkAuth: () => Promise<boolean>
 }
 
@@ -51,8 +53,19 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
   authRequired: true,
   bootstrapRequired: false,
   bootstrapTokenRequired: false,
+  authGeneration: 0,
 
   setHasHydrated: (state: boolean) => set({ hasHydrated: state }),
+  invalidateAuthGeneration: () =>
+    set((s) => ({
+      authGeneration: s.authGeneration + 1,
+      isAuthenticated: false,
+      user: null,
+      permissions: [],
+      lastAuthCheck: null,
+      isCheckingAuth: false,
+      authInitialized: true,
+    })),
 
   checkAuthRequired: async () => {
     try {
@@ -169,20 +182,44 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
     try {
       const apiUrl = await getApiUrl()
       const csrf = getCsrfToken()
-      await fetch(`${apiUrl}/api/v1/auth/logout`, {
+      const resp = await fetch(`${apiUrl}/api/v1/auth/logout`, {
         method: 'POST',
         credentials: 'include',
         headers: csrf ? { 'X-CSRF-Token': csrf } : {},
       })
-    } finally {
-      set({
+      if (!resp.ok && resp.status !== 401) {
+        set({
+          error: 'Não foi possível encerrar a sessão no servidor. Tente novamente.',
+        })
+        return false
+      }
+      set((s) => ({
+        authGeneration: s.authGeneration + 1,
         isAuthenticated: false,
         user: null,
         permissions: [],
         lastAuthCheck: null,
         error: null,
         authInitialized: true,
+      }))
+      if (typeof window !== 'undefined') {
+        try {
+          if ('BroadcastChannel' in window) {
+            const ch = new BroadcastChannel('bucketows-auth')
+            ch.postMessage({ type: 'logout', at: Date.now() })
+            ch.close()
+          }
+          window.localStorage?.setItem('bucketows-auth-sync', String(Date.now()))
+        } catch {
+          // Ignora indisponibilidade de BroadcastChannel/storage
+        }
+      }
+      return true
+    } catch {
+      set({
+        error: 'Erro de comunicação ao encerrar sessão; sua sessão pode continuar ativa.',
       })
+      return false
     }
   },
 
@@ -191,6 +228,7 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
     if (state.isCheckingAuth) {
       return state.isAuthenticated
     }
+    const genAtStart = state.authGeneration
     const now = Date.now()
     if (state.isAuthenticated && state.lastAuthCheck && now - state.lastAuthCheck < 30000) {
       return true
@@ -204,8 +242,16 @@ export const useAuthStore = create<AuthState>()((set, get) => ({
         credentials: 'include',
         headers: { 'Cache-Control': 'no-store' },
       })
+      if (get().authGeneration !== genAtStart) {
+        set({ isCheckingAuth: false })
+        return false
+      }
       if (response.ok) {
         const data = await response.json()
+        if (get().authGeneration !== genAtStart) {
+          set({ isCheckingAuth: false })
+          return false
+        }
         set({
           isAuthenticated: true,
           user: data.user ?? null,

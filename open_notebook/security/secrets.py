@@ -94,10 +94,13 @@ class OpenBaoSecretProvider(SecretProvider):
         self.addr = addr.rstrip("/")
         self.mount = mount.strip("/")
         self.path = path.strip("/")
-        self.role_id = role_id
-        self.secret_id = secret_id
-        self._token = token
+        self.role_id = role_id or DockerSecretsProvider().get_secret("OPENBAO_ROLE_ID")
+        self.secret_id = secret_id or DockerSecretsProvider().get_secret("OPENBAO_SECRET_ID")
+        self._token = token or DockerSecretsProvider().get_secret("OPENBAO_TOKEN")
         self.timeout_seconds = timeout_seconds
+        self.allow_env_fallback = (
+            os.environ.get("OPENBAO_ALLOW_ENV_FALLBACK", "false").strip().lower() == "true"
+        )
         self._cache: Dict[str, str] = {}
 
     def _authenticate(self) -> str:
@@ -141,7 +144,14 @@ class OpenBaoSecretProvider(SecretProvider):
                 ) from exc
         if name in self._cache:
             return self._cache[name]
-        return os.environ.get(name, default)
+        if self.allow_env_fallback:
+            return DockerSecretsProvider().get_secret(name, default)
+        return default
+
+
+def load_secret_env(name: str, default: Optional[str] = None) -> Optional[str]:
+    """Lê segredo via `<NAME>_FILE` (Coolify/Docker Secrets) ou variável de ambiente."""
+    return DockerSecretsProvider().get_secret(name, default)
 
 
 def get_secret_provider() -> SecretProvider:

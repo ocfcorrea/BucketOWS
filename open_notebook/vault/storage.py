@@ -7,7 +7,7 @@ import os
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Literal, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -19,6 +19,10 @@ class StorageQuotaError(RuntimeError):
 
 class IntegrityMismatchError(RuntimeError):
     """Divergência de integridade SHA-256 ou arquivo ausente."""
+
+
+class UploadLimitExceededError(ValueError):
+    """Arquivo enviado excede o limite máximo configurado para streaming."""
 
 
 @dataclass(frozen=True)
@@ -37,6 +41,7 @@ class StoredFileMetadata(BaseModel):
     size_bytes: int
     mime_type: str
     ref_count: int = 1
+    quarantine_status: str = "approved"
 
 
 class VaultStorage:
@@ -135,6 +140,45 @@ class VaultStorage:
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
+            raise
+
+    async def write_quarantine_from_stream(
+        self,
+        read_chunk_coro: Any,
+        *,
+        max_bytes: int,
+        chunk_size: int = 1024 * 1024,
+    ) -> tuple[Path, str, int]:
+        """Grava upload em blocos diretamente para quarentena temporária + SHA-256 incremental sem manter cópia integral em RAM."""
+        self.assert_writable(incoming_bytes=0)
+        q_dir = self.subdir("quarantine")
+        token = uuid4().hex
+        tmp_path = q_dir / f".{token}.part"
+        final_path = q_dir / token
+
+        digest = hashlib.sha256()
+        total_bytes = 0
+        try:
+            with open(tmp_path, "wb") as fh:
+                while True:
+                    chunk = await read_chunk_coro(chunk_size)
+                    if not chunk:
+                        break
+                    total_bytes += len(chunk)
+                    if total_bytes > max_bytes:
+                        raise UploadLimitExceededError(
+                            f"Arquivo excede o limite máximo permitido de {max_bytes} bytes."
+                        )
+                    self.assert_writable(incoming_bytes=len(chunk))
+                    fh.write(chunk)
+                    digest.update(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, final_path)
+            return final_path, digest.hexdigest(), total_bytes
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            final_path.unlink(missing_ok=True)
             raise
 
     def promote_to_original(self, quarantine_path: Path, expected_sha256: str) -> tuple[str, Path]:

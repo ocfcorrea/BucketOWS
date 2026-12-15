@@ -4,7 +4,9 @@ set -euo pipefail
 # Backup consistente SurrealDB + Vault com quiesce coordenado, manifesto SHA-256 completo e Restic
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 STAGING="/backup/staging/${STAMP}"
+STAGED_MANIFEST="${STAGING}/manifest-${STAMP}.json"
 MANIFEST="/backup/manifests/manifest-${STAMP}.json"
+STATUS_FILE="/backup/manifests/.backup_status.json"
 
 : "${SURREAL_HTTP_URL:?Defina SURREAL_HTTP_URL}"
 : "${SURREAL_NAMESPACE:?Defina SURREAL_NAMESPACE}"
@@ -30,22 +32,32 @@ FENCING_TOKEN=""
 QUIESCE_RENEW_PID=""
 QUIESCE_LOST_FILE="$STAGING/.quiesce_lost"
 
-cleanup() {
-  local exit_code=$?
+release_quiesce() {
   if [[ -n "$QUIESCE_RENEW_PID" ]]; then
     kill "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
     wait "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
+    QUIESCE_RENEW_PID=""
   fi
   if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
-    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}&owner_token=${OWNER_TOKEN}&fencing_token=${FENCING_TOKEN}" \
-      -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" >/dev/null 2>&1 || true
+    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
+      -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+      -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+      -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" >/dev/null 2>&1 || true
+    QUIESCE_HELD="false"
   fi
+}
+
+cleanup() {
+  local exit_code=$?
+  release_quiesce
   rm -rf "$STAGING"
   exit "$exit_code"
 }
 trap cleanup EXIT INT TERM
 
 mkdir -p "$STAGING" /backup/manifests
+jq -n --arg stamp "$STAMP" '{stage: "attempt_started", status: "running", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
 
 # 1. Coordenação exclusiva de gravações (quiesce) com fencing token e renovação contínua durante o snapshot
 if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
@@ -71,8 +83,10 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
         sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" &
         wait $! || exit 0
         RENEW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&owner_token=${OWNER_TOKEN}&fencing_token=${FENCING_TOKEN}" \
-          -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
+          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+          -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+          -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+          -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
         if [[ "$RENEW_CODE" != "200" ]]; then
           echo "ERRO CRÍTICO: Renovação da trava de backup falhou (HTTP ${RENEW_CODE}); consistência comprometida." >&2
           touch "$QUIESCE_LOST_FILE"
@@ -222,7 +236,7 @@ while IFS=$'\t' read -r key expected_sha; do
 done <<< "$FILE_OBJECT_ROWS"
 
 # 5. Coleta contagens críticas do banco para auditoria e verificação pós-restauração
-COUNTS_SQL="RETURN { users: (SELECT count() AS c FROM user GROUP ALL)[0].c ?? 0, roles: (SELECT count() AS c FROM role GROUP ALL)[0].c ?? 0, libraries: (SELECT count() AS c FROM library GROUP ALL)[0].c ?? 0, folders: (SELECT count() AS c FROM folder GROUP ALL)[0].c ?? 0, documents: (SELECT count() AS c FROM document GROUP ALL)[0].c ?? 0, document_versions: (SELECT count() AS c FROM document_version GROUP ALL)[0].c ?? 0, transcripts: (SELECT count() AS c FROM transcript GROUP ALL)[0].c ?? 0, chat_sessions: (SELECT count() AS c FROM bucket_chat_session GROUP ALL)[0].c ?? 0, chat_messages: (SELECT count() AS c FROM bucket_chat_message GROUP ALL)[0].c ?? 0, audit_events: (SELECT count() AS c FROM audit_event GROUP ALL)[0].c ?? 0, ai_credentials: (SELECT count() AS c FROM ai_provider_credential GROUP ALL)[0].c ?? 0, egress_policies: (SELECT count() AS c FROM egress_policy GROUP ALL)[0].c ?? 0 };"
+COUNTS_SQL="RETURN { schema_version: (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1)[0] ?? 0, users: (SELECT count() AS c FROM user GROUP ALL)[0].c ?? 0, roles: (SELECT count() AS c FROM role GROUP ALL)[0].c ?? 0, libraries: (SELECT count() AS c FROM library GROUP ALL)[0].c ?? 0, folders: (SELECT count() AS c FROM folder GROUP ALL)[0].c ?? 0, documents: (SELECT count() AS c FROM document GROUP ALL)[0].c ?? 0, document_versions: (SELECT count() AS c FROM document_version GROUP ALL)[0].c ?? 0, transcripts: (SELECT count() AS c FROM transcript GROUP ALL)[0].c ?? 0, chat_sessions: (SELECT count() AS c FROM bucket_chat_session GROUP ALL)[0].c ?? 0, chat_messages: (SELECT count() AS c FROM bucket_chat_message GROUP ALL)[0].c ?? 0, audit_events: (SELECT count() AS c FROM audit_event GROUP ALL)[0].c ?? 0, ai_credentials: (SELECT count() AS c FROM ai_provider_credential GROUP ALL)[0].c ?? 0, egress_policies: (SELECT count() AS c FROM egress_policy GROUP ALL)[0].c ?? 0 };"
 if ! COUNTS_JSON="$(run_surreal_sql "$COUNTS_SQL")"; then
   echo "ERRO CRÍTICO: Falha ao coletar contagens críticas do SurrealDB." >&2
   exit 1
@@ -263,7 +277,11 @@ jq -n \
   '{
     timestamp_utc: $stamp,
     app: "BucketOWS",
+    schema_version: ($counts.schema_version // 0),
     consistent: true,
+    restic_snapshot_confirmed: false,
+    integrity_verified: false,
+    restore_tested: false,
     quiesce_coordinated: ($quiesce == "true"),
     quiesce_holder: (if $quiesce == "true" then $holder else null end),
     surreal_namespace: $ns,
@@ -272,37 +290,60 @@ jq -n \
     vault_originals_count: $vcount,
     file_hashes: $hashes,
     entity_counts: $counts
-  }' > "$MANIFEST"
+  }' > "$STAGED_MANIFEST"
 
-MAN_SHA="$(sha256sum "$MANIFEST" | awk '{print $1}')"
-jq --arg msha "$MAN_SHA" '. + {manifest_file_sha256: $msha}' "$MANIFEST" > "${MANIFEST}.tmp"
-mv "${MANIFEST}.tmp" "$MANIFEST"
+MAN_SHA="$(sha256sum "$STAGED_MANIFEST" | awk '{print $1}')"
+jq --arg msha "$MAN_SHA" '. + {manifest_file_sha256: $msha}' "$STAGED_MANIFEST" > "${STAGED_MANIFEST}.tmp"
+mv "${STAGED_MANIFEST}.tmp" "$STAGED_MANIFEST"
 
 if [[ -f "$QUIESCE_LOST_FILE" ]]; then
-  rm -f "$MANIFEST"
   echo "ERRO CRÍTICO: Trava de quiesce perdida antes do envio ao Restic; snapshot abortado." >&2
+  jq -n --arg stamp "$STAMP" '{stage: "failed_quiesce_lost", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
   exit 1
 fi
+
+jq -n --arg stamp "$STAMP" '{stage: "capture_ready", status: "running", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
 
 echo "[BucketOWS Backup] Inicializando/enviando snapshot criptografado Restic..."
 restic snapshots >/dev/null 2>&1 || restic init
-restic backup \
+if ! restic backup \
   --tag "bucketows" \
   --tag "stamp:${STAMP}" \
   "$STAGING/database.surql" \
-  "$MANIFEST" \
+  "$STAGED_MANIFEST" \
   "$STAGING/vault/originals" \
   "$STAGING/vault/extracted" \
-  "$STAGING/vault/transcripts"
-
-if [[ -f "$QUIESCE_LOST_FILE" ]]; then
-  rm -f "$MANIFEST"
-  echo "ERRO CRÍTICO: Trava de quiesce expirou durante a captura Restic; snapshot marcado como inconsistente." >&2
+  "$STAGING/vault/transcripts"; then
+  echo "ERRO CRÍTICO: restic backup falhou; manifesto definitivo não será publicado." >&2
+  jq -n --arg stamp "$STAMP" '{stage: "failed_restic_backup", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
   exit 1
 fi
 
+if [[ -f "$QUIESCE_LOST_FILE" ]]; then
+  echo "ERRO CRÍTICO: Trava de quiesce expirou durante a captura Restic; snapshot não confirmado." >&2
+  jq -n --arg stamp "$STAMP" '{stage: "failed_quiesce_during_restic", status: "failed", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+  mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+  exit 1
+fi
+
+# Libera a trava de quiesce imediatamente após a captura consistente antes do check/prune lento
+release_quiesce
+
+# Publica manifesto operacional somente após confirmação efetiva do snapshot Restic
+jq '. + {restic_snapshot_confirmed: true}' "$STAGED_MANIFEST" > "${MANIFEST}.tmp"
+mv "${MANIFEST}.tmp" "$MANIFEST"
+jq -n --arg stamp "$STAMP" '{stage: "snapshot_confirmed", status: "success", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
+
 echo "[BucketOWS Backup] Validando integridade imediata do repositório Restic..."
 restic check --read-data-subset=5%
+jq '. + {integrity_verified: true}' "$MANIFEST" > "${MANIFEST}.tmp"
+mv "${MANIFEST}.tmp" "$MANIFEST"
+jq -n --arg stamp "$STAMP" '{stage: "integrity_verified", status: "success", timestamp_utc: $stamp}' > "${STATUS_FILE}.tmp"
+mv "${STATUS_FILE}.tmp" "$STATUS_FILE"
 
 echo "[BucketOWS Backup] Aplicando política de retenção (14d / 8w / 12m)..."
 restic forget \

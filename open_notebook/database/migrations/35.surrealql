@@ -1,0 +1,94 @@
+-- Migration 35: Adiciona fencing_token em processing_job (com backfill para bases v34),
+-- gerações isoladas em extracted_chunk/transcript/transcript_segment/document e last_step_up_at em user_session.
+
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE processing_job TYPE int DEFAULT 0;
+UPDATE processing_job SET fencing_token = 0 WHERE fencing_token IS NONE;
+
+DEFINE FIELD IF NOT EXISTS last_step_up_at ON TABLE user_session TYPE option<datetime>;
+
+DEFINE FIELD IF NOT EXISTS active_generation_id ON TABLE document TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS last_fencing_token ON TABLE document TYPE int DEFAULT 0;
+UPDATE document SET last_fencing_token = 0 WHERE last_fencing_token IS NONE;
+
+DEFINE FIELD IF NOT EXISTS generation_id ON TABLE extracted_chunk TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE extracted_chunk TYPE int DEFAULT 0;
+UPDATE extracted_chunk SET fencing_token = 0 WHERE fencing_token IS NONE;
+
+DEFINE FIELD IF NOT EXISTS generation_id ON TABLE transcript TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE transcript TYPE int DEFAULT 0;
+UPDATE transcript SET fencing_token = 0 WHERE fencing_token IS NONE;
+
+DEFINE FIELD IF NOT EXISTS generation_id ON TABLE transcript_segment TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE transcript_segment TYPE int DEFAULT 0;
+UPDATE transcript_segment SET fencing_token = 0 WHERE fencing_token IS NONE;
+
+DEFINE FUNCTION OVERWRITE fn::bucketows_vector_search(
+    $query_embedding: array<float>,
+    $match_count: int,
+    $min_similarity: float,
+    $allowed_document_ids: array<record<document>>
+) {
+    IF array::len($allowed_document_ids) == 0 {
+        RETURN [];
+    };
+
+    RETURN (
+        SELECT
+            id,
+            document_id,
+            document_version_id,
+            library_id,
+            chunk_index,
+            content,
+            page_number,
+            chapter,
+            section,
+            start_ms,
+            end_ms,
+            generation_id,
+            fencing_token,
+            vector::similarity::cosine(embedding, $query_embedding) AS similarity
+        FROM extracted_chunk
+        WHERE document_id IN $allowed_document_ids
+            AND ((document_id.active_generation_id == NONE AND generation_id == NONE) OR generation_id == document_id.active_generation_id)
+            AND embedding != NONE
+            AND array::len(embedding) == array::len($query_embedding)
+            AND vector::similarity::cosine(embedding, $query_embedding) >= $min_similarity
+        ORDER BY similarity DESC
+        LIMIT $match_count
+    );
+};
+
+DEFINE FUNCTION OVERWRITE fn::bucketows_text_search(
+    $query_text: string,
+    $match_count: int,
+    $allowed_document_ids: array<record<document>>
+) {
+    IF array::len($allowed_document_ids) == 0 {
+        RETURN [];
+    };
+
+    RETURN (
+        SELECT
+            id,
+            document_id,
+            document_version_id,
+            library_id,
+            chunk_index,
+            content,
+            page_number,
+            chapter,
+            section,
+            start_ms,
+            end_ms,
+            generation_id,
+            fencing_token,
+            search::score(1) AS relevance
+        FROM extracted_chunk WITH INDEX idx_chunk_content_ft
+        WHERE content @1@ $query_text
+            AND document_id IN $allowed_document_ids
+            AND ((document_id.active_generation_id == NONE AND generation_id == NONE) OR generation_id == document_id.active_generation_id)
+        ORDER BY relevance DESC
+        LIMIT $match_count
+    );
+};

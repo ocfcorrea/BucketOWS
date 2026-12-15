@@ -39,6 +39,70 @@ function withNaturalWidth(svg: string): string {
   return svg.replace(rootTag, pinnedTag)
 }
 
+const FORBIDDEN_SVG_TAGS = new Set([
+  'script',
+  'iframe',
+  'object',
+  'embed',
+  'foreignobject',
+  'audio',
+  'video',
+  'base',
+  'meta',
+  'link',
+])
+
+const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction'])
+
+export function sanitizeMermaidSvg(rawSvg: string): string {
+  if (!rawSvg || !rawSvg.trim()) {
+    return ''
+  }
+  if (typeof DOMParser !== 'undefined') {
+    const parser = new DOMParser()
+    const doc = parser.parseFromString(rawSvg, 'image/svg+xml')
+    if (doc.querySelector('parsererror') || !doc.documentElement || doc.documentElement.tagName.toLowerCase() !== 'svg') {
+      return ''
+    }
+    const stack: Element[] = [doc.documentElement]
+    while (stack.length > 0) {
+      const node = stack.pop()!
+      const tag = node.tagName.toLowerCase()
+      if (FORBIDDEN_SVG_TAGS.has(tag)) {
+        node.remove()
+        continue
+      }
+      for (const attr of Array.from(node.attributes)) {
+        const name = attr.name.toLowerCase()
+        const val = attr.value.trim()
+        if (name.startsWith('on')) {
+          node.removeAttribute(attr.name)
+          continue
+        }
+        if (URL_ATTRS.has(name)) {
+          const normalized = val.replace(/[\s\u0000-\u001F]+/g, '').toLowerCase()
+          if (
+            normalized.startsWith('javascript:') ||
+            normalized.startsWith('vbscript:') ||
+            normalized.startsWith('data:text/html')
+          ) {
+            node.removeAttribute(attr.name)
+          }
+        }
+      }
+      for (const child of Array.from(node.children)) {
+        stack.push(child)
+      }
+    }
+    return new XMLSerializer().serializeToString(doc.documentElement)
+  }
+  // Fallback defensivo em ambiente sem DOMParser
+  if (/<(script|foreignObject|iframe|object|embed)\b/i.test(rawSvg)) {
+    return ''
+  }
+  return rawSvg.replace(/\son\w+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+}
+
 type RenderState = { status: 'pending' } | { status: 'ready'; svg: string } | { status: 'failed' }
 
 interface MermaidBlockProps {
@@ -80,7 +144,12 @@ export function MermaidBlock({ source, isDark, codeBlock }: MermaidBlockProps) {
           return
         }
         const { svg } = await mermaid.render(renderId, source)
-        if (!cancelled) setState({ status: 'ready', svg: withNaturalWidth(svg) })
+        const cleanSvg = sanitizeMermaidSvg(withNaturalWidth(svg))
+        if (!cleanSvg) {
+          if (!cancelled) setState({ status: 'failed' })
+          return
+        }
+        if (!cancelled) setState({ status: 'ready', svg: cleanSvg })
       } catch {
         document.getElementById(`d${renderId}`)?.remove()
         if (!cancelled) setState({ status: 'failed' })

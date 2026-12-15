@@ -193,8 +193,9 @@ class EgressPolicyGuard:
     def evaluate(self, ctx: EgressRequestContext) -> DLPResult:
         provider_norm = ctx.provider.strip().lower()
 
-        # Execução estritamente local nunca sofre bloqueio de egresso externo
-        if ctx.is_local_provider or provider_norm in self.LOCAL_PROVIDERS:
+        # Localidade nunca é confiada de entrada arbitrária do cliente (RG05-004)
+        is_local = provider_norm in self.LOCAL_PROVIDERS
+        if is_local:
             return DLPResult(redacted_text=ctx.payload_text)
 
         if self.config.emergency_kill_switch:
@@ -326,6 +327,18 @@ def resolve_and_validate_external_url(
         if isinstance(exc, SSRFViolationError):
             raise
 
+    # Captura representações numéricas alternativas (decimal, octal, hex) aceitas por socket.inet_aton
+    try:
+        packed = socket.inet_aton(hostname)
+        alt_ip = ipaddress.ip_address(socket.inet_ntoa(packed))
+        if _is_forbidden_ip(alt_ip):
+            raise SSRFViolationError(
+                f"Endereço IP alternativo restrito '{hostname}' ({alt_ip}) bloqueado contra SSRF."
+            )
+        return url.strip(), str(alt_ip)
+    except OSError:
+        pass
+
     pinned_ip: Optional[str] = None
     if resolve_dns:
         try:
@@ -363,3 +376,47 @@ def validate_external_url(
         resolve_dns=resolve_dns,
     )
     return validated
+
+
+def get_allowed_internal_test_hosts() -> Set[str]:
+    """Permite hosts internos de teste APENAS fora de produção (APP_ENV in test/testing)."""
+    app_env = os.environ.get("APP_ENV", "production").strip().lower()
+    if app_env not in ("test", "testing"):
+        return set()
+    return {
+        h.strip().lower()
+        for h in os.environ.get("EGRESS_ALLOW_INTERNAL_TEST_HOSTS", "").split(",")
+        if h.strip()
+    }
+
+
+def validate_ollama_url(url: str) -> str:
+    """Restringe endpoints Ollama exclusivamente à origem autorizada configurada pelo servidor."""
+    raw = (url or "").strip()
+    if not raw:
+        raise SSRFViolationError("URL do Ollama não pode ser vazia.")
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise SSRFViolationError("Esquema ou destino inválido para Ollama.")
+    candidate_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    configured = [
+        os.environ.get("OLLAMA_URL", ""),
+        os.environ.get("OLLAMA_BASE_URL", ""),
+        os.environ.get("OLLAMA_API_BASE", ""),
+        "http://bucketows-ollama:11434",
+    ]
+    allowed_origins: Set[str] = set()
+    for val in configured:
+        cleaned = (val or "").strip()
+        if not cleaned:
+            continue
+        cp = urlparse(cleaned)
+        if cp.scheme in ("http", "https") and cp.netloc:
+            allowed_origins.add(f"{cp.scheme.lower()}://{cp.netloc.lower()}")
+
+    if candidate_origin not in allowed_origins:
+        raise SSRFViolationError(
+            f"Endpoint Ollama '{candidate_origin}' não autorizado pela configuração do servidor."
+        )
+    return raw.rstrip("/")

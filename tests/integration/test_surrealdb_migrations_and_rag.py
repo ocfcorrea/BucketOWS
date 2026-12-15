@@ -29,6 +29,12 @@ def _surreal_reachable() -> bool:
         return False
 
 
+_REQUIRE_INT = os.environ.get("BUCKETOWS_REQUIRE_INTEGRATION") == "1"
+if _REQUIRE_INT and not _surreal_reachable():
+    raise RuntimeError(
+        f"BUCKETOWS_REQUIRE_INTEGRATION=1 exige SurrealDB ativo em {SURREAL_HOST}:{SURREAL_PORT}."
+    )
+
 pytestmark = pytest.mark.skipif(
     not _surreal_reachable(),
     reason="SurrealDB de integração (porta 18000) não está ativo no Docker Desktop.",
@@ -45,14 +51,14 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrations_reach_version_34_and_runtime_user_connects(
+async def test_migrations_reach_version_35_and_runtime_user_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = AsyncMigrationManager()
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 34
+    assert version == 35
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
@@ -668,3 +674,325 @@ def test_rg04_fenced_backup_lock_8_clients_and_gpu_queue_concurrency(tmp_path: A
     assert q_errs == []
     assert len(claimed_by) == 1, f"Job reivindicado por múltiplos workers: {claimed_by}"
     runtimes[0].queue.complete(job.id, result={"ok": True}, worker_id=claimed_by[0])
+
+
+@pytest.mark.asyncio
+async def test_rg05_2_migration_34_to_35_backfills_legacy_jobs_and_recovers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    """Valida migração real 34 -> 35 sobre base com jobs preexistentes (pending, expired running, completed)."""
+    from datetime import datetime, timedelta, timezone
+
+    from api.v1.runtime import BucketOWSRuntime
+    from open_notebook.database.async_migrate import (
+        AsyncMigrationManager,
+        AsyncMigrationRunner,
+    )
+    from open_notebook.database.repository import repo_query
+    from open_notebook.database.state_store import SurrealBackend
+    from open_notebook.processing.queue import JobStatus
+    from open_notebook.rag.engine import IndexedChunk
+    from open_notebook.vault.library import DocumentStatus
+
+    test_db = f"bucketows_mig35_{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("SURREAL_DATABASE", test_db)
+
+    try:
+        mgr = AsyncMigrationManager()
+        # 1. Inicializa schema apenas até a versão 34 (sem campos da migration 35)
+        await AsyncMigrationRunner(
+            up_migrations=mgr.up_migrations[:34],
+            down_migrations=mgr.down_migrations[:34],
+        ).run_all()
+        assert await mgr.get_current_version() == 34
+
+        # 2. Cria dados mínimos e 3 jobs no formato v34 (sem fencing_token)
+        now = datetime.now(timezone.utc)
+        expired_ts = now - timedelta(seconds=120)
+        await repo_query(
+            """
+            CREATE user:mig_sup SET username = 'mig_sup', full_name = 'Mig Sup', status = 'active';
+            CREATE library:mig_lib SET name = 'Lib Mig35', kind = 'private', owner_id = user:mig_sup, privacy_policy = { local_only: true };
+            CREATE file_object:mig_fobj SET sha256 = 'abc123', size_bytes = 12, mime_type = 'text/plain', storage_key = 'orig/mig.txt', ref_count = 3, quarantine_status = 'approved';
+            CREATE document:mig_doc_p SET library_id = library:mig_lib, title = 'Pend', format = 'txt', owner_id = user:mig_sup, classification = 'internal', status = 'queued', quarantine_status = 'approved', current_version_id = 'document_version:vp';
+            CREATE document:mig_doc_r SET library_id = library:mig_lib, title = 'RunExp', format = 'txt', owner_id = user:mig_sup, classification = 'internal', status = 'processing', quarantine_status = 'approved', current_version_id = 'document_version:vr';
+            CREATE document:mig_doc_c SET library_id = library:mig_lib, title = 'Comp', format = 'txt', owner_id = user:mig_sup, classification = 'internal', status = 'ready', quarantine_status = 'approved', current_version_id = 'document_version:vc';
+            CREATE document_version:vp SET document_id = document:mig_doc_p, version_number = 1, file_object_id = file_object:mig_fobj, sha256 = 'abc123', created_by = user:mig_sup;
+            CREATE document_version:vr SET document_id = document:mig_doc_r, version_number = 1, file_object_id = file_object:mig_fobj, sha256 = 'abc123', created_by = user:mig_sup;
+            CREATE document_version:vc SET document_id = document:mig_doc_c, version_number = 1, file_object_id = file_object:mig_fobj, sha256 = 'abc123', created_by = user:mig_sup;
+            CREATE processing_job:leg_pend SET job_type = 'ingest_document', document_id = 'document:mig_doc_p', document_version_id = 'document_version:vp', actor_id = 'user:mig_sup', idempotency_key = 'leg-p', status = 'pending', attempts = 0, max_attempts = 3, payload = { library_id: 'library:mig_lib' };
+            CREATE processing_job:leg_exp SET job_type = 'ingest_document', document_id = 'document:mig_doc_r', document_version_id = 'document_version:vr', actor_id = 'user:mig_sup', idempotency_key = 'leg-r', status = 'running', worker_id = 'dead-w', claim_token = 'old-tok', lease_until = $exp, attempts = 1, max_attempts = 3, payload = { library_id: 'library:mig_lib' };
+            CREATE processing_job:leg_comp SET job_type = 'ingest_document', document_id = 'document:mig_doc_c', document_version_id = 'document_version:vc', actor_id = 'user:mig_sup', idempotency_key = 'leg-c', status = 'completed', attempts = 1, max_attempts = 3, payload = { library_id: 'library:mig_lib' };
+            """,
+            {"exp": expired_ts},
+        )
+        pre_jobs = await repo_query("SELECT id FROM processing_job;")
+        assert len(pre_jobs) == 3
+
+        # 3. Aplica migration 35 e confirma backfill fencing_token=0 + preservação de dados
+        await mgr.run_migration_up()
+        assert await mgr.get_current_version() == 35
+
+        rows = await repo_query("SELECT * FROM processing_job;")
+        by_id = {str(r["id"]): r for r in rows}
+        for jid in ("processing_job:leg_pend", "processing_job:leg_exp", "processing_job:leg_comp"):
+            assert by_id[jid]["fencing_token"] == 0
+        assert by_id["processing_job:leg_pend"]["status"] == "pending"
+        assert by_id["processing_job:leg_exp"]["status"] == "running"
+        assert by_id["processing_job:leg_comp"]["status"] == "completed"
+
+        # 4. Recupera job expirado legado, reivindica com fencing_token=1 e conclui atomicamente
+        from open_notebook.auth.models import RoleAssignment
+
+        backend = SurrealBackend(
+            url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+            namespace="bucketows_int",
+            database=test_db,
+            username="int_root",
+            password="int_root_password_change",
+        )
+        rt = BucketOWSRuntime(persist=True, storage_root=tmp_path / "vault_mig35", backend=backend)
+        rt.pdp.assign_role(
+            RoleAssignment(
+                subject_type="user",
+                subject_id="user:mig_sup",
+                role_id="role:superadmin",
+                granted_by="user:mig_sup",
+            ),
+            actor_is_superadmin=True,
+        )
+
+        recovered = rt.queue.recover_interrupted_on_startup(only_expired_leases=True)
+        assert recovered == 1
+
+        # Reivindica e conclui os dois jobs legados ativos (leg_pend e leg_exp recuperado)
+        claimed_jobs = []
+        while (cj := rt.queue.claim_next_job(worker_id="new-mig-w", job_types=("ingest_document",), lease_seconds=30)) is not None:
+            claimed_jobs.append(cj)
+        assert {c.id for c in claimed_jobs} == {"processing_job:leg_pend", "processing_job:leg_exp"}
+        for cj in claimed_jobs:
+            assert cj.fencing_token == 1
+            doc_id = cj.document_id or ""
+            gen = f"gen-mig35-{doc_id.split(':', 1)[-1]}"
+            rt.rag.stage_chunks(
+                doc_id,
+                [
+                    IndexedChunk(
+                        document_id=doc_id,
+                        library_id="library:mig_lib",
+                        document_version_id=cj.document_version_id or "",
+                        document_title=doc_id,
+                        chunk_index=0,
+                        content=f"Conteudo pos migration 35 ({doc_id})",
+                    )
+                ],
+                generation_id=gen,
+                fencing_token=cj.fencing_token,
+            )
+            completed = rt.queue.publish_and_complete(
+                job_id=cj.id,
+                document_id=doc_id,
+                worker_id="new-mig-w",
+                claim_token=cj.claim_token or "",
+                fencing_token=cj.fencing_token,
+                generation_id=gen,
+                library_service=rt.library,
+                cleanup_chunks=True,
+                rag_engine=rt.rag,
+            )
+            assert completed.status == JobStatus.COMPLETED
+
+        doc_row = backend.query("SELECT status, active_generation_id FROM document:mig_doc_r;")[0]
+        assert doc_row["status"] == DocumentStatus.READY.value
+        assert doc_row["active_generation_id"] == "gen-mig35-mig_doc_r"
+        doc_p_row = backend.query("SELECT status, active_generation_id FROM document:mig_doc_p;")[0]
+        assert doc_p_row["status"] == DocumentStatus.READY.value
+    finally:
+        await repo_query(f"REMOVE DATABASE IF EXISTS {test_db};")
+
+
+def test_rg05_2_real_surrealdb_atomic_worker_zombie_chat_turn_and_purge(tmp_path: Any) -> None:
+    """Valida transações reais SurrealDB de publish_and_complete, zumbi, record_turn e purge compartilhado."""
+    from datetime import datetime, timedelta, timezone
+
+    from api.v1.runtime import BucketOWSRuntime
+    from open_notebook.database.state_store import SurrealBackend, to_record_id
+    from open_notebook.processing.queue import JobOwnershipError
+    from open_notebook.rag.engine import IndexedChunk
+    from open_notebook.vault.library import DocumentStatus, LibraryKind
+    from open_notebook.vault.quarantine import QuarantinePipeline
+
+    suffix = uuid.uuid4().hex[:8]
+    backend = SurrealBackend(
+        url=f"ws://{SURREAL_HOST}:{SURREAL_PORT}/rpc",
+        namespace="bucketows_int",
+        database="bucketows_int",
+        username="bucketows_app",
+        password="int_app_password_change",
+    )
+    rt = BucketOWSRuntime(persist=True, storage_root=tmp_path / f"vault_real_{suffix}", backend=backend)
+    rt.quarantine = QuarantinePipeline(clamav_required=False)
+    rt.library.quarantine = rt.quarantine
+
+    if not rt.auth.users:
+        sup = rt.auth.bootstrap_superadmin(
+            username=f"sup_{suffix}", full_name="Sup Real", password="FraseSurrealReal2026!"
+        )
+    else:
+        from open_notebook.auth.models import RoleAssignment
+
+        sup = next(iter(rt.auth.users.values()))
+        if not rt.pdp.is_superadmin(sup.id):
+            rt.pdp.assign_role(
+                RoleAssignment(
+                    subject_type="user",
+                    subject_id=sup.id,
+                    role_id="role:superadmin",
+                    granted_by=sup.id,
+                ),
+                actor_is_superadmin=True,
+            )
+
+    lib = rt.library.create_library(actor_id=sup.id, name=f"LibReal_{suffix}", kind=LibraryKind.PRIVATE)
+    shared_payload = f"Evidencia atomica SurrealDB {suffix}".encode("utf-8")
+    doc1, _ = rt.library.upload_document(
+        actor_id=sup.id, library_id=lib.id, filename=f"real1_{suffix}.txt", content=shared_payload
+    )
+    doc2, _ = rt.library.upload_document(
+        actor_id=sup.id, library_id=lib.id, filename=f"real2_{suffix}.txt", content=shared_payload
+    )
+    job = rt.queue.enqueue(
+        job_type="ingest_document",
+        document_id=doc1.id,
+        document_version_id=doc1.current_version_id,
+        actor_id=sup.id,
+        idempotency_key=f"real-fencing:{suffix}",
+        payload={"library_id": lib.id},
+    )
+
+    # Worker antigo reivindica e perde lease antes de publicar
+    old_claim = rt.queue.claim_next_job(worker_id=f"w-old-{suffix}", job_types=("ingest_document",), lease_seconds=1)
+    assert old_claim is not None and old_claim.id == job.id
+    backend.query(
+        "UPDATE $rid SET lease_until = $exp;",
+        {
+            "rid": to_record_id("processing_job", old_claim.id),
+            "exp": datetime.now(timezone.utc) - timedelta(seconds=10),
+        },
+    )
+    new_claim = rt.queue.claim_next_job(worker_id=f"w-new-{suffix}", job_types=("ingest_document",), lease_seconds=60)
+    assert new_claim is not None and new_claim.id == job.id
+    assert new_claim.fencing_token > old_claim.fencing_token
+
+    # Ambos workers fazem staging em gerações distintas
+    rt.rag.stage_chunks(
+        doc1.id,
+        [
+            IndexedChunk(
+                document_id=doc1.id,
+                library_id=lib.id,
+                document_version_id=doc1.current_version_id,
+                document_title=doc1.title,
+                chunk_index=0,
+                content=f"Resultado valido SurrealDB {suffix}",
+            )
+        ],
+        generation_id=f"gen-new-{suffix}",
+        fencing_token=new_claim.fencing_token,
+    )
+    rt.rag.stage_chunks(
+        doc1.id,
+        [
+            IndexedChunk(
+                document_id=doc1.id,
+                library_id=lib.id,
+                document_version_id=doc1.current_version_id,
+                document_title=doc1.title,
+                chunk_index=0,
+                content=f"ZUMBI_PROIBIDO_{suffix}",
+            )
+        ],
+        generation_id=f"gen-old-{suffix}",
+        fencing_token=old_claim.fencing_token,
+    )
+
+    # Worker novo conclui atomicamente; worker zumbi é rejeitado pelo banco tanto para publish quanto quarantine
+    rt.queue.publish_and_complete(
+        job_id=job.id,
+        document_id=doc1.id,
+        worker_id=f"w-new-{suffix}",
+        claim_token=new_claim.claim_token or "",
+        fencing_token=new_claim.fencing_token,
+        generation_id=f"gen-new-{suffix}",
+        library_service=rt.library,
+        cleanup_chunks=True,
+        rag_engine=rt.rag,
+    )
+    with pytest.raises(JobOwnershipError):
+        rt.queue.publish_and_complete(
+            job_id=job.id,
+            document_id=doc1.id,
+            worker_id=f"w-old-{suffix}",
+            claim_token=old_claim.claim_token or "",
+            fencing_token=old_claim.fencing_token,
+            generation_id=f"gen-old-{suffix}",
+            library_service=rt.library,
+            cleanup_chunks=True,
+            rag_engine=rt.rag,
+        )
+    with pytest.raises(JobOwnershipError):
+        rt.queue.quarantine_and_fail(
+            job_id=job.id,
+            document_id=doc1.id,
+            worker_id=f"w-old-{suffix}",
+            claim_token=old_claim.claim_token or "",
+            fencing_token=old_claim.fencing_token,
+            reason="quarantine zumbi",
+            library_service=rt.library,
+        )
+
+    doc_state = backend.query(
+        "SELECT status, active_generation_id FROM $rid;",
+        {"rid": to_record_id("document", doc1.id)},
+    )[0]
+    assert doc_state["status"] == DocumentStatus.READY.value
+    assert doc_state["active_generation_id"] == f"gen-new-{suffix}"
+
+    hits = rt.rag.search(user_id=sup.id, permission_epoch=1, query=f"Resultado valido {suffix}", library_ids=[lib.id])
+    assert any(f"Resultado valido SurrealDB {suffix}" in h.content for h in hits)
+    assert all(f"ZUMBI_PROIBIDO_{suffix}" not in h.content for h in hits)
+
+    # record_turn persistente no SurrealDB
+    sess = rt.chat.create_session(actor_id=sup.id, title=f"SessaoReal_{suffix}", library_ids=[lib.id])
+    u_msg, a_msg = rt.chat.record_turn(
+        actor_id=sup.id,
+        session_id=sess.id,
+        question="Qual o resultado?",
+        answer="Resposta persistida [1].",
+        hits=hits[:1],
+        provider_used="ollama",
+        model_used="gemma4:e2b-it-qat",
+    )
+    msgs = backend.query(
+        "SELECT * FROM bucket_chat_message WHERE session_id = $sid;",
+        {"sid": to_record_id("bucket_chat_session", sess.id)},
+    )
+    assert {str(m["id"]) for m in msgs} >= {u_msg.id, a_msg.id}
+
+    # purge_document transacional: doc1 preservado fisicamente (ref_count 2 -> 1); doc2 remove físico
+    fobj_id = rt.library.versions[doc1.current_version_id].file_object_id
+    phys = rt.storage.resolve_safe_path("originals", rt.library.file_objects_by_id[fobj_id].storage_key)
+    rt.library.soft_delete_document(actor_id=sup.id, document_id=doc1.id)
+    rt.library.purge_document(actor_id=sup.id, document_id=doc1.id, confirmed=True)
+    assert (
+        backend.query(
+            "SELECT ref_count FROM $rid;",
+            {"rid": to_record_id("file_object", fobj_id)},
+        )[0]["ref_count"]
+        == 1
+    )
+    assert phys.exists()
+
+    rt.library.soft_delete_document(actor_id=sup.id, document_id=doc2.id)
+    rt.library.purge_document(actor_id=sup.id, document_id=doc2.id, confirmed=True)
+    assert not phys.exists()

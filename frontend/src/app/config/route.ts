@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
+import { PROXY_MAX_UPLOAD_MB } from '@/lib/upload-limits'
 
 // Basic hostname/IPv4 validation (letters, digits, dots, hyphens) plus a
 // bracketed-IPv6-literal form. Host and X-Forwarded-Proto are client-
@@ -67,35 +68,37 @@ export async function GET(request: NextRequest) {
   if (envApiUrl) {
     return NextResponse.json({
       apiUrl: envApiUrl,
+      maxUploadMb: PROXY_MAX_UPLOAD_MB,
     })
   }
 
-  // Priority 2: Auto-detect from request headers
+  // BucketOWS (RG05-011): padrão seguro same-origin (/api via Next.js proxy/rewrites),
+  // nunca expondo automaticamente :5055 quando a API é interna.
+  const allowDevPortAutodetect =
+    process.env.ALLOW_DIRECT_API_PORT_AUTODETECT === 'true' &&
+    process.env.NODE_ENV !== 'production'
+  if (!allowDevPortAutodetect) {
+    return NextResponse.json({
+      apiUrl: '/api',
+      maxUploadMb: PROXY_MAX_UPLOAD_MB,
+    })
+  }
+
+  // Priority 2 (explícita em dev): Auto-detect from request headers
   try {
-    // Get the protocol (http or https)
-    // Check X-Forwarded-Proto first (for reverse proxies), then fallback to request scheme.
-    // Only ever trust "http"/"https" - reject anything else a spoofed or
-    // misconfigured-proxy header might supply.
     const rawProto = request.headers.get('x-forwarded-proto') ||
                   request.nextUrl.protocol.replace(':', '') ||
                   'http'
     const proto = rawProto === 'https' ? 'https' : 'http'
 
-    // Get the host header (includes port if non-standard)
     const hostHeader = request.headers.get('host')
 
     if (hostHeader) {
-      // Extract just the hostname (remove port if present), bracket-aware
-      // for IPv6 literals.
       const hostname = extractHostname(hostHeader)
 
       if (hostname && isValidHostname(hostname)) {
-        // hostname already carries brackets for IPv6 literals, so this
-        // yields e.g. http://[::1]:5055, not a mangled http://::1:5055
         const apiUrl = `${proto}://${hostname}:5055`
-
-        console.log(`[runtime-config] Auto-detected API URL: ${apiUrl} (proto=${proto}, host=${hostHeader})`)
-
+        console.log(`[runtime-config] Auto-detected dev API URL: ${apiUrl} (proto=${proto}, host=${hostHeader})`)
         return NextResponse.json({
           apiUrl,
         })
@@ -107,8 +110,6 @@ export async function GET(request: NextRequest) {
     console.error('[runtime-config] Auto-detection failed:', error)
   }
 
-  // Priority 3: Fallback to localhost
-  console.log('[runtime-config] Using fallback: http://localhost:5055')
   return NextResponse.json({
     apiUrl: 'http://localhost:5055',
   })

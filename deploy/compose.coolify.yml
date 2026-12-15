@@ -59,6 +59,7 @@ services:
     environment:
       - APP_ENV=${APP_ENV:-production}
       - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_STORAGE_ENGINE=rocksdb
       - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
       - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
       - SURREAL_USER=${SURREAL_ROOT_USER:?Defina SURREAL_ROOT_USER}
@@ -146,7 +147,7 @@ services:
       - AUTO_PREPARE_MODELS=${AUTO_PREPARE_MODELS:-true}
       - OLLAMA_ALLOW_MODEL_DOWNLOAD=${OLLAMA_ALLOW_MODEL_DOWNLOAD:-true}
       - PREPARE_MODELS_STRICT=${PREPARE_MODELS_STRICT:-false}
-      - MODEL_PULL_RETRIES=${MODEL_PULL_RETRIES:-3}
+      - MODEL_PULL_RETRIES=${MODEL_PREP_RETRIES:-${MODEL_PULL_RETRIES:-3}}
       - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
       - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
       - OLLAMA_EXTRA_MODELS=${OLLAMA_EXTRA_MODELS:-}
@@ -172,7 +173,7 @@ services:
       - AUTO_PREPARE_MODELS=${AUTO_PREPARE_MODELS:-true}
       - WHISPER_ALLOW_MODEL_DOWNLOAD=${WHISPER_ALLOW_MODEL_DOWNLOAD:-true}
       - PREPARE_MODELS_STRICT=${PREPARE_MODELS_STRICT:-false}
-      - MODEL_PULL_RETRIES=${MODEL_PULL_RETRIES:-3}
+      - MODEL_PULL_RETRIES=${MODEL_PREP_RETRIES:-${MODEL_PULL_RETRIES:-3}}
       - WHISPER_MODEL=${WHISPER_MODEL:-small}
       - WHISPER_MODEL_PATH=/models/whisper
     volumes:
@@ -234,6 +235,7 @@ services:
       - APP_TIMEZONE=${APP_TIMEZONE:-America/Sao_Paulo}
       - APP_BASE_URL=${APP_BASE_URL:?Defina APP_BASE_URL}
       - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_STORAGE_ENGINE=rocksdb
       - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
       - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
       - SURREAL_USER=${SURREAL_USER:-bucketows_app}
@@ -241,13 +243,18 @@ services:
       - SURREAL_AUTH_SCOPE=database
       - RUN_MIGRATIONS_ON_API_STARTUP=false
       - ENABLE_LEGACY_UNSCOPED_ROUTERS=false
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-127.0.0.1/32}
       - BOOTSTRAP_TOKEN=${BOOTSTRAP_TOKEN:?Defina BOOTSTRAP_TOKEN}
       - BOOTSTRAP_TOKEN_TTL_HOURS=${BOOTSTRAP_TOKEN_TTL_HOURS:-24}
       - APP_SECRET=${APP_SECRET:?Defina APP_SECRET}
       - SESSION_SECRET=${SESSION_SECRET:?Defina SESSION_SECRET}
       - OPEN_NOTEBOOK_ENCRYPTION_KEY=${OPEN_NOTEBOOK_ENCRYPTION_KEY:?Defina OPEN_NOTEBOOK_ENCRYPTION_KEY}
-      - RESTIC_PASSWORD=${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY_ID=${OPEN_NOTEBOOK_ENCRYPTION_KEY_ID:-k1}
+      - OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS=${OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS:-}
       - BACKUP_COORD_TOKEN=${BACKUP_COORD_TOKEN:?Defina BACKUP_COORD_TOKEN}
+      - BACKUP_ENABLED=${BACKUP_ENABLED:-false}
+      - BACKUP_MAX_AGE_HOURS=${BACKUP_MAX_AGE_HOURS:-36}
+      - BACKUP_MANIFESTS_DIR=/backup/manifests
       - STORAGE_ROOT=/data/vault
       - OLLAMA_URL=http://bucketows-ollama:11434
       - OLLAMA_BASE_URL=http://bucketows-ollama:11434
@@ -275,6 +282,7 @@ services:
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/transcripts:/data/vault/transcripts:ro
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/previews:/data/vault/previews:ro
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/backups/manifests:/backup/manifests:ro
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/logs:/app/logs
     networks:
       - bucketows-edge-net
@@ -340,6 +348,7 @@ services:
     environment:
       - APP_ENV=${APP_ENV:-production}
       - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_STORAGE_ENGINE=rocksdb
       - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
       - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
       - SURREAL_USER=${SURREAL_USER:-bucketows_app}
@@ -384,7 +393,7 @@ services:
       - ALL
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import os; assert os.path.isdir('/data/vault/originals')"]
+      test: ["CMD", "python", "-c", "import os, time; p=os.environ.get('WORKER_HEARTBEAT_FILE','/tmp/bucketows-worker.heartbeat'); exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<180 else 1)"]
       interval: 20s
       timeout: 5s
       retries: 5
@@ -396,6 +405,7 @@ services:
     environment:
       - APP_ENV=${APP_ENV:-production}
       - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_STORAGE_ENGINE=rocksdb
       - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
       - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
       - SURREAL_USER=${SURREAL_USER:-bucketows_app}
@@ -432,7 +442,7 @@ services:
       - ALL
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "ffmpeg", "-version"]
+      test: ["CMD", "python", "-c", "import os, time; p=os.environ.get('TRANSCRIBER_HEARTBEAT_FILE','/tmp/bucketows-transcriber.heartbeat'); exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<180 else 1)"]
       interval: 20s
       timeout: 5s
       retries: 5
@@ -465,6 +475,9 @@ services:
       context: ..
       dockerfile: docker/backup.Dockerfile
     environment:
+      - BACKUP_ENABLED=${BACKUP_ENABLED:-false}
+      - BACKUP_INTERVAL_HOURS=${BACKUP_INTERVAL_HOURS:-24}
+      - BACKUP_MAX_AGE_HOURS=${BACKUP_MAX_AGE_HOURS:-36}
       - SURREAL_HTTP_URL=http://bucketows-db:8000
       - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
       - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
@@ -495,10 +508,11 @@ services:
       - ALL
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "restic", "version"]
-      interval: 30s
+      test: ["CMD-SHELL", "test -n \"$(find /tmp/bucketows-backup.heartbeat -mmin -10 2>/dev/null)\""]
+      interval: 15s
       timeout: 5s
       retries: 3
+      start_period: 15s
 
 networks:
   # Apenas `bucketows-web` conecta-se a esta rede pública/proxy do Coolify

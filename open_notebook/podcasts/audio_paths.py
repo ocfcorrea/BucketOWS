@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 from typing import Optional, Union
 from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 
 from open_notebook.config import PODCASTS_FOLDER
 
@@ -50,7 +51,8 @@ def to_relative_audio_path(audio_path: Union[str, Path]) -> str:
     """
     raw = str(audio_path)
     if raw.startswith("file://"):
-        raw = unquote(urlparse(raw).path)
+        parsed_uri = urlparse(raw)
+        raw = url2pathname(unquote(parsed_uri.path)) if os.name == "nt" else unquote(parsed_uri.path)
     resolved = Path(os.path.realpath(raw))
     root = podcasts_root()
     if resolved == root or not resolved.is_relative_to(root):

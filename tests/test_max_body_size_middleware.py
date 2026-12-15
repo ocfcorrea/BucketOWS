@@ -13,7 +13,9 @@ from starlette.middleware.cors import CORSMiddleware
 
 from api.middleware import (
     DEFAULT_MAX_UPLOAD_SIZE_MB,
+    MULTIPART_OVERHEAD_BYTES,
     MaxBodySizeMiddleware,
+    get_max_request_body_size_bytes,
     get_max_upload_size_bytes,
 )
 
@@ -91,25 +93,31 @@ class CollectingSend:
 
 
 class TestConfig:
-    def test_default_is_100mb(self, monkeypatch):
+    def test_default_is_500mb(self, monkeypatch):
+        monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
         monkeypatch.delenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", raising=False)
-        assert DEFAULT_MAX_UPLOAD_SIZE_MB == 100
-        assert get_max_upload_size_bytes() == 100 * 1024 * 1024
+        assert DEFAULT_MAX_UPLOAD_SIZE_MB == 500
+        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
+        assert get_max_request_body_size_bytes() == (500 * 1024 * 1024) + MULTIPART_OVERHEAD_BYTES
 
     def test_reads_env_override(self, monkeypatch):
+        monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", "10")
         monkeypatch.setenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "5")
+        assert get_max_upload_size_bytes() == 10 * 1024 * 1024
+        monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
         assert get_max_upload_size_bytes() == 5 * 1024 * 1024
 
     def test_malformed_env_falls_back_to_default(self, monkeypatch):
+        monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
         monkeypatch.setenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "not-a-number")
-        assert get_max_upload_size_bytes() == 100 * 1024 * 1024
+        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
 
     def test_non_positive_env_falls_back_to_default(self, monkeypatch):
-        # A zero/negative limit would 413 every request that has a body.
+        monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
         monkeypatch.setenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "0")
-        assert get_max_upload_size_bytes() == 100 * 1024 * 1024
+        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
         monkeypatch.setenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "-5")
-        assert get_max_upload_size_bytes() == 100 * 1024 * 1024
+        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
 
 
 class TestMiddlewareAsgiLevel:

@@ -1,11 +1,12 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import apiClient from '@/lib/api/client'
-import { FolderPlus, Library, Shield, Trash2, Upload } from 'lucide-react'
+import { getCsrfToken } from '@/lib/auth-token'
+import { Download, FolderPlus, Library, MessageSquare, Search, Shield, Square, Trash2, Upload } from 'lucide-react'
 
 interface LibraryItem {
   id: string
@@ -24,20 +25,62 @@ interface DocumentItem {
   deleted_at?: string | null
 }
 
+interface SearchHitItem {
+  chunk_id: string
+  document_id: string
+  document_title: string
+  content: string
+  classification: string
+  score: number
+}
+
+interface ChatSessionItem {
+  id: string
+  title: string
+  scope_library_ids: string[]
+}
+
+interface ChatMsgItem {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  citations?: Array<{ chunk_id: string; document_id: string; document_title: string }>
+}
+
 export default function LibraryPage() {
   const [libraries, setLibraries] = useState<LibraryItem[]>([])
+  const [librariesLoaded, setLibrariesLoaded] = useState(false)
   const [selectedLibrary, setSelectedLibrary] = useState<string>('')
   const [documents, setDocuments] = useState<DocumentItem[]>([])
   const [newLibName, setNewLibName] = useState('')
   const [statusMsg, setStatusMsg] = useState<string | null>(null)
   const [showTrash, setShowTrash] = useState(false)
 
+  // Pesquisa Semântica / Híbrida (API v1)
+  const [searchQuery, setSearchQuery] = useState('')
+  const [searchHits, setSearchHits] = useState<SearchHitItem[]>([])
+  const [searching, setSearching] = useState(false)
+  const searchRequestIdRef = useRef(0)
+
+  // Chat RAG com Streaming SSE real (API v1)
+  const [sessions, setSessions] = useState<ChatSessionItem[]>([])
+  const [activeSessionId, setActiveSessionId] = useState<string>('')
+  const [chatMessages, setChatMessages] = useState<ChatMsgItem[]>([])
+  const [chatQuestion, setChatQuestion] = useState('')
+  const [streamingAnswer, setStreamingAnswer] = useState('')
+  const [isStreaming, setIsStreaming] = useState(false)
+  const abortRef = useRef<AbortController | null>(null)
+  const activeSessionRef = useRef<string>('')
+  const inFlightSendRef = useRef(false)
+
   const loadLibraries = async () => {
+    setLibrariesLoaded(false)
     const resp = await apiClient.get<LibraryItem[]>('/v1/libraries')
     setLibraries(resp.data)
     if (!selectedLibrary && resp.data.length > 0) {
       setSelectedLibrary(resp.data[0].id)
     }
+    setLibrariesLoaded(true)
   }
 
   const loadDocuments = async (libId: string, trashed: boolean) => {
@@ -48,18 +91,77 @@ export default function LibraryPage() {
     setDocuments(resp.data)
   }
 
+  const loadSessions = async () => {
+    try {
+      const resp = await apiClient.get<ChatSessionItem[]>('/v1/chats')
+      setSessions(resp.data)
+    } catch {
+      // Silencioso caso usuário não possua permissão de chat
+    }
+  }
+
+  const loadMessages = async (sessionId: string) => {
+    if (!sessionId) {
+      setChatMessages([])
+      return
+    }
+    try {
+      const resp = await apiClient.get<ChatMsgItem[]>(`/v1/chats/${encodeURIComponent(sessionId)}/messages`)
+      if (activeSessionRef.current !== sessionId) return
+      setChatMessages(resp.data)
+    } catch {
+      if (activeSessionRef.current !== sessionId) return
+      setChatMessages([])
+    }
+  }
+
   useEffect(() => {
     void loadLibraries().catch(() => setStatusMsg('Erro ao carregar bibliotecas.'))
+    void loadSessions()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   useEffect(() => {
+    // Ao mudar de biblioteca: invalida pesquisa e chat anteriores para evitar vazamento visual de outro escopo
+    searchRequestIdRef.current += 1
+    setSearchHits([])
+    setSearching(false)
+    abortRef.current?.abort()
+    setStreamingAnswer('')
     if (selectedLibrary) {
       void loadDocuments(selectedLibrary, showTrash).catch(() =>
         setStatusMsg('Erro ao carregar documentos.')
       )
     }
   }, [selectedLibrary, showTrash])
+
+  const librarySessions = sessions.filter(
+    (s) => !selectedLibrary || (Array.isArray(s.scope_library_ids) && s.scope_library_ids.includes(selectedLibrary))
+  )
+
+  useEffect(() => {
+    if (!selectedLibrary) return
+    const currentStillCompatible = librarySessions.some((s) => s.id === activeSessionId)
+    if (!currentStillCompatible) {
+      const nextId = librarySessions[0]?.id || ''
+      activeSessionRef.current = nextId
+      setActiveSessionId(nextId)
+      if (!nextId) {
+        setChatMessages([])
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedLibrary, sessions])
+
+  useEffect(() => {
+    activeSessionRef.current = activeSessionId
+    setStreamingAnswer('')
+    if (activeSessionId) {
+      void loadMessages(activeSessionId)
+    } else {
+      setChatMessages([])
+    }
+  }, [activeSessionId])
 
   const handleCreateLibrary = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -90,8 +192,168 @@ export default function LibraryPage() {
     }
   }
 
+  const handleDownload = async (doc: DocumentItem) => {
+    try {
+      const resp = await apiClient.get(`/v1/documents/${encodeURIComponent(doc.id)}/download`, {
+        responseType: 'blob',
+      })
+      const url = URL.createObjectURL(resp.data)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${doc.title || 'documento'}.${doc.format || 'bin'}`
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch {
+      setStatusMsg('Download negado ou arquivo indisponível.')
+    }
+  }
+
+  const handleSearch = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!searchQuery.trim() || !selectedLibrary) return
+    const reqId = ++searchRequestIdRef.current
+    setSearching(true)
+    try {
+      const resp = await apiClient.post<{ hits: SearchHitItem[] }>('/v1/search', {
+        query: searchQuery.trim(),
+        library_ids: [selectedLibrary],
+        limit: 10,
+      })
+      if (reqId !== searchRequestIdRef.current) return
+      setSearchHits(resp.data.hits || [])
+    } catch {
+      if (reqId !== searchRequestIdRef.current) return
+      setStatusMsg('Erro ao executar pesquisa semântica.')
+    } finally {
+      if (reqId === searchRequestIdRef.current) {
+        setSearching(false)
+      }
+    }
+  }
+
+  const handleCreateSession = async () => {
+    if (!selectedLibrary || inFlightSendRef.current || isStreaming) return
+    try {
+      const libName = libraries.find((l) => l.id === selectedLibrary)?.name || 'Biblioteca'
+      const sessResp = await apiClient.post<ChatSessionItem>('/v1/chats', {
+        title: `Conversa — ${libName}`.slice(0, 80),
+        library_ids: [selectedLibrary],
+        mode: 'library_only',
+      })
+      abortRef.current?.abort()
+      setStreamingAnswer('')
+      setChatMessages([])
+      setSessions((prev) => [sessResp.data, ...prev])
+      activeSessionRef.current = sessResp.data.id
+      setActiveSessionId(sessResp.data.id)
+    } catch {
+      setStatusMsg('Não foi possível criar uma nova conversa para esta biblioteca.')
+    }
+  }
+
+  const handleAskStream = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!chatQuestion.trim() || !selectedLibrary || inFlightSendRef.current || isStreaming) return
+
+    inFlightSendRef.current = true
+    setIsStreaming(true)
+    setStreamingAnswer('')
+    const questionText = chatQuestion.trim()
+    const controller = new AbortController()
+    abortRef.current = controller
+
+    try {
+      let sid = activeSessionId
+      const sidCompatible = librarySessions.some((s) => s.id === sid)
+      if (!sid || !sidCompatible) {
+        const sessResp = await apiClient.post<ChatSessionItem>(
+          '/v1/chats',
+          {
+            title: `Consulta (${questionText.slice(0, 40)})`,
+            library_ids: [selectedLibrary],
+            mode: 'library_only',
+          },
+          { signal: controller.signal },
+        )
+        sid = sessResp.data.id
+        activeSessionRef.current = sid
+        setActiveSessionId(sid)
+        setSessions((prev) => [sessResp.data, ...prev])
+      }
+
+      setChatQuestion('')
+      const csrf = getCsrfToken()
+      const resp = await fetch('/api/v1/chats/execute/stream', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(csrf ? { 'X-CSRF-Token': csrf } : {}),
+        },
+        body: JSON.stringify({ session_id: sid, question: questionText }),
+        signal: controller.signal,
+      })
+      if (!resp.ok || !resp.body) {
+        const err = await resp.json().catch(() => ({}))
+        setStatusMsg(err.detail || `Erro no streaming de chat (${resp.status}).`)
+        setChatQuestion((prev) => prev || questionText)
+        return
+      }
+      const reader = resp.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let acc = ''
+      let doneReceived = false
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const lines = buffer.split('\n\n')
+        buffer = lines.pop() || ''
+        for (const block of lines) {
+          const dataLine = block.split('\n').find((l) => l.startsWith('data: '))
+          if (!dataLine) continue
+          const evt = JSON.parse(dataLine.slice(6))
+          if (evt.type === 'token' && typeof evt.delta === 'string') {
+            acc += evt.delta
+            if (activeSessionRef.current === sid) {
+              setStreamingAnswer(acc)
+            }
+          } else if (evt.type === 'error') {
+            setStatusMsg(evt.detail || 'Erro durante geração.')
+          } else if (evt.type === 'done') {
+            doneReceived = true
+            await loadMessages(sid)
+            if (activeSessionRef.current === sid) {
+              setStreamingAnswer('')
+            }
+          }
+        }
+      }
+      if (!doneReceived) {
+        setStatusMsg('Conexão SSE encerrada antes da confirmação do servidor.')
+      }
+    } catch (err) {
+      if ((err as Error)?.name === 'AbortError') {
+        setStatusMsg('Streaming cancelado pelo usuário.')
+      } else {
+        setChatQuestion((prev) => prev || questionText)
+        setStatusMsg('Falha na conexão de streaming SSE.')
+      }
+    } finally {
+      inFlightSendRef.current = false
+      setIsStreaming(false)
+      if (abortRef.current === controller) {
+        abortRef.current = null
+      }
+    }
+  }
+
   return (
-    <div className="p-4 sm:p-6 space-y-6 max-w-full overflow-x-hidden">
+    <div
+      className="p-4 sm:p-6 space-y-6 max-w-full overflow-x-hidden"
+      data-libraries-loaded={librariesLoaded ? 'true' : 'false'}
+    >
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Biblioteca de Conhecimento</h1>
@@ -106,7 +368,9 @@ export default function LibraryPage() {
       </div>
 
       {statusMsg && (
-        <div className="rounded-md border px-4 py-2 text-sm bg-muted/40">{statusMsg}</div>
+        <div className="rounded-md border px-4 py-2 text-sm bg-muted/40" data-testid="library-status">
+          {statusMsg}
+        </div>
       )}
 
       <div className="grid gap-6 md:grid-cols-3">
@@ -125,7 +389,7 @@ export default function LibraryPage() {
                 value={newLibName}
                 onChange={(e) => setNewLibName(e.target.value)}
               />
-              <Button type="submit" size="sm">
+              <Button type="submit" size="sm" aria-label="Criar biblioteca">
                 <FolderPlus className="h-4 w-4" />
               </Button>
             </form>
@@ -198,16 +462,21 @@ export default function LibraryPage() {
                       Restaurar
                     </Button>
                   ) : (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={async () => {
-                        await apiClient.delete(`/v1/documents/${encodeURIComponent(doc.id)}`)
-                        await loadDocuments(selectedLibrary, showTrash)
-                      }}
-                    >
-                      Mover para Lixeira
-                    </Button>
+                    <>
+                      <Button size="sm" variant="outline" onClick={() => void handleDownload(doc)}>
+                        <Download className="h-3.5 w-3.5 mr-1" /> Download
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={async () => {
+                          await apiClient.delete(`/v1/documents/${encodeURIComponent(doc.id)}`)
+                          await loadDocuments(selectedLibrary, showTrash)
+                        }}
+                      >
+                        Mover para Lixeira
+                      </Button>
+                    </>
                   )}
                 </div>
               </div>
@@ -215,6 +484,120 @@ export default function LibraryPage() {
           </CardContent>
         </Card>
       </div>
+
+      {selectedLibrary && (
+        <div className="grid gap-6 md:grid-cols-2">
+          <Card className="min-w-0">
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Search className="h-4 w-4" /> Pesquisa Híbrida & Semântica
+              </CardTitle>
+              <CardDescription>Pré-filtrada no backend exclusivamente nos documentos autorizados</CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <form onSubmit={handleSearch} className="flex gap-2">
+                <Input
+                  placeholder="Pesquisar na biblioteca selecionada..."
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                />
+                <Button type="submit" disabled={searching}>
+                  {searching ? 'Buscando...' : 'Pesquisar'}
+                </Button>
+              </form>
+              <div className="space-y-2 max-h-64 overflow-y-auto">
+                {searchHits.map((hit) => (
+                  <div key={hit.chunk_id} className="rounded-md border p-2.5 text-xs space-y-1">
+                    <div className="font-semibold flex justify-between">
+                      <span>{hit.document_title}</span>
+                      <span className="uppercase text-muted-foreground">{hit.classification}</span>
+                    </div>
+                    <p className="text-muted-foreground line-clamp-3">{hit.content}</p>
+                    <div className="text-[11px] text-primary">Ref: [{hit.chunk_id}]</div>
+                  </div>
+                ))}
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card className="min-w-0">
+            <CardHeader className="flex flex-row items-center justify-between gap-2">
+              <div>
+                <CardTitle className="flex items-center gap-2 text-base">
+                  <MessageSquare className="h-4 w-4" /> Chat IA com Streaming SSE
+                </CardTitle>
+                <CardDescription>Sessões persistidas no SurrealDB com citações verificáveis</CardDescription>
+              </div>
+              <div className="flex items-center gap-2">
+                {librarySessions.length > 0 && (
+                  <select
+                    aria-label="Sessão de chat"
+                    className="rounded-md border px-2 py-1 text-xs bg-background"
+                    value={activeSessionId}
+                    onChange={(e) => {
+                      const nextSid = e.target.value
+                      abortRef.current?.abort()
+                      setStreamingAnswer('')
+                      activeSessionRef.current = nextSid
+                      setActiveSessionId(nextSid)
+                    }}
+                  >
+                    {librarySessions.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.title}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={isStreaming}
+                  onClick={() => void handleCreateSession()}
+                >
+                  Nova conversa
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              <div className="space-y-2 max-h-64 overflow-y-auto border rounded-md p-2.5 bg-muted/20">
+                {chatMessages.map((msg) => (
+                  <div key={msg.id} className="text-xs space-y-1">
+                    <div className="font-semibold">{msg.role === 'user' ? 'Você' : 'BucketOWS IA'}</div>
+                    <div className="whitespace-pre-wrap">{msg.content}</div>
+                  </div>
+                ))}
+                {isStreaming && (
+                  <div className="text-xs space-y-1">
+                    <div className="font-semibold text-primary">BucketOWS IA (streaming...)</div>
+                    <div className="whitespace-pre-wrap">{streamingAnswer || 'Processando...'}</div>
+                  </div>
+                )}
+              </div>
+              <form onSubmit={handleAskStream} className="flex gap-2">
+                <Input
+                  placeholder="Pergunte sobre os documentos autorizados..."
+                  value={chatQuestion}
+                  onChange={(e) => setChatQuestion(e.target.value)}
+                  disabled={isStreaming}
+                />
+                {isStreaming ? (
+                  <Button
+                    type="button"
+                    variant="destructive"
+                    onClick={() => abortRef.current?.abort()}
+                  >
+                    <Square className="h-3.5 w-3.5 mr-1" /> Cancelar
+                  </Button>
+                ) : (
+                  <Button type="submit">Enviar</Button>
+                )}
+              </form>
+            </CardContent>
+          </Card>
+        </div>
+      )}
     </div>
   )
 }

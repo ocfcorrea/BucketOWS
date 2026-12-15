@@ -6,7 +6,7 @@ import os
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Set
 from uuid import uuid4
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request
@@ -72,6 +72,12 @@ class AuthenticatedActor:
     service_account: Optional[ServiceAccount] = None
     api_token: Optional[ApiToken] = None
 
+    @property
+    def token_scopes(self) -> Optional[Set[str]]:
+        if self.is_service_account and self.api_token:
+            return set(self.api_token.scopes)
+        return None
+
 
 class BucketOWSRuntime:
     """Agrega os serviços determinísticos do BucketOWS em execução."""
@@ -110,7 +116,7 @@ class BucketOWSRuntime:
             session_secret = "dev-local-session-secret-16"
 
         self.audit = AuditLogger(backend=self.backend)
-        self.keyring = KeyRing.from_master_secret(enc_key)
+        self.keyring = KeyRing.from_env(active_secret=enc_key)
         self.cipher = SecretCipher(self.keyring)
         self.pdp = PolicyDecisionPoint(backend=self.backend)
         self.auth = AuthService(
@@ -555,30 +561,12 @@ def require_permission(
     permission: str,
     node: Optional[ResourceNode] = None,
 ) -> None:
-    if actor.is_service_account and actor.api_token is not None:
-        if permission not in actor.api_token.scopes:
-            rt.audit.record(
-                action=f"authz.denied.{permission}",
-                resource_type=node.scope_type.value if node else "system",
-                resource_id=node.scope_id if node else None,
-                outcome="denied",
-                actor_id=actor.actor_id,
-                reason="Escopo ausente no token de serviço.",
-            )
-            raise HTTPException(status_code=403, detail="Escopo de token insuficiente.")
-        if node and actor.service_account and actor.service_account.library_ids:
-            # Verifica se o recurso pertence às bibliotecas permitidas à service account
-            lib_id = node.scope_id if node.scope_type.value == "library" else None
-            if not lib_id:
-                for anc_t, anc_id, _ in node.ancestors:
-                    if anc_t.value == "library":
-                        lib_id = anc_id
-                        break
-            if lib_id and lib_id not in actor.service_account.library_ids:
-                raise HTTPException(status_code=403, detail="Biblioteca fora do escopo do token.")
-        return
-
-    decision = rt.pdp.evaluate(actor.actor_id, permission, node)
+    decision = rt.pdp.evaluate(
+        actor.actor_id,
+        permission,
+        node,
+        token_scopes=actor.token_scopes,
+    )
     if not decision.allowed:
         rt.audit.record(
             action=f"authz.denied.{permission}",

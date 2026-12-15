@@ -54,13 +54,14 @@ def test_lowercase_and_uppercase_kept_in_sync(monkeypatch):
 
 
 def test_merges_both_case_variants(monkeypatch):
-    monkeypatch.setenv("no_proxy", "lower.example.com")
-    monkeypatch.setenv("NO_PROXY", "UPPER.example.com")
+    # No Windows os.environ dobra chaves para maiúsculas/insensível a caso;
+    # simular dict sensível a caso garante cobertura real da fusão em qualquer SO.
+    fake_env = {"no_proxy": "lower.example.com", "NO_PROXY": "UPPER.example.com"}
+    monkeypatch.setattr(os, "environ", fake_env)
     ensure_internal_no_proxy()
     combined = os.environ["no_proxy"]
     assert "lower.example.com" in combined
     assert "UPPER.example.com" in combined
-    # De-duped case-insensitively, so no crash and both variants match.
     assert os.environ["no_proxy"] == os.environ["NO_PROXY"]
 
 

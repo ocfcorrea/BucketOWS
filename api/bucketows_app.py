@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import os
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import FastAPI, Request
@@ -11,7 +12,7 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp
 
-from api.middleware import MaxBodySizeMiddleware, get_max_upload_size_bytes
+from api.middleware import MaxBodySizeMiddleware, get_max_request_body_size_bytes
 from api.v1 import v1_router
 from api.v1.runtime import (
     SESSION_COOKIE_NAME,
@@ -19,10 +20,29 @@ from api.v1.runtime import (
     get_runtime,
     set_runtime,
 )
+from open_notebook.security.crypto import hash_token
 from open_notebook.security.headers import (
     CSRFProtectionMiddleware,
     SecurityHeadersMiddleware,
 )
+
+
+def _resolve_session_csrf(raw_session_token: str) -> Optional[str]:
+    rt = get_runtime()
+    sess = rt.auth.sessions_by_hash.get(
+        hash_token(raw_session_token, pepper=rt.auth.session_pepper)
+    )
+    if sess is None or sess.revoked:
+        return None
+    if sess.expires_at is not None:
+        exp = (
+            sess.expires_at
+            if sess.expires_at.tzinfo is not None
+            else sess.expires_at.replace(tzinfo=timezone.utc)
+        )
+        if exp <= datetime.now(timezone.utc):
+            return None
+    return sess.csrf_token
 
 PUBLIC_V1_PATHS = frozenset(
     {
@@ -107,7 +127,7 @@ def create_bucketows_app(
     application = FastAPI(
         title="BucketOWS API",
         description="API privada e segura do BucketOWS",
-        version="0.1.0",
+        version="0.1.1-alpha",
         lifespan=lifespan,
         # Em produção, desabilita documentação pública interativa (Seção 86 / Correção 13)
         docs_url="/docs" if is_dev else None,
@@ -116,9 +136,13 @@ def create_bucketows_app(
     )
 
     application.add_middleware(EnforceSessionGuardMiddleware)
-    application.add_middleware(CSRFProtectionMiddleware, cookie_name=SESSION_COOKIE_NAME)
     application.add_middleware(
-        MaxBodySizeMiddleware, max_body_size=get_max_upload_size_bytes()
+        CSRFProtectionMiddleware,
+        cookie_name=SESSION_COOKIE_NAME,
+        session_csrf_resolver=_resolve_session_csrf,
+    )
+    application.add_middleware(
+        MaxBodySizeMiddleware, max_body_size=get_max_request_body_size_bytes()
     )
     application.add_middleware(
         SecurityHeadersMiddleware, enable_hsts=(app_env == "production")

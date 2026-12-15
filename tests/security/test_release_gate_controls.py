@@ -258,23 +258,42 @@ def test_rg04_backup_fencing_token_network_drop_and_writes_blocked(
     assert d1["owner_token"]
     assert d1["fencing_token"] >= 1
 
-    # Renovação falha com owner_token inválido ou fencing_token desatualizado
-    bad_tok = client.post(
-        f"/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1&owner_token=errado&fencing_token={d1['fencing_token']}",
+    # Tokens de coordenação em query string são rejeitados (RG05-015)
+    q_leak = client.post(
+        f"/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1&owner_token={d1['owner_token']}&fencing_token={d1['fencing_token']}",
         headers=hdr,
+    )
+    assert q_leak.status_code == 400
+
+    # Renovação falha com owner_token inválido ou fencing_token desatualizado (via headers)
+    bad_tok = client.post(
+        "/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1",
+        headers={
+            **hdr,
+            "X-Backup-Owner-Token": "errado",
+            "X-Backup-Fencing-Token": str(d1["fencing_token"]),
+        },
     )
     assert bad_tok.status_code == 409
 
     bad_fence = client.post(
-        f"/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1&owner_token={d1['owner_token']}&fencing_token=0",
-        headers=hdr,
+        "/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1",
+        headers={
+            **hdr,
+            "X-Backup-Owner-Token": d1["owner_token"],
+            "X-Backup-Fencing-Token": "0",
+        },
     )
     assert bad_fence.status_code == 409
 
     # Renovação com tokens válidos funciona
     good_renew = client.post(
-        f"/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1&owner_token={d1['owner_token']}&fencing_token={d1['fencing_token']}",
-        headers=hdr,
+        "/api/v1/internal/backup/renew?ttl_seconds=60&holder=bkp-rg04-1",
+        headers={
+            **hdr,
+            "X-Backup-Owner-Token": d1["owner_token"],
+            "X-Backup-Fencing-Token": str(d1["fencing_token"]),
+        },
     )
     assert good_renew.status_code == 200
 
@@ -302,15 +321,23 @@ def test_rg04_backup_fencing_token_network_drop_and_writes_blocked(
 
     # Liberação com owner_token errado é negada (403)
     wrong_rel = client.post(
-        f"/api/v1/internal/backup/resume?holder=bkp-rg04-1&owner_token=invalido&fencing_token={d1['fencing_token']}",
-        headers=hdr,
+        "/api/v1/internal/backup/resume?holder=bkp-rg04-1",
+        headers={
+            **hdr,
+            "X-Backup-Owner-Token": "invalido",
+            "X-Backup-Fencing-Token": str(d1["fencing_token"]),
+        },
     )
     assert wrong_rel.status_code == 403
 
     # Liberação válida encerra quiesce
     ok_rel = client.post(
-        f"/api/v1/internal/backup/resume?holder=bkp-rg04-1&owner_token={d1['owner_token']}&fencing_token={d1['fencing_token']}",
-        headers=hdr,
+        "/api/v1/internal/backup/resume?holder=bkp-rg04-1",
+        headers={
+            **hdr,
+            "X-Backup-Owner-Token": d1["owner_token"],
+            "X-Backup-Fencing-Token": str(d1["fencing_token"]),
+        },
     )
     assert ok_rel.status_code == 200 and ok_rel.json()["quiesce_active"] is False
 

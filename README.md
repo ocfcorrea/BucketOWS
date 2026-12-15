@@ -10,13 +10,13 @@
   <h3>Sua biblioteca de conhecimento. Sua inteligência artificial. Seus dados.</h3>
 
   <p>
-    Plataforma privada e self-hosted para organizar, pesquisar e relacionar documentos, livros, áudios e vídeos utilizando inteligência artificial local (Ollama / Faster Whisper) ou provedores externos autorizados.
+    Plataforma privada, multiusuário e self-hosted para organizar, pesquisar e analisar documentos, livros, áudios e vídeos com inteligência artificial local (Ollama e Faster Whisper) ou provedores externos explicitamente autorizados.
   </p>
 
   <p>
     <a href="LICENSE"><img src="https://img.shields.io/badge/Licen%C3%A7a-MIT-10B981?style=flat-square" alt="Licença MIT" /></a>
     <img src="https://img.shields.io/badge/Status-Alpha-F59E0B?style=flat-square" alt="Status Alpha" />
-    <img src="https://img.shields.io/badge/Vers%C3%A3o-0.1.0--alpha-2563EB?style=flat-square" alt="Versão 0.1.0-alpha" />
+    <img src="https://img.shields.io/badge/Vers%C3%A3o-0.1.1--alpha-2563EB?style=flat-square" alt="Versão 0.1.1-alpha" />
     <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.12" />
     <img src="https://img.shields.io/badge/FastAPI-0.136-009688?style=flat-square&logo=fastapi&logoColor=white" alt="FastAPI" />
     <img src="https://img.shields.io/badge/Next.js-16-0F172A?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js 16" />
@@ -28,54 +28,65 @@
   </p>
 
   <p>
-    <strong>Português (pt-BR)</strong> · <a href="README.en.md">English</a>
+    <strong>Português (pt-BR)</strong> · <a href="README.en.md">English</a> · <a href="llms.txt">llms.txt</a>
     <br />
-    <a href="#funcionalidades">Funcionalidades</a> ·
+    <a href="#o-que-é-o-bucketows">Sobre</a> ·
+    <a href="#principais-funcionalidades">Funcionalidades</a> ·
+    <a href="#capturas-de-tela">Capturas</a> ·
     <a href="#arquitetura">Arquitetura</a> ·
-    <a href="#instalacao-rapida-docker-desktop">Instalação Rápida</a> ·
-    <a href="#implantacao-no-coolify">Coolify</a> ·
-    <a href="docs/README.md">Documentação</a> ·
+    <a href="#início-rápido">Início Rápido</a> ·
+    <a href="#documentação">Documentação</a> ·
     <a href="docs/FAQ.md">FAQ</a>
   </p>
 </div>
 
 ---
 
-## Apresentação do Produto
+## O que é o BucketOWS
 
-O **BucketOWS** é uma plataforma privada de gestão de conhecimento assistida por IA (inspirada no Google NotebookLM e derivada do projeto open-source [Open Notebook](https://github.com/lfnovo/open-notebook)), projetada para **ambientes multiusuário**, **soberania de dados**, **isolamento estrito de RAG** e **execução local prioritária**.
+O **BucketOWS** é uma plataforma privada de gestão e pesquisa de bases de conhecimento assistida por IA (inspirada no Google NotebookLM e derivada de forma controlada do projeto open-source [Open Notebook](https://github.com/lfnovo/open-notebook)).
 
-Diferente de soluções single-user ou dependentes de nuvem, o BucketOWS separa cada camada em serviços isolados sem privilégios elevados, aplica controle de acesso determinístico no backend (RBAC + escopos por biblioteca, diretório e documento) e bloqueia por padrão qualquer comunicação externa não autorizada.
+Diferente de ferramentas pensadas para uso individual ou dependentes de nuvem pública, o BucketOWS foi projetado para **equipes e ambientes self-hosted** que exigem:
+
+- **Soberania e privacidade por padrão:** execução prioritária de LLMs, embeddings e transcrição em infraestrutura própria, sem envio automático de arquivos para terceiros.
+- **Isolamento multiusuário real:** autenticação individual, papéis granulares, escopos por biblioteca/diretório/documento e pesquisa RAG que respeita estritamente as permissões de quem consulta.
+- **Operação resiliente e auditável:** separação em containers sem privilégios elevados, varredura antivírus antes da liberação de arquivos, auditoria encadeada e backup criptografado.
 
 ---
 
-## Funcionalidades
+## Principais Funcionalidades
 
-### Biblioteca Inteligente
-- **Validada ponta a ponta (Docker Desktop):** Bibliotecas privadas, compartilhadas, por grupo e restritas; diretórios e subdiretórios aninhados; upload com caminhos físicos opacos (UUID/SHA-256); deduplicação segura; versionamento; classificação da informação (`Pública`, `Interna`, `Confidencial`, `Restrita`); persistência integral em SurrealDB v2 (migrations `1..34`), configurações isoladas em `system_setting:*` e trava distribuída com fencing tokens (`backup_lock:singleton`) validada em `1.000+` rodadas concorrentes (Memory e RocksDB) e recriação de containers; lixeira com retenção de 30 dias e `DeletionTombstone`.
-- **Em desenvolvimento:** Interface avançada de arrastar/soltar em lote e upload retomável chunked na UI web.
+### Biblioteca Inteligente e Organização
+- Bibliotecas privadas, compartilhadas, por grupo e restritas, com diretórios e subdiretórios aninhados.
+- Classificação de sensibilidade da informação (`Pública`, `Interna`, `Confidencial`, `Restrita`) com impacto direto em compartilhamento, indexação e saída externa.
+- Upload seguro com quarentena prévia, versionamento de arquivos, deduplicação por hash, lixeira com retenção e exclusão definitiva auditada.
 
-### Inteligência Artificial e RAG Isolado
-- **Validada ponta a ponta (perfil CPU) / Testada em integração:** Fila persistente compartilhada (`processing_job` com leases e recuperação); inferência e embeddings reais em CPU no Docker Desktop com Ollama (`all-minilm` + `qwen2.5:0.5b`), recuperação semântica sem termos idênticos, respostas com múltiplas fontes, recusa quando não há evidência e bloqueio após revogação; persistência de chat no SurrealDB (`DEC-032`); cliente sem mutação de `os.environ` (`DEC-033`); trava distribuída de GPU (`gpu_lease:t1000`).
-- **Testada em integração (contratos HTTP simulados):** Execução de provedores externos (`OpenAI`, `Anthropic Claude`, `Google Gemini`, `OpenRouter`, `DeepSeek`, `OpenCode Zen`) via `bucketows-egress` com allowlist, DLP e proteção anti-DNS rebinding.
-- **Pendente no servidor-alvo (Coolify / NVIDIA T1000):** Benchmarks e validação conjunta com `ollama/ollama:0.40.22` (`OLLAMA_NO_CLOUD=1`), `gemma4:e2b-it-qat` e `embeddinggemma` na GPU T1000 (4 GB VRAM).
+### Pesquisa Semântica, RAG e Conversação com Citações
+- Pesquisa textual e semântica (híbrida) restrita exclusivamente às fontes autorizadas para o usuário autenticado.
+- Chat com IA em tempo real (streaming SSE) fundamentado nos documentos selecionados, com citações verificáveis por página, capítulo, seção ou timestamp.
+- Recusa explícita quando não há evidência suficiente nas fontes e bloqueio imediato de recuperação após revogação de acesso.
 
-### Processamento Multimídia e Transcrição
-- **Validada ponta a ponta (perfil CPU) / Testada unitariamente:** Extração estruturada preservando página, capítulo e seção (PDF, EPUB, DOCX, XLSX, ODT, HTML, RTF, CSV, JSON, XML, TXT, Markdown); rejeição de MOBI DRM e conversão isolada via Calibre; transcrição offline via FFmpeg + Faster Whisper (`bucketows-whisper-init` automático em volume compartilhado e `bucketows-transcriber` sem internet) validada com **fala inteligível em português brasileiro** e caso adicional de áudio silencioso, com timestamps `[HH:MM:SS – HH:MM:SS]` e exportação `TXT`/`Markdown`/`SRT`/`VTT`.
+### Processamento de Documentos e Transcrição Offline
+- Extração estruturada e OCR de múltiplos formatos: PDF, DOCX, XLSX, ODT, EPUB, MOBI (sem DRM), HTML, RTF, CSV, JSON, XML, TXT e Markdown.
+- Transcrição automática e offline de áudio e vídeo com **FFmpeg + Faster Whisper** (incluindo português brasileiro), timestamps sincronizados e exportação em `TXT`, `Markdown`, `SRT` e `VTT`.
 
-### Administração e Governança
-- **Validada ponta a ponta / Implementada:** Gestão de usuários, papéis padrão (`DEC-027` impedindo leitura privada por `SystemAdmin`/`Auditor`) e personalizados; matriz/simulador de permissões; bloqueio padrão dos routers legados sem escopo (`ENABLE_LEGACY_UNSCOPED_ROUTERS=false`) e inventário `/api/v1/admin/security/routes-inventory`.
-- **Implementada parcialmente / Planejada:** Ativação em produção do Google OIDC (`UserIdentity`, `sub`, PKCE), WebAuthn e integração operacional com OpenBao (`SecretProvider`).
+### IA Local Prioritária e Provedores Externos Opcionais
+- Modelos locais via **Ollama** sem funcionalidades cloud ativas, com controle de concorrência para GPUs compactas (referência **NVIDIA T1000 · 4 GB VRAM**) e suporte integral a perfil **CPU**.
+- Suporte opcional e desabilitado por padrão a provedores externos (`OpenAI`, `Anthropic Claude`, `Google Gemini`, `OpenRouter`, `DeepSeek`, `OpenCode Zen`, entre outros) através de gateway de egresso dedicado com *allowlist*, proteção anti-SSRF e verificação DLP.
 
-### Segurança e Continuidade
-- **Validada ponta a ponta:** Argon2id (mín. 15 chars), bootstrap único protegido por `BOOTSTRAP_TOKEN` (com expiração e rate limit), cookies `HttpOnly` + CSRF, quarentena com assinatura binária + anti-ZIP bomb + ClamAV (`1.5.5-debian13-slim`, scanner isolado e updater separado, teste real EICAR), auditoria SHA-256 encadeada persistida no SurrealDB, isolamento estrito de rede (`internal: true`) e backup/restauração real com Restic + `surreal export`/`import` em banco isolado.
-- **Pendente para produção:** Configuração de repositório remoto off-site 3-2-1 pelo operador.
+### Segurança, Governança e Continuidade
+- Política **negar por padrão** (*default-deny*) no backend para APIs, workers, downloads e consultas ao banco.
+- Autenticação individual com `Argon2id`, bootstrap inicial protegido por token único, sessões revogáveis, proteção CSRF e headers CSP com nonce por requisição.
+- Isolamento administrativo: administradores técnicos gerenciam usuários e serviços sem receber acesso automático ao conteúdo privado das bibliotecas.
+- Varredura antivírus com **ClamAV** (scanner isolado do atualizador de assinaturas) e backups criptografados com **Restic** seguindo estratégia 3-2-1.
+
+> Para o status detalhado de maturidade de cada funcionalidade (`Validada ponta a ponta`, `Testada em integração`, `Planejada`), consulte [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 
 ## Capturas de Tela
 
-Capturas reais geradas a partir da stack em execução (`bucketows-e2e` no Docker Desktop) utilizando apenas dados sintéticos de demonstração:
+Capturas reais da interface (`pt-BR`) obtidas em execução local com dados sintéticos de demonstração:
 
 | Acesso Privado (`/login`) | Biblioteca de Conhecimento (`/library`) |
 |---|---|
@@ -89,13 +100,15 @@ Capturas reais geradas a partir da stack em execução (`bucketows-e2e` no Docke
 
 ## Arquitetura
 
+O BucketOWS desacopla interface, API, workers de processamento, banco de dados, inferência de IA, antivírus, gateway de saída e backup em serviços isolados por redes Docker internas:
+
 ```mermaid
 flowchart LR
     U["Navegador (HTTPS)"] --> P["Proxy Reverso Coolify"]
     P --> W["bucketows-web (Next.js 16 · :3000)"]
     W -->|"rede edge-net"| A["bucketows-api (FastAPI · :5055)"]
     A -->|"bucketows-db-net (internal)"| D[("bucketows-db · SurrealDB v2.7.0")]
-    A -->|"bucketows-ai-net (internal)"| O["bucketows-ollama (GPU T1000)"]
+    A -->|"bucketows-ai-net (internal)"| O["bucketows-ollama (GPU / CPU)"]
     A -->|"bucketows-scan-net (internal)"| C["bucketows-clamav (:3310)"]
     A -->|"bucketows-egress-net"| E["bucketows-egress (Allowlist + DLP)"]
     WK["bucketows-worker (Docs/OCR/MOBI)"] --> D
@@ -105,87 +118,90 @@ flowchart LR
     BK["bucketows-backup (Restic 3-2-1)"] --> D
 ```
 
-Consulte detalhes em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) e nos registros ADR em [docs/architecture/decisions/](docs/architecture/decisions/).
+**Stack principal:** Next.js 16, React 19, TypeScript, Tailwind CSS v4 · Python 3.12, FastAPI, LangGraph · SurrealDB v2.7.0 (RocksDB) · Ollama, Faster Whisper, FFmpeg · ClamAV, Restic, Calibre, Tesseract OCR.
+
+Consulte a documentação completa em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/NETWORK.md](docs/NETWORK.md) e [docs/DECISIONS.md](docs/DECISIONS.md).
 
 ---
 
-## Tecnologias e Requisitos de Hardware
+## Início Rápido
 
-- **Frontend:** Next.js 16, React 19, TypeScript, Tailwind CSS v4, Radix UI, Zustand, Vitest.
-- **Backend / IA:** Python 3.12, FastAPI, Pydantic v2, Argon2id, Cryptography (AES-256-GCM), LangGraph, Ollama (`0.40.22`, `OLLAMA_NO_CLOUD=1`), Faster Whisper, FFmpeg.
-- **Banco / Segurança / Backup:** SurrealDB v2.7.0 (RocksDB, papéis separados `DB:OWNER`/`DB:EDITOR`/`ROOT:VIEWER`), ClamAV (`1.5.5-debian13-slim`, scanner e updater separados), Restic, Calibre (`ebook-convert`), Tesseract OCR (`por`+`eng`).
-- **Hardware alvo de referência:** Servidor Linux com Coolify e GPU **NVIDIA T1000 (4 GB VRAM)** (`GPU_CONCURRENCY=1`, contexto inicial `num_ctx=4096`, transcrição Whisper em CPU `int8`). Ambiente de desenvolvimento compatível com **Docker Desktop (Windows/Linux)** sem exigir GPU.
+### Ambiente Local (Docker Desktop — Perfil CPU)
 
----
-
-## Instalação Rápida (Docker Desktop)
+Ideal para avaliação, desenvolvimento e testes isolados sem exigir GPU:
 
 ```bash
-# 1. Verifique o contexto local do Docker Desktop
-docker context show
+# 1. Copie o template de variáveis locais e defina seus segredos
+cp .env.example .env
 
-# 2. Suba o ambiente de desenvolvimento isolado (sem tocar em dados de produção)
+# 2. Verifique o contexto local do Docker e suba a stack isolada
+docker context show
 docker compose -p bucketows-dev -f deploy/compose.development.yml up -d
 ```
 
-Guia completo: [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md).
+Acesse `http://localhost:3000` após concluir o bootstrap inicial. Passo a passo completo em [docs/getting-started/quickstart.md](docs/getting-started/quickstart.md) e [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md).
 
-## Implantação no Coolify
+### Produção Self-Hosted (Coolify)
 
-1. Provisione e monte o armazenamento persistente dedicado em `/mnt/storage-dockers/SISTEMAS/bucketows` (`DEC-043`) e crie o arquivo sentinela `.bucketows-storage-identity` (consulte [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md)).
-2. Configure todos os segredos independentes e obrigatórios no Coolify (`.env.example`, sem reutilização de senhas entre root, migrator, app, backup e Restic) e implante [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), expondo **exclusivamente** `bucketows-web` no proxy HTTPS. A stack provisiona automaticamente `init`, `db`, `db-migrate`, `model-init`, `whisper-init`, `ollama`, `clamav`, `clamav-updater`, `api`, `worker`, `transcriber`, `egress` e `backup` em redes `internal: true`.
-3. No primeiro deploy, `bucketows-model-init` e `bucketows-whisper-init` preparam automaticamente os modelos configurados em volumes isolados (sem acesso ao vault ou ao banco) e pulam downloads em redeploys futuros; finalize o primeiro acesso via `/login` usando `BOOTSTRAP_TOKEN`.
+O arquivo oficial [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) provisiona toda a stack integrada (`web`, `api`, `worker`, `transcriber`, `db`, `db-migrate`, `init`, `model-init`, `whisper-init`, `ollama`, `clamav`, `clamav-updater`, `egress` e `backup`), expondo exclusivamente `bucketows-web` via proxy HTTPS.
 
-Guia completo: [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
+1. Monte o armazenamento persistente dedicado no host e crie o arquivo sentinela de identidade física do disco.
+2. Preencha os segredos independentes no Coolify conforme [`.env.example`](.env.example).
+3. Implante [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) e finalize o primeiro acesso via `/login` com `BOOTSTRAP_TOKEN`.
 
----
-
-## Segurança, IA Local e Provedores Externos
-
-- **IA Local por padrão:** `ALLOW_EXTERNAL_AI=false`, `ALLOW_PUBLIC_REGISTRATION=false`, `ALLOW_EXTERNAL_TELEMETRY=false`.
-- **Provedores suportados:** Ollama (local/remoto), OpenAI, Google Gemini, Anthropic Claude, DeepSeek, OpenRouter, Mistral, Groq, xAI, Together AI, Fireworks AI, Azure OpenAI, Vertex AI, LM Studio e APIs compatíveis.
-- **Proteção de egresso:** Nenhuma chamada externa ocorre sem aprovação simultânea de provedor, modelo, usuário, biblioteca, classificação (nunca `Restrita`), confirmação e scanner DLP (`open_notebook/security/egress.py`).
-- **Backup 3-2-1:** `scripts/backup`, `scripts/verify-backup` e `scripts/restore` com Restic criptografado + manifesto SHA-256 + retenção 14d/8w/12m.
+Instruções detalhadas e checklist de produção: [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
 
 ---
 
-## Desenvolvimento Local e Testes
+## Hardware, Formatos e IA
+
+| Categoria | Detalhes | Referência |
+|---|---|---|
+| **Hardware de Referência** | Linux + Docker/Coolify + NVIDIA T1000 (`4 GB VRAM`, 1 modelo ativo por vez, Whisper em CPU) ou CPU apenas | [Requisitos](docs/getting-started/requirements.md) |
+| **Documentos e Mídia** | PDF, DOCX, XLSX, ODT, EPUB, MOBI (sem DRM), HTML, MD, CSV/JSON/XML, áudio e vídeo | [Formatos Suportados](docs/reference/supported-formats.md) |
+| **IA Local e Externa** | Ollama (`OLLAMA_NO_CLOUD=1`) e Faster Whisper locais; provedores cloud bloqueados por padrão | [Provedores de IA](docs/AI-PROVIDERS.md) |
+| **Backup e Recuperação** | Restic criptografado + manifesto SHA-256 + trava coordenada de banco e arquivos | [Backup e Restore](docs/BACKUP-RESTORE.md) |
+
+---
+
+## Documentação
+
+Toda a documentação técnica e operacional está organizada em [`docs/`](docs/README.md) (em `pt-BR`):
+
+- **Começando:** [Introdução](docs/getting-started/introduction.md) · [Quickstart](docs/getting-started/quickstart.md) · [Docker Desktop](docs/installation/docker-desktop.md) · [Primeiro Acesso](docs/getting-started/first-access.md)
+- **Implantação e Operação:** [Coolify](docs/DEPLOYMENT-COOLIFY.md) · [Variáveis de Ambiente](docs/reference/environment-variables.md) · [Backup e Restauração](docs/BACKUP-RESTORE.md) · [Manual Operacional](docs/OPERATIONS.md)
+- **Arquitetura e Segurança:** [Arquitetura](docs/ARCHITECTURE.md) · [Banco de Dados](docs/DATABASE.md) · [RAG Isolado](docs/RAG.md) · [Modelagem de Ameaças](docs/THREAT-MODEL.md) · [Controles de Segurança](docs/SECURITY.md) · [Riscos](docs/RISKS.md)
+- **Qualidade e Referência:** [API `/api/v1`](docs/api/overview.md) · [Testes e Evidências](docs/TESTING.md) · [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md) · [FAQ](docs/FAQ.md)
+
+Para agentes e ferramentas compatíveis com `llms.txt`, o índice estruturado está em [llms.txt](llms.txt).
+
+---
+
+## Desenvolvimento e Testes
+
+Comandos básicos para validação local após clonar o repositório:
 
 ```bash
-# Backend: lint, typecheck e suíte de segurança/isolamento
+# Backend (Python 3.12 + uv)
 uv sync --frozen
 uv run ruff check .
-uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/backup open_notebook/cli api/v1 api/bucketows_app.py
 uv run pytest tests/security/ -v
 
-# Frontend: lint, testes unitários e build
+# Frontend (Node.js 22+ / Next.js)
 cd frontend
 npm ci
-npm run lint
-npm run test
-npm run build
+npm run lint && npm run test && npm run build
 ```
 
-Consulte [docs/TESTING.md](docs/TESTING.md), [docs/ROADMAP.md](docs/ROADMAP.md) e [CHANGELOG.md](CHANGELOG.md) para os resultados verificados e evolução do projeto.
+Consulte [docs/TESTING.md](docs/TESTING.md) e [CONTRIBUTING.md](CONTRIBUTING.md) para a suíte completa (integração SurrealDB RocksDB/Memory, estresse concorrente, Playwright Chromium e validação Compose).
 
 ---
 
-## Documentação Completa
+## Status do Projeto e Limitações Conhecidas
 
-- [Índice Central da Documentação](docs/README.md)
-- [Primeiros Passos e Requisitos](docs/getting-started/introduction.md)
-- [Referência de Variáveis de Ambiente](docs/reference/environment-variables.md)
-- [Formatos Suportados](docs/reference/supported-formats.md)
-- [API `/api/v1`](docs/api/overview.md)
-- [Modelagem de Ameaças](docs/THREAT-MODEL.md) · [Controles de Segurança](docs/SECURITY.md) · [Riscos Conhecidos](docs/RISKS.md) · [Roadmap](docs/ROADMAP.md) · [FAQ](docs/FAQ.md)
-
----
-
-## Limitações Conhecidas
-
-- A GPU NVIDIA T1000 (4 GB VRAM) comporta apenas um modelo carregado por vez com janela de contexto limitada (`num_ctx` 2048–4096) e exige execução do Whisper em CPU.
-- A validação de persistência e integração em cluster Coolify real com GPU dedicada e OpenBao aguarda execução no servidor-alvo.
-- Documentos protegidos por DRM não são convertidos nem indexados.
+- O BucketOWS encontra-se em estágio **Alpha (`0.1.1-alpha`)**: as suítes de segurança, concorrência SurrealDB, RAG local em CPU, transcrição offline em `pt-BR`, browser E2E e restauração integral em stack Docker isolada foram validadas localmente.
+- A homologação conjunta no servidor-alvo Coolify com GPU dedicada **NVIDIA T1000 (4 GB VRAM)** (`gemma4:e2b-it-qat` + `embeddinggemma`), OpenBao operacional, Google OIDC em HTTPS e destino off-site 3-2-1 permanece pendente para o ambiente de destino.
+- Arquivos protegidos por DRM não são convertidos nem indexados.
 
 ---
 
@@ -193,5 +209,4 @@ Consulte [docs/TESTING.md](docs/TESTING.md), [docs/ROADMAP.md](docs/ROADMAP.md) 
 
 - **Licença:** [MIT License](LICENSE)
 - **Projeto original:** Derivado de [lfnovo/open-notebook](https://github.com/lfnovo/open-notebook) (MIT License, Copyright (c) 2024 Luis Novo), congelado no commit `214788ab66734d9e17d30a3a6c851472eaf0b382`.
-- **Avisos de terceiros:** Consulte [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) e [docs/UPSTREAM.md](docs/UPSTREAM.md).
-- **Social Preview no GitHub:** Configure `docs/assets/branding/social-preview.png` (1280×640) em *Settings → Social preview* no repositório.
+- **Avisos de terceiros e sincronização:** [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) · [docs/UPSTREAM.md](docs/UPSTREAM.md) · [Política de Segurança](SECURITY.md)

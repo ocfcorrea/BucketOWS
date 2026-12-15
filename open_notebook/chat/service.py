@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Dict, List, Literal, MutableMapping, Optional
+from typing import Dict, List, Literal, MutableMapping, Optional, Set
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -155,6 +155,7 @@ class IsolatedChatService:
         question: str,
         query_embedding: Optional[List[float]] = None,
         require_external_compatible: bool = False,
+        token_scopes: Optional[Set[str]] = None,
     ) -> tuple[List[SearchHit], str]:
         """Resolve fontes e constrói o prompt estritamente no backend (ignora qualquer contexto do cliente)."""
         sess = self.sessions.get(session_id)
@@ -172,6 +173,7 @@ class IsolatedChatService:
             folder_id=sess.scope_folder_id,
             document_ids=sess.scope_document_ids or None,
             require_external_compatible=require_external_compatible,
+            token_scopes=token_scopes,
         )
         prompt = self.rag.build_grounded_prompt(question=question, hits=hits, mode=sess.mode)
         return hits, prompt
@@ -219,10 +221,39 @@ class IsolatedChatService:
             model_used=model_used,
         )
         if self.backend is not None:
-            self.backend.upsert_model("bucket_chat_message", u_msg.id, u_msg)
-            self.backend.upsert_model("bucket_chat_message", a_msg.id, a_msg)
+            from open_notebook.database.state_store import (
+                _prepare_payload,
+                to_record_id,
+            )
+
+            now = datetime.now(timezone.utc)
+            sess_updated = sess.model_copy(update={"updated_at": now})
+            urid = to_record_id("bucket_chat_message", u_msg.id)
+            arid = to_record_id("bucket_chat_message", a_msg.id)
+            srid = to_record_id("bucket_chat_session", sess.id)
+            udata = _prepare_payload("bucket_chat_message", u_msg.model_dump(mode="python"))
+            adata = _prepare_payload("bucket_chat_message", a_msg.model_dump(mode="python"))
+            sdata = _prepare_payload("bucket_chat_session", sess_updated.model_dump(mode="python"))
+            self.backend.query_with_retry(
+                """
+                BEGIN TRANSACTION;
+                UPSERT $urid CONTENT $udata;
+                UPSERT $arid CONTENT $adata;
+                UPSERT $srid CONTENT $sdata;
+                COMMIT TRANSACTION;
+                """,
+                {
+                    "urid": urid,
+                    "udata": udata,
+                    "arid": arid,
+                    "adata": adata,
+                    "srid": srid,
+                    "sdata": sdata,
+                },
+            )
+            sess.updated_at = now
         else:
             self.messages.setdefault(session_id, []).extend([u_msg, a_msg])
-        sess.updated_at = datetime.now(timezone.utc)
-        self.sessions[sess.id] = sess
+            sess.updated_at = datetime.now(timezone.utc)
+            self.sessions[sess.id] = sess
         return u_msg, a_msg

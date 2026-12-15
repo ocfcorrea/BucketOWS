@@ -1,0 +1,66 @@
+# BucketOWS
+
+> BucketOWS is a private, self-hosted, multi-user AI knowledge management and research platform built on top of Open Notebook (MIT License). Designed for data sovereignty and local-first execution with Ollama and Faster Whisper, it enforces default-deny backend authorization (RBAC + library/folder/document scopes), isolated container networks, ClamAV quarantine scanning, SurrealDB v2.7.0 persistence, and automated Restic backups for Docker and Coolify deployments.
+
+Important project conventions and facts:
+- Primary interface and end-user documentation are written in Brazilian Portuguese (`pt-BR`), with English overview available in [README (EN)](README.en.md).
+- External AI providers and telemetry are disabled by default (`ALLOW_EXTERNAL_AI=false`); all external calls must pass the isolated `bucketows-egress` gateway with allowlist, anti-SSRF IP pinning, and DLP checks.
+- Every API route, RAG query, download, and transcription lookup is validated server-side under a default-deny RBAC model; legacy unscoped upstream routers are disabled (`ENABLE_LEGACY_UNSCOPED_ROUTERS=false`).
+- Current release status is `0.1.1-alpha`: validated end-to-end locally on Docker Desktop (CPU profile, SurrealDB RocksDB + Memory, Playwright Chromium, Restic dual-stack restore), with NVIDIA T1000 production host benchmarking pending.
+
+## Getting Started
+
+- [README (pt-BR)](README.md): Main project overview, capabilities, architecture diagram, screenshots, and quick start.
+- [README (EN)](README.en.md): Concise English overview, validated capabilities, and links to technical docs.
+- [Documentation Hub](docs/README.md): Central index of all guides, architecture notes, security policies, and references.
+- [Introduction](docs/getting-started/introduction.md): Purpose, privacy guarantees, and key differences from single-user Open Notebook.
+- [Hardware & Software Requirements](docs/getting-started/requirements.md): Minimum specs, NVIDIA T1000 (4 GB VRAM) profile, and CPU fallback notes.
+- [Quickstart](docs/getting-started/quickstart.md): Step-by-step setup to launch the isolated development stack locally.
+- [First Access](docs/getting-started/first-access.md): Bootstrap token flow and initial Superadmin creation.
+
+## Deployment & Operations
+
+- [Docker Desktop Guide](docs/installation/docker-desktop.md): Local development and testing workflow on Windows and Linux without touching production data.
+- [Coolify Production Deployment](docs/DEPLOYMENT-COOLIFY.md): Production deployment guide, physical storage sentinel verification, isolated networks, and GPU tuning.
+- [Production Compose Stack](deploy/compose.coolify.yml): Official multi-container Docker Compose definition for Coolify.
+- [Development Compose Stack](deploy/compose.development.yml): Local development Compose configuration (`bucketows-dev`).
+- [Environment Template](.env.example): Required secrets, ports, AI defaults, proxy trust, and upload/backup variables.
+- [Backup & Restore (3-2-1)](docs/BACKUP-RESTORE.md): Encrypted Restic snapshots, coordinated DB/file quiesce locking, and dual-stack restore verification.
+- [Operations Runbook](docs/OPERATIONS.md): Day-2 administration, log inspection, rotation commands, and incident handling.
+
+## Architecture & Engineering
+
+- [Architecture Overview](docs/ARCHITECTURE.md): Container separation (`web`, `api`, `worker`, `transcriber`, `db`, `ollama`, `clamav`, `clamav-updater`, `egress`, `backup`, `init`).
+- [Database (SurrealDB v2)](docs/DATABASE.md): Schema migrations, RocksDB storage engine, separate DB credentials, and distributed fencing locks.
+- [Storage & Quarantine](docs/STORAGE.md): Streaming upload limits, ClamAV quarantine flow, opaque UUID/SHA-256 vault layout, trash retention, and fail-closed purge.
+- [Network Isolation](docs/NETWORK.md): `internal: true` Docker networks, reverse proxy trust boundaries, and egress isolation.
+- [Scoped RAG Engine](docs/RAG.md): Hybrid vector + full-text retrieval, ACL scoping, live classification revalidation, and verifiable citations.
+- [AI Providers & GPU Control](docs/AI-PROVIDERS.md): Local Ollama models (`gemma4:e2b-it-qat`, `embeddinggemma`), Faster Whisper CPU transcription, and distributed GPU lease control.
+- [Architecture Decision Records](docs/DECISIONS.md): Consolidated log of approved technical and security decisions (`DEC-001` onward).
+
+## Security & Governance
+
+- [Security Policy](SECURITY.md): Responsible vulnerability disclosure policy and reporting guidelines.
+- [Security Controls (OWASP ASVS 5.0 L2)](docs/SECURITY.md): Authentication (Argon2id), sessions, CSRF, per-request CSP nonces, AES-256-GCM keyring encryption, and audit hash chaining.
+- [Threat Model](docs/THREAT-MODEL.md): Trust boundaries, attack vectors, and implemented mitigations.
+- [Authentication & Identities](docs/AUTHENTICATION.md): Local accounts, bootstrap lifecycle, step-up verification, and Google OIDC readiness.
+- [Authorization & RBAC](docs/AUTHORIZATION.md): Default-deny policy decision model, role hierarchy, library/folder inheritance, and service account scoping.
+- [Known Risks](docs/RISKS.md): Open operational risks, GPU VRAM limits, and production rollout prerequisites.
+
+## Reference, Testing & Project History
+
+- [API Overview (`/api/v1`)](docs/api/overview.md): REST and SSE streaming endpoints, authentication headers, and health checks.
+- [Environment Variables Reference](docs/reference/environment-variables.md): Complete reference aligned with `.env.example`.
+- [Supported Formats](docs/reference/supported-formats.md): Documents, spreadsheets, ebooks (non-DRM MOBI/EPUB), OCR, audio, and video support.
+- [Testing & Verification Evidence](docs/TESTING.md): Python, Frontend, SurrealDB concurrency stress, Playwright E2E, and Coolify compose test results.
+- [Roadmap & Maturity](docs/ROADMAP.md): Feature-by-feature validation status and remaining production targets.
+- [FAQ](docs/FAQ.md): Common questions on local AI, hardware limits, backups, and security guarantees.
+- [Changelog](CHANGELOG.md): Release history and security/engineering changes per milestone.
+- [Upstream Sync Policy](docs/UPSTREAM.md): Upstream Open Notebook tracking and cherry-pick strategy.
+- [Third-Party Notices](THIRD-PARTY-NOTICES.md): Attribution and dependency licensing notices.
+- [License](LICENSE): MIT License terms.
+
+## Optional
+
+- [Contributing Guide](CONTRIBUTING.md): Contribution workflow, code standards, and verification expectations.
+- [Code of Conduct](CODE_OF_CONDUCT.md): Community standards for contributors.

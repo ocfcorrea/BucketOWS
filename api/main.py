@@ -25,13 +25,13 @@ from fastapi.responses import JSONResponse
 from loguru import logger
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from api.bucketows_app import EnforceSessionGuardMiddleware
+from api.bucketows_app import EnforceSessionGuardMiddleware, _resolve_session_csrf
 from api.cors import (
     LOCALHOST_ORIGIN_REGEX,
     SameHostCORSMiddleware,
     is_allowed_by_default_policy,
 )
-from api.middleware import MaxBodySizeMiddleware, get_max_upload_size_bytes
+from api.middleware import MaxBodySizeMiddleware, get_max_request_body_size_bytes
 from api.routers import (
     auth,
     capabilities,
@@ -120,8 +120,8 @@ CORS_IS_DEFAULT_WILDCARD = _cors_origins_raw is None and not CORS_SAME_HOST_ONLY
 # sends credentialed requests, so there is nothing to allow.
 CORS_ALLOW_CREDENTIALS = "*" not in CORS_ALLOWED_ORIGINS and not CORS_SAME_HOST_ONLY
 
-# Parsed once at module load; OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB changes require a restart.
-MAX_UPLOAD_SIZE_BYTES = get_max_upload_size_bytes()
+# Parsed once at module load; MAX_UPLOAD_SIZE_MB changes require a restart.
+MAX_UPLOAD_SIZE_BYTES = get_max_request_body_size_bytes()
 
 DATABASE_STARTUP_RETRY_ATTEMPTS = 12
 DATABASE_STARTUP_RETRY_INITIAL_DELAY_SECONDS = 1
@@ -285,17 +285,19 @@ app = FastAPI(
 
 # Guard global: exige sessão individual ou token de serviço bkt_ (zero acesso anônimo)
 app.add_middleware(EnforceSessionGuardMiddleware)
-app.add_middleware(CSRFProtectionMiddleware, cookie_name=SESSION_COOKIE_NAME)
+app.add_middleware(
+    CSRFProtectionMiddleware,
+    cookie_name=SESSION_COOKIE_NAME,
+    session_csrf_resolver=_resolve_session_csrf,
+)
 app.add_middleware(SecurityHeadersMiddleware, enable_hsts=(_app_env == "production"))
 
-# Reject oversized request bodies before they reach auth or routing - added
-# after PasswordAuthMiddleware (so it wraps around it) so a too-large request
-# is rejected before spending any work checking credentials.
+_effective_max_body = get_max_request_body_size_bytes()
 logger.info(
-    f"Max request body size: {MAX_UPLOAD_SIZE_BYTES / (1024 * 1024):g}MB "
-    "(set OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB to change)"
+    f"Max request body size: {_effective_max_body / (1024 * 1024):g}MB "
+    "(set MAX_UPLOAD_SIZE_MB to change)"
 )
-app.add_middleware(MaxBodySizeMiddleware, max_body_size=MAX_UPLOAD_SIZE_BYTES)
+app.add_middleware(MaxBodySizeMiddleware, max_body_size=_effective_max_body)
 
 # Add CORS middleware last (so it processes first, and so it can attach
 # CORS headers to a 413 raised by MaxBodySizeMiddleware)
@@ -437,8 +439,12 @@ app.include_router(v1_router)
 # Configuração segura somente leitura usada pelo frontend para verificar versão/DB
 app.include_router(config.router, prefix="/api", tags=["config"])
 
-# Routers legados sem escopo multiusuário permanecem DESABILITADOS por padrão (Auditoria Seção 3)
+# Routers legados sem escopo multiusuário permanecem DESABILITADOS por padrão (Auditoria Seção 3 / RG05-022.6)
 if os.environ.get("ENABLE_LEGACY_UNSCOPED_ROUTERS", "false").strip().lower() == "true":
+    if _app_env in ("production", "prod"):
+        raise RuntimeError(
+            "ENABLE_LEGACY_UNSCOPED_ROUTERS=true é estritamente proibido em APP_ENV=production."
+        )
     logger.warning(
         "ATENÇÃO: Routers legados sem escopo multiusuário habilitados via ENABLE_LEGACY_UNSCOPED_ROUTERS=true."
     )
@@ -469,7 +475,7 @@ if os.environ.get("ENABLE_LEGACY_UNSCOPED_ROUTERS", "false").strip().lower() == 
 
 @app.get("/")
 async def root():
-    return {"message": "BucketOWS API em execução", "version": "0.1.0"}
+    return {"message": "BucketOWS API em execução", "version": "0.1.1-alpha"}
 
 
 @app.get("/health")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import List, Optional
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import Response
@@ -20,7 +21,7 @@ from open_notebook.security.egress import DataClassification
 from open_notebook.transcriber.service import TranscriptSegment
 from open_notebook.vault.library import LibraryKind
 from open_notebook.vault.quarantine import QuarantineSecurityError
-from open_notebook.vault.storage import StorageQuotaError
+from open_notebook.vault.storage import StorageQuotaError, UploadLimitExceededError
 
 router = APIRouter(tags=["v1-library"])
 
@@ -69,11 +70,29 @@ async def list_libraries(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    token_scopes = actor.api_token.scopes if (actor.is_service_account and actor.api_token) else None
     visible = []
-    for lib_id, lib in rt.library.libraries.items():
+    for lib_id, lib in list(rt.library.libraries.items()):
         if lib.deleted_at is not None:
             continue
-        if rt.pdp.evaluate(actor.actor_id, PermissionCatalog.LIBRARIES_READ, rt.library.library_node(lib_id)).allowed:
+        try:
+            node = rt.library.library_node(lib_id)
+        except (KeyError, ValueError) as exc:
+            rt.audit.record(
+                action="integrity.inconsistent_record",
+                resource_type="library",
+                resource_id=lib_id,
+                outcome="denied",
+                actor_id=actor.actor_id,
+                reason=str(exc),
+            )
+            continue
+        if rt.pdp.evaluate(
+            actor.actor_id,
+            PermissionCatalog.LIBRARIES_READ,
+            node,
+            token_scopes=token_scopes,
+        ).allowed:
             visible.append(lib.model_dump(mode="json"))
     return visible
 
@@ -131,8 +150,9 @@ async def list_documents(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    token_scopes = actor.api_token.scopes if (actor.is_service_account and actor.api_token) else None
     docs = []
-    for doc_id, doc in rt.library.documents.items():
+    for doc_id, doc in list(rt.library.documents.items()):
         if not include_trashed and doc.deleted_at is not None:
             continue
         if include_trashed and doc.deleted_at is None:
@@ -141,9 +161,27 @@ async def list_documents(
             continue
         if folder_id and doc.folder_id != folder_id:
             continue
-        if rt.pdp.evaluate(actor.actor_id, PermissionCatalog.DOCUMENTS_READ_METADATA, rt.library.document_node(doc_id)).allowed:
+        try:
+            node = rt.library.document_node(doc_id)
+            eff_class = rt.library.effective_classification(doc_id).value
+        except (KeyError, ValueError) as exc:
+            rt.audit.record(
+                action="integrity.inconsistent_record",
+                resource_type="document",
+                resource_id=doc_id,
+                outcome="denied",
+                actor_id=actor.actor_id,
+                reason=str(exc),
+            )
+            continue
+        if rt.pdp.evaluate(
+            actor.actor_id,
+            PermissionCatalog.DOCUMENTS_READ_METADATA,
+            node,
+            token_scopes=token_scopes,
+        ).allowed:
             d = doc.model_dump(mode="json")
-            d["effective_classification"] = rt.library.effective_classification(doc_id).value
+            d["effective_classification"] = eff_class
             docs.append(d)
     return docs
 
@@ -158,28 +196,64 @@ async def upload_document(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    from api.middleware import get_max_upload_size_bytes
+
     _ensure_writable(rt)
-    if not rt.uploads_blocked:
-        raw = await file.read()
-    else:
+    if rt.uploads_blocked:
         raise HTTPException(status_code=503, detail="Uploads temporariamente suspensos por emergência.")
     try:
-        doc, verdict = rt.library.upload_document(
+        rt.library.prevalidate_upload(
             actor_id=actor.actor_id,
             library_id=library_id,
             folder_id=folder_id,
-            filename=file.filename or "documento",
-            content=raw,
-            title=title,
-            classification=classification,
+            token_scopes=actor.token_scopes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    q_file = None
+    try:
+        max_bytes = min(get_max_upload_size_bytes(), rt.quarantine.max_upload_bytes)
+        q_file = await rt.storage.write_quarantine_from_stream(
+            file.read,
+            max_bytes=max_bytes,
+            chunk_size=1024 * 1024,
+        )
+        doc, verdict = rt.library.upload_document(
+            actor_id=actor.actor_id,
+            library_id=library_id,
+            folder_id=folder_id,
+            filename=file.filename or "documento",
+            quarantined_file=q_file,
+            title=title,
+            classification=classification,
+            token_scopes=actor.token_scopes,
+        )
+    except UploadLimitExceededError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except KeyError as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except QuarantineSecurityError as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except StorageQuotaError as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
         raise HTTPException(status_code=507, detail=str(exc)) from exc
 
     job = None
@@ -215,19 +289,25 @@ async def download_document(
 ):
     try:
         data, doc = rt.library.read_document_bytes(
-            actor_id=actor.actor_id, document_id=document_id, for_download=True
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            for_download=True,
+            token_scopes=actor.token_scopes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
-    safe_name = doc.original_filename.replace('"', "")
+    raw_name = "".join(ch for ch in (doc.original_filename or "documento") if ord(ch) >= 32 and ch != "\x7f")
+    raw_name = raw_name.replace("/", "_").replace("\\", "_").replace('"', "").replace(";", "_").strip() or "documento"
+    ascii_fallback = "".join(ch if 32 <= ord(ch) < 127 else "_" for ch in raw_name) or "documento"
+    encoded_utf8 = quote(raw_name, safe="")
     return Response(
         content=data,
         media_type="application/octet-stream",
         headers={
-            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}",
             "X-Content-Type-Options": "nosniff",
         },
     )
@@ -241,7 +321,10 @@ async def preview_document(
 ):
     try:
         data, doc = rt.library.read_document_bytes(
-            actor_id=actor.actor_id, document_id=document_id, for_download=False
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            for_download=False,
+            token_scopes=actor.token_scopes,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -273,6 +356,7 @@ async def move_document(
             all_user_ids=list(rt.auth.users.keys()),
             confirm_access_expansion=payload.confirm_access_expansion,
         )
+        rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -294,6 +378,7 @@ async def update_classification(
             document_id=document_id,
             new_classification=payload.classification,
         )
+        rt.rag.invalidate_cache(bump_epoch=True)
         return doc.model_dump(mode="json")
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

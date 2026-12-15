@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import math
 import re
@@ -59,6 +60,8 @@ class IndexedChunk(BaseModel):
     embedding: Optional[List[float]] = None
     embedding_model: str = "embeddinggemma"
     embedding_dim: Optional[int] = None
+    generation_id: Optional[str] = None
+    fencing_token: int = 0
 
 
 class SearchHit(BaseModel):
@@ -117,6 +120,7 @@ class IsolatedRAGEngine:
         self.library_service = library_service
         self.backend = backend
         self.chunks_by_doc: Dict[str, List[IndexedChunk]] = {}
+        self._staged_chunks_by_gen: Dict[Tuple[str, str], List[IndexedChunk]] = {}
         self._cache: Dict[str, List[SearchHit]] = {}
 
     def _bump_remote_epoch(self) -> None:
@@ -175,6 +179,50 @@ class IsolatedRAGEngine:
             if isinstance(single, list):
                 return [float(x) for x in single]
         return None
+
+    def stage_chunks(
+        self,
+        document_id: str,
+        chunks: List[IndexedChunk],
+        *,
+        generation_id: str,
+        fencing_token: int = 0,
+    ) -> List[IndexedChunk]:
+        """Grava chunks isolados por geração sem ativá-los nem remover a geração vigente."""
+        if not chunks:
+            raise ValueError("Não é permitido preparar geração vazia de chunks.")
+        prepared: List[IndexedChunk] = []
+        for idx, ch in enumerate(chunks):
+            gen_digest = hashlib.sha256(
+                f"{document_id}:{generation_id}:{idx}".encode("utf-8")
+            ).hexdigest()[:24]
+            cid = f"extracted_chunk:{gen_digest}"
+            prepared.append(
+                ch.model_copy(
+                    update={
+                        "id": cid,
+                        "document_id": document_id,
+                        "generation_id": generation_id,
+                        "fencing_token": int(fencing_token),
+                    }
+                )
+            )
+        if self.backend is not None:
+            for ch in prepared:
+                self.backend.upsert_model("extracted_chunk", ch.id, ch)
+        else:
+            self._staged_chunks_by_gen[(document_id, generation_id)] = prepared
+        return prepared
+
+    def activate_staged_chunks(self, document_id: str, generation_id: str) -> None:
+        """Ativa chunks preparados no modo em memória e limpa rascunhos da geração."""
+        staged = self._staged_chunks_by_gen.pop((document_id, generation_id), None)
+        if staged is not None:
+            self.chunks_by_doc[document_id] = staged
+        # Remove rascunhos antigos desse documento
+        for key in [k for k in self._staged_chunks_by_gen if k[0] == document_id]:
+            self._staged_chunks_by_gen.pop(key, None)
+        self.invalidate_cache()
 
     def index_chunks(self, document_id: str, chunks: List[IndexedChunk]) -> None:
         """Substitui o índice do documento somente após validar e gravar a nova lista (Seção 41)."""
@@ -248,6 +296,7 @@ class IsolatedRAGEngine:
         limit: int = 8,
         min_vector_score: float = 0.22,
         require_external_compatible: bool = False,
+        token_scopes: Optional[Set[str]] = None,
     ) -> List[SearchHit]:
         """Executa pesquisa híbrida somente nos documentos autorizados ao usuário (Seção 47)."""
         if not query or not query.strip():
@@ -262,6 +311,7 @@ class IsolatedRAGEngine:
             document_ids=document_ids,
             tags=tags,
             require_indexable=True,
+            token_scopes=token_scopes,
         )
         if not allowed_doc_ids:
             return []
@@ -275,7 +325,34 @@ class IsolatedRAGEngine:
             require_external_compatible=require_external_compatible,
         )
         if cache_key in self._cache:
-            return list(self._cache[cache_key])[:limit]
+            # RG05-016: revalida classificação e política em tempo real mesmo em cache hit
+            revalidated: List[SearchHit] = []
+            allowed_set = set(allowed_doc_ids)
+            for hit in self._cache[cache_key]:
+                if hit.document_id not in allowed_set:
+                    continue
+                doc = self.library_service.documents.get(hit.document_id)
+                if (
+                    not doc
+                    or doc.deleted_at is not None
+                    or doc.status == DocumentStatus.QUARANTINED
+                    or doc.quarantine_status != QuarantineStatus.APPROVED
+                ):
+                    continue
+                live_class = self.library_service.effective_classification(doc.id)
+                live_pol = self.library_service.effective_privacy_policy(doc.id)
+                if not live_pol.indexing_allowed:
+                    continue
+                if require_external_compatible and (
+                    live_class == DataClassification.RESTRICTED or not live_pol.external_query_allowed
+                ):
+                    continue
+                if hit.classification != live_class:
+                    revalidated.append(hit.model_copy(update={"classification": live_class}))
+                else:
+                    revalidated.append(hit)
+            self._cache[cache_key] = revalidated
+            return revalidated[:limit]
 
         q_tokens = set(tokenize_for_bm25(query))
         lexical_ranked: List[Tuple[IndexedChunk, float]] = []
@@ -306,7 +383,12 @@ class IsolatedRAGEngine:
             # Fallback lexical BM25 sobre chunks persistidos se o analyzer full-text não retornar acentos/substrings
             if not lexical_ranked:
                 persisted_rows = self.backend.query(
-                    "SELECT * FROM extracted_chunk WHERE document_id IN $docs;",
+                    """
+                    SELECT * FROM extracted_chunk
+                    WHERE document_id IN $docs
+                      AND ((document_id.active_generation_id == NONE AND generation_id == NONE)
+                           OR generation_id == document_id.active_generation_id);
+                    """,
                     {"docs": allowed_rids},
                 )
                 for row in persisted_rows:
@@ -458,11 +540,16 @@ class IsolatedRAGEngine:
 
             inj = detect_prompt_injection(hit.content)
             inj_flag = " suspeito_prompt_injection=\"true\"" if inj.suspicious else ""
-            # Neutraliza tentativas de fechamento prematuro da tag XML delimitadora
-            safe_text = hit.content.replace("</fonte>", "&lt;/fonte&gt;")
+            # Neutraliza tentativas de quebra de atributos XML ou fechamento de <fonte> (RG05-022.4)
+            safe_id = html.escape(str(hit.chunk_id), quote=True)
+            safe_doc_id = html.escape(str(hit.document_id), quote=True)
+            safe_title = html.escape(str(hit.document_title), quote=True)
+            safe_loc = html.escape(str(loc), quote=True)
+            safe_text = re.sub(r"<\s*/\s*fonte\s*>", "&lt;/fonte&gt;", hit.content, flags=re.IGNORECASE)
+            safe_text = re.sub(r"<\s*fonte\b", "&lt;fonte", safe_text, flags=re.IGNORECASE)
             context_blocks.append(
-                f'<fonte id="{hit.chunk_id}" documento="{hit.document_id}" '
-                f'titulo="{hit.document_title}" localizacao="{loc}"{inj_flag}>\n'
+                f'<fonte id="{safe_id}" documento="{safe_doc_id}" '
+                f'titulo="{safe_title}" localizacao="{safe_loc}"{inj_flag}>\n'
                 f"{safe_text}\n"
                 f"</fonte>"
             )

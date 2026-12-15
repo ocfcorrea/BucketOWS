@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -57,7 +58,15 @@ def _get_database_name() -> str:
 
 
 def _get_database_password() -> str:
-    return os.getenv("SURREAL_PASSWORD") or os.getenv("SURREAL_PASS") or "root"
+    from open_notebook.security.secrets import load_secret_env
+
+    val = load_secret_env("SURREAL_PASSWORD") or load_secret_env("SURREAL_PASS")
+    if val:
+        return val
+    app_env = os.environ.get("APP_ENV", "production").strip().lower()
+    if app_env in ("production", "prod", "staging") and not os.environ.get("PYTEST_CURRENT_TEST"):
+        raise RuntimeError("SURREAL_PASSWORD obrigatório em produção/staging.")
+    return "root"
 
 
 def _parse_record_ids(obj: Any) -> Any:
@@ -108,6 +117,7 @@ DATETIME_FIELDS: FrozenSet[str] = frozenset(
         "last_login_at",
         "password_changed_at",
         "last_activity_at",
+        "last_step_up_at",
         "used_at",
         "revoked_at",
         "granted_at",
@@ -150,16 +160,18 @@ TABLE_DEFAULTS: Dict[str, Dict[str, Any]] = {
         "is_favorite_by": [],
         "versions": [],
         "version": 1,
+        "last_fencing_token": 0,
     },
     "document_version": {
         "size_bytes": 0,
         "mime_type": "application/octet-stream",
         "quarantine_status": "approved",
     },
-    "extracted_chunk": {"document_title": "", "classification": "internal"},
+    "extracted_chunk": {"document_title": "", "classification": "internal", "fencing_token": 0},
     "transcript": {
         "model_name": "Systran/faster-whisper-small",
         "version": 1,
+        "fencing_token": 0,
         "note_audio_only": "Transcrição gerada exclusivamente a partir da faixa de áudio.",
         "segments": [],
     },
@@ -303,6 +315,8 @@ def _prepare_payload(table: str, raw: Dict[str, Any]) -> Dict[str, Any]:
 
 def _is_retryable_db_conflict(exc: Exception, *, retry_already_exists: bool = False) -> bool:
     msg = str(exc).lower()
+    if any(app_err in msg for app_err in ("job_ownership_lost", "ref_count_invalid")):
+        return False
     tokens = [
         "conflict",
         "can be retried",
@@ -314,6 +328,27 @@ def _is_retryable_db_conflict(exc: Exception, *, retry_already_exists: bool = Fa
     if retry_already_exists:
         tokens.append("already exists")
     return any(tok in msg for tok in tokens)
+
+
+_SURREAL_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SURREAL_ORDER_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*(\s+(ASC|DESC))?(,\s*[A-Za-z_][A-Za-z0-9_]*(\s+(ASC|DESC))?)*$",
+    re.IGNORECASE,
+)
+
+
+def _validate_surreal_ident(value: str, label: str = "identificador") -> str:
+    clean = value.strip()
+    if not _SURREAL_IDENT_RE.fullmatch(clean):
+        raise ValueError(f"{label} SurrealDB inválido: '{value}'.")
+    return clean
+
+
+def _validate_surreal_order_by(clause: str) -> str:
+    clean = " ".join(clause.strip().split())
+    if not _SURREAL_ORDER_RE.fullmatch(clean):
+        raise ValueError(f"Cláusula ORDER BY inválida: '{clause}'.")
+    return clean
 
 
 class DistributedLockConflictError(RuntimeError):
@@ -379,6 +414,7 @@ class SurrealBackend:
         username: Optional[str] = None,
         password: Optional[str] = None,
         auth_scope: Optional[str] = None,
+        storage_engine: Optional[str] = None,
     ) -> None:
         self.url = url or _get_database_url()
         self.namespace = namespace or _get_database_namespace()
@@ -386,8 +422,23 @@ class SurrealBackend:
         self.username = username or os.environ.get("SURREAL_USER", "bucketows_app")
         self.password = password or _get_database_password()
         self.auth_scope = (auth_scope or os.environ.get("SURREAL_AUTH_SCOPE", "auto")).strip().lower()
+        raw_engine = (
+            storage_engine
+            if storage_engine is not None
+            else os.environ.get("SURREAL_STORAGE_ENGINE", "")
+        ).strip().lower()
+        if raw_engine in ("mem", "memory") or self.url.lower().startswith(("mem://", "memory")):
+            self.storage_engine = "memory"
+        elif raw_engine:
+            self.storage_engine = raw_engine
+        else:
+            self.storage_engine = "rocksdb"
         self._lock = threading.RLock()
         self._conn: Any = None
+
+    @property
+    def is_memory_engine(self) -> bool:
+        return self.storage_engine == "memory"
 
     def _connect(self) -> Any:
         db = Surreal(self.url)
@@ -574,16 +625,19 @@ class SurrealBackend:
         *,
         target_table: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        safe_table = _validate_surreal_ident(table, "tabela")
+        safe_field = _validate_surreal_ident(field, "campo")
         val = _to_surreal_value(value, target_table=target_table)
         rows = self.query(
-            f"SELECT * FROM {table} WHERE {field} = $val LIMIT 1;",
+            f"SELECT * FROM {safe_table} WHERE {safe_field} = $val LIMIT 1;",
             {"val": val},
         )
         return rows[0] if rows else None
 
     def list_table(self, table: str, order_by: Optional[str] = None) -> List[Dict[str, Any]]:
-        clause = f" ORDER BY {order_by}" if order_by else ""
-        return self.query(f"SELECT * FROM {table}{clause};")
+        safe_table = _validate_surreal_ident(table, "tabela")
+        clause = f" ORDER BY {_validate_surreal_order_by(order_by)}" if order_by else ""
+        return self.query(f"SELECT * FROM {safe_table}{clause};")
 
     def delete_by_id(self, record_id: str, *, table: Optional[str] = None) -> bool:
         if table:
@@ -603,9 +657,11 @@ class SurrealBackend:
         *,
         target_table: Optional[str] = None,
     ) -> int:
+        safe_table = _validate_surreal_ident(table, "tabela")
+        safe_field = _validate_surreal_ident(field, "campo")
         val = _to_surreal_value(value, target_table=target_table)
         rows = self.query(
-            f"DELETE FROM {table} WHERE {field} = $val RETURN BEFORE;",
+            f"DELETE FROM {safe_table} WHERE {safe_field} = $val RETURN BEFORE;",
             {"val": val},
         )
         return len(rows)
@@ -667,17 +723,34 @@ class DistributedLeaseLock:
         table: str,
         record_key: str,
         holder_field: str = "holder",
-        settle_seconds: float = 0.02,
-        verify_seconds: float = 0.008,
+        settle_seconds: Optional[float] = None,
+        verify_seconds: Optional[float] = None,
+        storage_engine: Optional[str] = None,
     ) -> None:
         self.backend = backend
-        self.table = table
-        self.record_key = record_key
-        self.holder_field = holder_field
-        self.full_id = f"{table}:{record_key}"
-        self.rid = RecordID(table, record_key)
-        self.settle_seconds = settle_seconds
-        self.verify_seconds = verify_seconds
+        self.table = _validate_surreal_ident(table, "tabela de trava")
+        self.record_key = _validate_surreal_ident(record_key, "chave de trava")
+        self.holder_field = _validate_surreal_ident(holder_field, "campo holder")
+        self.full_id = f"{self.table}:{self.record_key}"
+        self.rid = RecordID(self.table, self.record_key)
+        resolved_engine = (
+            storage_engine
+            if storage_engine is not None
+            else getattr(backend, "storage_engine", os.environ.get("SURREAL_STORAGE_ENGINE", "rocksdb"))
+        ).strip().lower()
+        self.is_memory_engine = resolved_engine in ("memory", "mem")
+        if self.is_memory_engine:
+            app_env = os.environ.get("APP_ENV", "production").strip().lower()
+            if app_env in ("production", "prod"):
+                raise RuntimeError(
+                    "Engine 'memory' do SurrealDB não fornece atomicidade transacional segura para travas distribuídas em produção."
+                )
+            self.settle_seconds = 0.02 if settle_seconds is None else max(0.0, float(settle_seconds))
+            self.verify_seconds = 0.008 if verify_seconds is None else max(0.0, float(verify_seconds))
+        else:
+            # Em RocksDB a exclusividade é garantida pelo banco sem dependência de atrasos temporais
+            self.settle_seconds = 0.0 if settle_seconds is None else max(0.0, float(settle_seconds))
+            self.verify_seconds = 0.0 if verify_seconds is None else max(0.0, float(verify_seconds))
 
     def _ensure_exists(self) -> None:
         now = datetime.now(timezone.utc)
@@ -1071,10 +1144,10 @@ class PersistentModelMap(MutableMapping[str, M], Generic[M]):
         key_extractor: Optional[Callable[[M], str]] = None,
         id_extractor: Optional[Callable[[M], str]] = None,
     ) -> None:
-        self._table = table
+        self._table = _validate_surreal_ident(table, "tabela")
         self._model_cls = model_cls
         self._backend = backend
-        self._lookup_field = lookup_field
+        self._lookup_field = _validate_surreal_ident(lookup_field, "campo de busca") if lookup_field else None
         self._lookup_target_table = lookup_target_table
         self._key_extractor = key_extractor or (lambda m: str(getattr(m, "id")))
         self._id_extractor = id_extractor or (lambda m: str(getattr(m, "id")))
@@ -1125,7 +1198,9 @@ class PersistentModelMap(MutableMapping[str, M], Generic[M]):
             existing = self._mem.get(key)
             if existing is None:
                 return None
-            updated_obj = existing.model_copy(update=updates)
+            updated_obj = self._model_cls.model_validate(
+                {**existing.model_dump(mode="python"), **updates}
+            )
             self._mem[key] = updated_obj
             return updated_obj
 
@@ -1229,10 +1304,10 @@ class PersistentModelList(Generic[M]):
         order_by: Optional[str] = "created_at",
         id_prefix: Optional[str] = None,
     ) -> None:
-        self._table = table
+        self._table = _validate_surreal_ident(table, "tabela")
         self._model_cls = model_cls
         self._backend = backend
-        self._order_by = order_by
+        self._order_by = _validate_surreal_order_by(order_by) if order_by else None
         self._id_prefix = id_prefix or table
         self._mem: List[M] = []
 
@@ -1281,13 +1356,20 @@ def build_backend_from_env(*, require_for_prod: bool = True) -> Optional[Surreal
     """Cria `SurrealBackend` quando `SURREAL_URL` está definido (ou falha fechado em produção)."""
     surreal_url = os.environ.get("SURREAL_URL", "").strip()
     app_env = os.environ.get("APP_ENV", "production").strip().lower()
+    storage_engine = os.environ.get("SURREAL_STORAGE_ENGINE", "").strip().lower()
+    if app_env in ("production", "prod", "staging") and (
+        storage_engine in ("memory", "mem") or surreal_url.lower().startswith(("mem://", "memory"))
+    ):
+        raise RuntimeError(
+            "SurrealDB com engine 'memory' é proibido em produção/staging; utilize RocksDB persistente."
+        )
     if not surreal_url:
         if require_for_prod and app_env in ("production", "prod", "staging"):
             raise RuntimeError(
                 "SURREAL_URL obrigatório em produção: persistência exclusivamente em memória é proibida."
             )
         return None
-    backend = SurrealBackend(url=surreal_url)
+    backend = SurrealBackend(url=surreal_url, storage_engine=storage_engine or None)
     if require_for_prod and app_env in ("production", "prod", "staging"):
         if not backend.health_check():
             raise RuntimeError(

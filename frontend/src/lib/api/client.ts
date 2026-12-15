@@ -45,10 +45,23 @@ apiClient.interceptors.request.use(async (config) => {
 
 apiClient.interceptors.response.use(
   (response: AxiosResponse) => response,
-  (error) => {
-    if (error.response?.status === 401 && typeof window !== 'undefined') {
+  async (error) => {
+    const status = error.response?.status
+    if (status === 401 && typeof window !== 'undefined') {
       if (window.location.pathname !== '/login') {
-        window.location.href = '/login'
+        try {
+          const apiUrl = await getApiUrl()
+          const meCheck = await fetch(`${apiUrl}/api/v1/auth/me`, {
+            method: 'GET',
+            credentials: 'include',
+            headers: { 'Cache-Control': 'no-store' },
+          })
+          if (meCheck.status === 401) {
+            window.location.href = '/login'
+          }
+        } catch {
+          // Em erro de rede transitório, não descarta sessão silenciosamente
+        }
       }
     }
     return Promise.reject(error)

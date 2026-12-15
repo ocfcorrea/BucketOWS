@@ -1,8 +1,19 @@
-import { PROXY_MAX_UPLOAD_BYTES } from './upload-limits'
+import { PROXY_MAX_UPLOAD_MB } from './upload-limits'
 
 // The proxy limit applies to the whole request body, so leave room for the
 // multipart boundaries and the other form fields sent along with the file.
 const MULTIPART_HEADROOM_BYTES = 1024 * 1024
+
+let runtimeMaxUploadMbOverride: number | null = null
+
+export function setRuntimeMaxUploadMb(mb: number | undefined): void {
+  runtimeMaxUploadMbOverride =
+    mb !== undefined && Number.isFinite(mb) && mb > 0 ? mb : null
+}
+
+export function getEffectiveMaxUploadMb(): number {
+  return runtimeMaxUploadMbOverride ?? PROXY_MAX_UPLOAD_MB
+}
 
 // Served by the frontend itself (src/app/api/frontend-proxy/route.ts). Next.js
 // route handlers win over the /api/* rewrite, so this answers only when /api/*
@@ -22,26 +33,53 @@ export function apiSharesPageOrigin(apiUrl: string, pageOrigin: string): boolean
   }
 }
 
+export async function probeFrontendProxy(
+  apiUrl: string,
+  pageOrigin: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<{ viaProxy: boolean; maxUploadMb: number }> {
+  if (!apiSharesPageOrigin(apiUrl, pageOrigin)) {
+    return { viaProxy: false, maxUploadMb: PROXY_MAX_UPLOAD_MB }
+  }
+  try {
+    const response = await fetchFn(`${apiUrl}${FRONTEND_PROXY_PROBE_PATH}`, { cache: 'no-store' })
+    if (!response.ok) {
+      return { viaProxy: false, maxUploadMb: PROXY_MAX_UPLOAD_MB }
+    }
+    let maxUploadMb = PROXY_MAX_UPLOAD_MB
+    try {
+      const data = (await response.json()) as { maxUploadMb?: unknown }
+      const parsed = Number(data?.maxUploadMb)
+      if (Number.isFinite(parsed) && parsed > 0) {
+        maxUploadMb = parsed
+      }
+    } catch {
+      // mantém fallback padrão se o corpo não for JSON
+    }
+    return { viaProxy: true, maxUploadMb }
+  } catch {
+    return { viaProxy: false, maxUploadMb: PROXY_MAX_UPLOAD_MB }
+  }
+}
+
 /**
- * True when API requests go through the frontend's /api/* rewrite. A same-origin
- * API URL is not enough: a reverse proxy may route /api/ straight to the API,
- * so ask the frontend's probe route. Any failure counts as a direct call.
+ * True when API requests go through the frontend's /api/* rewrite.
  */
 export async function uploadsUseFrontendProxy(
   apiUrl: string,
   pageOrigin: string,
   fetchFn: typeof fetch = fetch,
 ): Promise<boolean> {
-  if (!apiSharesPageOrigin(apiUrl, pageOrigin)) return false
-  try {
-    const response = await fetchFn(`${apiUrl}${FRONTEND_PROXY_PROBE_PATH}`, { cache: 'no-store' })
-    return response.ok
-  } catch {
-    return false
-  }
+  const probed = await probeFrontendProxy(apiUrl, pageOrigin, fetchFn)
+  return probed.viaProxy
 }
 
 /** Files the rewrite would cut off, if uploads go through it. */
-export function filesTooLargeForProxy(files: File[]): File[] {
-  return files.filter((file) => file.size > PROXY_MAX_UPLOAD_BYTES - MULTIPART_HEADROOM_BYTES)
+export function filesTooLargeForProxy(
+  files: File[],
+  maxUploadMb: number = PROXY_MAX_UPLOAD_MB,
+): File[] {
+  const effectiveMb = Number.isFinite(maxUploadMb) && maxUploadMb > 0 ? maxUploadMb : PROXY_MAX_UPLOAD_MB
+  const limitBytes = effectiveMb * 1024 * 1024
+  return files.filter((file) => file.size > limitBytes - MULTIPART_HEADROOM_BYTES)
 }

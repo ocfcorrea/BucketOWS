@@ -3,6 +3,7 @@ import {
   apiSharesPageOrigin,
   filesTooLargeForProxy,
   FRONTEND_PROXY_PROBE_PATH,
+  probeFrontendProxy,
   uploadsUseFrontendProxy,
 } from './upload-proxy'
 import { PROXY_MAX_UPLOAD_BYTES, PROXY_MAX_UPLOAD_MB } from './upload-limits'
@@ -68,14 +69,14 @@ describe('frontend-proxy probe route', () => {
 })
 
 describe('filesTooLargeForProxy', () => {
-  const big = fileOfSize('lecture.mp3', 150 * 1024 * 1024)
+  const big = fileOfSize('lecture.mp3', 550 * 1024 * 1024)
   const atLimit = fileOfSize('exact.mp3', PROXY_MAX_UPLOAD_BYTES)
   const justUnder = fileOfSize('under.mp3', PROXY_MAX_UPLOAD_BYTES - 2 * 1024 * 1024)
   const small = fileOfSize('notes.pdf', 2 * 1024 * 1024)
 
   it('keeps the limit in one place, matching next.config.ts', () => {
-    expect(PROXY_MAX_UPLOAD_MB).toBe(100)
-    expect(PROXY_MAX_UPLOAD_BYTES).toBe(100 * 1024 * 1024)
+    expect(PROXY_MAX_UPLOAD_MB).toBe(500)
+    expect(PROXY_MAX_UPLOAD_BYTES).toBe(500 * 1024 * 1024)
   })
 
   it('returns the files over the limit', () => {
@@ -84,5 +85,24 @@ describe('filesTooLargeForProxy', () => {
 
   it('a file of exactly the limit is rejected, the multipart body would exceed it', () => {
     expect(filesTooLargeForProxy([atLimit])).toEqual([atLimit])
+  })
+
+  it('probeFrontendProxy aplica maxUploadMb dinâmico do servidor e ignora valores inválidos', async () => {
+    const validFetch = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify({ maxUploadMb: 200 }), { status: 200 }))
+    const probed = await probeFrontendProxy(ORIGIN, ORIGIN, validFetch)
+    expect(probed).toEqual({ viaProxy: true, maxUploadMb: 200 })
+
+    const file210 = fileOfSize('heavy.pdf', 210 * 1024 * 1024)
+    expect(filesTooLargeForProxy([file210], probed.maxUploadMb)).toEqual([file210])
+
+    for (const badVal of [0, -10, null, 'Infinity']) {
+      const badFetch = vi
+        .fn()
+        .mockResolvedValue(new Response(JSON.stringify({ maxUploadMb: badVal }), { status: 200 }))
+      const fallback = await probeFrontendProxy(ORIGIN, ORIGIN, badFetch)
+      expect(fallback).toEqual({ viaProxy: true, maxUploadMb: PROXY_MAX_UPLOAD_MB })
+    }
   })
 })

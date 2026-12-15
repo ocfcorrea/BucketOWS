@@ -3,6 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { PropsWithChildren } from 'react'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { apiClient } from '@/lib/api/client'
+import { chatApi } from '@/lib/api/chat'
 import type { SourceListResponse } from '@/lib/types/api'
 import { useNotebookChat } from '@/lib/hooks/use-notebook-chat'
 import { computeSourceSelections } from '@/lib/utils/source-context'
@@ -26,17 +27,12 @@ const fetchSourceStatus = vi.fn(() => completedStatus)
 const originalAdapter = apiClient.defaults.adapter
 const originalBaseURL = apiClient.defaults.baseURL
 let client: QueryClient
-let contextRequests: unknown[]
 
 beforeEach(() => {
   fetchSourceStatus.mockReset().mockReturnValue(completedStatus)
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  contextRequests = []
   apiClient.defaults.baseURL = 'https://api.example.test/api'
   apiClient.defaults.adapter = async (config) => {
-    if (config.url === '/chat/context') {
-      contextRequests.push(JSON.parse(config.data))
-    }
     return {
       data: config.url === '/chat/context'
         ? { context: { sources: [], notes: [] }, token_count: 0, char_count: 0 }
@@ -208,29 +204,34 @@ it('refreshes a failed source that completes immediately after retry', async () 
 })
 
 it('sends an unready source as excluded and includes it after completion', async () => {
-  const sources = [{ ...source, status: 'running' }]
-  const selections = computeSourceSelections({}, sources)
-  const notes: [] = []
-  const { rerender } = renderHook(
-    ({ sources, contextSelections }) => useNotebookChat({
-      notebookId: 'notebook:test', sources, notes, contextSelections,
-    }),
-    { initialProps: { sources, contextSelections: { sources: selections, notes: {} } }, wrapper },
-  )
+  const buildContextSpy = vi.spyOn(chatApi, 'buildContext')
+  try {
+    const sources = [{ ...source, status: 'running' }]
+    const selections = computeSourceSelections({}, sources)
+    const notes: [] = []
+    const { rerender } = renderHook(
+      ({ sources, contextSelections }) => useNotebookChat({
+        notebookId: 'notebook:test', sources, notes, contextSelections,
+      }),
+      { initialProps: { sources, contextSelections: { sources: selections, notes: {} } }, wrapper },
+    )
 
-  await waitFor(() => expect(contextRequests).toContainEqual({
-    notebook_id: 'notebook:test',
-    context_config: { sources: { 'source:test': 'not in' }, notes: {} },
-  }))
+    await waitFor(() => expect(buildContextSpy).toHaveBeenCalledWith({
+      notebook_id: 'notebook:test',
+      context_config: { sources: { 'source:test': 'not in' }, notes: {} },
+    }))
 
-  const completed = [{ ...source, status: 'completed' }]
-  rerender({
-    sources: completed,
-    contextSelections: { sources: computeSourceSelections(selections, completed), notes: {} },
-  })
+    const completed = [{ ...source, status: 'completed' }]
+    rerender({
+      sources: completed,
+      contextSelections: { sources: computeSourceSelections(selections, completed), notes: {} },
+    })
 
-  await waitFor(() => expect(contextRequests).toContainEqual({
-    notebook_id: 'notebook:test',
-    context_config: { sources: { 'source:test': 'full content' }, notes: {} },
-  }))
+    await waitFor(() => expect(buildContextSpy).toHaveBeenCalledWith({
+      notebook_id: 'notebook:test',
+      context_config: { sources: { 'source:test': 'full content' }, notes: {} },
+    }))
+  } finally {
+    buildContextSpy.mockRestore()
+  }
 })

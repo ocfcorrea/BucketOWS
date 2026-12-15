@@ -1,0 +1,11 @@
+-- Rollback Migration 35
+REMOVE FIELD IF EXISTS fencing_token ON TABLE processing_job;
+REMOVE FIELD IF EXISTS last_step_up_at ON TABLE user_session;
+REMOVE FIELD IF EXISTS active_generation_id ON TABLE document;
+REMOVE FIELD IF EXISTS last_fencing_token ON TABLE document;
+REMOVE FIELD IF EXISTS generation_id ON TABLE extracted_chunk;
+REMOVE FIELD IF EXISTS fencing_token ON TABLE extracted_chunk;
+REMOVE FIELD IF EXISTS generation_id ON TABLE transcript;
+REMOVE FIELD IF EXISTS fencing_token ON TABLE transcript;
+REMOVE FIELD IF EXISTS generation_id ON TABLE transcript_segment;
+REMOVE FIELD IF EXISTS fencing_token ON TABLE transcript_segment;

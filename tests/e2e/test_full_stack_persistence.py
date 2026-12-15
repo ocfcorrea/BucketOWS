@@ -364,6 +364,16 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
     subprocess.run(["docker", "exec", bkp_svc, "/usr/local/bin/bucketows-backup"], check=True)
     subprocess.run(["docker", "exec", bkp_svc, "/usr/local/bin/bucketows-verify-backup"], check=True)
 
+    # Destinos inválidos de restauração DEVEM ser rejeitados sem efeito destrutivo
+    for invalid_target in ("/", "/etc", "/mnt/storage-dockers/escape", "/backup/../outside"):
+        bad_restore = subprocess.run(
+            ["docker", "exec", bkp_svc, "/usr/local/bin/bucketows-restore", "latest", invalid_target],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert bad_restore.returncode != 0, f"Destino proibido aceito no restore: {invalid_target}"
+
     # Restaura snapshot e importa em database isolado `bucketows_restore_verify`
     subprocess.run(
         [

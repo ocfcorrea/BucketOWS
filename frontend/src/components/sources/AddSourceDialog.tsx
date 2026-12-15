@@ -27,7 +27,12 @@ import { CreateSourceRequest, DuplicateSourceInfo } from '@/lib/types/api'
 import { sourcesApi } from '@/lib/api/sources'
 import { useTranslation } from '@/lib/hooks/use-translation'
 import { getApiUrl } from '@/lib/config'
-import { filesTooLargeForProxy, PROXY_UPLOAD_DOCS_URL, uploadsUseFrontendProxy } from '@/lib/upload-proxy'
+import {
+  filesTooLargeForProxy,
+  getEffectiveMaxUploadMb,
+  probeFrontendProxy,
+  PROXY_UPLOAD_DOCS_URL,
+} from '@/lib/upload-proxy'
 import { PROXY_MAX_UPLOAD_MB } from '../../lib/upload-limits'
 
 const MAX_BATCH_SIZE = 50
@@ -399,20 +404,31 @@ export function AddSourceDialog({
 
   // Files over the proxy limit are cut off by the Next.js rewrite and come back as a bare 500.
   // Only checked when uploads go through the rewrite; the API's own 413 covers direct calls.
-  const findFilesTooLargeForProxy = async (data: CreateSourceFormData): Promise<File[]> => {
-    if (data.type !== 'upload') return []
+  const findFilesTooLargeForProxy = async (
+    data: CreateSourceFormData,
+  ): Promise<{ tooLarge: File[]; limitMb: number }> => {
+    if (data.type !== 'upload') return { tooLarge: [], limitMb: PROXY_MAX_UPLOAD_MB }
     const files = isBatchMode
       ? parsedFiles
       : [data.file instanceof FileList ? data.file[0] : data.file].filter((f): f is File => f instanceof File)
-    const tooLarge = filesTooLargeForProxy(files)
-    if (tooLarge.length === 0) return []
+    if (files.length === 0) {
+      return { tooLarge: [], limitMb: PROXY_MAX_UPLOAD_MB }
+    }
     let apiUrl: string
     try {
       apiUrl = await getApiUrl()
     } catch {
-      return []
+      return { tooLarge: [], limitMb: PROXY_MAX_UPLOAD_MB }
     }
-    return (await uploadsUseFrontendProxy(apiUrl, window.location.origin)) ? tooLarge : []
+    const knownLimitMb = getEffectiveMaxUploadMb()
+    if (filesTooLargeForProxy(files, knownLimitMb).length === 0) {
+      return { tooLarge: [], limitMb: knownLimitMb }
+    }
+    const { viaProxy, maxUploadMb } = await probeFrontendProxy(apiUrl, window.location.origin)
+    if (!viaProxy) {
+      return { tooLarge: [], limitMb: maxUploadMb }
+    }
+    return { tooLarge: filesTooLargeForProxy(files, maxUploadMb), limitMb: maxUploadMb }
   }
 
   // Form submission
@@ -455,12 +471,12 @@ export function AddSourceDialog({
   }
 
   const onSubmit = async (data: CreateSourceFormData) => {
-    const tooLarge = await findFilesTooLargeForProxy(data)
+    const { tooLarge, limitMb } = await findFilesTooLargeForProxy(data)
     if (tooLarge.length > 0) {
       toast.error(
         t('sources.fileTooLargeForProxy', {
           names: tooLarge.map((f) => f.name).join(', '),
-          limit: PROXY_MAX_UPLOAD_MB,
+          limit: limitMb,
         }),
         {
           description: t('sources.fileTooLargeForProxyHint'),

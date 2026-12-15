@@ -1,25 +1,93 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Restauração controlada e verificação real em pilha isolada (nunca sobrescreve produção sem autorização)
+# Restauração controlada e verificação real em pilha isolada (nunca sobrescreve produção nem apaga destinos arbitrários)
 SNAPSHOT_ID="${1:-latest}"
-TARGET_DIR="${2:-/backup/restore-isolated-$(date -u +%Y%m%dT%H%M%SZ)}"
+RAW_TARGET_DIR="${2:-}"
 MODE="${3:-isolated}"
 
 : "${RESTIC_REPOSITORY:?Defina RESTIC_REPOSITORY}"
 : "${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}"
 
-echo "[BucketOWS Restore] Restaurando snapshot '${SNAPSHOT_ID}' em ambiente isolado: ${TARGET_DIR}"
-rm -rf "$TARGET_DIR"
-mkdir -p "$TARGET_DIR"
-restic restore "$SNAPSHOT_ID" --target "$TARGET_DIR"
-
-MANIFEST_FILE="$(find "$TARGET_DIR" -name 'manifest-*.json' -type f | sort | tail -n 1 || true)"
-STAMP_FROM_MANIFEST=""
-if [[ -n "$MANIFEST_FILE" && -f "$MANIFEST_FILE" ]]; then
-  STAMP_FROM_MANIFEST="$(jq -r '.timestamp_utc // empty' "$MANIFEST_FILE")"
+# 1. Validação estrita do identificador de snapshot (rejeita flags iniciadas por '-' ou caracteres arbitrários)
+if [[ ! "$SNAPSHOT_ID" =~ ^(latest|[0-9a-fA-F]{6,64})$ ]]; then
+  echo "ERRO CRÍTICO: Identificador de snapshot inválido ('${SNAPSHOT_ID}'). Aceito apenas 'latest' ou hash hex." >&2
+  exit 1
 fi
 
+RESTORE_STAGING_ROOT="${RESTORE_STAGING_ROOT:-/backup}"
+if [[ ! -d "$RESTORE_STAGING_ROOT" ]]; then
+  echo "ERRO CRÍTICO: Raiz de staging autorizada '${RESTORE_STAGING_ROOT}' não existe." >&2
+  exit 1
+fi
+CANON_STAGING_ROOT="$(realpath "$RESTORE_STAGING_ROOT")"
+CANON_RESTIC_REPO="$(realpath -m "$RESTIC_REPOSITORY")"
+
+# 2. Alocação / validação segura do diretório de destino (sem rm -rf arbitrário)
+if [[ -z "$RAW_TARGET_DIR" ]]; then
+  TARGET_DIR="$(mktemp -d "${CANON_STAGING_ROOT}/restore-isolated-XXXXXX")"
+else
+  case "$RAW_TARGET_DIR" in
+    *".."*|""|"/"|"/backup"|"/data"|"/data/vault"|"/mnt"|"/etc"|"/usr"|"/var"|"/home"|"/root"|"/tmp")
+      echo "ERRO CRÍTICO: Destino de restauração proibido ou com path traversal ('${RAW_TARGET_DIR}')." >&2
+      exit 1
+      ;;
+  esac
+  if [[ "$RAW_TARGET_DIR" == /mnt/storage-dockers* || "$RAW_TARGET_DIR" != /* ]]; then
+    echo "ERRO CRÍTICO: Destino deve ser caminho absoluto sob '${CANON_STAGING_ROOT}' (rejeitado: '${RAW_TARGET_DIR}')." >&2
+    exit 1
+  fi
+  if [[ -L "$RAW_TARGET_DIR" ]]; then
+    echo "ERRO CRÍTICO: Destino não pode ser link simbólico ('${RAW_TARGET_DIR}')." >&2
+    exit 1
+  fi
+  CANON_TARGET="$(realpath -m "$RAW_TARGET_DIR")"
+  if [[ "$CANON_TARGET" != "${CANON_STAGING_ROOT}/"* ]]; then
+    echo "ERRO CRÍTICO: Destino '${CANON_TARGET}' fora da raiz autorizada '${CANON_STAGING_ROOT}/'." >&2
+    exit 1
+  fi
+  if [[ "$CANON_TARGET" == "$CANON_RESTIC_REPO" || "$CANON_TARGET" == "${CANON_RESTIC_REPO}/"* ]]; then
+    echo "ERRO CRÍTICO: Destino não pode coincidir com RESTIC_REPOSITORY ('${CANON_RESTIC_REPO}')." >&2
+    exit 1
+  fi
+  if [[ -e "$CANON_TARGET" ]]; then
+    if [[ ! -d "$CANON_TARGET" ]]; then
+      echo "ERRO CRÍTICO: Destino '${CANON_TARGET}' já existe e não é diretório." >&2
+      exit 1
+    fi
+    if [[ -n "$(ls -A "$CANON_TARGET" 2>/dev/null || true)" ]]; then
+      echo "ERRO CRÍTICO: Destino '${CANON_TARGET}' não está vazio; recusa sobrescrita/exclusão destrutiva." >&2
+      exit 1
+    fi
+  else
+    mkdir -p "$CANON_TARGET"
+  fi
+  TARGET_DIR="$CANON_TARGET"
+fi
+
+echo "[BucketOWS Restore] Restaurando snapshot '${SNAPSHOT_ID}' em ambiente isolado: ${TARGET_DIR}"
+restic restore --target "$TARGET_DIR" -- "$SNAPSHOT_ID"
+
+MANIFEST_FILE="$(find "$TARGET_DIR" -name 'manifest-*.json' -type f | sort | tail -n 1 || true)"
+if [[ -z "$MANIFEST_FILE" || ! -f "$MANIFEST_FILE" ]]; then
+  echo "ERRO CRÍTICO: Manifesto JSON obrigatório ausente no snapshot restaurado." >&2
+  exit 1
+fi
+if ! jq -e '.database_dump_sha256 and .timestamp_utc' "$MANIFEST_FILE" >/dev/null 2>&1; then
+  echo "ERRO CRÍTICO: Manifesto JSON sem database_dump_sha256 ou timestamp_utc (${MANIFEST_FILE})." >&2
+  exit 1
+fi
+SCHEMA_VER_RAW="$(jq -r '.schema_version // empty' "$MANIFEST_FILE")"
+if [[ -n "$SCHEMA_VER_RAW" ]]; then
+  if ! jq -e '(.schema_version | tonumber >= 30)' "$MANIFEST_FILE" >/dev/null 2>&1; then
+    echo "ERRO CRÍTICO: Versão de schema incompatível no manifesto (${SCHEMA_VER_RAW} < 30)." >&2
+    exit 1
+  fi
+else
+  echo "AVISO [BucketOWS Restore]: Manifesto legado sem 'schema_version'; validando dump e integridade SHA-256." >&2
+fi
+
+STAMP_FROM_MANIFEST="$(jq -r '.timestamp_utc // empty' "$MANIFEST_FILE")"
 if [[ -n "$STAMP_FROM_MANIFEST" && -f "${TARGET_DIR}/backup/staging/${STAMP_FROM_MANIFEST}/database.surql" ]]; then
   DUMP_FILE="${TARGET_DIR}/backup/staging/${STAMP_FROM_MANIFEST}/database.surql"
 else
@@ -35,36 +103,34 @@ else
 fi
 
 if [[ -z "$DUMP_FILE" || ! -s "$DUMP_FILE" ]]; then
-  echo "ERRO: Dump database.surql não encontrado no snapshot restaurado." >&2
+  echo "ERRO CRÍTICO: Dump database.surql não encontrado ou vazio no snapshot restaurado." >&2
   exit 1
 fi
 
 ACTUAL_SHA="$(sha256sum "$DUMP_FILE" | awk '{print $1}')"
-if [[ -n "$MANIFEST_FILE" && -f "$MANIFEST_FILE" ]]; then
-  EXPECTED_SHA="$(jq -r '.database_dump_sha256 // empty' "$MANIFEST_FILE")"
-  if [[ -n "$EXPECTED_SHA" && "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
-    echo "ERRO CRÍTICO: SHA-256 do dump (${ACTUAL_SHA}) diverge do manifesto (${EXPECTED_SHA})." >&2
-    exit 1
-  fi
-
-  # Verifica integridade SHA-256 de todos os arquivos originais listados no manifesto
-  if [[ -n "$VAULT_SRC_DIR" && -d "${VAULT_SRC_DIR}/originals" ]]; then
-    while IFS=$'\t' read -r rel_key expected_fsha; do
-      [[ -z "$rel_key" ]] && continue
-      cand="${VAULT_SRC_DIR}/originals/${rel_key}"
-      if [[ ! -f "$cand" ]]; then
-        echo "ERRO CRÍTICO: Arquivo '${rel_key}' ausente no snapshot restaurado." >&2
-        exit 1
-      fi
-      got_fsha="$(sha256sum "$cand" | awk '{print $1}')"
-      if [[ "$got_fsha" != "$expected_fsha" ]]; then
-        echo "ERRO CRÍTICO: SHA-256 de '${rel_key}' diverge do manifesto (${got_fsha} != ${expected_fsha})." >&2
-        exit 1
-      fi
-    done < <(jq -r '.file_hashes // {} | to_entries[] | "\(.key)\t\(.value)"' "$MANIFEST_FILE")
-  fi
-  echo "[BucketOWS Restore] Manifesto verificado com sucesso (DB SHA-256=${ACTUAL_SHA})."
+EXPECTED_SHA="$(jq -r '.database_dump_sha256 // empty' "$MANIFEST_FILE")"
+if [[ -z "$EXPECTED_SHA" || "$EXPECTED_SHA" != "$ACTUAL_SHA" ]]; then
+  echo "ERRO CRÍTICO: SHA-256 do dump (${ACTUAL_SHA}) diverge do manifesto (${EXPECTED_SHA})." >&2
+  exit 1
 fi
+
+# Verifica integridade SHA-256 de todos os arquivos originais listados no manifesto
+if [[ -n "$VAULT_SRC_DIR" && -d "${VAULT_SRC_DIR}/originals" ]]; then
+  while IFS=$'\t' read -r rel_key expected_fsha; do
+    [[ -z "$rel_key" ]] && continue
+    cand="${VAULT_SRC_DIR}/originals/${rel_key}"
+    if [[ ! -f "$cand" ]]; then
+      echo "ERRO CRÍTICO: Arquivo '${rel_key}' ausente no snapshot restaurado." >&2
+      exit 1
+    fi
+    got_fsha="$(sha256sum "$cand" | awk '{print $1}')"
+    if [[ "$got_fsha" != "$expected_fsha" ]]; then
+      echo "ERRO CRÍTICO: SHA-256 de '${rel_key}' diverge do manifesto (${got_fsha} != ${expected_fsha})." >&2
+      exit 1
+    fi
+  done < <(jq -r '.file_hashes // {} | to_entries[] | "\(.key)\t\(.value)"' "$MANIFEST_FILE")
+fi
+echo "[BucketOWS Restore] Manifesto verificado com sucesso (DB SHA-256=${ACTUAL_SHA})."
 
 if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
   if [[ "${BUCKETOWS_RESTORE_ALLOW_IMPORT:-false}" != "true" ]]; then
@@ -77,8 +143,21 @@ if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
   : "${SURREAL_USER:?Defina SURREAL_USER}"
   : "${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}"
 
-  if [[ "${SURREAL_DATABASE}" == "bucketows" && "${BUCKETOWS_ALLOW_PRODUCTION_DB_REPLACE:-false}" != "true" ]]; then
-    echo "ERRO: Substituição direta do banco principal 'bucketows' bloqueada sem BUCKETOWS_ALLOW_PRODUCTION_DB_REPLACE=true." >&2
+  if [[ ! "$SURREAL_NAMESPACE" =~ ^[a-zA-Z0-9_-]+$ || ! "$SURREAL_DATABASE" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "ERRO CRÍTICO: Namespace/database inválido ('${SURREAL_NAMESPACE}/${SURREAL_DATABASE}')." >&2
+    exit 1
+  fi
+
+  if [[ "${SURREAL_DATABASE}" == "bucketows" ]]; then
+    if [[ "${BUCKETOWS_ALLOW_PRODUCTION_DB_REPLACE:-false}" != "true" || "${BUCKETOWS_CONFIRM_PRODUCTION_RESTORE:-}" != "CONFIRMO_RESTORE_PRODUCAO" ]]; then
+      echo "ERRO: Substituição do banco principal 'bucketows' bloqueada sem confirmação administrativa explícita." >&2
+      exit 1
+    fi
+  fi
+
+  # Confirma acessibilidade ao servidor SurrealDB alvo antes de operação destrutiva no banco isolado
+  if ! printf "RETURN 1;\n" | surreal sql --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" >/dev/null 2>&1; then
+    echo "ERRO CRÍTICO: Servidor SurrealDB de destino inacessível ou credenciais inválidas ('${SURREAL_HTTP_URL}')." >&2
     exit 1
   fi
 

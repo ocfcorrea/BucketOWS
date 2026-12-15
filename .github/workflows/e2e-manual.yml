@@ -7,12 +7,123 @@ permissions:
   contents: read
 
 jobs:
-  coolify-e2e:
-    name: Suíte E2E Completa (Coolify Compose + Ollama CPU + Whisper + Restic)
+  surrealdb-stress:
+    name: Estresse SurrealDB v2.7.0 (1.200x RocksDB & Memory)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - engine: rocksdb
+            storage_uri: "rocksdb:/mydata/stress.db"
+            volume_name: "ci-surreal-stress-vol"
+          - engine: memory
+            storage_uri: "memory"
+            volume_name: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Instalar dependências Python
+        run: uv sync --frozen
+
+      - name: Executar estresse completo (1.000x multi-cliente + 200x multiprocesso)
+        run: |
+          docker rm -f "ci-surreal-stress-${{ matrix.engine }}" || true
+          VOL_ARGS=""
+          if [ -n "${{ matrix.volume_name }}" ]; then
+            docker volume rm -f "${{ matrix.volume_name }}" || true
+            docker volume create "${{ matrix.volume_name }}" >/dev/null
+            VOL_ARGS="-v ${{ matrix.volume_name }}:/mydata"
+          fi
+          docker run -d --name "ci-surreal-stress-${{ matrix.engine }}" --user 0:0 \
+            -p 127.0.0.1:18000:8000 ${VOL_ARGS} surrealdb/surrealdb:v2.7.0 \
+            start --log warn --user int_root --pass int_root_password_change "${{ matrix.storage_uri }}"
+          for i in $(seq 1 30); do
+            if docker exec "ci-surreal-stress-${{ matrix.engine }}" /surreal isready --conn http://127.0.0.1:8000; then
+              break
+            fi
+            sleep 1
+          done
+          SURREAL_URL=ws://127.0.0.1:18000/rpc \
+          SURREAL_STORAGE_ENGINE=${{ matrix.engine }} \
+          BUCKETOWS_REQUIRE_INTEGRATION=1 \
+          SURREAL_NAMESPACE=bucketows_int \
+          SURREAL_DATABASE=bucketows_int \
+          SURREAL_USER=int_root \
+          SURREAL_PASSWORD=int_root_password_change \
+          SURREAL_MIGRATION_USER=bucketows_migrator \
+          SURREAL_MIGRATION_PASSWORD=int_migrator_password_change \
+          SURREAL_APP_USER=bucketows_app \
+          SURREAL_APP_PASSWORD=int_app_password_change \
+          SURREAL_BACKUP_USER=bucketows_backup \
+          SURREAL_BACKUP_PASSWORD=int_backup_password_change \
+            uv run python -m open_notebook.cli.db bootstrap
+          APP_ENV=test \
+          SURREAL_URL=ws://127.0.0.1:18000/rpc \
+          SURREAL_STORAGE_ENGINE=${{ matrix.engine }} \
+          BUCKETOWS_RUN_STRESS=1 \
+          SURREAL_NAMESPACE=bucketows_int \
+          SURREAL_DATABASE=bucketows_int \
+          SURREAL_USER=int_root \
+          SURREAL_PASSWORD=int_root_password_change \
+            uv run pytest tests/integration/test_surrealdb_concurrency_stress.py -v -s
+
+      - name: Limpar container e volume de estresse
+        if: always()
+        run: |
+          docker rm -f "ci-surreal-stress-${{ matrix.engine }}" || true
+          if [ -n "${{ matrix.volume_name }}" ]; then
+            docker volume rm -f "${{ matrix.volume_name }}" || true
+          fi
+
+  browser-playwright-e2e:
+    name: E2E Persistência Completa + Playwright Chromium (compose.e2e.yml)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22.12"
+
+      - name: Instalar dependências Python e Playwright Chromium
+        run: |
+          uv sync --frozen
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+
+      - name: Subir stack E2E, validar persistência e executar Playwright Chromium
+        run: |
+          docker compose -p bucketows-e2e -f deploy/compose.e2e.yml up -d --build --wait
+          BUCKETOWS_RUN_FULL_E2E=1 uv run pytest tests/e2e/test_full_stack_persistence.py -v
+          BUCKETOWS_WEB_URL=http://127.0.0.1:23000 node tests/e2e/playwright_rg05_browser.mjs
+
+      - name: Limpeza garantida da stack browser/persistência E2E
+        if: always()
+        run: docker compose -p bucketows-e2e -f deploy/compose.e2e.yml down -v --remove-orphans || true
+
+  coolify-e2e:
+    name: Suíte E2E Completa (Coolify Compose + Ollama CPU + Whisper + Restic)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
@@ -25,3 +136,10 @@ jobs:
         env:
           BUCKETOWS_RUN_COOLIFY_E2E: "1"
         run: uv run pytest tests/e2e/test_coolify_production_gate.py -v
+
+      - name: Limpeza garantida de containers e volumes E2E
+        if: always()
+        run: |
+          docker compose -p bucketows-coolify-test -f deploy/compose.coolify.yml -f deploy/compose.coolify.test-override.yml down -v --remove-orphans || true
+          docker rm -f $(docker ps -aq --filter "name=bucketows-restore-test") 2>/dev/null || true
+          docker volume rm -f $(docker volume ls -q --filter "name=bucketows-coolify-test") 2>/dev/null || true

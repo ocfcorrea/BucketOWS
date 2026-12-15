@@ -1,34 +1,40 @@
+import math
 import os
 
 from loguru import logger
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-# Matches the file-size guidance already documented in
-# docs/3-USER-GUIDE/adding-sources.md ("Very large files (>100MB) - Timeout").
-DEFAULT_MAX_UPLOAD_SIZE_MB = 100
+DEFAULT_MAX_UPLOAD_SIZE_MB = 500
+MULTIPART_OVERHEAD_BYTES = 4 * 1024 * 1024  # 4 MiB reservados para cabeçalhos/boundaries multipart
 
 
 def get_max_upload_size_bytes() -> int:
-    """Read the configured max request body size, in bytes.
+    """Read the configured max uploaded file size, in bytes.
 
-    Configurable via OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB for deployments that
-    need larger audio/video uploads; falls back to the default on unset,
-    malformed, or non-positive values (a zero/negative limit would reject
-    every request that has a body).
+    Prioritizes BucketOWS canonical `MAX_UPLOAD_SIZE_MB` (default 500 MB),
+    retaining `OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB` for upstream compatibility.
     """
-    raw = os.environ.get("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "").strip()
+    raw = (
+        os.environ.get("MAX_UPLOAD_SIZE_MB", "").strip()
+        or os.environ.get("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "").strip()
+    )
     try:
-        mb = float(raw) if raw else DEFAULT_MAX_UPLOAD_SIZE_MB
-    except ValueError:
-        mb = DEFAULT_MAX_UPLOAD_SIZE_MB
-    if mb <= 0:
+        mb = float(raw) if raw else float(DEFAULT_MAX_UPLOAD_SIZE_MB)
+    except (ValueError, OverflowError):
+        mb = float(DEFAULT_MAX_UPLOAD_SIZE_MB)
+    if not math.isfinite(mb) or mb <= 0:
         logger.warning(
-            f"OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB={raw!r} is not a positive size; "
+            f"MAX_UPLOAD_SIZE_MB={raw!r} is not a valid finite positive size; "
             f"using the default of {DEFAULT_MAX_UPLOAD_SIZE_MB}MB"
         )
-        mb = DEFAULT_MAX_UPLOAD_SIZE_MB
+        mb = float(DEFAULT_MAX_UPLOAD_SIZE_MB)
     return int(mb * 1024 * 1024)
+
+
+def get_max_request_body_size_bytes() -> int:
+    """Max total HTTP request body including multipart framing overhead."""
+    return get_max_upload_size_bytes() + MULTIPART_OVERHEAD_BYTES
 
 
 class _RequestBodyTooLarge(Exception):

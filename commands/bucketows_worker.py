@@ -11,6 +11,7 @@ import os
 import signal
 import socket
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, List, Optional
 
 import httpx
@@ -24,7 +25,11 @@ from open_notebook.processing.extractors import (
     ExtractionError,
     extract_document,
 )
-from open_notebook.processing.queue import GPUConcurrencyController, ProcessingQueue
+from open_notebook.processing.queue import (
+    GPUConcurrencyController,
+    JobOwnershipError,
+    ProcessingQueue,
+)
 from open_notebook.rag.engine import IndexedChunk, IsolatedRAGEngine
 from open_notebook.security.audit import AuditLogger
 from open_notebook.vault.library import DocumentStatus, LibraryService
@@ -151,6 +156,26 @@ class BucketOWSWorker:
         self.require_embeddings = (
             os.environ.get("REQUIRE_EMBEDDINGS", "false").strip().lower() == "true"
         )
+        self.lease_seconds = max(30, int(os.environ.get("WORKER_LEASE_SECONDS", "300")))
+        self.heartbeat_interval_seconds = max(
+            1.0,
+            float(os.environ.get("WORKER_HEARTBEAT_INTERVAL_SECONDS", str(min(60.0, self.lease_seconds / 3.0)))),
+        )
+        if self.heartbeat_interval_seconds >= self.lease_seconds:
+            raise ValueError(
+                f"WORKER_HEARTBEAT_INTERVAL_SECONDS ({self.heartbeat_interval_seconds}s) "
+                f"deve ser estritamente menor que WORKER_LEASE_SECONDS ({self.lease_seconds}s)."
+            )
+        self.healthcheck_file = Path(
+            os.environ.get("WORKER_HEARTBEAT_FILE", "/tmp/bucketows-worker.heartbeat")
+        )
+
+    def _touch_healthcheck(self) -> None:
+        try:
+            self.healthcheck_file.parent.mkdir(parents=True, exist_ok=True)
+            self.healthcheck_file.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+        except Exception:
+            pass
 
     def _is_backup_quiesce_active(self) -> bool:
         if self.backend is None:
@@ -195,12 +220,35 @@ class BucketOWSWorker:
             self.queue.claim_next_job,
             worker_id=self.worker_id,
             job_types=("ingest_document", "reprocess_document"),
-            lease_seconds=300,
+            lease_seconds=self.lease_seconds,
         )
         if job is None:
             return False
 
         logger.info("Worker {} assumiu tarefa {} ({})", self.worker_id, job.id, job.document_id)
+        ownership_lost = asyncio.Event()
+
+        async def _heartbeat_loop() -> None:
+            while True:
+                await asyncio.sleep(self.heartbeat_interval_seconds)
+                try:
+                    renewed = await asyncio.to_thread(
+                        self.queue.heartbeat,
+                        job.id,
+                        self.worker_id,
+                        self.lease_seconds,
+                        claim_token=job.claim_token,
+                        fencing_token=job.fencing_token,
+                    )
+                    if renewed is None:
+                        ownership_lost.set()
+                        return
+                    self._touch_healthcheck()
+                except Exception:
+                    ownership_lost.set()
+                    return
+
+        hb_task = asyncio.create_task(_heartbeat_loop())
         try:
             doc = self.library.documents.get(job.document_id)
             if not doc:
@@ -219,24 +267,34 @@ class BucketOWSWorker:
             if not fobj:
                 raise KeyError(f"Arquivo físico {ver.file_object_id} não encontrado.")
 
-            doc.status = DocumentStatus.PROCESSING
-            doc.updated_at = datetime.now(timezone.utc)
-            self.library.documents[doc.id] = doc
+            self.library.documents.patch(
+                doc.id,
+                {"status": DocumentStatus.PROCESSING.value, "updated_at": datetime.now(timezone.utc)},
+                where="status IN ['queued', 'processing']",
+            )
+            generation_id = f"{job.id}:{job.fencing_token}:{job.claim_token or 'local'}"
 
             self.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
             file_path = self.storage.resolve_safe_path("originals", fobj.storage_key)
 
-            # Revalidação antivírus no worker antes da extração quando ClamAV estiver exigido
+            # Revalidação antivírus no worker em thread separada para não bloquear heartbeat
             if self.quarantine.clamav_required:
-                verdict = self.quarantine.validate_and_scan(
+                verdict = await asyncio.to_thread(
+                    self.quarantine.validate_and_scan,
                     filename=doc.original_filename,
                     file_path=file_path,
                 )
                 if verdict.status.value != "approved":
-                    doc.status = DocumentStatus.QUARANTINED
-                    doc.quarantine_reason = verdict.reason
-                    self.library.documents[doc.id] = doc
-                    self.queue.fail(job.id, verdict.reason, security_block=True)
+                    await asyncio.to_thread(
+                        self.queue.quarantine_and_fail,
+                        job_id=job.id,
+                        document_id=doc.id,
+                        reason=verdict.reason,
+                        worker_id=self.worker_id,
+                        claim_token=job.claim_token or "",
+                        fencing_token=job.fencing_token,
+                        library_service=self.library,
+                    )
                     return True
 
             policy = self.library.effective_privacy_policy(doc.id)
@@ -249,6 +307,9 @@ class BucketOWSWorker:
             chunks_seg = chunk_segments(raw_segments)
             if not chunks_seg:
                 raise ExtractionError("Nenhum conteúdo textual extraível encontrado no documento.")
+
+            if ownership_lost.is_set():
+                raise JobOwnershipError(f"Lease perdido antes dos embeddings da tarefa {job.id}.")
 
             embeddings: List[Optional[List[float]]] = [None] * len(chunks_seg)
             warnings = False
@@ -294,22 +355,57 @@ class BucketOWSWorker:
                     )
                 )
 
-            if policy.indexing_allowed:
-                await asyncio.to_thread(self.rag.index_chunks, doc.id, indexed_chunks)
-
-            doc.status = DocumentStatus.READY
-            doc.updated_at = datetime.now(timezone.utc)
-            self.library.documents[doc.id] = doc
-
-            self.queue.complete(
+            # Barreira de fencing + extensão do lease antes de publicar chunks ou marcar documento como pronto
+            if ownership_lost.is_set():
+                raise JobOwnershipError(f"Titularidade perdida antes de publicar {doc.id}.")
+            pub_lease = await asyncio.to_thread(
+                self.queue.heartbeat,
                 job.id,
+                self.worker_id,
+                max(self.lease_seconds, 120),
+                claim_token=job.claim_token,
+                fencing_token=job.fencing_token,
+            )
+            if pub_lease is None:
+                raise JobOwnershipError(f"Titularidade expirada antes de publicar {doc.id}.")
+            await asyncio.to_thread(
+                self.queue.verify_ownership,
+                job.id,
+                self.worker_id,
+                claim_token=job.claim_token,
+                fencing_token=job.fencing_token,
+            )
+
+            if policy.indexing_allowed:
+                await asyncio.to_thread(
+                    self.rag.stage_chunks,
+                    doc.id,
+                    indexed_chunks,
+                    generation_id=generation_id,
+                    fencing_token=job.fencing_token,
+                )
+
+            if ownership_lost.is_set():
+                raise JobOwnershipError(f"Titularidade perdida durante preparação de {doc.id}.")
+
+            # Ativação atômica de chunks/geração + documento READY + conclusão do job
+            await asyncio.to_thread(
+                self.queue.publish_and_complete,
+                job_id=job.id,
+                document_id=doc.id,
+                worker_id=self.worker_id,
+                claim_token=job.claim_token or "",
+                fencing_token=job.fencing_token,
+                generation_id=generation_id,
+                library_service=self.library,
                 result={
                     "chunks_indexed": len(indexed_chunks),
                     "embedded_chunks": sum(1 for e in embeddings if e is not None),
                     "warnings": warnings,
                 },
                 warnings=warnings,
-                worker_id=self.worker_id,
+                cleanup_chunks=policy.indexing_allowed,
+                rag_engine=self.rag,
             )
             self.audit.record(
                 action="worker.document.indexed",
@@ -321,24 +417,52 @@ class BucketOWSWorker:
             )
             return True
 
-        except DRMProtectedError as exc:
-            doc = self.library.documents.get(job.document_id)
-            if doc:
-                doc.status = DocumentStatus.FAILED
-                doc.updated_at = datetime.now(timezone.utc)
-                self.library.documents[doc.id] = doc
-            self.queue.fail(job.id, str(exc), security_block=True)
+        except JobOwnershipError as exc:
+            logger.warning("Worker {} abortou publicação zumbi do job {}: {}", self.worker_id, job.id, exc)
             return True
-        except Exception as exc:
-            logger.error("Erro no processamento do job {}: {}", job.id, exc)
-            failed = self.queue.fail(job.id, str(exc))
-            if failed.status.value == "error":
+        except DRMProtectedError as exc:
+            try:
+                self.queue.fail(
+                    job.id,
+                    str(exc),
+                    security_block=True,
+                    worker_id=self.worker_id,
+                    claim_token=job.claim_token,
+                    fencing_token=job.fencing_token,
+                )
                 doc = self.library.documents.get(job.document_id)
                 if doc:
                     doc.status = DocumentStatus.FAILED
                     doc.updated_at = datetime.now(timezone.utc)
                     self.library.documents[doc.id] = doc
+            except JobOwnershipError:
+                pass
             return True
+        except Exception as exc:
+            logger.error("Erro no processamento do job {}: {}", job.id, exc)
+            try:
+                failed = self.queue.fail(
+                    job.id,
+                    str(exc),
+                    worker_id=self.worker_id,
+                    claim_token=job.claim_token,
+                    fencing_token=job.fencing_token,
+                )
+                if failed.status.value == "error":
+                    doc = self.library.documents.get(job.document_id)
+                    if doc:
+                        doc.status = DocumentStatus.FAILED
+                        doc.updated_at = datetime.now(timezone.utc)
+                        self.library.documents[doc.id] = doc
+            except JobOwnershipError:
+                logger.warning("Falha de job {} ignorada pois o worker {} perdeu a titularidade.", job.id, self.worker_id)
+            return True
+        finally:
+            hb_task.cancel()
+            try:
+                await hb_task
+            except asyncio.CancelledError:
+                pass
 
     async def run_forever(self, *, poll_interval: float = 1.5) -> None:
         stop_event = asyncio.Event()
@@ -359,8 +483,10 @@ class BucketOWSWorker:
             logger.warning("Recuperadas {} tarefa(s) interrompida(s) na inicialização.", recovered)
 
         logger.info("Worker {} pronto e aguardando tarefas persistidas...", self.worker_id)
+        self._touch_healthcheck()
         while not stop_event.is_set():
             try:
+                self._touch_healthcheck()
                 did_work = await self.process_one_job()
                 if not did_work:
                     await asyncio.sleep(poll_interval)

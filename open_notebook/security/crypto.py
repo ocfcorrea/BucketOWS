@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Dict, Optional
@@ -30,6 +31,17 @@ def derive_aes256_key(master_secret: str, key_id: str) -> bytes:
     )
 
 
+def _validate_key_id(raw_id: str, label: str = "Identificador de chave") -> str:
+    clean = raw_id.strip()
+    if not clean:
+        raise ValueError(f"{label} não pode ser vazio.")
+    if ":" in clean or "=" in clean:
+        raise ValueError(
+            f"{label} '{clean}' inválido: não pode conter ':' nem '=' devido ao formato do envelope."
+        )
+    return clean
+
+
 @dataclass
 class KeyRing:
     """Conjunto versionado de chaves para rotação controlada sem perda de dados antigos."""
@@ -44,18 +56,85 @@ class KeyRing:
         active_key_id: str = "k1",
         previous_secrets: Optional[Dict[str, str]] = None,
     ) -> "KeyRing":
+        clean_active_id = _validate_key_id(active_key_id, "OPEN_NOTEBOOK_ENCRYPTION_KEY_ID")
         ring: Dict[str, bytes] = {
-            active_key_id: derive_aes256_key(master_secret, active_key_id)
+            clean_active_id: derive_aes256_key(master_secret, clean_active_id)
         }
         if previous_secrets:
-            for kid, secret in previous_secrets.items():
+            for raw_kid, secret in previous_secrets.items():
+                kid = _validate_key_id(str(raw_kid), "ID de chave anterior")
+                if kid == clean_active_id:
+                    raise ValueError(
+                        f"Colisão de identificador: chave anterior '{kid}' coincide com a chave ativa."
+                    )
+                if kid in ring:
+                    raise ValueError(f"Identificador duplicado nas chaves anteriores: '{kid}'.")
                 ring[kid] = derive_aes256_key(secret, kid)
-        return cls(active_key_id=active_key_id, keys=ring)
+        return cls(active_key_id=clean_active_id, keys=ring)
 
     def add_key(self, key_id: str, master_secret: str, make_active: bool = False) -> None:
-        self.keys[key_id] = derive_aes256_key(master_secret, key_id)
+        clean_id = _validate_key_id(key_id, "key_id")
+        self.keys[clean_id] = derive_aes256_key(master_secret, clean_id)
         if make_active:
-            self.active_key_id = key_id
+            self.active_key_id = clean_id
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        active_secret: str,
+        active_key_id: Optional[str] = None,
+        previous_raw: Optional[str] = None,
+    ) -> "KeyRing":
+        """Constrói `KeyRing` a partir da chave ativa e chaves anteriores para rotação sem downtime."""
+        raw_kid = active_key_id if active_key_id is not None else os.environ.get("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID", "k1")
+        kid = _validate_key_id(raw_kid or "k1", "OPEN_NOTEBOOK_ENCRYPTION_KEY_ID")
+        raw_prev = (
+            previous_raw
+            if previous_raw is not None
+            else os.environ.get("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS", "")
+        ).strip()
+        prev_map: Dict[str, str] = {}
+        if raw_prev:
+            if raw_prev.startswith("{"):
+                parsed = json.loads(raw_prev)
+                if not isinstance(parsed, dict):
+                    raise ValueError("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS JSON inválido.")
+                for k, v in parsed.items():
+                    pk = _validate_key_id(str(k), "ID de chave anterior")
+                    pv = str(v).strip()
+                    if not pv:
+                        raise ValueError(f"Segredo vazio para chave anterior '{pk}'.")
+                    if pk in prev_map:
+                        raise ValueError(f"ID duplicado em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: '{pk}'.")
+                    prev_map[pk] = pv
+            else:
+                for entry in raw_prev.split(","):
+                    item = entry.strip()
+                    if not item:
+                        continue
+                    eq_pos = item.find("=")
+                    col_pos = item.find(":")
+                    if eq_pos != -1 and (col_pos == -1 or eq_pos < col_pos):
+                        raw_pk, raw_pv = item.split("=", 1)
+                    elif col_pos != -1:
+                        raw_pk, raw_pv = item.split(":", 1)
+                    else:
+                        raise ValueError(
+                            "Entrada inválida em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: use 'kid=segredo' ou 'kid:segredo'."
+                        )
+                    pk = _validate_key_id(raw_pk, "ID de chave anterior")
+                    pv = raw_pv.strip()
+                    if not pv:
+                        raise ValueError(f"Segredo vazio para chave anterior '{pk}'.")
+                    if pk in prev_map:
+                        raise ValueError(f"ID duplicado em OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: '{pk}'.")
+                    prev_map[pk] = pv
+        return cls.from_master_secret(
+            master_secret=active_secret,
+            active_key_id=kid,
+            previous_secrets=prev_map or None,
+        )
 
 
 class SecretCipher:

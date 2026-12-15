@@ -150,6 +150,51 @@ class PermissionCatalog:
         }
 
 
+SERVICE_ACCOUNT_FORBIDDEN_SCOPES: Set[str] = frozenset(  # type: ignore[assignment]
+    {
+        PermissionCatalog.SYSTEM_SETTINGS_UPDATE,
+        PermissionCatalog.SYSTEM_SECURITY_UPDATE,
+        PermissionCatalog.SYSTEM_MAINTENANCE_EXECUTE,
+        PermissionCatalog.USERS_CREATE,
+        PermissionCatalog.USERS_UPDATE,
+        PermissionCatalog.USERS_DISABLE,
+        PermissionCatalog.USERS_DELETE,
+        PermissionCatalog.USERS_RESET_PASSWORD,
+        PermissionCatalog.USERS_REVOKE_SESSIONS,
+        PermissionCatalog.USERS_ASSIGN_ROLES,
+        PermissionCatalog.ROLES_CREATE,
+        PermissionCatalog.ROLES_UPDATE,
+        PermissionCatalog.ROLES_DELETE,
+        PermissionCatalog.ROLES_ASSIGN,
+        PermissionCatalog.PERMISSIONS_MANAGE,
+        PermissionCatalog.LIBRARIES_TRANSFER_OWNERSHIP,
+        PermissionCatalog.LIBRARIES_EMERGENCY_READ,
+        PermissionCatalog.AI_CREDENTIALS_MANAGE,
+        PermissionCatalog.AI_PROVIDERS_MANAGE,
+        PermissionCatalog.AI_MODELS_MANAGE,
+        PermissionCatalog.AI_EXTERNAL_TRANSFER_APPROVE,
+        PermissionCatalog.AUDIT_CONFIGURE,
+        PermissionCatalog.BACKUP_CONFIGURE,
+        PermissionCatalog.BACKUP_DOWNLOAD,
+        PermissionCatalog.BACKUP_RESTORE,
+        PermissionCatalog.BACKUP_DELETE,
+        PermissionCatalog.INTEGRATIONS_MANAGE,
+        PermissionCatalog.API_TOKENS_CREATE,
+        PermissionCatalog.API_TOKENS_REVOKE,
+    }
+)
+
+SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES: Set[str] = frozenset(  # type: ignore[assignment]
+    {
+        PermissionCatalog.MCP_ACCESS,
+        PermissionCatalog.SYSTEM_HEALTH_READ,
+        PermissionCatalog.AI_SEARCH,
+        PermissionCatalog.AI_CHAT_LOCAL,
+        PermissionCatalog.JOBS_READ,
+    }
+)
+
+
 class User(BaseModel):
     """Entidade principal e imutável do usuário no BucketOWS."""
 
@@ -210,6 +255,7 @@ class UserSession(BaseModel):
     user_agent: Optional[str] = None
     revoked: bool = False
     revoked_reason: Optional[str] = None
+    last_step_up_at: Optional[datetime] = None
 
 
 class RecoveryToken(BaseModel):

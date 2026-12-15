@@ -1,6 +1,6 @@
 [project]
 name = "open-notebook"
-version = "0.1.0"
+version = "0.1.1-alpha"
 description = "An open source implementation of a research assistant, inspired by Google Notebook LM"
 authors = [
     {name = "Luis Novo", email = "lfnovo@gmail.com"}
@@ -91,6 +91,9 @@ ignore = [
     "F541",  # f-string without placeholders
 ]
 
+[tool.pytest.ini_options]
+norecursedirs = ["tests/legacy_upstream", "node_modules", ".git", ".venv"]
+
 [tool.uv]
 # Security floors for transitive runtime, notebook and development dependencies,
 # so a future resolution cannot select versions with known advisories again
@@ -113,6 +116,9 @@ constraint-dependencies = [
     "mcp>=1.30.0",
     "fastmcp>=3.4.10",
     "multidict>=6.9.1",
-    "langgraph-sdk>=0.4.6",
+    "langgraph-sdk>=0.4.17",
+    "langsmith>=0.16.12",
+    "httpcore2>=2.10.0",
+    "httpx2>=2.12.0",
     "opentelemetry-api>=1.45.1",
 ]

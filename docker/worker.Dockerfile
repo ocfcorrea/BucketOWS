@@ -45,7 +45,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 USER 10001:10001
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import os; exit(0 if os.path.exists('/data/vault') else 1)"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python -c "import os, time; p=os.environ.get('WORKER_HEARTBEAT_FILE','/tmp/bucketows-worker.heartbeat'); exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<180 else 1)"
 
 CMD ["python", "-m", "commands.bucketows_worker"]
