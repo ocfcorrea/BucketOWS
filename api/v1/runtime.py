@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -109,11 +110,11 @@ class BucketOWSRuntime:
         if not enc_key:
             if app_env in ("production", "prod", "staging") and not in_pytest:
                 raise RuntimeError("OPEN_NOTEBOOK_ENCRYPTION_KEY obrigatório.")
-            enc_key = "dev-local-enc-key-min16"
+            enc_key = secrets.token_hex(32)
         if not session_secret:
             if app_env in ("production", "prod", "staging") and not in_pytest:
                 raise RuntimeError("SESSION_SECRET obrigatório.")
-            session_secret = "dev-local-session-secret-16"
+            session_secret = secrets.token_hex(32)
 
         self.audit = AuditLogger(backend=self.backend)
         prev_enc_keys = sec_provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")

@@ -117,6 +117,12 @@ SOURCE_SORT_FIELDS = {
     "type": "type",
 }
 
+SOURCE_ORDER_BY_CLAUSES = {
+    (field, direction): f"ORDER BY {col} {direction.upper()}, id ASC"
+    for field, col in SOURCE_SORT_FIELDS.items()
+    for direction in ("asc", "desc")
+}
+
 SOURCE_TYPE_EXPRESSION = (
     "IF asset.file_path != NONE THEN 'file' "
     "ELSE IF asset.url != NONE THEN 'link' ELSE 'text' END"
@@ -510,15 +516,13 @@ async def get_sources(
                     "insights_count, embedded"
                 ),
             )
-        if sort_order.lower() not in ["asc", "desc"]:
+        sort_dir = sort_order.lower()
+        if sort_dir not in ("asc", "desc"):
             raise HTTPException(
                 status_code=400, detail="sort_order must be 'asc' or 'desc'"
             )
 
-        # Build ORDER BY clause
-        order_clause = (
-            f"ORDER BY {SOURCE_SORT_FIELDS[sort_by]} {sort_order.upper()}, id ASC"
-        )
+        order_clause = SOURCE_ORDER_BY_CLAUSES[(sort_by, sort_dir)]
 
         # Build the query - same projection with or without the notebook
         # filter; only the FROM clause and bound params differ.
@@ -647,11 +651,24 @@ def _cleanup_uploaded_file(
 ) -> None:
     """Best-effort removal of a file this request uploaded, after a failure.
 
-    Only removes files we created ourselves (an upload_file was provided) -
-    never a caller-supplied file_path."""
+    Only removes files we created ourselves inside UPLOADS_FOLDER -
+    never a caller-supplied arbitrary path."""
     if file_path and upload_file:
         try:
-            os.unlink(file_path)
+            uploads_root = Path(UPLOADS_FOLDER).resolve()
+            candidate_name = os.path.basename(file_path)
+            if not candidate_name or candidate_name in {".", ".."}:
+                return
+            normalized_input = os.path.abspath(file_path)
+            for entry in uploads_root.iterdir():
+                if (
+                    entry.name == candidate_name
+                    and entry.is_file()
+                    and not entry.is_symlink()
+                    and str(entry.resolve()) == normalized_input
+                ):
+                    entry.unlink(missing_ok=True)
+                    break
         except Exception:
             pass
 

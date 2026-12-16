@@ -9,13 +9,13 @@ import re
 import shutil
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 
 from bs4 import BeautifulSoup
+from defusedxml import ElementTree as ET
 
 
 class ExtractionError(RuntimeError):
@@ -280,7 +280,7 @@ def extract_document(file_path: Path, fmt: str, *, allow_ocr: bool = True) -> Li
         text = json.dumps(obj, indent=2, ensure_ascii=False)
         return [ExtractedSegment(order=0, content=text)]
     if ext == "xml":
-        # Desativa entidades externas usando texto puro ou parser padrão seguro Python 3.12+
+        # Parser XML seguro via defusedxml para bloquear XXE e entity expansion
         tree = ET.fromstring(file_path.read_text(encoding="utf-8", errors="replace"))
         lines = [t.strip() for t in tree.itertext() if t and t.strip()]
         text = _clean_text("\n".join(lines))

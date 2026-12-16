@@ -84,7 +84,7 @@ export function sanitizeMermaidSvg(rawSvg: string): string {
           if (
             normalized.startsWith('javascript:') ||
             normalized.startsWith('vbscript:') ||
-            normalized.startsWith('data:text/html')
+            normalized.startsWith('data:')
           ) {
             node.removeAttribute(attr.name)
           }
