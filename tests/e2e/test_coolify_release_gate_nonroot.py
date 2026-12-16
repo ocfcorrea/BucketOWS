@@ -4,6 +4,7 @@ bind mount real `database:/mydata`, shell `-ec`, falhas estritas e SurrealDB v2.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -436,24 +437,112 @@ def test_standalone_docker_compose_production_cpu_and_nvidia_without_coolify(tmp
         == 0
     )
 
-    for files in (
-        ["deploy/compose.production.yml", "deploy/compose.production.cpu.yml"],
-        ["deploy/compose.production.yml", "deploy/compose.production.nvidia.yml"],
-        ["deploy/compose.production.yml", "deploy/compose.production.cpu.yml", "deploy/compose.production.localhost.yml"],
-    ):
-        cmd = ["docker", "compose", "--env-file", str(env_path)]
-        for f in files:
-            cmd.extend(["-f", f])
-        cmd.extend(["config", "--quiet"])
-        _run(cmd)
+    # Gate A: valida sintaxe + JSON renderizado efetivo CPU vs NVIDIA + publicação restrita a loopback
+    cpu_cfg = json.loads(
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                "deploy/compose.production.yml",
+                "-f",
+                "deploy/compose.production.cpu.yml",
+                "config",
+                "--format",
+                "json",
+            ]
+        ).stdout
+    )
+    ollama_cpu = (cpu_cfg.get("services") or {}).get("bucketows-ollama") or {}
+    assert "nvidia" not in json.dumps(ollama_cpu).lower(), "Perfil CPU não pode conter reserva NVIDIA"
+
+    nv_cfg = json.loads(
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                "deploy/compose.production.yml",
+                "-f",
+                "deploy/compose.production.nvidia.yml",
+                "config",
+                "--format",
+                "json",
+            ]
+        ).stdout
+    )
+    nv_devices = (
+        (((nv_cfg.get("services") or {}).get("bucketows-ollama") or {}).get("deploy") or {})
+        .get("resources", {})
+        .get("reservations", {})
+        .get("devices", [])
+    )
+    assert any(isinstance(d, dict) and d.get("driver") == "nvidia" for d in nv_devices), (
+        f"Perfil NVIDIA sem reserva driver=nvidia em bucketows-ollama: {nv_devices}"
+    )
+
+    lh_cfg = json.loads(
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                "deploy/compose.production.yml",
+                "-f",
+                "deploy/compose.production.cpu.yml",
+                "-f",
+                "deploy/compose.production.localhost.yml",
+                "config",
+                "--format",
+                "json",
+            ]
+        ).stdout
+    )
+    lh_services = lh_cfg.get("services") or {}
+    web_ports = (lh_services.get("bucketows-web") or {}).get("ports") or []
+    assert any(
+        isinstance(p, dict) and str(p.get("host_ip")) == "127.0.0.1" and str(p.get("published")) == "3100"
+        for p in web_ports
+    ), f"Publicação localhost inválida: {web_ports}"
+    for internal_svc in ("bucketows-db", "bucketows-api", "bucketows-ollama", "bucketows-clamav", "bucketows-egress"):
+        assert not (lh_services.get(internal_svc) or {}).get("ports"), (
+            f"Serviço interno {internal_svc} não deve publicar portas no host"
+        )
+
+
+def _csrf(client: httpx.Client) -> dict[str, str]:
+    tok = client.cookies.get("bucketows_csrf") or ""
+    return {"X-CSRF-Token": tok}
+
+
+def _wait_doc_ready(client: httpx.Client, doc_id: str, timeout: float = 180.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r = client.get("/api/v1/documents")
+        r.raise_for_status()
+        for item in r.json():
+            if item.get("id") == doc_id:
+                if item.get("status") == "ready":
+                    return item
+                if item.get("status") in ("failed", "quarantined"):
+                    raise AssertionError(f"Documento {doc_id} terminou com erro: {item}")
+        time.sleep(2.0)
+    raise AssertionError(f"Timeout aguardando documento {doc_id} ficar ready.")
 
 
 def test_production_compose_cpu_standalone_14_services_without_coolify(tmp_path: Path) -> None:
-    """Valida subida integral dos 14 serviços de produção Docker-Native (CPU) estritamente não-root sem Coolify."""
+    """Gate B: subida integral dos 14 serviços Docker-Native (CPU) não-root com PREPARE_MODELS_STRICT=true e E2E real."""
     if os.environ.get("BUCKETOWS_RUN_PRODUCTION_COMPOSE_E2E") != "1":
-        pytest.skip("Defina BUCKETOWS_RUN_PRODUCTION_COMPOSE_E2E=1 para executar o teste completo de 14 serviços.")
+        pytest.skip("Defina BUCKETOWS_RUN_PRODUCTION_COMPOSE_E2E=1 para executar o Gate B completo de 14 serviços.")
 
     from scripts.setup.cli import main as setup_main
+    from scripts.setup.environment import parse_env_file_vars
 
     project = f"bucketows-prod-e2e-{uuid.uuid4().hex[:6]}"
     storage_dir = tmp_path / "prod_storage"
@@ -487,8 +576,9 @@ def test_production_compose_cpu_standalone_14_services_without_coolify(tmp_path:
                 "--mode",
                 "new",
                 "--non-interactive",
+                "--allow-http-base-url",
                 "--base-url",
-                "https://e2e.standalone.invalid",
+                "http://127.0.0.1:23110",
                 "--storage-root",
                 storage_dir.as_posix(),
                 "--expected-storage-id",
@@ -508,9 +598,34 @@ def test_production_compose_cpu_standalone_14_services_without_coolify(tmp_path:
         == 0
     )
 
-    # Ajustes mínimos via .env (SEM override root!) para espaço compacto e modelos reduzidos no teste local
-    extra_lines = env_path.read_text(encoding="utf-8") + "\nMIN_FREE_SPACE_MB=64\nPREPARE_MODELS_STRICT=false\n"
-    env_path.write_text(extra_lines, encoding="utf-8")
+    # Ajustes mínimos em .env mantendo PREPARE_MODELS_STRICT=true, não-root e downloads habilitados para modelos compactos
+    raw_lines = env_path.read_text(encoding="utf-8").splitlines()
+    overrides_e2e = {
+        "MIN_FREE_SPACE_MB": "64",
+        "PREPARE_MODELS_STRICT": "true",
+        "AUTO_PREPARE_MODELS": "true",
+        "OLLAMA_ALLOW_MODEL_DOWNLOAD": "true",
+        "WHISPER_ALLOW_MODEL_DOWNLOAD": "true",
+        "COOKIE_SECURE": "false",
+        "ALLOW_PUBLIC_REGISTRATION": "false",
+        "ALLOW_EXTERNAL_AI": "false",
+        "CLAMAV_REQUIRED": "true",
+    }
+    updated_lines: list[str] = []
+    seen_keys: set[str] = set()
+    for ln in raw_lines:
+        if "=" in ln and not ln.lstrip().startswith("#"):
+            k = ln.split("=", 1)[0].strip()
+            if k in overrides_e2e:
+                updated_lines.append(f"{k}={overrides_e2e[k]}")
+                seen_keys.add(k)
+                continue
+        updated_lines.append(ln)
+    for k, v in overrides_e2e.items():
+        if k not in seen_keys:
+            updated_lines.append(f"{k}={v}")
+    env_path.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
+    parsed_env = parse_env_file_vars(env_path)
 
     compose_args = [
         "docker",
@@ -526,12 +641,166 @@ def test_production_compose_cpu_standalone_14_services_without_coolify(tmp_path:
         "-f",
         "deploy/compose.production.localhost.yml",
     ]
+    init_services = (
+        "bucketows-init",
+        "bucketows-model-init",
+        "bucketows-whisper-init",
+        "bucketows-db-migrate",
+    )
+    permanent_services = (
+        "bucketows-db",
+        "bucketows-clamav-updater",
+        "bucketows-clamav",
+        "bucketows-ollama",
+        "bucketows-api",
+        "bucketows-web",
+        "bucketows-worker",
+        "bucketows-transcriber",
+        "bucketows-egress",
+        "bucketows-backup",
+    )
     try:
-        _run([*compose_args, "up", "-d", "--build", "--wait", "--wait-timeout", "300"])
-        ps = _run([*compose_args, "ps", "--all", "--format", "json"])
-        assert "bucketows-web" in ps.stdout
-        resp = httpx.get("http://127.0.0.1:23110/api/config", timeout=15.0)
-        assert resp.status_code == 200
-        assert resp.json().get("dbStatus") == "online"
+        _run([*compose_args, "up", "-d", "--build", "--wait", "--wait-timeout", "420"])
+
+        # 1. Inspeciona todos os 14 containers via `docker compose ps -a --format json` e `docker inspect`
+        ps_raw = _run([*compose_args, "ps", "--all", "--format", "json"]).stdout
+        ps_rows = [json.loads(line) for line in ps_raw.splitlines() if line.strip()]
+        by_service = {row["Service"]: row for row in ps_rows}
+        assert set(by_service.keys()) == set(init_services) | set(permanent_services), (
+            f"Serviços inesperados no Gate B: {sorted(by_service.keys())}"
+        )
+
+        for init_svc in init_services:
+            cid = by_service[init_svc]["ID"]
+            insp = json.loads(_run(["docker", "inspect", cid]).stdout)[0]
+            assert insp["State"]["Status"] == "exited", f"{init_svc} status={insp['State']}"
+            assert insp["State"]["ExitCode"] == 0, f"{init_svc} exit={insp['State']}"
+
+        for perm_svc in permanent_services:
+            cid = by_service[perm_svc]["ID"]
+            insp = json.loads(_run(["docker", "inspect", cid]).stdout)[0]
+            assert insp["State"]["Running"] is True, f"{perm_svc} não está em execução: {insp['State']}"
+            health_status = ((insp["State"].get("Health") or {}).get("Status")) or ""
+            assert health_status == "healthy", f"{perm_svc} health={health_status}"
+            ports_map = insp["NetworkSettings"].get("Ports") or {}
+            if perm_svc == "bucketows-web":
+                bindings = ports_map.get("23110/tcp") or []
+                assert any(b.get("HostIp") == "127.0.0.1" and b.get("HostPort") == "23110" for b in bindings), (
+                    f"bucketows-web ports inválidas: {ports_map}"
+                )
+            else:
+                exposed_on_host = {k: v for k, v in ports_map.items() if v}
+                assert not exposed_on_host, f"Serviço interno {perm_svc} expôs porta no host: {exposed_on_host}"
+
+        # Confirma modelos reais instalados pelo model-init e whisper-init
+        ollama_list = _run([*compose_args, "exec", "-T", "bucketows-ollama", "ollama", "list"]).stdout
+        assert "qwen2.5:0.5b" in ollama_list and "all-minilm" in ollama_list
+        assert (storage_dir / "models" / "whisper" / "local-tiny" / "SHA256SUMS").is_file()
+
+        # 2. Fluxo E2E completo através de http://127.0.0.1:23110
+        base_url = "http://127.0.0.1:23110"
+        with httpx.Client(base_url=base_url, timeout=60.0) as client:
+            cfg = client.get("/api/config")
+            assert cfg.status_code == 200
+            assert cfg.json().get("dbStatus") == "online"
+
+            admin_user = "gateb_admin"
+            admin_pass = "GateB-StrongPass!2026"
+            boot = client.post(
+                "/api/v1/auth/bootstrap",
+                json={
+                    "username": admin_user,
+                    "password": admin_pass,
+                    "full_name": "Admin Gate B",
+                    "bootstrap_token": parsed_env["BOOTSTRAP_TOKEN"],
+                },
+            )
+            assert boot.status_code in (200, 201), boot.text
+            login = client.post(
+                "/api/v1/auth/login",
+                json={"username": admin_user, "password": admin_pass},
+            )
+            assert login.status_code == 200, login.text
+
+            lib_r = client.post(
+                "/api/v1/libraries",
+                json={"name": "Biblioteca Gate B", "kind": "private"},
+                headers=_csrf(client),
+            )
+            assert lib_r.status_code == 201, lib_r.text
+            lib_id = lib_r.json()["id"]
+
+            doc_text = (
+                "Protocolo de auditoria criptografica do BucketOWS com quarentena ClamAV e armazenamento RocksDB."
+            ).encode("utf-8")
+            up_doc = client.post(
+                "/api/v1/documents/upload",
+                data={"library_id": lib_id, "title": "Protocolo Gate B"},
+                files={"file": ("protocolo_gate_b.txt", doc_text, "text/plain")},
+                headers=_csrf(client),
+            )
+            assert up_doc.status_code == 201, up_doc.text
+            doc_id = up_doc.json()["document"]["id"]
+
+            wav_bytes = (REPO_ROOT / "tests" / "fixtures" / "fala_ptbr_bucketows.wav").read_bytes()
+            up_aud = client.post(
+                "/api/v1/documents/upload",
+                data={"library_id": lib_id, "title": "Audio PT-BR Gate B"},
+                files={"file": ("fala_ptbr_bucketows.wav", wav_bytes, "audio/wav")},
+                headers=_csrf(client),
+            )
+            assert up_aud.status_code == 201, up_aud.text
+            aud_id = up_aud.json()["document"]["id"]
+
+            _wait_doc_ready(client, doc_id)
+            _wait_doc_ready(client, aud_id)
+
+            search_r = client.post(
+                "/api/v1/search",
+                json={"query": "quarentena ClamAV RocksDB", "library_ids": [lib_id], "limit": 5},
+                headers=_csrf(client),
+            )
+            assert search_r.status_code == 200, search_r.text
+            hits = search_r.json().get("hits") or []
+            assert any(h.get("document_id") == doc_id for h in hits), f"Busca sem hit esperado: {hits}"
+
+            chat_r = client.post(
+                "/api/v1/chats",
+                json={"title": "Chat Gate B", "library_ids": [lib_id], "mode": "library_only"},
+                headers=_csrf(client),
+            )
+            assert chat_r.status_code == 201, chat_r.text
+            sess_id = chat_r.json()["id"]
+
+            stream_body = ""
+            with client.stream(
+                "POST",
+                "/api/v1/chats/execute/stream",
+                json={"session_id": sess_id, "question": "O que o protocolo cita sobre quarentena e banco?"},
+                headers=_csrf(client),
+            ) as sse:
+                assert sse.status_code == 200
+                for chunk in sse.iter_text():
+                    stream_body += chunk
+            assert '"type": "done"' in stream_body, f"SSE incompleto: {stream_body[:400]}"
+            assert '"type": "error"' not in stream_body, f"SSE com erro: {stream_body[:400]}"
+
+            # 3. Reinicialização dos containers críticos comprovando persistência real em RocksDB + Vault
+            _run([*compose_args, "restart", "bucketows-db", "bucketows-api"])
+            for _ in range(30):
+                try:
+                    if client.get("/api/config").json().get("dbStatus") == "online":
+                        break
+                except Exception:
+                    pass
+                time.sleep(2.0)
+
+            search_after = client.post(
+                "/api/v1/search",
+                json={"query": "Protocolo Gate B", "library_ids": [lib_id], "limit": 5},
+                headers=_csrf(client),
+            )
+            assert search_after.status_code == 200, search_after.text
+            assert any(h.get("document_id") == doc_id for h in (search_after.json().get("hits") or []))
     finally:
         _run([*compose_args, "down", "-v", "--remove-orphans"], check=False)

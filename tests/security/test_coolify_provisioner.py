@@ -1222,3 +1222,253 @@ def test_inc12_inc13_inc14_inc15_inc17_roundtrip_port_ids_aliases_and_keyring(tm
         for e in validate_env_bundle({**bundle, "OPEN_NOTEBOOK_ENCRYPTION_KEY_ID": "k1", "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS": '{"k1":"outra"}'}, schema)
     )
     assert validate_env_bundle({**bundle, "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS": '{"k0":"val com espaco"}'}, schema) == []
+
+
+def test_stab09_to_stab15_and_stab23_secrets_roundtrip_git_ignore_and_dev_keys(tmp_path: Path) -> None:
+    """Valida escrita pré-protegida Windows/POSIX, git/dockerignore, Compose `$$`, snippets e dev secrets (STAB-09..15, 23)."""
+    import os
+    import shutil
+    import subprocess
+
+    from api.v1.runtime import _load_or_init_dev_secrets
+    from scripts.setup.adapters.docker_compose import generate_compose_env
+    from scripts.setup.environment import format_env_value, write_protected_env_file
+    from scripts.setup.schema import parse_dotenv_text
+    from scripts.setup.secrets import manual_generation_snippet
+
+    schema = load_variables_schema(REPO_ROOT)
+
+    # STAB-09/10: escrita protegida (ACL Windows real via icacls / 0600 POSIX) + recusa dentro de dir rastreado + no-clobber
+    target_env = tmp_path / "secret.env"
+    write_protected_env_file(target_env, "APP_SECRET=abc123\n", overwrite=False)
+    assert target_env.read_text(encoding="utf-8") == "APP_SECRET=abc123\n"
+    if os.name == "nt":
+        icacls = shutil.which("icacls")
+        assert icacls
+        acl_out = subprocess.run([icacls, str(target_env)], capture_output=True, text=True, check=True).stdout.lower()
+        assert "everyone" not in acl_out and "todos" not in acl_out
+
+    with pytest.raises(FileExistsError):
+        write_protected_env_file(target_env, "OVERWRITE=no\n", overwrite=False)
+
+    with pytest.raises(PermissionError, match="diretórios rastreados"):
+        write_protected_env_file(REPO_ROOT / "api" / "forbidden.env", "X=1\n")
+
+    # STAB-11/12: .coolify.generated.env e deploy/private/.env protegidos por Git e .dockerignore
+    for ignored_rel in (".coolify.generated.env", "deploy/private/.env"):
+        gi = subprocess.run(
+            ["git", "check-ignore", "-q", ignored_rel],
+            cwd=str(REPO_ROOT),
+            check=False,
+        )
+        assert gi.returncode == 0, f"{ignored_rel} deveria estar ignorado pelo .gitignore"
+
+    dockerignore_text = (REPO_ROOT / ".dockerignore").read_text(encoding="utf-8")
+    assert ".coolify.generated.env" in dockerignore_text
+    assert "deploy/private" in dockerignore_text
+
+    # STAB-13: snippet manual nunca duplica chaves em .env existente e protege modo 0600 antes da gravação
+    snippet = manual_generation_snippet()
+    assert "deploy/private/.env" in snippet
+    assert 'chmod 600 "$TMP_ENV"' in snippet
+    assert "grep -Ev" in snippet
+    assert "mv -n" in snippet
+
+    # STAB-15: Compose `$$` vs Coolify literal `$`, duplicatas, linhas inválidas e preservação de variáveis desconhecidas
+    compose_dollar = format_env_value('a$b${UNDEFINED} #h "q" \\s', target_format="compose")
+    assert "$$b$${UNDEFINED}" in compose_dollar
+    coolify_dollar = format_env_value('a$b${UNDEFINED} #h "q" \\s', target_format="coolify")
+    assert "$$" not in coolify_dollar and "$b${UNDEFINED}" in coolify_dollar
+
+    parsed_back = parse_dotenv_text(f"APP_SECRET={compose_dollar}\n", unescape_compose_dollar=True)
+    assert parsed_back["APP_SECRET"] == 'a$b${UNDEFINED} #h "q" \\s'
+
+    with pytest.raises(ValueError, match="Chave duplicada"):
+        parse_dotenv_text("A=1\nA=2\n")
+    with pytest.raises(ValueError, match="inválida"):
+        parse_dotenv_text("MALFORMED_LINE_WITHOUT_EQUALS\n")
+
+    bundle, _, dotenv_out = generate_compose_env(
+        mode="update",
+        hardware_profile="cpu",
+        existing_values={
+            **build_env_bundle(
+                mode="new",
+                overrides={
+                    "APP_BASE_URL": "https://stab15.example",
+                    "STORAGE_HOST_ROOT": "/srv/stab15",
+                    "EXPECTED_STORAGE_ID": "stab15-disk",
+                },
+                schema=schema,
+            )[0],
+            "CUSTOM_USER_VAR": "custom-kept-$value",
+        },
+        schema=schema,
+    )
+    assert "CUSTOM_USER_VAR=" in dotenv_out
+    assert parse_dotenv_text(dotenv_out)["CUSTOM_USER_VAR"] == "custom-kept-$value"
+    assert bundle["APP_BASE_URL"] == "https://stab15.example"
+
+    # Valida consumidor real Docker Compose quando disponível no host
+    if shutil.which("docker"):
+        comp_file = tmp_path / "rt.compose.yml"
+        comp_env = tmp_path / "rt.env"
+        comp_file.write_text(
+            "services:\n  app:\n    image: alpine:3.21\n    environment:\n      - RT_VAL=${RT_VAL}\n",
+            encoding="utf-8",
+        )
+        raw_secret = 's$ecret${NO_EXPAND} "dq" \'sq\' \\b #h =e αβγ'
+        comp_env.write_text(f"RT_VAL={format_env_value(raw_secret, target_format='compose')}\n", encoding="utf-8")
+        res = subprocess.run(
+            ["docker", "compose", "--env-file", str(comp_env), "-f", str(comp_file), "config", "--format", "json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
+        rendered_val = json.loads(res.stdout)["services"]["app"]["environment"]["RT_VAL"]
+        assert rendered_val.replace("$$", "$") == raw_secret
+
+    # STAB-23: persistência segura e consistente de chaves dev entre reinicializações (sem constantes fixas)
+    dev_dir = tmp_path / "dev_storage"
+    e1, s1 = _load_or_init_dev_secrets(dev_dir)
+    e2, s2 = _load_or_init_dev_secrets(dev_dir)
+    assert (e1, s1) == (e2, s2)
+    assert len(e1) >= 32 and len(s1) >= 32
+    assert e1 != "dev-local-enc-key-min16" and s1 != "dev-local-session-secret-16"
+
+
+def test_stab16_to_stab21_portability_localhost_coolify_cpu_and_masked_reconciliation(tmp_path: Path) -> None:
+    """Valida quoting portável, compose.coolify.cpu.yml, localhost estrito, produção fail-closed e reconciliação parcial (STAB-16..21)."""
+    from scripts.coolify.configure import (
+        RECONCILE_PARTIAL_FLAGS_MASKED,
+        apply_plan,
+        build_plan,
+        run_preflight,
+    )
+    from scripts.setup.adapters.docker_compose import (
+        render_compose_commands,
+        run_docker_compose_preflight,
+    )
+    from scripts.setup.cli import main as setup_main
+    from scripts.validate_compose import parse_strict_yaml
+
+    # STAB-16: quoting Bash e PowerShell seguro com espaços no caminho
+    space_env = tmp_path / "pasta com espacos" / "meu .env"
+    cmds = render_compose_commands(env_file=space_env, target="production", hardware_profile="cpu")
+    assert "'C:\\Users" in cmds["powershell"]["up"] or "'/tmp" in cmds["powershell"]["up"] or "pasta com espacos" in cmds["up"]
+    assert isinstance(cmds["argv"]["up"], list) and cmds["argv"]["up"][0] == "docker"
+
+    # STAB-17: compose.coolify.cpu.yml sem NVIDIA e build_plan(..., hardware_profile='cpu')
+    coolify_cpu = parse_strict_yaml(REPO_ROOT / "deploy" / "compose.coolify.cpu.yml")
+    assert "deploy" not in coolify_cpu["services"]["bucketows-ollama"]
+
+    # STAB-18: compose.production.localhost.yml não aceita WEB_BIND_HOST para escapar do loopback
+    lh_yaml = parse_strict_yaml(REPO_ROOT / "deploy" / "compose.production.localhost.yml")
+    assert lh_yaml["services"]["bucketows-web"]["ports"] == ["127.0.0.1:${WEB_PORT:-3010}:${WEB_PORT:-3010}"]
+
+    # STAB-19: --target production rejeita arquivo importado contendo APP_ENV=development
+    bad_dev_env = tmp_path / "dev_bad.env"
+    bad_dev_env.write_text("APP_ENV=development\nAPP_BASE_URL=http://dev.local\nSTORAGE_HOST_ROOT=/srv/dev\n", encoding="utf-8")
+    assert (
+        setup_main(
+            [
+                "generate",
+                "--adapter",
+                "compose",
+                "--target",
+                "production",
+                "--config-file",
+                str(bad_dev_env),
+                "--non-interactive",
+                "--output",
+                str(tmp_path / "blocked.env"),
+            ]
+        )
+        == 1
+    )
+    assert any(
+        it.status == "FAIL" and "Contrato de ambiente" in it.label
+        for it in run_docker_compose_preflight(
+            values={"APP_ENV": "development", "STORAGE_HOST_ROOT": "/srv/dev", "CLAMAV_REQUIRED": "false"},
+            target="production",
+            repo_root=REPO_ROOT,
+        )
+    )
+
+    # STAB-20/21: Reconciliação distingue flags confirmadas de conteúdo mascarado por is_shown_once=true + Preview snapshot
+    from scripts.setup.adapters.coolify import CoolifyClient, CoolifyPlanDriftError
+
+    schema = load_variables_schema(REPO_ROOT)
+    app_defaults = load_application_defaults(REPO_ROOT)
+    srv = FakeCoolifyServer()
+    srv.app.update(
+        {
+            "uuid": "app-stab-20",
+            "name": "bucketows-prod",
+            "build_pack": "dockercompose",
+            "base_directory": "/deploy",
+            "docker_compose_location": "/compose.coolify.yml",
+            "git_branch": "main",
+            "git_repository": "https://github.com/ocfcorrea/BucketOWS",
+            "connect_to_docker_network": False,
+        }
+    )
+    srv.app["settings"].update(
+        {
+            "is_auto_deploy_enabled": False,
+            "is_preview_deployments_enabled": False,
+            "is_raw_compose_deployment_enabled": False,
+            "redact_all_env_values_in_logs": True,
+        }
+    )
+    client = CoolifyClient("https://coolify.example", "tok-valid-0123456789", transport=httpx.MockTransport(srv.handler))
+    plan_cpu = build_plan(
+        application=client.get_application("app-stab-20"),
+        remote_envs=client.list_envs("app-stab-20"),
+        mode="new",
+        overrides={
+            "APP_BASE_URL": "https://stab20.example",
+            "STORAGE_HOST_ROOT": "/srv/stab20",
+            "EXPECTED_STORAGE_ID": "stab20-disk",
+        },
+        schema=schema,
+        app_defaults=app_defaults,
+        hardware_profile="cpu",
+    )
+    assert plan_cpu.app_updates.get("docker_compose_location") == "/compose.coolify.cpu.yml"
+    assert len(plan_cpu.resolved_known_values) >= len(INDEPENDENT_CREDENTIAL_NAMES)
+
+    res = apply_plan(client, plan_cpu, dry_run=False)
+    app_secret_state = res["reconciliation"]["env_states"]["APP_SECRET"]
+    assert app_secret_state["state"] == RECONCILE_PARTIAL_FLAGS_MASKED
+    assert app_secret_state["flags_confirmed"] is True
+    assert app_secret_state["content_confirmed"] is False
+    assert "APP_SECRET" in res["masked_value_verification_pending"]
+
+    # Drift se apenas uma variável Preview for alterada entre plan e apply
+    plan_2 = build_plan(
+        application=client.get_application("app-stab-20"),
+        remote_envs=client.list_envs("app-stab-20"),
+        mode="update",
+        overrides={"APP_NAME": "BucketOWS Drift"},
+        schema=schema,
+        app_defaults=app_defaults,
+        hardware_profile="cpu",
+    )
+    srv.envs.append(
+        {"uuid": "prev-1", "key": "APP_SECRET", "value": "x", "is_preview": True, "is_shown_once": False}
+    )
+    with pytest.raises(CoolifyPlanDriftError):
+        apply_plan(client, plan_2, dry_run=False)
+
+    pf_cpu = run_preflight(
+        application=client.get_application("app-stab-20"),
+        remote_envs=srv.envs,
+        schema=schema,
+        app_defaults=app_defaults,
+        repo_root=REPO_ROOT,
+        hardware_profile="cpu",
+    )
+    assert any(it.status == "FAIL" and "Preview" in it.label for it in pf_cpu)

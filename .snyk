@@ -2,10 +2,9 @@
 version: v1.25.1
 ignore: {}
 patch: {}
-# Exclui exclusivamente falsos positivos comprovados em dicionarios i18n e fixtures de teste:
-# - frontend/src/lib/locales/**: rotulos de UI traduzidos (ex.: apiKey, getApiKey)
-# - tests/**: credenciais, URLs e comandos sinteticos intencionais das suites de teste
+# Exclui exclusivamente falsos positivos comprovados nos dicionarios de rotulos i18n da UI
+# (ex.: `apiKey: "Chave da API"` e `getApiKey: "Obter Chave de API"` em locales/*/index.ts).
+# Nenhum diretorio de runtime, teste ou backend e excluido da analise.
 exclude:
   code:
-    - frontend/src/lib/locales/**
-    - tests/**
+    - frontend/src/lib/locales/*/index.ts

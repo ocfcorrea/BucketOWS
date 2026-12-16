@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from typing import List, Optional
 
 from bs4 import BeautifulSoup
 from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
 
 
 class ExtractionError(RuntimeError):
@@ -280,8 +282,16 @@ def extract_document(file_path: Path, fmt: str, *, allow_ocr: bool = True) -> Li
         text = json.dumps(obj, indent=2, ensure_ascii=False)
         return [ExtractedSegment(order=0, content=text)]
     if ext == "xml":
+        max_xml_bytes = int(os.environ.get("MAX_XML_EXTRACT_BYTES", str(20 * 1024 * 1024)))
+        if file_path.stat().st_size > max_xml_bytes:
+            raise ExtractionError(
+                f"Arquivo XML excede o limite de segurança para extração ({max_xml_bytes} bytes)."
+            )
         # Parser XML seguro via defusedxml para bloquear XXE e entity expansion
-        tree = ET.fromstring(file_path.read_text(encoding="utf-8", errors="replace"))
+        try:
+            tree = ET.fromstring(file_path.read_text(encoding="utf-8", errors="replace"))
+        except (DefusedXmlException, ET.ParseError, ValueError) as exc:
+            raise ExtractionError(f"XML inválido ou bloqueado por segurança ({type(exc).__name__}).") from exc
         lines = [t.strip() for t in tree.itertext() if t and t.strip()]
         text = _clean_text("\n".join(lines))
         return [ExtractedSegment(order=0, content=text)] if text else []
