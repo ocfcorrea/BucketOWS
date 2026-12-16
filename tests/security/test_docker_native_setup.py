@@ -310,6 +310,7 @@ def test_preflight_hardware_profiles_new_install_and_remote_probe(tmp_path: Path
         run_docker_config=bool(shutil.which("docker")),
         validation_scope="remote-host",
         remote_host_probe={
+            "storage_root": "/srv/gpu/bucketows",
             "storage_exists": True,
             "storage_is_dir": True,
             "storage_is_symlink": False,

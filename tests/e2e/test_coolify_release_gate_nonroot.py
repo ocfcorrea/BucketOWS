@@ -695,7 +695,20 @@ def test_production_compose_cpu_standalone_14_services_without_coolify(tmp_path:
         # Confirma modelos reais instalados pelo model-init e whisper-init
         ollama_list = _run([*compose_args, "exec", "-T", "bucketows-ollama", "ollama", "list"]).stdout
         assert "qwen2.5:0.5b" in ollama_list and "all-minilm" in ollama_list
-        assert (storage_dir / "models" / "whisper" / "local-tiny" / "SHA256SUMS").is_file()
+        whisper_chk = _run(
+            [
+                *compose_args,
+                "exec",
+                "-T",
+                "bucketows-transcriber",
+                "test",
+                "-f",
+                "/models/whisper/local-tiny/SHA256SUMS",
+            ],
+            cwd=tmp_path,
+            check=False,
+        )
+        assert whisper_chk.returncode == 0, "Modelo Whisper não validado em /models/whisper/local-tiny/SHA256SUMS"
 
         # 2. Fluxo E2E completo através de http://127.0.0.1:23110
         base_url = "http://127.0.0.1:23110"

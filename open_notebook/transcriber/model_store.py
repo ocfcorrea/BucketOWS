@@ -269,25 +269,117 @@ def _default_verify_whisper_load(target_dir: Path) -> None:
     )
 
 
-def _atomic_swap_directory(staging_dir: Path, active_dir: Path) -> None:
-    """Ativa staging_dir em active_dir preservando o diretório anterior íntegro em caso de falha."""
+def _atomic_swap_directory(
+    staging_dir: Path,
+    active_dir: Path,
+    *,
+    post_swap_check: Optional[Callable[[Path], Any]] = None,
+) -> None:
+    """Ativa staging_dir em active_dir mantendo backup anterior até confirmar o novo modelo."""
     if not active_dir.exists():
         os.replace(staging_dir, active_dir)
+        if post_swap_check is not None:
+            try:
+                post_swap_check(active_dir)
+            except BaseException:
+                if active_dir.exists():
+                    failed_dir = active_dir.parent / f".failed-{active_dir.name}-{uuid4().hex}"
+                    try:
+                        os.replace(active_dir, failed_dir)
+                        shutil.rmtree(failed_dir, ignore_errors=True)
+                    except OSError:
+                        pass
+                raise
         return
 
     backup_dir = active_dir.parent / f".previous-{active_dir.name}-{uuid4().hex}"
     os.replace(active_dir, backup_dir)
     try:
         os.replace(staging_dir, active_dir)
+        if post_swap_check is not None:
+            post_swap_check(active_dir)
     except BaseException:
-        # Rollback imediato: restaura o modelo anterior A intacto
+        # Rollback imediato: restaura o modelo anterior A intacto antes de qualquer limpeza
+        if active_dir.exists():
+            broken_dir = active_dir.parent / f".broken-{active_dir.name}-{uuid4().hex}"
+            try:
+                os.replace(active_dir, broken_dir)
+                shutil.rmtree(broken_dir, ignore_errors=True)
+            except OSError:
+                pass
         if not active_dir.exists() and backup_dir.exists():
             try:
                 os.replace(backup_dir, active_dir)
-            except Exception:
+            except OSError:
                 pass
         raise
     shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def recover_interrupted_whisper_swap(
+    *,
+    model_name: str,
+    model_dir: Path | str,
+    revision: Optional[str] = None,
+    require_checksums: bool = True,
+    verify_load: Optional[Callable[[Path], None]] = _default_verify_whisper_load,
+) -> Optional[Path]:
+    """Recupera offline o último modelo válido caso uma promoção anterior tenha sido interrompida entre renomes."""
+    root = Path(model_dir)
+    if not root.is_dir():
+        return None
+    active_dir = root / f"local-{model_name}"
+    resolved_rev = resolve_expected_revision(model_name, revision)
+
+    def _is_valid(candidate: Path, *, match_revision: bool) -> bool:
+        try:
+            validate_local_model_dir(
+                candidate,
+                expected_model_name=model_name,
+                expected_revision=(resolved_rev or None) if match_revision else None,
+                require_checksums=require_checksums,
+                verify_load=verify_load,
+            )
+            return True
+        except WhisperModelIntegrityError:
+            return False
+
+    previous_candidates = sorted(
+        (p for p in root.glob(f".previous-local-{model_name}-*") if p.is_dir()),
+        key=lambda p: p.stat().st_mtime_ns,
+        reverse=True,
+    )
+
+    if active_dir.exists() and _is_valid(active_dir, match_revision=bool(resolved_rev)):
+        for stale in list(previous_candidates) + list(root.glob(f".staging-{model_name}-*")):
+            shutil.rmtree(stale, ignore_errors=True)
+        return active_dir
+
+    chosen: Optional[Path] = None
+    for match_rev in (True, False) if resolved_rev else (False,):
+        for cand in previous_candidates:
+            if _is_valid(cand, match_revision=match_rev):
+                chosen = cand
+                break
+        if chosen is not None:
+            break
+
+    if chosen is not None:
+        corrupt_dir: Optional[Path] = None
+        if active_dir.exists():
+            corrupt_dir = root / f".corrupt-{active_dir.name}-{uuid4().hex}"
+            os.replace(active_dir, corrupt_dir)
+        os.replace(chosen, active_dir)
+        if corrupt_dir is not None:
+            shutil.rmtree(corrupt_dir, ignore_errors=True)
+        for stale in previous_candidates:
+            if stale != chosen and stale.exists():
+                shutil.rmtree(stale, ignore_errors=True)
+        for stale_stg in root.glob(f".staging-{model_name}-*"):
+            shutil.rmtree(stale_stg, ignore_errors=True)
+        return active_dir
+
+    return active_dir if active_dir.exists() else None
 
 
 def prepare_whisper_model(
@@ -301,7 +393,7 @@ def prepare_whisper_model(
     downloader: Optional[Callable[[Path, str, str], None]] = None,
     verify_load: Optional[Callable[[Path], None]] = _default_verify_whisper_load,
 ) -> Path:
-    """Prepara/atualiza modelo Whisper usando staging isolado e ativação atômica."""
+    """Prepara/atualiza modelo Whisper usando staging isolado, ativação atômica e recuperação pós-queda."""
     root = Path(model_dir)
     root.mkdir(parents=True, exist_ok=True)
     active_dir = root / f"local-{model_name}"
@@ -311,6 +403,15 @@ def prepare_whisper_model(
         raise WhisperModelIntegrityError(
             f"WHISPER_MODEL='{model_name}' exige revisão HF fixada em modo estrito (sem ref mutável 'main')."
         )
+
+    # 0. Recupera eventual troca interrompida antes de validar offline ou baixar novamente
+    recover_interrupted_whisper_swap(
+        model_name=model_name,
+        model_dir=root,
+        revision=revision,
+        require_checksums=require_checksums,
+        verify_load=verify_load,
+    )
 
     # 1. Reutilização offline segura: se o modelo ativo já satisfaz integralmente os requisitos (inclusive SHA256SUMS quando exigido), retorna imediatamente.
     try:
@@ -342,8 +443,18 @@ def prepare_whisper_model(
             require_checksums=True,
             verify_load=verify_load,
         )
-        # 3. Ativação atômica somente após validação completa do staging
-        _atomic_swap_directory(staging_dir, active_dir)
+        # 3. Ativação atômica somente após validação completa do staging (preserva backup até confirmar o novo)
+        _atomic_swap_directory(
+            staging_dir,
+            active_dir,
+            post_swap_check=lambda d: validate_local_model_dir(
+                d,
+                expected_model_name=model_name,
+                expected_revision=effective_ref,
+                require_checksums=True,
+                verify_load=verify_load,
+            ),
+        )
         return active_dir
     finally:
         if staging_dir.exists():

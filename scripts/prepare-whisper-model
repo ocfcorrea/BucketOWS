@@ -40,6 +40,7 @@ import uuid
 from open_notebook.transcriber.model_store import (
     WhisperModelIntegrityError,
     prepare_whisper_model,
+    recover_interrupted_whisper_swap,
     resolve_expected_revision,
     validate_local_model_dir,
 )
@@ -95,6 +96,13 @@ if auto_prepare and allow_download:
 
 if not auto_prepare or not allow_download:
     try:
+        recover_interrupted_whisper_swap(
+            model_name=model_name,
+            model_dir=model_dir,
+            revision=revision or None,
+            require_checksums=True,
+            verify_load=_verify_load,
+        )
         validate_local_model_dir(
             active_dir,
             expected_model_name=model_name,
