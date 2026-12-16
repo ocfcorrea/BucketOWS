@@ -5,7 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-- **Hardening pós-varredura Snyk (`Snyk Code` e `Snyk Test`):**
+## [0.1.1-alpha] — 2026-12-16 (`STAB-01`..`STAB-28` — Estabilização Docker-Native, Escopos de Preflight, Gate B Real e Hardening Snyk)
+
+### Security, Reliability & Fixed
+- **Escopos objetivos de preflight e perfis CPU/NVIDIA (`STAB-01`, `STAB-02`):**
+  - `scripts/setup/preflight.py`, `scripts/setup/adapters/docker_compose.py` e `scripts/setup/cli.py`: introduzidos `--validation-scope` (`configuration`, `local-host`, `remote-host`), `--require-host-ready` (exit code `3` / `HOST VALIDATION REQUIRED` sem promover configuração pura para pronta para deploy) e `_check_hardware_profile` validando YAML e `docker compose config --format json` para `cpu` vs. `nvidia`.
+- **CI desacoplada, Gate A+B reais e armazenamento físico (`STAB-03`..`STAB-08`):**
+  - `.github/workflows/ci.yml` e `.github/workflows/e2e-manual.yml`: remoção de dependência oculta em `surrealdb-persistence` e `coolify-deploy-gate`, adição do agregador `release-readiness-gate` (`if: always()`), checagem estrita `git ls-files` para `deploy/private/` e `.coolify.generated.env`, e job manual `docker-native-cpu-e2e` (Gate B).
+  - `scripts/setup/storage.py` e `scripts/init-stack`: classificação de identidade física (`missing|valid|invalid|empty|divergent|inaccessible|duplicate|symlink`), criação exclusiva (`O_CREAT|O_EXCL|O_NOFOLLOW`), validação estrita booleana/numérica e correção do posicionamento de argumentos no `su` do BusyBox via `BKT_PROBE_UID`/`BKT_PROBE_GID` sem fallback para root.
+  - `tests/e2e/test_coolify_release_gate_nonroot.py`: Gate B completo validado contra Docker Desktop real (14 serviços CPU não-root sem Coolify, `PREPARE_MODELS_STRICT=true`, `local-tiny/SHA256SUMS`, `ollama list`, bootstrap, login, upload, áudio PT-BR `fala_ptbr_bucketows.wav`, busca híbrida, SSE chat `"type": "done"` e restart RocksDB).
+- **Segredos pré-ACL atômicos, round-trip `$$` Compose, perfis Coolify/loopback e reconciliação (`STAB-09`..`STAB-21`, `STAB-23`, `STAB-28`):**
+  - `scripts/setup/environment.py`, `schema.py`, `secrets.py`, `api/v1/runtime.py`, `.gitignore`, `.dockerignore` e `deploy/private/.gitkeep`: DACL `icacls` aplicada ao arquivo temporário vazio antes de gravar credenciais no Windows, escrita sem sobrescrita (`overwrite=False` com `os.link` atômico), escape/desescape fiel de `$`/`$$` entre Compose e Coolify, preservação de variáveis desconhecidas, correção de `manual_generation_snippet()` para `deploy/private/.env`, persistência atômica `0600` de segredos dev no `STORAGE_ROOT` não-prod (`_load_or_init_dev_secrets`) e bloqueio contra escrita dentro de diretórios rastreados.
+  - `deploy/compose.coolify.cpu.yml`, `deploy/compose.production.localhost.yml`, `deploy/compose.production.bind-interface.yml` e `scripts/validate_compose.py`: suporte explícito Coolify CPU sem NVIDIA, binding estrito em `127.0.0.1` no `localhost.yml` separado de `bind-interface.yml`, comandos multiplataforma POSIX/PowerShell/`argv` com `shlex.quote`, e reconciliação Coolify verificando `flags_confirmed` vs. `content_confirmed`, `Preview`, `fqdn`, duplicatas e preservação de backups antes do lock `is_shown_once`.
+- **Hardening pós-varredura Snyk e fronteiras (`STAB-22`, `STAB-24`, `STAB-25`):**
+  - `.snyk` reduzido exclusivamente a `frontend/src/lib/locales/*/index.ts` (removendo exclusão de `tests/**`), mantendo `0` alertas High/Medium em `snyk code test --severity-threshold=medium`.
+  - `docker/transcriber.Dockerfile` + `open_notebook/processing/extractors.py` + `tests/security/test_stab24_security_boundaries.py`: `defusedxml==0.7.1`, `MAX_XML_EXTRACT_BYTES`, testes XXE/Billion Laughs, allowlist SQLi em `notebooks.py`, contenção de cleanup em `sources.py` e verificação de ausência de rotas legadas/Swagger em `create_bucketows_app` produção.
+- **Hardening anterior da varredura Snyk (`Snyk Code` e `Snyk Test`):**
   - `api/v1/runtime.py`: substituídos os fallbacks fixos de desenvolvimento/teste (`OPEN_NOTEBOOK_ENCRYPTION_KEY` e `SESSION_SECRET`) por tokens gerados dinamicamente com `secrets.token_hex(32)` (preservando a falha fechada obrigatória em `production`/`prod`/`staging`).
   - `open_notebook/processing/extractors.py` + `pyproject.toml`: substituído `xml.etree.ElementTree` por `defusedxml.ElementTree` para bloquear XXE e entity expansion na extração de `.xml`.
   - `frontend/src/components/ui/mermaid-block.tsx` (+ teste): bloqueio explícito de todos os esquemas `data:*` em atributos de URL durante a sanitização de SVGs Mermaid.

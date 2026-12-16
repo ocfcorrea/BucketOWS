@@ -11,7 +11,7 @@ Todos os inicializadores são autocontidos (embutem seus scripts nas imagens via
 
 ## 2. Pré-requisitos no Servidor
 
-- Docker Engine `24+` com plugin `docker compose` v2+.
+- Docker Engine `24+` com plugin **`docker compose` `>= 2.24.0`** (obrigatório para suporte a tags YAML `!reset` e `!override`).
 - Diretório dedicado persistente configurado em `STORAGE_HOST_ROOT` (ex.: `/srv/bucketows/storage`).
 - Proxy reverso HTTPS externo encaminhando **apenas** para `bucketows-web:3010` ([Reverse Proxy](reverse-proxy.md)).
 - Opcional para perfil GPU: NVIDIA Container Toolkit ([Perfil NVIDIA GPU](nvidia.md)).
@@ -26,30 +26,36 @@ Todos os inicializadores são autocontidos (embutem seus scripts nas imagens via
      | sudo tee /srv/bucketows/storage/.bucketows-storage-identity >/dev/null
    sudo chmod 640 /srv/bucketows/storage/.bucketows-storage-identity
    ```
-2. **Gerar `.env` e os `11` segredos independentes** (na estação administrativa ou servidor com `uv`/Python, ou manualmente via [Segredos](secrets.md)):
+2. **Gerar `deploy/private/.env` e os `11` segredos independentes** (na estação administrativa ou servidor com `uv`/Python, ou manualmente via [Segredos](secrets.md)):
    ```bash
    uv run python scripts/setup/cli.py generate \
      --adapter compose --target production --hardware cpu --mode new \
      --base-url https://bucket.example.com \
      --storage-root /srv/bucketows/storage \
      --expected-storage-id "$STORAGE_ID" \
-     --output .env
+     --output deploy/private/.env
    ```
 3. **Executar preflight antes de subir:**
+   - Na estação administrativa ou CI (`--validation-scope configuration`): valida schema, regras, segredos e Compose sem tocar o disco local.
+   - No servidor de destino (`--validation-scope local-host`): comprova diretório físico, mountpoint, identidade, permissões, espaço livre, Docker Engine e (quando NVIDIA) GPU:
    ```bash
-   uv run python scripts/setup/cli.py preflight --env-file .env --target production --hardware cpu --check-docker-config
+   # Na estação administrativa:
+   uv run python scripts/setup/cli.py preflight --env-file deploy/private/.env --target production --hardware cpu --validation-scope configuration --check-docker-config
+
+   # No servidor Linux destino (com --require-host-ready retorna código 3 se host não estiver pronto):
+   uv run python scripts/setup/cli.py preflight --env-file deploy/private/.env --target production --hardware cpu --validation-scope local-host --require-host-ready --check-docker-config
    ```
 4. **Subir a stack com `--env-file` explícito:**
    ```bash
    # Perfil CPU (padrão sem GPU):
-   docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
+   docker compose --env-file deploy/private/.env -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
 
    # Perfil NVIDIA GPU:
-   docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
+   docker compose --env-file deploy/private/.env -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
    ```
 5. **Verificar inicializadores e saúde dos serviços:**
    ```bash
-   docker compose --env-file .env -f deploy/compose.production.yml ps -a
+   docker compose --env-file deploy/private/.env -f deploy/compose.production.yml ps -a
    ```
    Confirme que os `4` inicializadores terminaram com código `0` e os `10` serviços permanentes estão `healthy`.
 6. **Concluir o primeiro acesso:** acesse `https://seu-dominio/login` e crie o 1º Superadministrador informando o `BOOTSTRAP_TOKEN`.

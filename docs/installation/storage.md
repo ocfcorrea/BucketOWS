@@ -12,6 +12,8 @@ findmnt -T /srv/bucketows/storage
 df -h /srv/bucketows/storage
 ```
 
+> **Importante:** Uma montagem distinta de `/` no `mountinfo` ou `findmnt` **não comprova isoladamente** que o disco físico esperado está montado (ex.: uma subpasta tmpfs/overlay ou outro volume montado no mesmo caminho). A validação física completa exige sempre a combinação **mountpoint dedicado + `.bucketows-storage-identity` íntegro + `EXPECTED_STORAGE_ID` correspondente + espaço livre suficiente**, verificáveis no servidor destino via `uv run python scripts/setup/cli.py preflight --env-file .env --validation-scope local-host`.
+
 - **Espaço mínimo configurado por padrão:** `MIN_FREE_SPACE_MB=1024` no Compose (`2048` MB recomendado para 1º boot + modelos).
 - **Dimensionamento típico:** reserve ao menos `10–25 GB` livres para imagens/modelos Ollama (`gemma4:e2b-it-qat`, `embeddinggemma`), Faster Whisper (`small`), base ClamAV, RocksDB do SurrealDB e cofre de documentos.
 
@@ -28,11 +30,15 @@ sudo chmod 640 /srv/bucketows/storage/.bucketows-storage-identity
 echo "Configure no .env: STORAGE_HOST_ROOT=/srv/bucketows/storage e EXPECTED_STORAGE_ID=$STORAGE_ID"
 ```
 
-Ou via CLI do assistente (apenas mediante `--authorize` explícito, preservando identidades já válidas):
+Ou via CLI do assistente no host destino (apenas mediante `--authorize` explícito; utiliza criação exclusiva e nunca sobrescreve uma identidade já existente, mesmo vazia ou inválida):
 
 ```bash
-uv run python scripts/setup/cli.py storage --storage-root /srv/bucketows/storage --init-identity --authorize
+uv run python scripts/setup/cli.py storage --storage-root /srv/bucketows/storage --init-identity --authorize --min-free-space-mb 2048
 ```
+
+Estados possíveis auditados por `inspect_storage` e `bucketows-init`:
+- `valid`: arquivo regular (sem symlink/hardlink), `BUCKETOWS_STORAGE_ID` único e igual a `EXPECTED_STORAGE_ID`.
+- `missing` / `empty` / `invalid` / `divergent` / `duplicate` / `symlink` / `inaccessible`: falham fechado sem criação automática nem substituição silenciosa.
 
 ## 3. Permissões, Redeploys e Recuperação
 
