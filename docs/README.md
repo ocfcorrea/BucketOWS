@@ -9,8 +9,12 @@ Bem-vindo à documentação oficial do **BucketOWS** (`pt-BR`).
 - [Primeiro Acesso e Criação do Superadministrador](getting-started/first-access.md)
 
 ## Instalação e Implantação
+- [Implantação Oficial em Produção (Docker Engine + Docker Compose)](installation/docker-compose.md)
+- [Perfil CPU (Sem GPU Dedicada)](installation/cpu.md) · [Perfil NVIDIA GPU](installation/nvidia.md)
+- [Geração de Segredos](installation/secrets.md) · [Armazenamento Persistente](installation/storage.md) · [Proxy Reverso e HTTPS](installation/reverse-proxy.md)
+- [Matriz de Compatibilidade](installation/compatibility-matrix.md) · [Troubleshooting](installation/troubleshooting.md)
+- [Integração Opcional: Coolify](installation/coolify.md) ([Guia Detalhado](DEPLOYMENT-COOLIFY.md))
 - [Ambiente Local no Docker Desktop (Windows/Linux)](installation/docker-desktop.md)
-- [Implantação em Produção no Coolify](DEPLOYMENT-COOLIFY.md)
 - [Backup e Restauração (3-2-1 com Restic)](BACKUP-RESTORE.md)
 - [Manual Operacional e Incidentes](OPERATIONS.md)
 

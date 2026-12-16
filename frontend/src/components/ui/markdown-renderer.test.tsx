@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { renderToString } from 'react-dom/server'
 
 import { useThemeStore } from '@/lib/stores/theme-store'
+import { MAX_SYNTAX_HIGHLIGHT_CHARS, resolvePrismLanguage } from '@/lib/utils/prism-languages'
 
 import { MarkdownRenderer } from './markdown-renderer'
 import { SETTLE_DELAY_MS } from './mermaid-block'
@@ -286,7 +288,7 @@ describe('MarkdownRenderer citations', () => {
     )
 
     expect(container.querySelector('a')).toBeNull()
-    expect(container.querySelector('button')).toBeNull()
+    expect(container.querySelector('button:not([data-testid="copy-code-btn"])')).toBeNull()
     expect(container.textContent).toContain('source:Wikipedia')
     expect(container.textContent).toContain('note:important')
   })
@@ -307,7 +309,7 @@ describe('MarkdownRenderer citations', () => {
       </MarkdownRenderer>
     )
 
-    expect(container.querySelector('button')).toBeNull()
+    expect(container.querySelector('button:not([data-testid="copy-code-btn"])')).toBeNull()
     expect(container.textContent?.match(/\[source:abc123\]/g)).toHaveLength(2)
   })
 
@@ -357,5 +359,151 @@ describe('MarkdownRenderer citations', () => {
     // that never had one.
     expect(link?.getAttribute('target')).toBeNull()
     expect(link?.getAttribute('rel')).toBeNull()
+  })
+})
+
+describe('MarkdownRenderer STAB-25 (linguagens, SSR, segurança e limites)', () => {
+  const LANGUAGE_SAMPLES: Array<[string, string]> = [
+    ['bash', 'echo "ok" && ls -la'],
+    ['sh', 'export PORT=3010'],
+    ['shell', 'echo $HOME'],
+    ['c', 'int main(void) { return 0; }'],
+    ['cpp', 'std::vector<int> v{1, 2};'],
+    ['c++', 'auto x = 42;'],
+    ['csharp', 'public class Foo { public int X => 1; }'],
+    ['c#', 'var items = new[] { 1, 2 };'],
+    ['css', '.card { color: #2563eb; }'],
+    ['diff', '--- a/file\n+++ b/file\n+added'],
+    ['docker', 'FROM node:22-slim\nRUN npm ci'],
+    ['dockerfile', 'USER 10001:10001'],
+    ['go', 'func main() { println("ok") }'],
+    ['java', 'public static void main(String[] args) {}'],
+    ['javascript', 'const fn = (a) => a + 1;'],
+    ['js', 'const total = 10;'],
+    ['json', '{"status": "ok", "count": 1}'],
+    ['jsx', 'const el = <div className="a">ok</div>'],
+    ['kotlin', 'fun main() { val x = 1 }'],
+    ['markdown', '# Titulo\n**negrito**'],
+    ['html', '<div class="box">BucketOWS</div>'],
+    ['xml', '<doc><item>ok</item></doc>'],
+    ['php', '<?php echo "BucketOWS"; ?>'],
+    ['python', 'def soma(a, b):\n    return a + b'],
+    ['py', 'x = [i for i in range(3)]'],
+    ['r', 'df <- data.frame(x = 1:3)'],
+    ['ruby', 'def hello; puts "ok"; end'],
+    ['rust', 'fn main() { let x: i32 = 1; }'],
+    ['sql', 'SELECT id, name FROM library WHERE active = true;'],
+    ['swift', 'let greeting = "Olá"'],
+    ['tsx', 'export const App = (): JSX.Element => <main />'],
+    ['typescript', 'interface User { id: string }'],
+    ['ts', 'type Role = "admin" | "reader"'],
+    ['yaml', 'services:\n  api:\n    port: 5055'],
+    ['yml', 'enabled: true'],
+  ]
+
+  it.each(LANGUAGE_SAMPLES)(
+    'destaca sintaxe para linguagem/alias suportado: %s',
+    (lang, sample) => {
+      const resolved = resolvePrismLanguage(lang)
+      expect(resolved).not.toBe('text')
+      const { container } = render(
+        <MarkdownRenderer>{`\`\`\`${lang}\n${sample}\n\`\`\``}</MarkdownRenderer>
+      )
+      expect(container.querySelector('pre code')).not.toBeNull()
+      expect(container.querySelectorAll('span[class*="token"]').length).toBeGreaterThan(0)
+    }
+  )
+
+  it('renderiza em SSR sem erros, preserva indentação, overflow horizontal, temas e botão Copiar', async () => {
+    const sample = '```python\ndef fn():\n    return "olá áéíóú"\n```'
+    const htmlSsr = renderToString(<MarkdownRenderer>{sample}</MarkdownRenderer>)
+    expect(htmlSsr).toContain('whitespace-pre')
+    expect(htmlSsr).toContain('return')
+
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.assign(navigator, { clipboard: { writeText } })
+
+    act(() => useThemeStore.getState().setTheme('dark'))
+    const { container } = render(<MarkdownRenderer>{sample}</MarkdownRenderer>)
+    const pre = container.querySelector('pre')
+    expect(pre?.className).toContain('whitespace-pre')
+    expect(pre?.className).toContain('overflow-x-auto')
+    expect(pre?.textContent).toContain('    return')
+
+    const copyBtn = screen.getByRole('button', { name: 'Copiar código' })
+    fireEvent.click(copyBtn)
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('def fn():\n    return "olá áéíóú"'))
+    expect(screen.getByRole('button', { name: 'Código copiado' })).toBeInTheDocument()
+
+    act(() => useThemeStore.getState().setTheme('light'))
+    expect(container.querySelector('pre')).not.toBeNull()
+  })
+
+  it('renderiza blocos sem linguagem, listas, tabelas, citações, KaTeX, streaming incompleto e blocos gigantes sem travamento', () => {
+    const huge = 'x\n'.repeat(Math.ceil((MAX_SYNTAX_HIGHLIGHT_CHARS + 500) / 2))
+    const md = [
+      '| Col | Val |',
+      '| --- | --- |',
+      '| A | 1 |',
+      '',
+      '- item 1',
+      '> citação',
+      '',
+      'Fórmula: $E = mc^2$',
+      '',
+      '```',
+      'texto sem linguagem',
+      '```',
+      '',
+      '```python',
+      'def streaming_incompleto():',
+      '    return 1',
+    ].join('\n')
+
+    const { container } = render(<MarkdownRenderer>{md}</MarkdownRenderer>)
+    expect(container.querySelector('table')).not.toBeNull()
+    expect(container.querySelector('blockquote')).not.toBeNull()
+    expect(container.querySelector('.katex')).not.toBeNull()
+    expect(container.textContent).toContain('texto sem linguagem')
+    expect(container.textContent).toContain('streaming_incompleto')
+
+    const start = performance.now()
+    const { container: hugeContainer } = render(
+      <MarkdownRenderer>{`\`\`\`python\n${huge}\n\`\`\``}</MarkdownRenderer>
+    )
+    const elapsedMs = performance.now() - start
+    expect(elapsedMs).toBeLessThan(2000)
+    // Acima de MAX_SYNTAX_HIGHLIGHT_CHARS evita tokenização síncrona Prism
+    expect(hugeContainer.querySelectorAll('span[class*="token"]').length).toBe(0)
+    expect(hugeContainer.querySelector('pre code')).not.toBeNull()
+  })
+
+  it('bloqueia scripts, URLs perigosas e imagens externas não autorizadas em Markdown', () => {
+    const dirty = [
+      '<script>window.__xss = 1</script>',
+      '<iframe src="https://evil.invalid"></iframe>',
+      '<img src="x" onerror="window.__xss = 2">',
+      '[x](javascript:alert(1))',
+      '[v](vbscript:msgbox(1))',
+      '[d](data:text/html,<script>alert(1)</script>)',
+      '![ext](https://evil.invalid/pixel.png)',
+      '![svg](data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=)',
+      '![local](/branding/logo.svg)',
+    ].join('\n\n')
+
+    const { container } = render(<MarkdownRenderer>{dirty}</MarkdownRenderer>)
+    expect(container.querySelector('script')).toBeNull()
+    expect(container.querySelector('iframe')).toBeNull()
+    const anchors = Array.from(container.querySelectorAll('a'))
+    for (const a of anchors) {
+      const href = (a.getAttribute('href') || '').toLowerCase()
+      expect(href).not.toContain('javascript:')
+      expect(href).not.toContain('vbscript:')
+      expect(href).not.toContain('data:')
+    }
+    const imgs = Array.from(container.querySelectorAll('img'))
+    expect(imgs).toHaveLength(1)
+    expect(imgs[0].getAttribute('src')).toBe('/branding/logo.svg')
+    expect(container.textContent).toContain('[Imagem não autorizada bloqueada: ext]')
   })
 })

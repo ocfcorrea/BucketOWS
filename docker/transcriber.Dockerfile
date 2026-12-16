@@ -19,6 +19,7 @@ RUN python -m venv /app/.venv \
     cryptography==50.0.0 \
     pyotp==2.12.5 \
     beautifulsoup4==4.14.3 \
+    defusedxml==0.7.1 \
     python-dotenv==1.2.2 \
     surrealdb==1.0.8 \
     loguru==0.7.3

@@ -4,11 +4,11 @@
 
 ```mermaid
 flowchart TB
-    Internet(["Internet / HTTPS"]) --> Proxy["Proxy Reverso Coolify (porta única 3010)"]
+    Internet(["Internet / HTTPS"]) --> Proxy["Proxy Reverso HTTPS (Traefik / Nginx / Caddy / Coolify opcional)"]
     Proxy --> Web["bucketows-web (Next.js 16 · :3010)"]
     Web -->|rede web-api| API["bucketows-api (FastAPI /api/v1)"]
     API -->|bucketows-db-net| DB[("bucketows-db (SurrealDB v2)")]
-    API -->|bucketows-ai-net| Ollama["bucketows-ollama (Ollama / T1000)"]
+    API -->|bucketows-ai-net| Ollama["bucketows-ollama (Ollama · CPU / NVIDIA GPU)"]
     API -->|bucketows-scan-net| ClamAV["bucketows-clamav (TCP 3310)"]
     API -->|fila persistente| Worker["bucketows-worker (Extração / OCR / Embeddings)"]
     API -->|fila persistente| Transcriber["bucketows-transcriber (FFmpeg + Faster Whisper)"]

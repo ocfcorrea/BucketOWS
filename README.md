@@ -23,7 +23,11 @@
     <img src="https://img.shields.io/badge/TypeScript-5-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
     <img src="https://img.shields.io/badge/SurrealDB-v2.7.0-FF00A0?style=flat-square" alt="SurrealDB v2.7.0" />
     <img src="https://img.shields.io/badge/Ollama-Local%20AI-06B6D4?style=flat-square" alt="Ollama Local AI" />
-    <img src="https://img.shields.io/badge/Docker%20%26%20Coolify-Ready-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker & Coolify" />
+    <img src="https://img.shields.io/badge/Docker%20Native-First-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Native First" />
+    <img src="https://img.shields.io/badge/Docker%20Compose-Production-1D63ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose Production" />
+    <img src="https://img.shields.io/badge/CPU-Supported-10B981?style=flat-square" alt="CPU Supported" />
+    <img src="https://img.shields.io/badge/NVIDIA%20GPU-Optional-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="NVIDIA GPU Optional" />
+    <img src="https://img.shields.io/badge/Coolify-Compatible-6B4FBB?style=flat-square" alt="Coolify Compatible" />
     <img src="https://img.shields.io/badge/Privacy-Local--First-10B981?style=flat-square" alt="Privacy First" />
   </p>
 
@@ -104,11 +108,11 @@ O BucketOWS desacopla interface, API, workers de processamento, banco de dados, 
 
 ```mermaid
 flowchart LR
-    U["Navegador (HTTPS)"] --> P["Proxy Reverso Coolify"]
+    U["Navegador (HTTPS)"] --> P["Proxy Reverso HTTPS (Traefik / Nginx / Caddy / Coolify opcional)"]
     P --> W["bucketows-web (Next.js 16 · :3010)"]
     W -->|"rede edge-net"| A["bucketows-api (FastAPI · :5055)"]
     A -->|"bucketows-db-net (internal)"| D[("bucketows-db · SurrealDB v2.7.0")]
-    A -->|"bucketows-ai-net (internal)"| O["bucketows-ollama (GPU / CPU)"]
+    A -->|"bucketows-ai-net (internal)"| O["bucketows-ollama (CPU / NVIDIA GPU)"]
     A -->|"bucketows-scan-net (internal)"| C["bucketows-clamav (:3310)"]
     A -->|"bucketows-egress-net"| E["bucketows-egress (Allowlist + DLP)"]
     WK["bucketows-worker (Docs/OCR/MOBI)"] --> D
@@ -141,15 +145,45 @@ docker compose -p bucketows-dev -f deploy/compose.development.yml up -d
 
 Acesse `http://localhost:3010` (ou a porta configurada em `WEB_PORT`) após concluir o bootstrap inicial. Passo a passo completo em [docs/getting-started/quickstart.md](docs/getting-started/quickstart.md) e [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md).
 
-### Produção Self-Hosted (Coolify)
+### Produção Self-Hosted (Método Principal — Docker Engine + Docker Compose)
 
-O arquivo oficial [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) provisiona toda a stack integrada (`web`, `api`, `worker`, `transcriber`, `db`, `db-migrate`, `init`, `model-init`, `whisper-init`, `ollama`, `clamav`, `clamav-updater`, `egress` e `backup`), expondo exclusivamente `bucketows-web` via proxy HTTPS.
+O BucketOWS é **Docker-Native First** (`DEC-058`): basta qualquer servidor Linux com Docker Engine + Docker Compose v2 — **sem exigir Coolify, Kubernetes ou orquestradores externos**. Os arquivos [`deploy/compose.production.yml`](deploy/compose.production.yml) + perfis [`compose.production.cpu.yml`](deploy/compose.production.cpu.yml) ou [`compose.production.nvidia.yml`](deploy/compose.production.nvidia.yml) provisionam os 14 serviços autocontidos (`init`, `model-init`, `whisper-init`, `db-migrate`, `db`, `api`, `web`, `worker`, `transcriber`, `ollama`, `clamav`, `clamav-updater`, `egress` e `backup`).
 
-1. Monte o armazenamento persistente dedicado no host e crie o arquivo sentinela de identidade física do disco.
-2. Preencha os segredos independentes no Coolify conforme [`.env.example`](.env.example).
-3. Implante [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) e finalize o primeiro acesso via `/login` com `BOOTSTRAP_TOKEN`.
+```bash
+# 1. Confirme a montagem dedicada (TARGET != '/') e ajuste acesso para o operador executar o provisionador
+sudo mkdir -p /srv/bucketows/storage
+findmnt -T /srv/bucketows/storage
+sudo chown "$(id -u)":"$(id -g)" /srv/bucketows/storage && sudo chmod 750 /srv/bucketows/storage
 
-Instruções detalhadas e checklist de produção: [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
+# 2. Crie a identidade física exclusivamente via provisionador (falha se já existir ou não for montagem dedicada)
+uv run python scripts/setup/cli.py storage \
+  --storage-root /srv/bucketows/storage --init-identity --require-dedicated-mount --authorize
+STORAGE_ID="$(grep -m1 '^BUCKETOWS_STORAGE_ID=' /srv/bucketows/storage/.bucketows-storage-identity | cut -d= -f2)"
+
+# 3A. Gere deploy/private/.env com os 11 segredos para perfil CPU (ou preserve os atuais com --mode update)
+uv run python scripts/setup/cli.py generate --adapter compose --target production --hardware cpu --mode new --base-url https://bucket.example.com --storage-root /srv/bucketows/storage --expected-storage-id "$STORAGE_ID" --output deploy/private/.env
+
+# 3B. Ou gere deploy/private/.env para perfil NVIDIA GPU (exige NVIDIA Container Toolkit no host)
+uv run python scripts/setup/cli.py generate --adapter compose --target production --hardware nvidia --mode new --base-url https://bucket.example.com --storage-root /srv/bucketows/storage --expected-storage-id "$STORAGE_ID" --output deploy/private/.env
+
+# 4. Execute preflight no host de destino (garante código 0 com --require-host-ready; leitura de .bucketows-storage-identity)
+uv run python scripts/setup/cli.py preflight --env-file deploy/private/.env --target production --hardware cpu --validation-scope local-host --require-host-ready --check-docker-config
+
+# 5A. Suba em modo CPU (proxy reverso em rede Docker externa)
+docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
+
+# 5B. Ou suba em modo CPU com proxy reverso rodando diretamente no host (publica apenas 127.0.0.1:3010)
+docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml -f deploy/compose.production.localhost.yml up -d --build
+
+# 5C. Ou suba em modo NVIDIA GPU (com proxy externo ou acrescente -f deploy/compose.production.localhost.yml para proxy no host)
+docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
+```
+
+Publique apenas `bucketows-web:3010` atrás do seu proxy reverso HTTPS (`Traefik`, `Nginx`, `Caddy` ou `Apache`) e finalize o primeiro acesso em `/login` com `BOOTSTRAP_TOKEN`. Veja o passo a passo completo em [docs/installation/docker-compose.md](docs/installation/docker-compose.md), [Perfis CPU / NVIDIA](docs/installation/cpu.md) e [Proxy Reverso](docs/installation/reverse-proxy.md).
+
+### Integração Opcional: Coolify
+
+Caso você já gerencie seu servidor pelo **Coolify**, utilize [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) (equivalente 1:1 verificado contra `compose.production.yml` + perfil `nvidia`) junto ao adaptador [`scripts/setup/cli.py --adapter coolify`](docs/installation/coolify.md) (`scripts/coolify/configure.py` preservado para compatibilidade). Consulte [docs/installation/coolify.md](docs/installation/coolify.md) e [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
 
 ---
 
@@ -157,7 +191,7 @@ Instruções detalhadas e checklist de produção: [docs/DEPLOYMENT-COOLIFY.md](
 
 | Categoria | Detalhes | Referência |
 |---|---|---|
-| **Hardware de Referência** | Linux + Docker/Coolify + NVIDIA T1000 (`4 GB VRAM`, 1 modelo ativo por vez, Whisper em CPU) ou CPU apenas | [Requisitos](docs/getting-started/requirements.md) |
+| **Hardware e Plataformas** | Linux + Docker Engine/Compose v2 (`CPU` padrão ou `NVIDIA GPU` opcional; Whisper em CPU) · integração opcional Coolify | [Requisitos](docs/getting-started/requirements.md) · [Matriz](docs/installation/compatibility-matrix.md) |
 | **Documentos e Mídia** | PDF, DOCX, XLSX, ODT, EPUB, MOBI (sem DRM), HTML, MD, CSV/JSON/XML, áudio e vídeo | [Formatos Suportados](docs/reference/supported-formats.md) |
 | **IA Local e Externa** | Ollama (`OLLAMA_NO_CLOUD=1`) e Faster Whisper locais; provedores cloud bloqueados por padrão | [Provedores de IA](docs/AI-PROVIDERS.md) |
 | **Backup e Recuperação** | Restic criptografado + manifesto SHA-256 + trava coordenada de banco e arquivos | [Backup e Restore](docs/BACKUP-RESTORE.md) |
@@ -168,8 +202,8 @@ Instruções detalhadas e checklist de produção: [docs/DEPLOYMENT-COOLIFY.md](
 
 Toda a documentação técnica e operacional está organizada em [`docs/`](docs/README.md) (em `pt-BR`):
 
-- **Começando:** [Introdução](docs/getting-started/introduction.md) · [Quickstart](docs/getting-started/quickstart.md) · [Docker Desktop](docs/installation/docker-desktop.md) · [Primeiro Acesso](docs/getting-started/first-access.md)
-- **Implantação e Operação:** [Coolify](docs/DEPLOYMENT-COOLIFY.md) · [Variáveis de Ambiente](docs/reference/environment-variables.md) · [Backup e Restauração](docs/BACKUP-RESTORE.md) · [Manual Operacional](docs/OPERATIONS.md)
+- **Começando:** [Introdução](docs/getting-started/introduction.md) · [Quickstart](docs/getting-started/quickstart.md) · [Docker Compose (Produção)](docs/installation/docker-compose.md) · [Docker Desktop](docs/installation/docker-desktop.md) · [Primeiro Acesso](docs/getting-started/first-access.md)
+- **Implantação e Operação:** [Perfil CPU](docs/installation/cpu.md) · [Perfil NVIDIA](docs/installation/nvidia.md) · [Armazenamento](docs/installation/storage.md) · [Segredos](docs/installation/secrets.md) · [Proxy Reverso](docs/installation/reverse-proxy.md) · [Coolify (Opcional)](docs/installation/coolify.md) · [Matriz de Compatibilidade](docs/installation/compatibility-matrix.md) · [Troubleshooting](docs/installation/troubleshooting.md) · [Variáveis de Ambiente](docs/reference/environment-variables.md) · [Backup e Restauração](docs/BACKUP-RESTORE.md) · [Manual Operacional](docs/OPERATIONS.md)
 - **Arquitetura e Segurança:** [Arquitetura](docs/ARCHITECTURE.md) · [Banco de Dados](docs/DATABASE.md) · [RAG Isolado](docs/RAG.md) · [Modelagem de Ameaças](docs/THREAT-MODEL.md) · [Controles de Segurança](docs/SECURITY.md) · [Riscos](docs/RISKS.md)
 - **Qualidade e Referência:** [API `/api/v1`](docs/api/overview.md) · [Testes e Evidências](docs/TESTING.md) · [Roadmap](docs/ROADMAP.md) · [Changelog](CHANGELOG.md) · [FAQ](docs/FAQ.md)
 
@@ -200,7 +234,7 @@ Consulte [docs/TESTING.md](docs/TESTING.md) e [CONTRIBUTING.md](CONTRIBUTING.md)
 ## Status do Projeto e Limitações Conhecidas
 
 - O BucketOWS encontra-se em estágio **Alpha (`0.1.1-alpha`)**: as suítes de segurança, concorrência SurrealDB, RAG local em CPU, transcrição offline em `pt-BR`, browser E2E e restauração integral em stack Docker isolada foram validadas localmente.
-- A homologação conjunta no servidor-alvo Coolify com GPU dedicada **NVIDIA T1000 (4 GB VRAM)** (`gemma4:e2b-it-qat` + `embeddinggemma`), OpenBao operacional, Google OIDC em HTTPS e destino off-site 3-2-1 permanece pendente para o ambiente de destino.
+- A homologação em servidor dedicado com GPU **NVIDIA T1000 (4 GB VRAM)** (`gemma4:e2b-it-qat` + `embeddinggemma`), OpenBao operacional, Google OIDC em HTTPS, Coolify em ambiente real e destino off-site 3-2-1 permanece pendente para o ambiente de destino.
 - Arquivos protegidos por DRM não são convertidos nem indexados.
 
 ---

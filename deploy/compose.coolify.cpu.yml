@@ -1,0 +1,551 @@
+# BucketOWS — Integração Opcional Coolify (Perfil CPU sem reserva de GPU NVIDIA)
+# Gerado de forma equivalente 1:1 a partir de `deploy/compose.production.yml`.
+# Requer Docker Compose >= 2.24.0 no servidor destino. Para GPU NVIDIA utilize `/compose.coolify.yml`.
+
+services:
+  bucketows-init:
+    build:
+      context: ..
+      dockerfile: docker/init.Dockerfile
+    environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
+      - APP_ENV=${APP_ENV:-production}
+      - REQUIRE_DEDICATED_MOUNT=${REQUIRE_DEDICATED_MOUNT:-true}
+      - MIN_FREE_SPACE_MB=${MIN_FREE_SPACE_MB:-1024}
+      - EXPECTED_STORAGE_ID=${EXPECTED_STORAGE_ID:-}
+    volumes:
+      - type: bind
+        source: ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}
+        target: /storage-root
+        bind:
+          create_host_path: false
+    restart: "no"
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - DAC_READ_SEARCH
+      - FOWNER
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+
+  bucketows-db:
+    image: surrealdb/surrealdb:v2.7.0
+    command:
+      - start
+      - --log
+      - ${SURREAL_LOG_LEVEL:-info}
+      - --user
+      - ${SURREAL_ROOT_USER:?Defina SURREAL_ROOT_USER}
+      - --pass
+      - ${SURREAL_ROOT_PASSWORD:?Defina SURREAL_ROOT_PASSWORD}
+      - rocksdb:/mydata/bucketows.db
+    user: "10001:10001"
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/database:/mydata
+    networks:
+      - bucketows-db-net
+    depends_on:
+      bucketows-init:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/surreal", "isready", "--conn", "http://127.0.0.1:8000"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  bucketows-db-migrate:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
+      - APP_ENV=${APP_ENV:-production}
+      - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_STORAGE_ENGINE=rocksdb
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_ROOT_USER:?Defina SURREAL_ROOT_USER}
+      - SURREAL_PASSWORD=${SURREAL_ROOT_PASSWORD:?Defina SURREAL_ROOT_PASSWORD}
+      - SURREAL_ROOT_PASSWORD=${SURREAL_ROOT_PASSWORD:?Defina SURREAL_ROOT_PASSWORD}
+      - SURREAL_MIGRATION_USER=${SURREAL_MIGRATION_USER:-bucketows_migrator}
+      - SURREAL_MIGRATION_PASSWORD=${SURREAL_MIGRATION_PASSWORD:?Defina SURREAL_MIGRATION_PASSWORD}
+      - SURREAL_APP_USER=${SURREAL_USER:-bucketows_app}
+      - SURREAL_APP_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
+      - SURREAL_BACKUP_USER=${SURREAL_BACKUP_USER:-bucketows_backup}
+      - SURREAL_BACKUP_PASSWORD=${SURREAL_BACKUP_PASSWORD:?Defina SURREAL_BACKUP_PASSWORD}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        python -m open_notebook.cli.db bootstrap && \
+        SURREAL_USER="$${SURREAL_MIGRATION_USER}" \
+        SURREAL_PASSWORD="$${SURREAL_MIGRATION_PASSWORD}" \
+        python -m open_notebook.cli.db migrate
+    networks:
+      - bucketows-db-net
+    depends_on:
+      bucketows-db:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: "no"
+
+  bucketows-clamav-updater:
+    image: clamav/clamav:1.5.5-debian13-slim
+    environment:
+      - CLAMAV_NO_CLAMD=true
+      - CLAMAV_NO_FRESHCLAMD=false
+      - FRESHCLAM_CHECKS=${FRESHCLAM_CHECKS:-4}
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/clamav:/var/lib/clamav
+    networks:
+      - bucketows-outbound-net
+    depends_on:
+      bucketows-init:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /var/lib/clamav/main.cvd -o -f /var/lib/clamav/main.cld"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  bucketows-clamav:
+    image: clamav/clamav:1.5.5-debian13-slim
+    environment:
+      - CLAMAV_NO_FRESHCLAMD=true
+      - CLAMAV_NO_CLAMD=false
+      - CLAMD_CONF_MaxFileSize=524288000
+      - CLAMD_CONF_MaxScanSize=524288000
+      - CLAMD_CONF_StreamMaxLength=524288000
+      - CLAMD_CONF_TCPSocket=3310
+      - CLAMD_CONF_TCPAddr=0.0.0.0
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/clamav:/var/lib/clamav
+    networks:
+      - bucketows-scan-net
+    depends_on:
+      bucketows-clamav-updater:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/clamdcheck.sh"]
+      interval: 15s
+      timeout: 10s
+      retries: 15
+
+  # Preparação automática de modelos Ollama (imagem autocontida; sem acesso ao vault, banco ou credenciais)
+  bucketows-model-init:
+    build:
+      context: ..
+      dockerfile: docker/model-init.Dockerfile
+    environment:
+      - OLLAMA_HOST=127.0.0.1:11434
+      - OLLAMA_NO_CLOUD=1
+      - AUTO_PREPARE_MODELS=${AUTO_PREPARE_MODELS:-true}
+      - OLLAMA_ALLOW_MODEL_DOWNLOAD=${OLLAMA_ALLOW_MODEL_DOWNLOAD:-true}
+      - PREPARE_MODELS_STRICT=${PREPARE_MODELS_STRICT:-false}
+      - MODEL_PULL_RETRIES=${MODEL_PREP_RETRIES:-${MODEL_PULL_RETRIES:-3}}
+      - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
+      - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
+      - OLLAMA_EXTRA_MODELS=${OLLAMA_EXTRA_MODELS:-}
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ollama:/root/.ollama
+    networks:
+      - bucketows-outbound-net
+    depends_on:
+      bucketows-init:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: "no"
+
+  # Preparação automática do modelo Faster Whisper (imagem autocontida não-root; sem acesso ao vault, banco ou credenciais)
+  bucketows-whisper-init:
+    build:
+      context: ..
+      dockerfile: docker/transcriber.Dockerfile
+    environment:
+      - AUTO_PREPARE_MODELS=${AUTO_PREPARE_MODELS:-true}
+      - WHISPER_ALLOW_MODEL_DOWNLOAD=${WHISPER_ALLOW_MODEL_DOWNLOAD:-true}
+      - PREPARE_MODELS_STRICT=${PREPARE_MODELS_STRICT:-false}
+      - MODEL_PULL_RETRIES=${MODEL_PREP_RETRIES:-${MODEL_PULL_RETRIES:-3}}
+      - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - WHISPER_MODEL_REVISION=${WHISPER_MODEL_REVISION:-}
+      - WHISPER_MODEL_PATH=/models/whisper
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/whisper:/models/whisper
+    entrypoint: ["/bin/sh", "/usr/local/bin/prepare-whisper-model"]
+    networks:
+      - bucketows-outbound-net
+    depends_on:
+      bucketows-init:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: "no"
+
+  bucketows-ollama:
+    image: ollama/ollama:0.40.22
+    environment:
+      - OLLAMA_HOST=0.0.0.0:11434
+      - OLLAMA_NO_CLOUD=1
+      - OLLAMA_MAX_LOADED_MODELS=1
+      - OLLAMA_NUM_PARALLEL=1
+      - OLLAMA_KEEP_ALIVE=5m
+      - OLLAMA_FLASH_ATTENTION=${OLLAMA_FLASH_ATTENTION:-0}
+      - OLLAMA_CONTEXT_LENGTH=${OLLAMA_CONTEXT_LENGTH:-4096}
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ollama:/root/.ollama
+    networks:
+      - bucketows-ai-net
+    depends_on:
+      bucketows-model-init:
+        condition: service_completed_successfully
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+
+  bucketows-api:
+    build:
+      context: ..
+      dockerfile: docker/api.Dockerfile
+    environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
+      - APP_NAME=${APP_NAME:-BucketOWS}
+      - APP_ENV=${APP_ENV:-production}
+      - APP_LOCALE=${APP_LOCALE:-pt-BR}
+      - APP_TIMEZONE=${APP_TIMEZONE:-America/Sao_Paulo}
+      - APP_BASE_URL=${APP_BASE_URL:?Defina APP_BASE_URL}
+      - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_STORAGE_ENGINE=rocksdb
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_USER:-bucketows_app}
+      - SURREAL_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
+      - SURREAL_AUTH_SCOPE=database
+      - RUN_MIGRATIONS_ON_API_STARTUP=false
+      - ENABLE_LEGACY_UNSCOPED_ROUTERS=false
+      - TRUSTED_PROXY_IPS=${TRUSTED_PROXY_IPS:-127.0.0.1/32}
+      - TRUSTED_PROXY_HOSTS=${TRUSTED_PROXY_HOSTS:-bucketows-web}
+      - BOOTSTRAP_TOKEN=${BOOTSTRAP_TOKEN:?Defina BOOTSTRAP_TOKEN}
+      - BOOTSTRAP_TOKEN_TTL_HOURS=${BOOTSTRAP_TOKEN_TTL_HOURS:-24}
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
+      - APP_SECRET=${APP_SECRET:?Defina APP_SECRET}
+      - SESSION_SECRET=${SESSION_SECRET:?Defina SESSION_SECRET}
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY=${OPEN_NOTEBOOK_ENCRYPTION_KEY:?Defina OPEN_NOTEBOOK_ENCRYPTION_KEY}
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY_ID=${OPEN_NOTEBOOK_ENCRYPTION_KEY_ID:-k1}
+      - OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS=${OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS:-}
+      - BACKUP_COORD_TOKEN=${BACKUP_COORD_TOKEN:?Defina BACKUP_COORD_TOKEN}
+      - BACKUP_ENABLED=${BACKUP_ENABLED:-false}
+      - BACKUP_MAX_AGE_HOURS=${BACKUP_MAX_AGE_HOURS:-36}
+      - BACKUP_MANIFESTS_DIR=/backup/manifests
+      - STORAGE_ROOT=/data/vault
+      - OLLAMA_URL=http://bucketows-ollama:11434
+      - OLLAMA_BASE_URL=http://bucketows-ollama:11434
+      - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
+      - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
+      - CLAMAV_HOST=bucketows-clamav
+      - CLAMAV_PORT=3310
+      - CLAMAV_REQUIRED=${CLAMAV_REQUIRED:-true}
+      - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-500}
+      - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
+      - ALLOW_PUBLIC_REGISTRATION=false
+      - ALLOW_EXTERNAL_TELEMETRY=false
+      - EGRESS_GATEWAY_URL=http://bucketows-egress:8080
+      - EGRESS_SHARED_TOKEN=${EGRESS_SHARED_TOKEN:?Defina EGRESS_SHARED_TOKEN}
+      - GOOGLE_AUTH_ENABLED=${GOOGLE_AUTH_ENABLED:-false}
+      - GOOGLE_CLIENT_ID=${GOOGLE_CLIENT_ID:-}
+      - GOOGLE_CLIENT_SECRET=${GOOGLE_CLIENT_SECRET:-}
+      - SECRET_PROVIDER=${SECRET_PROVIDER:-environment}
+      - OPENBAO_ADDR=${OPENBAO_ADDR:-}
+      - OPENBAO_ROLE_ID=${OPENBAO_ROLE_ID:-}
+      - OPENBAO_SECRET_ID=${OPENBAO_SECRET_ID:-}
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/quarantine:/data/vault/quarantine
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/derivatives:/data/vault/derivatives:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/previews:/data/vault/previews:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/backups/manifests:/backup/manifests:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/logs:/app/logs
+    networks:
+      - bucketows-edge-net
+      - bucketows-db-net
+      - bucketows-ai-net
+      - bucketows-scan-net
+      - bucketows-egress-net
+    depends_on:
+      bucketows-db-migrate:
+        condition: service_completed_successfully
+      bucketows-clamav:
+        condition: service_healthy
+      bucketows-ollama:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5055/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  bucketows-web:
+    build:
+      context: ..
+      dockerfile: docker/web.Dockerfile
+      args:
+        - INTERNAL_API_URL=http://bucketows-api:5055
+    environment:
+      - NODE_ENV=production
+      - WEB_PORT=${WEB_PORT:-3010}
+      - PORT=${WEB_PORT:-3010}
+      - API_URL=/api
+      - INTERNAL_API_URL=http://bucketows-api:5055
+      - APP_LOCALE=${APP_LOCALE:-pt-BR}
+      - NEXT_TELEMETRY_DISABLED=1
+    networks:
+      - bucketows-public-net
+      - bucketows-edge-net
+    depends_on:
+      bucketows-api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "const port = process.env.PORT || process.env.WEB_PORT || '3010'; fetch('http://127.0.0.1:' + port + '/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
+  bucketows-worker:
+    build:
+      context: ..
+      dockerfile: docker/worker.Dockerfile
+    environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
+      - APP_ENV=${APP_ENV:-production}
+      - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_STORAGE_ENGINE=rocksdb
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_USER:-bucketows_app}
+      - SURREAL_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
+      - SURREAL_AUTH_SCOPE=database
+      - OPEN_NOTEBOOK_ENCRYPTION_KEY=${OPEN_NOTEBOOK_ENCRYPTION_KEY:?Defina OPEN_NOTEBOOK_ENCRYPTION_KEY}
+      - STORAGE_ROOT=/data/vault
+      - OLLAMA_URL=http://bucketows-ollama:11434
+      - OLLAMA_BASE_URL=http://bucketows-ollama:11434
+      - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
+      - CLAMAV_HOST=bucketows-clamav
+      - CLAMAV_PORT=3310
+      - CLAMAV_REQUIRED=${CLAMAV_REQUIRED:-true}
+      - WORKER_CONCURRENCY=${WORKER_CONCURRENCY:-1}
+      - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
+      - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
+      - ALLOW_EXTERNAL_TELEMETRY=false
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/quarantine:/data/vault/quarantine
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/derivatives:/data/vault/derivatives
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/previews:/data/vault/previews
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/tmp:/data/vault/tmp
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/embeddings:/models/embeddings
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ocr:/models/ocr
+    networks:
+      - bucketows-db-net
+      - bucketows-ai-net
+      - bucketows-scan-net
+    depends_on:
+      bucketows-db-migrate:
+        condition: service_completed_successfully
+      bucketows-clamav:
+        condition: service_healthy
+      bucketows-ollama:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; p=os.environ.get('WORKER_HEARTBEAT_FILE','/tmp/bucketows-worker.heartbeat'); exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<180 else 1)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  bucketows-transcriber:
+    build:
+      context: ..
+      dockerfile: docker/transcriber.Dockerfile
+    environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
+      - APP_ENV=${APP_ENV:-production}
+      - SURREAL_URL=ws://bucketows-db:8000/rpc
+      - SURREAL_STORAGE_ENGINE=rocksdb
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_USER:-bucketows_app}
+      - SURREAL_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
+      - SURREAL_AUTH_SCOPE=database
+      - STORAGE_ROOT=/data/vault
+      - OLLAMA_URL=http://bucketows-ollama:11434
+      - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
+      - WHISPER_MODEL=${WHISPER_MODEL:-small}
+      - WHISPER_MODEL_REVISION=${WHISPER_MODEL_REVISION:-}
+      - WHISPER_DEVICE=${WHISPER_DEVICE:-cpu}
+      - WHISPER_ALLOW_EXPERIMENTAL_GPU=${WHISPER_ALLOW_EXPERIMENTAL_GPU:-false}
+      - WHISPER_COMPUTE_TYPE=${WHISPER_COMPUTE_TYPE:-int8}
+      - WHISPER_MODEL_PATH=/models/whisper
+      - WHISPER_LOCAL_FILES_ONLY=true
+      - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
+      - WORKER_CONCURRENCY=1
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/tmp:/data/vault/tmp
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/whisper:/models/whisper
+    networks:
+      - bucketows-db-net
+      - bucketows-ai-net
+    depends_on:
+      bucketows-db-migrate:
+        condition: service_completed_successfully
+      bucketows-whisper-init:
+        condition: service_completed_successfully
+      bucketows-ollama:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, time; p=os.environ.get('TRANSCRIBER_HEARTBEAT_FILE','/tmp/bucketows-transcriber.heartbeat'); exit(0 if os.path.exists(p) and (time.time()-os.path.getmtime(p))<180 else 1)"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  bucketows-egress:
+    build:
+      context: ..
+      dockerfile: docker/egress.Dockerfile
+    environment:
+      - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
+      - EGRESS_SHARED_TOKEN=${EGRESS_SHARED_TOKEN:?Defina EGRESS_SHARED_TOKEN}
+      - EGRESS_ALLOWED_DOMAINS=${EGRESS_ALLOWED_DOMAINS:-}
+    networks:
+      - bucketows-egress-net
+      - bucketows-outbound-net
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  bucketows-backup:
+    build:
+      context: ..
+      dockerfile: docker/backup.Dockerfile
+    environment:
+      - BACKUP_ENABLED=${BACKUP_ENABLED:-false}
+      - BACKUP_INTERVAL_HOURS=${BACKUP_INTERVAL_HOURS:-24}
+      - BACKUP_MAX_AGE_HOURS=${BACKUP_MAX_AGE_HOURS:-36}
+      - SURREAL_HTTP_URL=http://bucketows-db:8000
+      - SURREAL_NAMESPACE=${SURREAL_NAMESPACE:-bucketows}
+      - SURREAL_DATABASE=${SURREAL_DATABASE:-bucketows}
+      - SURREAL_USER=${SURREAL_BACKUP_USER:-bucketows_backup}
+      - SURREAL_PASSWORD=${SURREAL_BACKUP_PASSWORD:?Defina SURREAL_BACKUP_PASSWORD}
+      - BACKUP_QUIESCE_URL=http://bucketows-api:5055
+      - BACKUP_COORD_TOKEN=${BACKUP_COORD_TOKEN:?Defina BACKUP_COORD_TOKEN}
+      - BACKUP_REQUIRE_QUIESCE=${BACKUP_REQUIRE_QUIESCE:-true}
+      - RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-/backup/restic-repo}
+      - RESTIC_PASSWORD=${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}
+    volumes:
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/backups:/backup
+    networks:
+      - bucketows-db-net
+      - bucketows-edge-net
+      - bucketows-outbound-net
+    depends_on:
+      bucketows-db-migrate:
+        condition: service_completed_successfully
+      bucketows-api:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "test -n \"$(find /tmp/bucketows-backup.heartbeat -mmin -10 2>/dev/null)\""]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+networks:
+  # Apenas `bucketows-web` conecta-se a esta rede pública/proxy reverso externo
+  bucketows-public-net:
+    internal: false
+  # Comunicação web <-> api <-> backup-quiesce estritamente interna (API não tem internet direta)
+  bucketows-edge-net:
+    internal: true
+  bucketows-db-net:
+    internal: true
+  bucketows-ai-net:
+    internal: true
+  bucketows-scan-net:
+    internal: true
+  bucketows-egress-net:
+    internal: true
+  # Saída controlada exclusiva para egress gateway, updater de assinaturas, init-models e backup remoto
+  bucketows-outbound-net:
+    internal: false

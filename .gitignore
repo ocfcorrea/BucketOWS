@@ -46,6 +46,11 @@ mcp.local.json
 !.env.template
 !.env.test.example
 docker.env
+.coolify.local*
+.coolify-secrets*
+.coolify-token*
+*.coolify.env
+*.coolify.json
 
 *.pem
 *.key
@@ -202,7 +207,19 @@ $RECYCLE.BIN/
 docker-compose.override.yml
 compose.override.yml
 /deploy/local/
-/deploy/private/
+/deploy/private/*
+!/deploy/private/.gitkeep
 /config/local/
 /config/private/
 /config/secrets/
+.coolify.generated.env
+.coolify*.env
+*.generated.env
+*.local.env
+*.restic-pass
+*.recovery.*
+*.bak.env
+*.prev-keys*
+
+# Cache local Snyk CLI
+.dccache

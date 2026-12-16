@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
+import secrets
+import stat
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, Optional, Set
 from uuid import uuid4
 
@@ -79,6 +83,91 @@ class AuthenticatedActor:
         return None
 
 
+def _load_or_init_dev_secrets(dev_root: Path) -> tuple[str, str]:
+    """Carrega ou inicializa atomicamente segredos locais de desenvolvimento (nunca hardcoded).
+
+    Garante consistência entre reinicializações e múltiplos workers sem usar literais fixos.
+    """
+    dev_root.mkdir(parents=True, exist_ok=True)
+    secret_file = dev_root / ".bucketows-dev-secrets.json"
+    if secret_file.is_symlink():
+        raise PermissionError(f"Arquivo de segredos dev '{secret_file}' é link simbólico proibido.")
+
+    def _read_existing() -> Optional[tuple[str, str]]:
+        if not secret_file.is_file():
+            return None
+        if os.name == "posix":
+            mode = stat.S_IMODE(secret_file.lstat().st_mode)
+            if mode & 0o077:
+                os.chmod(secret_file, 0o600)
+        data = json.loads(secret_file.read_text(encoding="utf-8"))
+        ek = str(data.get("OPEN_NOTEBOOK_ENCRYPTION_KEY") or "").strip()
+        sk = str(data.get("SESSION_SECRET") or "").strip()
+        if len(ek) >= 32 and len(sk) >= 32:
+            return ek, sk
+        return None
+
+    existing = _read_existing()
+    if existing is not None:
+        return existing
+
+    payload = json.dumps(
+        {
+            "OPEN_NOTEBOOK_ENCRYPTION_KEY": secrets.token_hex(32),
+            "SESSION_SECRET": secrets.token_hex(32),
+        },
+        ensure_ascii=False,
+    )
+    tmp_secret = dev_root / f".bucketows-dev-secrets.json.tmp.{secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd: Optional[int] = None
+    try:
+        fd = os.open(str(tmp_secret), flags, 0o600)
+        if os.name == "posix":
+            os.chmod(tmp_secret, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fd = None
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.name == "posix":
+            os.chmod(tmp_secret, 0o600)
+        try:
+            os.link(str(tmp_secret), str(secret_file))
+        except FileExistsError:
+            existing_race = _read_existing()
+            if existing_race is not None:
+                return existing_race
+            raise
+        except OSError:
+            # Sistemas sem hardlink: fallback exclusivo ainda usa O_EXCL e não publica vazio antes de escrever
+            excl_fd = os.open(str(secret_file), flags, 0o600)
+            with os.fdopen(excl_fd, "w", encoding="utf-8", newline="\n") as dst_fh:
+                dst_fh.write(payload)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+            if os.name == "posix":
+                os.chmod(secret_file, 0o600)
+    except FileExistsError:
+        existing_race = _read_existing()
+        if existing_race is not None:
+            return existing_race
+        raise
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        tmp_secret.unlink(missing_ok=True)
+    created = _read_existing()
+    if created is None:
+        raise RuntimeError("Falha ao ler segredos persistidos de desenvolvimento.")
+    return created
+
+
 class BucketOWSRuntime:
     """Agrega os serviços determinísticos do BucketOWS em execução."""
 
@@ -93,6 +182,19 @@ class BucketOWSRuntime:
         app_env = os.environ.get("APP_ENV", "production").strip().lower()
         in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         should_persist = (not in_pytest) if persist is None else persist
+        enforce_prod_policy = (
+            os.environ.get("BUCKETOWS_ENFORCE_PRODUCTION_POLICY", "false").strip().lower()
+            == "true"
+        )
+        if enforce_prod_policy:
+            if app_env not in ("production", "prod", "staging"):
+                raise RuntimeError(
+                    f"BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true proíbe APP_ENV={app_env!r} (exigido 'production' ou 'staging')."
+                )
+            if os.environ.get("CLAMAV_REQUIRED", "true").strip().lower() != "true":
+                raise RuntimeError(
+                    "BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true proíbe CLAMAV_REQUIRED=false."
+                )
 
         if not in_pytest:
             validate_startup_secrets(sec_provider, app_env=app_env)
@@ -106,14 +208,17 @@ class BucketOWSRuntime:
 
         enc_key = sec_provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY")
         session_secret = sec_provider.get_secret("SESSION_SECRET")
-        if not enc_key:
+        if not enc_key or not session_secret:
             if app_env in ("production", "prod", "staging") and not in_pytest:
-                raise RuntimeError("OPEN_NOTEBOOK_ENCRYPTION_KEY obrigatório.")
-            enc_key = "dev-local-enc-key-min16"
-        if not session_secret:
-            if app_env in ("production", "prod", "staging") and not in_pytest:
-                raise RuntimeError("SESSION_SECRET obrigatório.")
-            session_secret = "dev-local-session-secret-16"
+                raise RuntimeError("OPEN_NOTEBOOK_ENCRYPTION_KEY e SESSION_SECRET são obrigatórios em produção.")
+            if in_pytest or not should_persist:
+                enc_key = enc_key or secrets.token_hex(32)
+                session_secret = session_secret or secrets.token_hex(32)
+            else:
+                dev_root = Path(storage_root or os.environ.get("STORAGE_ROOT", "./data/vault")).resolve()
+                persisted_enc, persisted_ses = _load_or_init_dev_secrets(dev_root)
+                enc_key = enc_key or persisted_enc
+                session_secret = session_secret or persisted_ses
 
         self.audit = AuditLogger(backend=self.backend)
         prev_enc_keys = sec_provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")

@@ -12,7 +12,7 @@ Todas as decisões aprovadas no Master Blueprint (DEC-001 a DEC-030) e na Ordem 
 | DEC-004 | Backend Python e FastAPI | Aprovada | Manter Python 3.12 + FastAPI no `bucketows-api`. |
 | DEC-005 | Banco SurrealDB inicial | Aprovada | Manter SurrealDB v2 inicialmente, avaliando limites sob carga antes da produção. |
 | DEC-006 | Volumes persistentes | Aprovada | Dados críticos e arquivos persistidos fora de volumes anônimos. |
-| DEC-007 | Coolify e Docker Compose | Aprovada | Implantação exclusiva com Docker Compose compatível com Coolify. |
+| DEC-007 | Coolify e Docker Compose | Complementada (`DEC-058`) | Implantação oficial em Docker Compose independente de plataforma (`compose.production.yml`), com Coolify como integração opcional (`compose.coolify.yml`). |
 | DEC-008 | Ollama para IA local | Aprovada | Execução prioritária via `bucketows-ollama`. |
 | DEC-009 | Gemma 4 E2B QAT candidato | Aprovada | Avaliar `gemma4:e2b-it-qat` como primeiro modelo local. |
 | DEC-010 | EmbeddingGemma candidato | Aprovada | Avaliar `embeddinggemma` como primeiro modelo de indexação. |
@@ -53,7 +53,7 @@ Todas as decisões aprovadas no Master Blueprint (DEC-001 a DEC-030) e na Ordem 
 | DEC-040 | ClamAV obrigatório | Aprovada | Quarentena retém arquivos se ClamAV estiver indisponível ou falhar. |
 | DEC-041 | Segredos via SecretProvider | Aprovada | Coolify/env secrets iniciais por trás de `SecretProvider` abstrato. |
 | DEC-042 | Ambiente privado por padrão | Aprovada | Sem acesso anônimo, sem cadastro público, sem compartilhamento público inicial. |
-| DEC-043 | Caminho persistente host | Aprovada | Raiz física obrigatória `/mnt/storage-dockers/SISTEMAS/bucketows`. |
+| DEC-043 | Caminho persistente host | Complementada (`DEC-058`) | Exemplo de referência do mantenedor (`/mnt/storage-dockers/SISTEMAS/bucketows`); código e instalação exigem apenas `STORAGE_HOST_ROOT` genérico dedicado. |
 | DEC-044 | Autenticação e Google OIDC | Aprovada | Usuário/senha inicial + OIDC Google preparado + conta local de emergência. |
 | DEC-045 | Idioma pt-BR | Aprovada | Interface, mensagens, erros e documentação em português brasileiro com base i18n. |
 | DEC-046 | Execução autônoma | Aprovada | Registro contínuo de decisões técnicas rotineiras neste arquivo. |
@@ -73,6 +73,7 @@ Todas as decisões aprovadas no Master Blueprint (DEC-001 a DEC-030) e na Ordem 
 | DEC-055 | Hierarquia administrativa centralizada, *step-up* e governança `service_account` (`RG05-001`, `RG05-002`) | 2026-12-15 | Bloquear recuperação de contas superiores (`system_admin` → `superadmin`), exigir reautenticação recente (`last_step_up_at`), consumir tokens de recuperação atomicamente após validar senha, iniciar `service_account` com acesso a zero bibliotecas e impedir desativação de `local_auth_enabled` sem OIDC completo. |
 | DEC-056 | CSP com nonce criptográfico por requisição, sanitização SVG Mermaid e proxy anti-internal (`RG05-011`–`RG05-013`) | 2026-12-15 | Eliminar `'unsafe-inline'`/`'unsafe-eval'` de scripts em produção via nonce por requisição em `frontend/src/proxy.ts` + `RootLayout`, vincular CSRF ao `UserSession.csrf_token`, exigir `TRUSTED_PROXY_IPS` explícito (sem `*`), bloquear `/api/*/internal/*` no proxy web e sanitizar SVGs do Mermaid. |
 | DEC-057 | Fencing monotônico em workers/transcrição, `RocksDB` obrigatório em produção e remoção de `orjson` (`RG05-008`, `RG05-009`, `RG05-017`) | 2026-12-15 | Persistir `processing_job.fencing_token` e `user_session.last_step_up_at` via migration `35.surrealql`, exigir barreira `verify_ownership` pré-publicação e heartbeat assíncrono em `worker`/`transcriber`, proibir `memory` engine em produção/staging e atualizar `langsmith >= 0.16.12` eliminando `orjson` vulnerável. |
+| DEC-058 | Docker-Native First e independência de plataformas de gerenciamento | 2026-12-15 | Adotar Docker Engine + Docker Compose (`deploy/compose.production.yml`) como contrato principal com perfis independentes (`compose.production.cpu.yml`, `compose.production.nvidia.yml`), núcleo de provisionamento agnóstico (`scripts/setup/`) sobre schema único (`deploy/variables.schema.json`), adaptadores isolados (`docker_compose`, `coolify`), derivação e verificação automatizada de equivalência para `deploy/compose.coolify.yml`, portabilidade sem caminhos/domínios do mantenedor e testes dedicados de implantação standalone. |
 
 ## Padrão de Documentação e Apresentação (`DEC-DOC-001` a `DEC-DOC-010`)
 

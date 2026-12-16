@@ -1,57 +1,50 @@
 # Guia Rápido (Quickstart)
 
-> **Objetivo:** Subir o ambiente local isolado do BucketOWS no Docker Desktop para desenvolvimento e validação funcional.
+> **Objetivo:** Subir o BucketOWS em Docker Compose (produção independente ou avaliação local) sem depender de gerenciadores externos.
 
-## Pré-requisitos
+## Opção 1 — Produção Standalone (Docker Engine + Docker Compose)
 
-- Docker Desktop atualizado (contexto local `desktop-linux`, Docker Engine e Docker Compose v2+).
-- Git, Python 3.11+ com `uv`, e Node.js 22+ com `npm`.
-- Arquivo `.env` criado a partir de [`.env.example`](../../.env.example) **apenas para uso local**.
+1. Verifique os requisitos (`docker --version` e `docker compose version`).
+2. Clone o repositório e prepare configuração e segredos independentes:
+   ```bash
+   git clone https://github.com/ocfcorrea/BucketOWS.git
+   cd BucketOWS
+   # Via assistente (gera 11 segredos independentes + arquivo .env protegido):
+   uv run python scripts/setup/cli.py
+   ```
+   *(Alternativa sem `uv`/Python no servidor: consulte [Geração Manual de Segredos](../installation/secrets.md).)*
+3. Prepare a identidade física do armazenamento em `STORAGE_HOST_ROOT` e valide com `preflight`:
+   ```bash
+   uv run python scripts/setup/cli.py preflight --env-file .env --hardware cpu --check-docker-config
+   ```
+4. Suba a stack de produção (perfil **CPU** ou **NVIDIA GPU**):
+   ```bash
+   # Perfil CPU (padrão sem GPU dedicada):
+   docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
 
-## 1. Preparar variáveis locais
+   # Perfil NVIDIA GPU (requer NVIDIA Container Toolkit):
+   docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
+   ```
+5. Acesse pela URL HTTPS do proxy reverso (`/login`) e finalize o bootstrap único com `BOOTSTRAP_TOKEN`.
 
-Copie `.env.example` para `.env` e gere segredos fortes (mínimo 32 bytes hex) para `APP_SECRET`, `SESSION_SECRET`, `OPEN_NOTEBOOK_ENCRYPTION_KEY` e `SURREAL_PASSWORD`:
+---
+
+## Opção 2 — Ambiente Local de Desenvolvimento (Docker Desktop · CPU)
 
 ```powershell
 Copy-Item .env.example .env
-# Exemplo para gerar chaves aleatórias em Python:
-uv run python -c "import secrets; print(secrets.token_hex(32))"
-```
-
-> [!CAUTION]
-> Nunca utilize valores de exemplo em produção nem versione o arquivo `.env` no Git.
-
-## 2. Subir o ambiente de desenvolvimento (perfil CPU)
-
-```powershell
-# Verificar contexto local antes de operar containers
 docker context show
-
-# Subir banco, API, web, worker, transcriber e egress gateway
-docker compose -p bucketows-dev -f deploy/compose.development.yml up -d
-```
-
-O script auxiliar [`scripts/bucketows.ps1`](../../scripts/bucketows.ps1) padroniza os comandos de inicialização, testes e limpeza exclusiva do projeto `bucketows-*`.
-
-## 3. Executar bootstrap e migrations do banco
-
-```powershell
+docker compose -p bucketows-dev -f deploy/compose.development.yml -f deploy/compose.cpu.yml up -d
 uv run python -m open_notebook.cli.db bootstrap
 uv run python -m open_notebook.cli.db migrate
-```
-
-## 4. Criar o primeiro Superadministrador
-
-```powershell
 uv run python -m open_notebook.cli.auth create-superadmin --username admin.inicial --full-name "Administrador Inicial"
 ```
 
-## 5. Acessar a interface
-
-Abra `http://localhost:3010` (ou a porta configurada em `WEB_PORT`). Somente a interface web precisa estar publicada.
+Acesse `http://localhost:3010` (ou a porta configurada em `WEB_PORT`).
 
 ## Referências Relacionadas
 
+- [Guia Completo de Produção (Docker Compose)](../installation/docker-compose.md)
 - [Ambiente Local no Docker Desktop](../installation/docker-desktop.md)
 - [Primeiro Acesso e Criação do Superadministrador](first-access.md)
-- [Implantação em Produção no Coolify](../DEPLOYMENT-COOLIFY.md)
+- [Integração Opcional Coolify](../installation/coolify.md)
