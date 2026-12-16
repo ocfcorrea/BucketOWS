@@ -54,6 +54,7 @@ jobs:
       - name: Validação YAML estrita, schema declarativo e Compose oficial
         run: |
           uv run python scripts/validate_compose.py
+          uv run python scripts/setup/cli.py validate
           uv run python scripts/coolify/validate.py
           APP_BASE_URL=https://ci.bucketows.invalid \
           SURREAL_ROOT_USER=root \
@@ -73,17 +74,20 @@ jobs:
           STORAGE_HOST_ROOT=/tmp/bucketows-ci-storage \
           bash -c '
             for f in deploy/compose*.yml; do
-              [[ "$f" == "deploy/compose.cpu.yml" || "$f" == "deploy/compose.coolify.test-override.yml" ]] && continue
+              [[ "$f" == "deploy/compose.cpu.yml" || "$f" == "deploy/compose.coolify.test-override.yml" || "$f" == "deploy/compose.production.cpu.yml" || "$f" == "deploy/compose.production.nvidia.yml" || "$f" == "deploy/compose.production.localhost.yml" ]] && continue
               docker compose -f "$f" config --quiet
             done
+            docker compose -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml config --quiet
+            docker compose -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml config --quiet
+            docker compose -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml -f deploy/compose.production.localhost.yml config --quiet
             docker compose -f deploy/compose.coolify.yml -f deploy/compose.coolify.test-override.yml config --quiet
             docker compose -f deploy/compose.development.yml -f deploy/compose.cpu.yml config --quiet
           '
 
       - name: Lint e tipagem Python (módulos BucketOWS)
         run: |
-          uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/coolify tests/security tests/test_docs_integrity.py tests/test_encryption.py
-          uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/coolify
+          uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/setup scripts/coolify tests/security tests/test_docs_integrity.py tests/test_encryption.py
+          uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/setup scripts/coolify
 
       - name: Auditoria de vulnerabilidades Python (pip-audit)
         run: uv run --with pip-audit pip-audit

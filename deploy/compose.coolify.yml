@@ -1,6 +1,7 @@
-# BucketOWS — Implantação Integrada Completa para Coolify
-# Provisiona automaticamente todos os 14 serviços sem depender de redes externas manuais
-# ou banco externo pré-criado. Publicar EXCLUSIVAMENTE `bucketows-web` (porta 3010, configurável via WEB_PORT) no proxy do Coolify.
+# BucketOWS — Integração Opcional Coolify (Arquivo Único Derivado de compose.production.yml + compose.production.nvidia.yml)
+# Fonte canônica de produção: deploy/compose.production.yml (Docker Engine + Compose independente).
+# Validado automaticamente por scripts/validate_compose.py quanto à equivalência estrutural.
+# Publicar EXCLUSIVAMENTE `bucketows-web` (porta 3010, configurável via WEB_PORT) no proxy do Coolify.
 # NUNCA habilitar "Connect to Predefined Network" nos serviços internos.
 
 services:
@@ -14,7 +15,7 @@ services:
       - EXPECTED_STORAGE_ID=${EXPECTED_STORAGE_ID:-}
     volumes:
       - type: bind
-        source: ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}
+        source: ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}
         target: /storage-root
         bind:
           create_host_path: false
@@ -44,7 +45,7 @@ services:
       - rocksdb:/mydata/bucketows.db
     user: "10001:10001"
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/database:/mydata
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/database:/mydata
     networks:
       - bucketows-db-net
     depends_on:
@@ -106,7 +107,7 @@ services:
       - CLAMAV_NO_FRESHCLAMD=false
       - FRESHCLAM_CHECKS=${FRESHCLAM_CHECKS:-4}
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/clamav:/var/lib/clamav
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/clamav:/var/lib/clamav
     networks:
       - bucketows-outbound-net
     depends_on:
@@ -132,7 +133,7 @@ services:
       - CLAMD_CONF_TCPSocket=3310
       - CLAMD_CONF_TCPAddr=0.0.0.0
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/clamav:/var/lib/clamav
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/clamav:/var/lib/clamav
     networks:
       - bucketows-scan-net
     depends_on:
@@ -163,7 +164,7 @@ services:
       - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
       - OLLAMA_EXTRA_MODELS=${OLLAMA_EXTRA_MODELS:-}
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ollama:/root/.ollama
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ollama:/root/.ollama
     networks:
       - bucketows-outbound-net
     depends_on:
@@ -189,7 +190,7 @@ services:
       - WHISPER_MODEL_REVISION=${WHISPER_MODEL_REVISION:-}
       - WHISPER_MODEL_PATH=/models/whisper
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/whisper:/models/whisper
     entrypoint: ["/bin/sh", "/usr/local/bin/prepare-whisper-model"]
     networks:
       - bucketows-outbound-net
@@ -210,10 +211,10 @@ services:
       - OLLAMA_MAX_LOADED_MODELS=1
       - OLLAMA_NUM_PARALLEL=1
       - OLLAMA_KEEP_ALIVE=5m
-      - OLLAMA_FLASH_ATTENTION=1
+      - OLLAMA_FLASH_ATTENTION=${OLLAMA_FLASH_ATTENTION:-1}
       - OLLAMA_CONTEXT_LENGTH=${OLLAMA_CONTEXT_LENGTH:-4096}
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ollama:/root/.ollama
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ollama:/root/.ollama
     networks:
       - bucketows-ai-net
     depends_on:
@@ -224,7 +225,7 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              count: ${NVIDIA_GPU_COUNT:-1}
               capabilities: [gpu]
     security_opt:
       - no-new-privileges:true
@@ -291,15 +292,15 @@ services:
       - OPENBAO_ROLE_ID=${OPENBAO_ROLE_ID:-}
       - OPENBAO_SECRET_ID=${OPENBAO_SECRET_ID:-}
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/originals:/data/vault/originals
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/quarantine:/data/vault/quarantine
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/derivatives:/data/vault/derivatives:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/extracted:/data/vault/extracted:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/transcripts:/data/vault/transcripts:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/previews:/data/vault/previews:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/exports:/data/vault/exports
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/backups/manifests:/backup/manifests:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/logs:/app/logs
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/quarantine:/data/vault/quarantine
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/derivatives:/data/vault/derivatives:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/previews:/data/vault/previews:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/backups/manifests:/backup/manifests:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/logs:/app/logs
     networks:
       - bucketows-edge-net
       - bucketows-db-net
@@ -384,15 +385,15 @@ services:
       - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
       - ALLOW_EXTERNAL_TELEMETRY=false
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/originals:/data/vault/originals
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/quarantine:/data/vault/quarantine
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/derivatives:/data/vault/derivatives
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/extracted:/data/vault/extracted
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/previews:/data/vault/previews
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/exports:/data/vault/exports
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/tmp:/data/vault/tmp
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/embeddings:/models/embeddings
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/ocr:/models/ocr
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/quarantine:/data/vault/quarantine
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/derivatives:/data/vault/derivatives
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/previews:/data/vault/previews
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/tmp:/data/vault/tmp
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/embeddings:/models/embeddings
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ocr:/models/ocr
     networks:
       - bucketows-db-net
       - bucketows-ai-net
@@ -441,10 +442,10 @@ services:
       - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
       - WORKER_CONCURRENCY=1
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/originals:/data/vault/originals:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/transcripts:/data/vault/transcripts
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/tmp:/data/vault/tmp
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/models/whisper:/models/whisper
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/tmp:/data/vault/tmp
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/whisper:/models/whisper
     networks:
       - bucketows-db-net
       - bucketows-ai-net
@@ -508,10 +509,10 @@ services:
       - RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-/backup/restic-repo}
       - RESTIC_PASSWORD=${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}
     volumes:
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/originals:/data/vault/originals:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/extracted:/data/vault/extracted:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/vault/transcripts:/data/vault/transcripts:ro
-      - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/backups:/backup
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts:ro
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/backups:/backup
     networks:
       - bucketows-db-net
       - bucketows-edge-net
@@ -534,10 +535,10 @@ services:
       start_period: 15s
 
 networks:
-  # Apenas `bucketows-web` conecta-se a esta rede pública/proxy do Coolify
+  # Apenas `bucketows-web` conecta-se a esta rede pública/proxy reverso externo
   bucketows-public-net:
     internal: false
-  # Comunicação web <-> api <-> backup-quiesce estritamente interna (API não tem internet direta!)
+  # Comunicação web <-> api <-> backup-quiesce estritamente interna (API não tem internet direta)
   bucketows-edge-net:
     internal: true
   bucketows-db-net:

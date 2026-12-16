@@ -1,7 +1,8 @@
-"""Validação YAML estrita (sem chaves duplicadas) e auditoria de contratos Compose."""
+"""Validação YAML estrita, auditoria de contratos Compose e equivalência Docker-native <-> Coolify."""
 
 from __future__ import annotations
 
+import copy
 import pathlib
 import posixpath
 import sys
@@ -87,6 +88,12 @@ REQUIRED_INDEPENDENT_CREDS = (
     "OPEN_NOTEBOOK_ENCRYPTION_KEY",
     "BOOTSTRAP_TOKEN",
     "RESTIC_PASSWORD",
+    "EGRESS_SHARED_TOKEN",
+    "BACKUP_COORD_TOKEN",
+)
+
+FORBIDDEN_CHECKOUT_ROOT_COMPONENTS = frozenset(
+    {"scripts", "api", "open_notebook", "commands", "frontend"}
 )
 
 
@@ -111,17 +118,11 @@ def _env_to_dict(env_spec: Any) -> dict[str, str]:
     return out
 
 
-FORBIDDEN_CHECKOUT_ROOT_COMPONENTS = frozenset(
-    {"scripts", "api", "open_notebook", "commands", "frontend"}
-)
-
-
 def is_forbidden_runtime_source_mount(vol_src: str) -> bool:
     """Detecta bind mounts de código-fonte/scripts do checkout normalizando separadores e componentes."""
     cleaned = vol_src.strip().replace("\\", "/")
     if not cleaned or "://" in cleaned:
         return False
-    # Remove prefixo de variável Compose apenas se precedido de '/', mantendo detecção para caminhos relativos
     normalized = posixpath.normpath(cleaned)
     parts = [part for part in normalized.split("/") if part and part != "."]
     if not parts:
@@ -141,7 +142,8 @@ def _extract_volume_source(vol: Any) -> str:
     return str(vol).split(":", 1)[0]
 
 
-def validate_coolify_compose(path: pathlib.Path) -> list[str]:
+def validate_production_compose(path: pathlib.Path) -> list[str]:
+    """Valida invariantes de segurança, serviços, redes, credenciais e inicializadores autocontidos."""
     errors: list[str] = []
     data = parse_strict_yaml(path)
     services = data.get("services") or {}
@@ -149,30 +151,29 @@ def validate_coolify_compose(path: pathlib.Path) -> list[str]:
 
     missing = [svc for svc in REQUIRED_COOLIFY_SERVICES if svc not in services]
     if missing:
-        errors.append(f"Serviços obrigatórios ausentes em {path}: {', '.join(missing)}")
+        errors.append(f"Serviços obrigatórios ausentes em {path.name}: {', '.join(missing)}")
 
     for net_name in REQUIRED_INTERNAL_NETWORKS:
         net_cfg = networks.get(net_name)
         if not isinstance(net_cfg, dict) or net_cfg.get("internal") is not True:
-            errors.append(f"Rede {net_name} deve estar marcada com internal: true")
+            errors.append(f"Rede {net_name} em {path.name} deve estar marcada com internal: true")
 
     web = services.get("bucketows-web", {})
     web_build = web.get("build", {})
     if web_build.get("dockerfile") != "docker/web.Dockerfile":
-        errors.append("bucketows-web deve utilizar exclusivamente docker/web.Dockerfile")
+        errors.append(f"{path.name}: bucketows-web deve utilizar exclusivamente docker/web.Dockerfile")
     web_nets = set(web.get("networks") or [])
     if web_nets != {"bucketows-public-net", "bucketows-edge-net"}:
-        errors.append(f"bucketows-web em redes inválidas: {sorted(web_nets)}")
+        errors.append(f"{path.name}: bucketows-web em redes inválidas: {sorted(web_nets)}")
     web_deps = web.get("depends_on") or {}
     if not isinstance(web_deps, dict) or web_deps.get("bucketows-api", {}).get("condition") != "service_healthy":
-        errors.append("bucketows-web deve depender de bucketows-api com condition: service_healthy")
+        errors.append(f"{path.name}: bucketows-web deve depender de bucketows-api com condition: service_healthy")
     if web.get("ports"):
-        errors.append("bucketows-web em deploy/compose.coolify.yml não deve publicar portas diretas no host")
+        errors.append(f"{path.name}: bucketows-web não deve publicar portas diretas no host")
     web_env = _env_to_dict(web.get("environment"))
     if web_env.get("PORT") != "${WEB_PORT:-3010}":
-        errors.append("bucketows-web deve configurar PORT=${WEB_PORT:-3010}")
+        errors.append(f"{path.name}: bucketows-web deve configurar PORT=${{WEB_PORT:-3010}}")
 
-    # Inicializadores e demais serviços de produção não podem depender de bind mounts de scripts/código-fonte do checkout
     for svc_name, svc_cfg in services.items():
         for vol in (svc_cfg.get("volumes") or []):
             vol_src = _extract_volume_source(vol)
@@ -183,7 +184,7 @@ def validate_coolify_compose(path: pathlib.Path) -> list[str]:
 
     init_svc = services.get("bucketows-init", {})
     if (init_svc.get("build") or {}).get("dockerfile") != "docker/init.Dockerfile":
-        errors.append("bucketows-init deve utilizar imagem autocontida (docker/init.Dockerfile)")
+        errors.append(f"{path.name}: bucketows-init deve utilizar imagem autocontida (docker/init.Dockerfile)")
     init_vols = init_svc.get("volumes") or []
     has_no_create = any(
         isinstance(v, dict)
@@ -192,43 +193,97 @@ def validate_coolify_compose(path: pathlib.Path) -> list[str]:
         for v in init_vols
     )
     if not has_no_create:
-        errors.append("bucketows-init deve montar /storage-root com bind.create_host_path: false")
+        errors.append(f"{path.name}: bucketows-init deve montar /storage-root com bind.create_host_path: false")
 
-    # Model prep automático sem profiles manuais e isolado de vault/db/segredos
     model_init = services.get("bucketows-model-init", {})
     if (model_init.get("build") or {}).get("dockerfile") != "docker/model-init.Dockerfile":
-        errors.append("bucketows-model-init deve utilizar imagem derivada autocontida (docker/model-init.Dockerfile)")
+        errors.append(f"{path.name}: bucketows-model-init deve utilizar imagem autocontida (docker/model-init.Dockerfile)")
     whisper_init = services.get("bucketows-whisper-init", {})
     if (whisper_init.get("build") or {}).get("dockerfile") != "docker/transcriber.Dockerfile":
-        errors.append("bucketows-whisper-init deve utilizar imagem autocontida (docker/transcriber.Dockerfile)")
+        errors.append(f"{path.name}: bucketows-whisper-init deve utilizar imagem autocontida (docker/transcriber.Dockerfile)")
     for prep_name in ("bucketows-model-init", "bucketows-whisper-init"):
         prep = services.get(prep_name, {})
         if prep.get("profiles"):
-            errors.append(f"{prep_name} não deve depender de profile manual ('profiles')")
+            errors.append(f"{path.name}: {prep_name} não deve depender de profile manual ('profiles')")
         prep_vols = " ".join(str(v) for v in (prep.get("volumes") or []))
         if "/data/vault" in prep_vols or "/mydata" in prep_vols:
-            errors.append(f"{prep_name} não pode montar vault nem banco de dados")
+            errors.append(f"{path.name}: {prep_name} não pode montar vault nem banco de dados")
 
-    # Serviços internos não podem ter bucketows-public-net nem bucketows-outbound-net
     for internal_svc in ("bucketows-db", "bucketows-api", "bucketows-worker", "bucketows-transcriber", "bucketows-ollama", "bucketows-clamav"):
         svc_nets = set((services.get(internal_svc) or {}).get("networks") or [])
         if "bucketows-public-net" in svc_nets or "bucketows-outbound-net" in svc_nets:
-            errors.append(f"{internal_svc} não pode estar conectado a bucketows-public-net ou bucketows-outbound-net")
-
-    # Credenciais independentes obrigatórias sem fallback entre funções
-    all_envs: dict[str, list[str]] = {}
-    for svc_name, svc_cfg in services.items():
-        for k, v in _env_to_dict(svc_cfg.get("environment")).items():
-            all_envs.setdefault(k, []).append(f"{svc_name}:{v}")
+            errors.append(f"{path.name}: {internal_svc} não pode estar conectado a bucketows-public-net ou bucketows-outbound-net")
 
     raw_text = path.read_text(encoding="utf-8")
     for cred in REQUIRED_INDEPENDENT_CREDS:
         if f"${{{cred}:?" not in raw_text:
-            errors.append(f"Variável obrigatória {cred} deve falhar se ausente (${{{cred}:?...}})")
+            errors.append(f"{path.name}: variável obrigatória {cred} deve falhar se ausente (${{{cred}:?...}})")
     if "${SURREAL_MIGRATION_PASSWORD:-${SURREAL_PASSWORD" in raw_text or "${SURREAL_BACKUP_PASSWORD:-${SURREAL_PASSWORD" in raw_text:
-        errors.append("Proibido fallback de SURREAL_MIGRATION_PASSWORD/SURREAL_BACKUP_PASSWORD para SURREAL_PASSWORD")
+        errors.append(f"{path.name}: proibido fallback de SURREAL_MIGRATION_PASSWORD/SURREAL_BACKUP_PASSWORD para SURREAL_PASSWORD")
     if "${EGRESS_SHARED_TOKEN:-${APP_SECRET" in raw_text:
-        errors.append("Proibido fallback de EGRESS_SHARED_TOKEN para APP_SECRET")
+        errors.append(f"{path.name}: proibido fallback de EGRESS_SHARED_TOKEN para APP_SECRET")
+    if "/mnt/storage-dockers/SISTEMAS/bucketows" in raw_text:
+        errors.append(f"{path.name}: caminho específico do mantenedor proibido no Compose oficial")
+
+    return errors
+
+
+def validate_coolify_compose(path: pathlib.Path) -> list[str]:
+    """Alias preservado para compatibilidade com testes existentes."""
+    return validate_production_compose(path)
+
+
+def validate_compose_equivalence(
+    production_path: pathlib.Path,
+    coolify_path: pathlib.Path,
+    nvidia_override_path: pathlib.Path,
+) -> list[str]:
+    """Garante equivalência arquitetural estrita entre compose.production.yml e compose.coolify.yml."""
+    errors: list[str] = []
+    prod = parse_strict_yaml(production_path)
+    coolify = parse_strict_yaml(coolify_path)
+    nvidia = parse_strict_yaml(nvidia_override_path)
+
+    if prod.get("networks") != coolify.get("networks"):
+        errors.append("Definição de redes em compose.coolify.yml diverge de compose.production.yml.")
+
+    prod_services = copy.deepcopy(prod.get("services") or {})
+    cool_services = copy.deepcopy(coolify.get("services") or {})
+
+    # Diferença legítima conhecida: compose.coolify.yml incorpora o perfil NVIDIA em bucketows-ollama
+    nvidia_ollama = (nvidia.get("services") or {}).get("bucketows-ollama") or {}
+    if "bucketows-ollama" in prod_services:
+        prod_ollama = prod_services["bucketows-ollama"]
+        if "deploy" in nvidia_ollama:
+            prod_ollama["deploy"] = copy.deepcopy(nvidia_ollama["deploy"])
+        prod_env = _env_to_dict(prod_ollama.get("environment"))
+        nv_env = _env_to_dict(nvidia_ollama.get("environment"))
+        if "OLLAMA_FLASH_ATTENTION" in nv_env:
+            prod_env["OLLAMA_FLASH_ATTENTION"] = nv_env["OLLAMA_FLASH_ATTENTION"]
+            prod_ollama["environment"] = [f"{k}={v}" for k, v in prod_env.items()]
+
+    if set(prod_services.keys()) != set(cool_services.keys()):
+        errors.append(
+            f"Conjunto de serviços diverge entre compose.production.yml ({sorted(prod_services)}) e compose.coolify.yml ({sorted(cool_services)})."
+        )
+        return errors
+
+    for svc_name in sorted(prod_services):
+        p_svc = copy.deepcopy(prod_services[svc_name])
+        c_svc = copy.deepcopy(cool_services[svc_name])
+        if _env_to_dict(p_svc.get("environment")) != _env_to_dict(c_svc.get("environment")):
+            errors.append(f"Variáveis de '{svc_name}' divergem entre compose.production.yml e compose.coolify.yml.")
+        p_svc.pop("environment", None)
+        c_svc.pop("environment", None)
+        if p_svc != c_svc:
+            errors.append(f"Configuração do serviço '{svc_name}' em compose.coolify.yml diverge de compose.production.yml.")
+
+    # Confirma perfil CPU explícito sem reservas GPU
+    cpu_path = production_path.parent / "compose.production.cpu.yml"
+    if cpu_path.exists():
+        cpu_raw = cpu_path.read_text(encoding="utf-8")
+        if "nvidia" in cpu_raw.lower():
+            errors.append("compose.production.cpu.yml não pode conter reservas de GPU NVIDIA.")
 
     return errors
 
@@ -255,12 +310,23 @@ def main() -> int:
         except Exception as exc:
             all_errors.append(f"{cfile.name}: {exc}")
 
+    prod_file = deploy_dir / "compose.production.yml"
     coolify_file = deploy_dir / "compose.coolify.yml"
-    if coolify_file.exists():
+    nvidia_file = deploy_dir / "compose.production.nvidia.yml"
+    for target in (prod_file, coolify_file):
+        if target.exists():
+            try:
+                all_errors.extend(validate_production_compose(target))
+            except Exception as exc:
+                all_errors.append(f"{target.name}: {exc}")
+        else:
+            all_errors.append(f"Arquivo obrigatório ausente: deploy/{target.name}")
+
+    if prod_file.exists() and coolify_file.exists() and nvidia_file.exists():
         try:
-            all_errors.extend(validate_coolify_compose(coolify_file))
+            all_errors.extend(validate_compose_equivalence(prod_file, coolify_file, nvidia_file))
         except Exception as exc:
-            all_errors.append(f"compose.coolify.yml: {exc}")
+            all_errors.append(f"Equivalência Compose: {exc}")
 
     workflow_files = sorted((root / ".github" / "workflows").glob("*.yml"))
     for wfile in workflow_files:
@@ -275,7 +341,8 @@ def main() -> int:
         return 1
 
     print(
-        f"OK: {len(compose_files)} arquivos Compose e {len(workflow_files)} workflows validados com YAML estrito e regras de segurança."
+        f"OK: {len(compose_files)} arquivos Compose e {len(workflow_files)} workflows validados com YAML estrito, "
+        "equivalência Docker-Native <-> Coolify e regras de segurança."
     )
     return 0
 

@@ -17,7 +17,7 @@ echo "[BucketOWS Init] Verificando armazenamento persistente em '${STORAGE_ROOT}
 
 if [ ! -d "${STORAGE_ROOT}" ]; then
   echo "ERRO CRÍTICO: Diretório '${STORAGE_ROOT}' não existe no host." >&2
-  echo "Crie e monte o disco físico esperado (/mnt/storage-dockers/SISTEMAS/bucketows) antes de iniciar." >&2
+  echo "Crie e monte o armazenamento persistente configurado em STORAGE_HOST_ROOT antes de iniciar." >&2
   exit 1
 fi
 
@@ -55,9 +55,9 @@ if [ "${REQUIRE_DEDICATED_MOUNT}" = "true" ]; then
   elif [ -f "${LEGACY_SENTINEL}" ] && [ -s "${LEGACY_SENTINEL}" ]; then
     ACTUAL_ID="$(head -n 1 "${LEGACY_SENTINEL}" | tr -d '[:space:]')"
   else
-    echo "ERRO CRÍTICO: Identidade do disco físico ausente em '${IDENTITY_FILE}'." >&2
-    echo "Procedimento obrigatório único no servidor antes do 1º deploy:" >&2
-    echo "  echo 'BUCKETOWS_STORAGE_ID=bucketows-prod-storage' > /mnt/storage-dockers/SISTEMAS/bucketows/.bucketows-storage-identity" >&2
+    echo "ERRO CRÍTICO: Identidade do armazenamento físico ausente em '${IDENTITY_FILE}'." >&2
+    echo "Procedimento obrigatório único no host antes do 1º deploy (ajuste o caminho de STORAGE_HOST_ROOT):" >&2
+    echo "  echo 'BUCKETOWS_STORAGE_ID=<SEU_STORAGE_ID>' > <STORAGE_HOST_ROOT>/.bucketows-storage-identity" >&2
     exit 1
   fi
 
