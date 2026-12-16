@@ -13,6 +13,7 @@ if str(REPO_ROOT) not in sys.path:
 from scripts.setup.adapters.coolify import (  # noqa: E402
     CoolifyClient,
     CoolifyClientError,
+    CoolifyPartialApplyError,
     apply_plan,
     build_plan,
     format_plan_summary,
@@ -28,6 +29,7 @@ from scripts.setup.adapters.docker_compose import (  # noqa: E402
 )
 from scripts.setup.environment import (  # noqa: E402
     EnvValidationError,
+    format_dotenv_file,
     load_env_or_json,
     validate_env_bundle,
     write_protected_env_file,
@@ -188,15 +190,38 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         return 1
 
     output_text = render_developer_view(bundle, schema) if adapter == "coolify" else env_text
+    print_manual = bool(getattr(args, "print_manual", False))
+    if not args.output and not print_manual:
+        print(
+            "ERRO: Por segurança, `generate` não imprime segredos em stdout por padrão. "
+            "Informe --output <arquivo> (recomendado, gravação 0600 atômica) ou --print-manual/--stdout para cópia manual explícita.",
+            file=sys.stderr,
+        )
+        return 1
+
     if args.output:
         out_path = Path(args.output)
-        write_protected_env_file(out_path, output_text, overwrite=True)
+        same_inplace_update = bool(
+            args.mode in ("update", "recover")
+            and getattr(args, "config_file", None)
+            and Path(str(args.config_file)).resolve() == out_path.resolve()
+        )
+        allow_overwrite = bool(getattr(args, "force", False)) or same_inplace_update
+        write_protected_env_file(out_path, output_text, overwrite=allow_overwrite)
         print(
             f"[OK] Configuração ({adapter}/{hardware}/{args.mode}) gravada em '{out_path}' "
             f"(gerados={len(meta['generated_keys'])}, preservados={len(meta['preserved_keys'])})."
         )
-        print("AVISO DE SEGURANÇA: o arquivo contém credenciais reais. Proteja com chmod 600 e nunca versione no Git.", file=sys.stderr)
-    else:
+        print(
+            "AVISO DE SEGURANÇA: o arquivo contém credenciais reais (modo 0600 em POSIX / ACL de proprietário no Windows). Nunca versione no Git.",
+            file=sys.stderr,
+        )
+
+    if print_manual:
+        print(
+            "AVISO DE SEGURANÇA: exibição explícita de segredos em stdout solicitada para cópia manual — limpe o histórico do terminal após o uso.",
+            file=sys.stderr,
+        )
         print(output_text)
 
     if adapter == "compose":
@@ -269,6 +294,8 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
             schema=schema,
             app_defaults=app_defaults,
             allow_generate_missing_secrets_on_update=bool(getattr(args, "generate_missing", False)),
+            recover_empty_secrets=bool(getattr(args, "recover_empty_secrets", False)),
+            adopt_existing=bool(getattr(args, "adopt_existing_app", False)),
         )
         print(format_plan_summary(plan, schema))
         if plan.validation_errors or plan.preview_violations:
@@ -278,14 +305,51 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
         if args.dry_run:
             print("[DRY-RUN] Nenhuma alteração enviada à API do Coolify.")
             return 0
+
         if plan.has_changes:
+            if plan.newly_generated_secrets:
+                backup_target = getattr(args, "save_generated_secrets", None)
+                if not backup_target:
+                    if not interactive:
+                        print(
+                            "ERRO: Novos segredos seriam trancados na API Coolify (is_shown_once=true) sem cópia local. "
+                            "Passe --save-generated-secrets <arquivo> antes de aplicar em modo --non-interactive.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                    backup_target = _prompt(
+                        "Arquivo protegido para salvar cópia local dos novos segredos ANTES de aplicar no Coolify",
+                        ".coolify.generated.env",
+                    )
+                backup_map = dict(local_import)
+                backup_map.update(overrides)
+                backup_map.update(plan.newly_generated_secrets)
+                write_protected_env_file(
+                    Path(backup_target),
+                    format_dotenv_file(backup_map, schema=schema),
+                    overwrite=bool(getattr(args, "force", False)),
+                )
+                print(f"[OK] Cópia protegida dos novos segredos salva em '{backup_target}' antes do bloqueio is_shown_once.")
+
             if not args.yes:
-                confirm = input("Digite APLICAR para confirmar as alterações no Coolify (sem deploy automático): ").strip()
+                if not interactive:
+                    print(
+                        "ERRO: Alterações pendentes em modo --non-interactive exigem confirmação explícita via --yes (ou simule com --dry-run).",
+                        file=sys.stderr,
+                    )
+                    return 1
+                try:
+                    confirm = input(
+                        "Digite APLICAR para confirmar as alterações no Coolify (sem deploy automático): "
+                    ).strip()
+                except (EOFError, KeyboardInterrupt):
+                    print("\nOperação cancelada pelo operador.", file=sys.stderr)
+                    return 1
                 if confirm != "APLICAR":
                     print("Operação cancelada.")
                     return 1
             res = apply_plan(client, plan, dry_run=False)
-            print(f"[APLICADO] Variáveis atualizadas/criadas: {res['envs_applied']}.")
+            print(f"[APLICADO] Variáveis confirmadas: {res['envs_applied']}.")
 
         items = run_coolify_preflight(
             application=client.get_application(plan.app_uuid),
@@ -294,6 +358,7 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
             app_defaults=app_defaults,
             repo_root=REPO_ROOT,
             unsupported_app_fields=plan.unsupported_app_fields,
+            adopt_existing=bool(getattr(args, "adopt_existing_app", False)),
         )
         report, code = format_preflight_report(items, title="BUCKETOWS — COOLIFY PREFLIGHT")
         print(report)
@@ -333,6 +398,14 @@ def run_interactive_wizard() -> int:
                     ca_bundle=None,
                     config_file=None,
                     non_interactive=False,
+                    recover_empty_secrets=False,
+                    adopt_existing_app=False,
+                    save_generated_secrets=None,
+                    force=False,
+                    dry_run=False,
+                    yes=False,
+                    mode="verify",
+                    generate_missing=False,
                     base_url=None,
                     storage_root=None,
                     expected_storage_id=None,
@@ -420,6 +493,8 @@ def main(argv: list[str] | None = None) -> int:
     gen.add_argument("--hardware", choices=["cpu", "nvidia"], default="cpu")
     gen.add_argument("--mode", choices=["new", "recover", "update"], default="new")
     gen.add_argument("--output", help="Arquivo local protegido de saída (ex.: .env ou .coolify.local.env).")
+    gen.add_argument("--force", action="store_true", help="Autoriza sobrescrever arquivo local já existente em --output.")
+    gen.add_argument("--print-manual", "--stdout", dest="print_manual", action="store_true", help="Exibe segredos em stdout explicitamente para cópia manual.")
     gen.add_argument("--allow-http-base-url", action="store_true", help="Permite http:// em laboratório/avaliação.")
     gen.add_argument("--expose-localhost", action="store_true", help="Inclui compose.production.localhost.yml nos comandos.")
     gen.add_argument("--generate-missing", action="store_true", help="Gera apenas segredos ausentes em modo update.")
@@ -439,12 +514,16 @@ def main(argv: list[str] | None = None) -> int:
     co.add_argument("--app-uuid")
     co.add_argument("--app-name")
     co.add_argument("--token-file")
-    co.add_argument("--allow-insecure-http", action="store_true")
+    co.add_argument("--allow-insecure-http", action="store_true", help="Descontinuado para API autenticada (use HTTPS ou Developer View local).")
     co.add_argument("--ca-bundle")
     co.add_argument("--mode", choices=["new", "recover", "update"], default="recover")
     co.add_argument("--dry-run", action="store_true")
     co.add_argument("--yes", action="store_true")
+    co.add_argument("--force", action="store_true", help="Autoriza sobrescrever --save-generated-secrets se já existir.")
     co.add_argument("--generate-missing", action="store_true")
+    co.add_argument("--recover-empty-secrets", action="store_true", help="Preenche segredos remotos vazios usando valores válidos de --config-file.")
+    co.add_argument("--adopt-existing-app", action="store_true", help="Confirma explicitamente adoção de aplicação existente com metadados divergentes.")
+    co.add_argument("--save-generated-secrets", help="Caminho protegido onde salvar cópia local de novos segredos antes de aplicar is_shown_once=true.")
     _add_value_args(co)
 
     args = parser.parse_args(argv)
@@ -464,8 +543,23 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_preflight(args)
         if args.command == "coolify":
             return _cmd_coolify(args)
-    except (CoolifyClientError, EnvValidationError, ExistingSecretMissingError, FileNotFoundError, PermissionError) as exc:
+    except CoolifyPartialApplyError as exc:
+        print(f"ERRO PARCIAL COOLIFY: {exc}", file=sys.stderr)
+        print(f"Reconciliação remota (sem segredos): {exc.reconciliation}", file=sys.stderr)
+        return 1
+    except (
+        CoolifyClientError,
+        EnvValidationError,
+        ExistingSecretMissingError,
+        FileNotFoundError,
+        FileExistsError,
+        PermissionError,
+        ValueError,
+    ) as exc:
         print(f"ERRO SETUP: {exc}", file=sys.stderr)
+        return 1
+    except (EOFError, KeyboardInterrupt):
+        print("\nExecução interrompida pelo operador.", file=sys.stderr)
         return 1
     return 0
 

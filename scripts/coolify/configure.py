@@ -59,7 +59,7 @@ def _legacy_interactive_menu() -> int:
         return 0
     if choice in ("1", "4"):
         mode = "new" if choice == "1" else _prompt("Modo (new|recover|update)", "new")
-        out = _prompt("Arquivo protegido de saída (ex: .coolify.local.env; vazio = stdout)", ".coolify.local.env")
+        out = _prompt("Arquivo protegido de saída (ex: .coolify.local.env)", ".coolify.local.env")
         return setup_main(
             [
                 "generate",
