@@ -57,7 +57,7 @@ if [ "${REQUIRE_DEDICATED_MOUNT}" = "true" ]; then
   else
     echo "ERRO CRÍTICO: Identidade do armazenamento físico ausente em '${IDENTITY_FILE}'." >&2
     echo "Procedimento obrigatório único no host antes do 1º deploy (ajuste o caminho de STORAGE_HOST_ROOT):" >&2
-    echo "  echo 'BUCKETOWS_STORAGE_ID=<SEU_STORAGE_ID>' > <STORAGE_HOST_ROOT>/.bucketows-storage-identity" >&2
+    echo "  STORAGE_ID=\"bucketows-prod-\$(openssl rand -hex 8)\"; printf 'BUCKETOWS_STORAGE_ID=%s\n' \"\$STORAGE_ID\" > \"\${STORAGE_HOST_ROOT}/.bucketows-storage-identity\"" >&2
     exit 1
   fi
 
