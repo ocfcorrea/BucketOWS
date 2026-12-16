@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-16 (`HOTFIX-COOLIFY-03` — Compatibilidade do Parser de Volumes do Coolify)
+
+### Fixed & Security
+- **Compatibilidade real dos volumes Coolify (`deploy/compose.coolify.yml`, `deploy/compose.coolify.cpu.yml`):**
+  - Removidas expressões `${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}` da seção `volumes:` nos arquivos Compose específicos do Coolify (rejeitadas pelo validador `validateDockerComposeForInjection` / `validateComposeArrayVolumeSource` do Coolify com `contains forbidden character '${'`), preservando o Compose Docker-Native (`deploy/compose.production.yml`) inalterado e estrito.
+  - Convertidos os bind mounts de armazenamento dos arquivos Coolify para sintaxe longa explícita (`type: bind`, `source: ${STORAGE_HOST_ROOT}` / `${STORAGE_HOST_ROOT}/<subcaminho>`, `read_only: true` quando aplicável e `bind.create_host_path: false`), evitando que o `applicationParser` do Coolify classifique binds de sintaxe curta como volumes nomeados quando `STORAGE_HOST_ROOT` ainda não foi preenchido no cadastro e impedindo criação silenciosa de diretórios no `/` caso falte a variável.
+  - `scripts/setup/environment.py`: reforçada a regra `absolute_host_path` para rejeitar `/` direto, `..` e metacaracteres de shell em `STORAGE_HOST_ROOT`.
+  - `scripts/validate_compose.py` e `tests/security/test_coolify_volume_parser.py`: adicionada validação do parser Coolify (`validate_coolify_compose_parser_compatibility`), normalização estrutural de equivalência (`_canonicalize_volumes_for_equivalence`) sem enfraquecimento e testes de regressão negativos para `STORAGE_HOST_ROOT` ausente, vazio ou inválido.
+
 ## [0.1.1-alpha] — 2026-12-16 (`FINAL-03`..`FINAL-07` — Fechamento Docker-Native, Política de Produção, OpenBao, Whisper Recovery & CodeRabbit PR #18)
 
 ### Security, Reliability & Fixed
