@@ -165,11 +165,13 @@ def run_docker_compose_preflight(
         items.append(PreflightItem("PASS", "Política de cookies de sessão", f"COOKIE_SECURE={cookie_secure}"))
 
     web_port = (values.get("WEB_PORT") or "3010").strip()
+    port_valid = web_port.isdigit() and 1024 <= int(web_port) <= 65535
     items.append(
         PreflightItem(
-            "PASS" if web_port.isdigit() and int(web_port) == 3010 else "WARN",
+            "PASS" if port_valid else "FAIL",
             "Porta interna bucketows-web",
-            f"WEB_PORT={web_port} (padrão 3010; apenas frontend publicado)",
+            f"WEB_PORT={web_port} (faixa permitida 1024-65535; padrão 3010; apenas frontend publicado)",
+            mandatory=not port_valid,
         )
     )
 

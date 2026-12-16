@@ -54,7 +54,10 @@ def verify_linux_mount_dedicated(target_dir: Path) -> tuple[bool | None, str]:
         return False, "Ponto de montagem não encontrado em /proc/self/mountinfo."
     if best_mp == "/":
         return False, f"'{resolved}' resolve para a partição raiz '/' (não é volume/disco dedicado)."
-    return True, f"Montagem dedicada detectada em '{best_mp}' (origem={best_source or 'desconhecida'})."
+    return (
+        True,
+        f"Mountpoint distinto de '/' detectado em '{best_mp}' (origem={best_source or 'desconhecida'}; validar no host que corresponde ao disco físico dedicado).",
+    )
 
 
 def read_storage_identity(storage_root: Path) -> str | None:

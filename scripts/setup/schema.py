@@ -51,20 +51,88 @@ def load_application_defaults(repo_root: Path | None = None) -> dict[str, Any]:
     return dict(json.loads(path.read_text(encoding="utf-8")))
 
 
-def parse_env_file_vars(path: Path) -> dict[str, str]:
+def _unescape_double_quoted(inner: str) -> str:
+    """Decodifica escapes gerados por format_env_value preservando sequências comuns de .env."""
+    out: list[str] = []
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in ("\\", '"'):
+                out.append(nxt)
+                i += 2
+                continue
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+                continue
+            if nxt == "r":
+                out.append("\r")
+                i += 2
+                continue
+            if nxt == "t":
+                out.append("\t")
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def parse_dotenv_text(text: str) -> dict[str, str]:
+    """Faz parse de conteúdo `.env` padrão Docker Compose preservando valores com round-trip."""
     values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in raw_line:
             continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip()
-        if len(val) >= 2 and ((val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")):
-            val = val[1:-1]
-        if ENV_NAME_RE.match(key):
-            values[key] = val
+        key_part, val_part = raw_line.split("=", 1)
+        key = key_part.strip()
+        if not ENV_NAME_RE.match(key):
+            continue
+        val_clean = val_part.rstrip("\r\n")
+        val_ltrim = val_clean.lstrip()
+        if val_ltrim.startswith('"') and val_ltrim.rstrip().endswith('"') and len(val_ltrim.rstrip()) >= 2:
+            rtrimmed = val_ltrim.rstrip()
+            values[key] = _unescape_double_quoted(rtrimmed[1:-1])
+        elif val_ltrim.startswith("'") and val_ltrim.rstrip().endswith("'") and len(val_ltrim.rstrip()) >= 2:
+            rtrimmed = val_ltrim.rstrip()
+            values[key] = rtrimmed[1:-1]
+        else:
+            values[key] = val_clean.strip()
     return values
+
+
+def parse_coolify_developer_view_text(text: str) -> dict[str, str]:
+    """Faz parse específico de bloco Coolify Developer View validando diretivas `# coolify:`."""
+    values: dict[str, str] = {}
+    pending_directive = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("# coolify:"):
+            pending_directive = True
+            continue
+        if not stripped or stripped.startswith("#"):
+            if pending_directive:
+                raise ValueError("Diretiva '# coolify:' deve preceder imediatamente uma linha KEY=VALUE.")
+            continue
+        if "=" not in line:
+            if pending_directive:
+                raise ValueError("Diretiva '# coolify:' sem atribuição KEY=VALUE subsequente.")
+            continue
+        pending_directive = False
+        parsed = parse_dotenv_text(line)
+        values.update(parsed)
+    return values
+
+
+def parse_env_file_vars(path: Path) -> dict[str, str]:
+    text = path.read_text(encoding="utf-8")
+    if any(line.strip().startswith("# coolify:") for line in text.splitlines()):
+        return parse_coolify_developer_view_text(text)
+    return parse_dotenv_text(text)
 
 
 def parse_dockerfile_build_args(docker_dir: Path) -> dict[str, set[str]]:

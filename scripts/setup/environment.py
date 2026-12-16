@@ -6,14 +6,24 @@ import ipaddress
 import json
 import os
 import re
+import secrets
+import shutil
+import stat
+import subprocess
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from open_notebook.security.crypto import _validate_key_id
+from open_notebook.cli.db import SURREAL_IDENT_PATTERN
+from open_notebook.security.crypto import (
+    _validate_key_id,
+    parse_previous_encryption_keys_raw,
+)
 from open_notebook.security.secrets import (
     INDEPENDENT_CREDENTIAL_NAMES,
     INSECURE_PLACEHOLDERS,
+    SecretConfigurationError,
+    validate_openbao_addr,
 )
 from scripts.setup.schema import load_variables_schema, parse_env_file_vars
 from scripts.setup.secrets import (
@@ -42,13 +52,23 @@ class EnvValidationError(ValueError):
     """Levantado quando a configuração viola regras do schema declarativo."""
 
 
+def normalize_legacy_aliases(values: dict[str, str]) -> dict[str, str]:
+    """Normaliza aliases legados preservando precedência explícita do nome canônico."""
+    normalized = dict(values)
+    canonical = (normalized.get("MODEL_PREP_RETRIES") or "").strip()
+    legacy = (normalized.get("MODEL_PULL_RETRIES") or "").strip()
+    if not canonical and legacy:
+        normalized["MODEL_PREP_RETRIES"] = legacy
+    return normalized
+
+
 def _validate_single_var(name: str, value: str, spec: dict[str, Any], *, require_prod_https: bool) -> str | None:
     validation = spec.get("validation") or {}
     vtype = str(spec.get("type") or "string")
     clean = value.strip()
 
     if spec.get("secret") and value:
-        if "\n" in value or "\r" in value:
+        if not spec.get("is_multiline", False) and ("\n" in value or "\r" in value):
             return f"{name}: valor multiline não permitido para variável single-line."
         if clean.lower() in INSECURE_PLACEHOLDERS:
             return f"{name}: placeholder inseguro rejeitado."
@@ -85,10 +105,12 @@ def _validate_single_var(name: str, value: str, spec: dict[str, Any], *, require
     rule = validation.get("rule")
     if rule == "https_url_in_prod":
         parsed = urlparse(clean)
-        if not parsed.scheme or not parsed.netloc:
+        if not parsed.scheme or not parsed.netloc or not parsed.hostname:
             return f"{name}: URL inválida ({clean!r})."
+        if parsed.username or parsed.password:
+            return f"{name}: credenciais embutidas na URL são proibidas."
         if require_prod_https and parsed.scheme.lower() != "https":
-            return f"{name}: em produção exige-se esquema https:// (encontrado {parsed.scheme}://)."
+            return f"{name}: em produção/staging exige-se esquema https:// (encontrado {parsed.scheme}://)."
 
     if rule == "no_wildcard_proxy":
         tokens = [t.strip() for t in clean.split(",") if t.strip()]
@@ -125,58 +147,117 @@ def validate_env_bundle(
     locked_remote_keys: set[str] | None = None,
     strict_https: bool = True,
 ) -> list[str]:
-    """Valida completude, independência dos 11 segredos e regras condicionais."""
+    """Valida completude, independência dos 11 segredos e regras condicionais (núcleo único)."""
     sch = schema or load_variables_schema()
     errors: list[str] = []
     variables: dict[str, dict[str, Any]] = sch.get("variables") or {}
     locked = locked_remote_keys or set()
+    normalized = normalize_legacy_aliases(values)
 
-    app_env = (values.get("APP_ENV") or "production").strip().lower()
-    require_https = strict_https and app_env in ("production", "prod", "staging")
+    app_env = (normalized.get("APP_ENV") or "production").strip().lower()
+    is_prod_like = app_env in ("production", "prod", "staging")
+    require_https = strict_https and is_prod_like
 
     for name, spec in variables.items():
         if not spec.get("coolify_managed"):
             continue
-        val = values.get(name, "")
+        val = normalized.get(name, "")
         if not val and name in locked:
             continue
         err = _validate_single_var(name, val, spec, require_prod_https=require_https)
         if err:
             errors.append(err)
 
-    errors.extend(validate_independent_secrets_map(values, locked_keys=locked))
+    for ident_name in (
+        "SURREAL_NAMESPACE",
+        "SURREAL_DATABASE",
+        "SURREAL_ROOT_USER",
+        "SURREAL_MIGRATION_USER",
+        "SURREAL_USER",
+        "SURREAL_BACKUP_USER",
+    ):
+        raw_ident = (normalized.get(ident_name) or "").strip()
+        if raw_ident and not re.match(SURREAL_IDENT_PATTERN, raw_ident):
+            msg = f"{ident_name}: identificador incompatível com bootstrap ({SURREAL_IDENT_PATTERN})."
+            if msg not in errors:
+                errors.append(msg)
 
-    if (values.get("REQUIRE_DEDICATED_MOUNT") or "true").strip().lower() == "true":
-        if not (values.get("EXPECTED_STORAGE_ID") or "").strip():
+    raw_pull_retries = (values.get("MODEL_PULL_RETRIES") or "").strip()
+    if raw_pull_retries:
+        alias_spec = variables.get("MODEL_PULL_RETRIES") or variables.get("MODEL_PREP_RETRIES") or {}
+        err_alias = _validate_single_var(
+            "MODEL_PULL_RETRIES",
+            raw_pull_retries,
+            alias_spec,
+            require_prod_https=require_https,
+        )
+        if err_alias and err_alias not in errors:
+            errors.append(err_alias)
+
+    errors.extend(validate_independent_secrets_map(normalized, locked_keys=locked))
+
+    req_ded_val = (normalized.get("REQUIRE_DEDICATED_MOUNT") or "true").strip().lower()
+    if is_prod_like and req_ded_val != "true":
+        errors.append(
+            "REQUIRE_DEDICATED_MOUNT=false não é permitido em produção/staging (regra always_true_in_production)."
+        )
+
+    if req_ded_val == "true" or is_prod_like:
+        if not (normalized.get("EXPECTED_STORAGE_ID") or "").strip():
             errors.append("EXPECTED_STORAGE_ID é obrigatório quando REQUIRE_DEDICATED_MOUNT=true.")
 
-    if (values.get("GOOGLE_AUTH_ENABLED") or "false").strip().lower() == "true":
-        if not (values.get("GOOGLE_CLIENT_ID") or "").strip():
+    if (normalized.get("GOOGLE_AUTH_ENABLED") or "false").strip().lower() == "true":
+        if not (normalized.get("GOOGLE_CLIENT_ID") or "").strip():
             errors.append("GOOGLE_CLIENT_ID é obrigatório quando GOOGLE_AUTH_ENABLED=true.")
-        if not (values.get("GOOGLE_CLIENT_SECRET") or "").strip() and "GOOGLE_CLIENT_SECRET" not in locked:
+        if not (normalized.get("GOOGLE_CLIENT_SECRET") or "").strip() and "GOOGLE_CLIENT_SECRET" not in locked:
             errors.append("GOOGLE_CLIENT_SECRET é obrigatório quando GOOGLE_AUTH_ENABLED=true.")
 
-    if (values.get("SECRET_PROVIDER") or "environment").strip().lower() == "openbao":
-        if not (values.get("OPENBAO_ADDR") or "").strip():
+    secret_provider = (normalized.get("SECRET_PROVIDER") or "environment").strip().lower()
+    openbao_addr = (normalized.get("OPENBAO_ADDR") or "").strip()
+    if secret_provider == "openbao" or openbao_addr:
+        if secret_provider == "openbao" and not openbao_addr:
             errors.append("OPENBAO_ADDR é obrigatório quando SECRET_PROVIDER=openbao.")
-        if not (values.get("OPENBAO_ROLE_ID") or "").strip():
-            errors.append("OPENBAO_ROLE_ID é obrigatório quando SECRET_PROVIDER=openbao.")
-        if not (values.get("OPENBAO_SECRET_ID") or "").strip() and "OPENBAO_SECRET_ID" not in locked:
-            errors.append("OPENBAO_SECRET_ID é obrigatório quando SECRET_PROVIDER=openbao.")
+        elif openbao_addr:
+            try:
+                validate_openbao_addr(
+                    openbao_addr,
+                    app_env=(app_env if strict_https else "development"),
+                )
+            except SecretConfigurationError as exc:
+                msg = f"OPENBAO_ADDR: {exc}"
+                if not any("OPENBAO_ADDR" in e for e in errors):
+                    errors.append(msg)
+        if secret_provider == "openbao":
+            if not (normalized.get("OPENBAO_ROLE_ID") or "").strip():
+                errors.append("OPENBAO_ROLE_ID é obrigatório quando SECRET_PROVIDER=openbao.")
+            if not (normalized.get("OPENBAO_SECRET_ID") or "").strip() and "OPENBAO_SECRET_ID" not in locked:
+                errors.append("OPENBAO_SECRET_ID é obrigatório quando SECRET_PROVIDER=openbao.")
 
-    if (values.get("BACKUP_ENABLED") or "false").strip().lower() == "true":
-        if not (values.get("RESTIC_REPOSITORY") or "").strip():
+    if (normalized.get("BACKUP_ENABLED") or "false").strip().lower() == "true":
+        if not (normalized.get("RESTIC_REPOSITORY") or "").strip():
             errors.append("RESTIC_REPOSITORY é obrigatório quando BACKUP_ENABLED=true.")
 
-    if (values.get("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS") or "").strip():
-        raw_prev = values["OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS"].strip()
-        if raw_prev.startswith("{"):
-            try:
-                parsed = json.loads(raw_prev)
-                if not isinstance(parsed, dict):
-                    errors.append("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS JSON deve ser um objeto {kid: secret}.")
-            except json.JSONDecodeError as exc:
-                errors.append(f"OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS JSON inválido: {exc}")
+    raw_prev = normalized.get("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS") or ""
+    if raw_prev.strip():
+        active_id = (normalized.get("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID") or "k1").strip() or "k1"
+        active_secret: str | None = None
+        if "OPEN_NOTEBOOK_ENCRYPTION_KEY" not in locked:
+            candidate_active = normalized.get("OPEN_NOTEBOOK_ENCRYPTION_KEY") or ""
+            if candidate_active:
+                active_secret = candidate_active
+        try:
+            parsed_prev = parse_previous_encryption_keys_raw(
+                raw_prev,
+                active_key_id=active_id,
+                active_secret=active_secret,
+            )
+            for pk, pv in parsed_prev.items():
+                if pv.strip().lower() in INSECURE_PLACEHOLDERS:
+                    errors.append(
+                        f"OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS: chave anterior '{pk}' usa placeholder inseguro."
+                    )
+        except Exception as exc:
+            errors.append(f"OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS inválida (KeyRing): {exc}")
 
     return errors
 
@@ -189,16 +270,17 @@ def build_env_bundle(
     overrides: dict[str, str] | None = None,
     schema: dict[str, Any] | None = None,
     allow_generate_missing_secrets_on_update: bool = False,
+    allow_missing_secrets_report: bool = False,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Constrói mapa completo respeitando políticas de preservação (new|recover|update)."""
+    """Constrói mapa completo respeitando aliases legados e políticas de preservação (new|recover|update)."""
     if mode not in ("new", "recover", "update"):
         raise ValueError(f"Modo inválido '{mode}'. Use new, recover ou update.")
 
     sch = schema or load_variables_schema()
     variables: dict[str, dict[str, Any]] = sch.get("variables") or {}
-    existing = dict(existing_values or {})
+    existing = normalize_legacy_aliases(dict(existing_values or {}))
     locked = set(locked_remote_keys or set())
-    ovr = dict(overrides or {})
+    ovr = normalize_legacy_aliases(dict(overrides or {}))
 
     bundle: dict[str, str] = {}
     used_secrets: set[str] = {
@@ -244,7 +326,7 @@ def build_env_bundle(
         default_val = spec.get("recommended") if "recommended" in spec else spec.get("default")
         bundle[name] = "" if default_val is None else str(default_val)
 
-    if missing_preserved_secrets and mode == "recover":
+    if missing_preserved_secrets and mode == "recover" and not allow_missing_secrets_report:
         raise ExistingSecretMissingError(
             "Recuperação bloqueada: segredos existentes ausentes da origem informada e não trancados remotamente: "
             + ", ".join(sorted(missing_preserved_secrets))
@@ -261,15 +343,22 @@ def build_env_bundle(
     return bundle, metadata
 
 
-def format_env_value(value: str) -> str:
+def format_env_value(value: str, *, allow_multiline: bool = False) -> str:
     if "\n" in value or "\r" in value:
-        raise EnvValidationError("Valor multiline não é compatível com formato single-line.")
+        if not allow_multiline:
+            raise EnvValidationError("Valor multiline não é compatível com formato single-line.")
     if value == "":
         return ""
-    needs_quotes = any(ch.isspace() or ch in ('"', "'", "#", "$") for ch in value)
+    needs_quotes = any(ch.isspace() or ch in ('"', "'", "#", "$", "=", "\\", "\n", "\r", "\t") for ch in value)
     if not needs_quotes:
         return value
-    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+        .replace("\t", "\\t")
+    )
     return f'"{escaped}"'
 
 
@@ -311,16 +400,99 @@ def format_dotenv_file(
     return "\n".join(lines)
 
 
-def write_protected_env_file(path: Path, content: str, *, overwrite: bool = True) -> None:
-    """Grava arquivo local com permissões restritivas (0o600) e quebra LF."""
+def _apply_windows_owner_acl(target: Path) -> None:
+    """Restringe DACL NTFS no Windows para o usuário atual (remove herança permissiva)."""
+    icacls = shutil.which("icacls")
+    if not icacls:
+        raise PermissionError(
+            "Não foi possível restringir ACLs do arquivo no Windows: utilitário 'icacls' indisponível."
+        )
+    principal = os.environ.get("USERNAME", "").strip()
+    domain = os.environ.get("USERDOMAIN", "").strip()
+    account = f"{domain}\\{principal}" if domain and principal else principal
+    if not account:
+        raise PermissionError("Não foi possível identificar o usuário proprietário para ACL no Windows.")
+    proc = subprocess.run(
+        [icacls, str(target), "/inheritance:r", "/grant:r", f"{account}:(F)"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise PermissionError(
+            f"Falha ao restringir ACL do arquivo protegido '{target}' via icacls (código {proc.returncode})."
+        )
+
+
+def write_protected_env_file(path: Path, content: str, *, overwrite: bool = False) -> None:
+    """Grava arquivo sensível em temporário pré-restrito (`0600` POSIX / ACL Windows) no mesmo diretório com troca atômica."""
+    if path.is_symlink():
+        raise PermissionError(f"Destino '{path}' é link simbólico; gravação de segredos recusada.")
     if path.exists() and not overwrite:
-        raise FileExistsError(f"Arquivo '{path}' já existe e overwrite=False.")
+        raise FileExistsError(
+            f"Arquivo '{path}' já existe. Use --force (ou modo update/recover no mesmo destino) para evitar sobrescrita acidental."
+        )
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8", newline="\n")
+    if path.parent.is_symlink():
+        raise PermissionError(f"Diretório pai '{path.parent}' é link simbólico; gravação recusada.")
+
+    tmp_path = path.parent / f".{path.name}.tmp.{secrets.token_hex(8)}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
     try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+        fd = os.open(str(tmp_path), flags, 0o600)
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+            actual_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+            if actual_mode & 0o077:
+                raise PermissionError(
+                    f"Não foi possível garantir modo 0600 antes da escrita em '{tmp_path}' (atual={oct(actual_mode)})."
+                )
+
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            fd = None
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+        if os.name == "posix":
+            os.chmod(tmp_path, 0o600)
+            post_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+            if post_mode & 0o077:
+                raise PermissionError(
+                    f"Falha ao verificar proteção 0600 no arquivo temporário '{tmp_path}' (atual={oct(post_mode)})."
+                )
+        elif os.name == "nt":
+            _apply_windows_owner_acl(tmp_path)
+
+        if path.is_symlink():
+            raise PermissionError(f"Destino '{path}' tornou-se link simbólico durante a gravação.")
+        if path.exists() and not overwrite:
+            raise FileExistsError(f"Destino '{path}' foi criado concorrentemente durante a gravação.")
+
+        os.replace(str(tmp_path), str(path))
+
+        if os.name == "posix":
+            os.chmod(path, 0o600)
+            final_mode = stat.S_IMODE(path.stat().st_mode)
+            if final_mode & 0o077:
+                raise PermissionError(
+                    f"Arquivo final '{path}' ficou com permissões permissivas ({oct(final_mode)})."
+                )
+    except BaseException:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def load_env_or_json(path: Path) -> dict[str, str]:
@@ -329,6 +501,6 @@ def load_env_or_json(path: Path) -> dict[str, str]:
     if path.suffix.lower() == ".json":
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
-            return {str(k): str(v) for k, v in loaded.items() if v is not None}
+            return normalize_legacy_aliases({str(k): str(v) for k, v in loaded.items() if v is not None})
         return {}
-    return parse_env_file_vars(path)
+    return normalize_legacy_aliases(parse_env_file_vars(path))
