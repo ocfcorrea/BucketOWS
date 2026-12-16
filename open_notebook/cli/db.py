@@ -13,7 +13,8 @@ from open_notebook.database.async_migrate import AsyncMigrationManager
 from open_notebook.database.repository import repo_query
 from open_notebook.security.secrets import load_secret_env
 
-_IDENT_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]{1,63}$")
+SURREAL_IDENT_PATTERN = r"^[a-zA-Z_][a-zA-Z0-9_]{1,63}$"
+_IDENT_RE = re.compile(SURREAL_IDENT_PATTERN)
 
 
 def _safe_ident(value: str, label: str) -> str:
@@ -25,6 +26,8 @@ def _safe_ident(value: str, label: str) -> str:
 def _collect_db_role_credentials() -> tuple[str, str, str, str, str, str, str, str]:
     ns = _safe_ident(os.environ.get("SURREAL_NAMESPACE", "bucketows"), "SURREAL_NAMESPACE")
     db = _safe_ident(os.environ.get("SURREAL_DATABASE", "bucketows"), "SURREAL_DATABASE")
+    if "SURREAL_ROOT_USER" in os.environ:
+        _safe_ident(os.environ["SURREAL_ROOT_USER"], "SURREAL_ROOT_USER")
 
     mig_user = _safe_ident(
         os.environ.get("SURREAL_MIGRATION_USER", "bucketows_migrator"), "SURREAL_MIGRATION_USER"

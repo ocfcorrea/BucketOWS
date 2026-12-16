@@ -18,4 +18,12 @@ describe('sanitizeMermaidSvg (RG05-013)', () => {
     const clean = sanitizeMermaidSvg(dirty)
     expect(clean.toLowerCase()).not.toContain('<foreignobject')
   })
+
+  it('remove atributos com esquemas data: e vbscript:', () => {
+    const dirty =
+      '<svg xmlns="http://www.w3.org/2000/svg"><a href="data:text/html,<script>alert(1)</script>"><text>x</text></a><a href="vbscript:msgbox(1)"><text>y</text></a></svg>'
+    const clean = sanitizeMermaidSvg(dirty)
+    expect(clean.toLowerCase()).not.toContain('data:')
+    expect(clean.toLowerCase()).not.toContain('vbscript:')
+  })
 })

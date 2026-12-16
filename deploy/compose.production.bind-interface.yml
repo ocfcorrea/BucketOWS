@@ -1,0 +1,7 @@
+# BucketOWS — Override Explícito de Interface de Rede (Opt-in fora do Loopback)
+# Utilize este arquivo SOMENTE quando precisar vincular bucketows-web a um IP específico de LAN/VPN (${WEB_BIND_HOST}).
+# Nunca publica SurrealDB, API, Ollama, ClamAV ou gateway de egresso.
+services:
+  bucketows-web:
+    ports:
+      - "${WEB_BIND_HOST:?Defina WEB_BIND_HOST explicitamente ao usar compose.production.bind-interface.yml}:${WEB_PORT:-3010}:${WEB_PORT:-3010}"

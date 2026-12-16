@@ -48,6 +48,7 @@ dependencies = [
     "babel>=2.18.0",
     "argon2-cffi>=25.1.0",
     "pyotp>=2.12.5",
+    "defusedxml>=0.7.1",
 ]
 
 [tool.setuptools]

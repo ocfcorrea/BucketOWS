@@ -116,6 +116,28 @@ jobs:
         if: always()
         run: docker compose -p bucketows-e2e -f deploy/compose.e2e.yml down -v --remove-orphans || true
 
+  docker-native-cpu-e2e:
+    name: Gate B — Stack Completa Docker-Native CPU (14 Serviços Não-Root + IA + Transcrição)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Instalar dependências Python
+        run: uv sync --frozen
+
+      - name: Executar Gate B completo (14 serviços Docker-Native CPU com PREPARE_MODELS_STRICT=true)
+        env:
+          BUCKETOWS_RUN_DEPLOY_RELEASE_GATE: "1"
+          BUCKETOWS_RUN_PRODUCTION_COMPOSE_E2E: "1"
+        run: uv run pytest tests/e2e/test_coolify_release_gate_nonroot.py -v
+
   coolify-e2e:
     name: Suíte E2E Completa (Coolify Compose + Ollama CPU + Whisper + Restic)
     runs-on: ubuntu-latest

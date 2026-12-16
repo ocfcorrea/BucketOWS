@@ -6,56 +6,23 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 
+import { Highlight, themes } from 'prism-react-renderer'
+
 import { MermaidBlock } from '@/components/ui/mermaid-block'
 import { useThemeStore } from '@/lib/stores/theme-store'
 import { KATEX_OPTIONS } from '@/lib/utils/katex-options'
-import { oneDark as darkTheme } from 'react-syntax-highlighter/dist/esm/styles/prism'
-import { oneLight as lightTheme } from 'react-syntax-highlighter/dist/esm/styles/prism'
-// PrismLight with an explicit language set instead of the full Prism build:
-// bundling every refractor grammar costs ~600KB of client JS. Unregistered
-// languages fall back to unhighlighted text.
-import SyntaxHighlighter from 'react-syntax-highlighter/dist/esm/prism-light'
-import bash from 'react-syntax-highlighter/dist/esm/languages/prism/bash'
-import c from 'react-syntax-highlighter/dist/esm/languages/prism/c'
-import cpp from 'react-syntax-highlighter/dist/esm/languages/prism/cpp'
-import csharp from 'react-syntax-highlighter/dist/esm/languages/prism/csharp'
-import css from 'react-syntax-highlighter/dist/esm/languages/prism/css'
-import diff from 'react-syntax-highlighter/dist/esm/languages/prism/diff'
-import docker from 'react-syntax-highlighter/dist/esm/languages/prism/docker'
-import go from 'react-syntax-highlighter/dist/esm/languages/prism/go'
-import java from 'react-syntax-highlighter/dist/esm/languages/prism/java'
-import javascript from 'react-syntax-highlighter/dist/esm/languages/prism/javascript'
-import json from 'react-syntax-highlighter/dist/esm/languages/prism/json'
-import jsx from 'react-syntax-highlighter/dist/esm/languages/prism/jsx'
-import kotlin from 'react-syntax-highlighter/dist/esm/languages/prism/kotlin'
-import markdown from 'react-syntax-highlighter/dist/esm/languages/prism/markdown'
-import markup from 'react-syntax-highlighter/dist/esm/languages/prism/markup'
-import php from 'react-syntax-highlighter/dist/esm/languages/prism/php'
-import python from 'react-syntax-highlighter/dist/esm/languages/prism/python'
-import r from 'react-syntax-highlighter/dist/esm/languages/prism/r'
-import ruby from 'react-syntax-highlighter/dist/esm/languages/prism/ruby'
-import rust from 'react-syntax-highlighter/dist/esm/languages/prism/rust'
-import sql from 'react-syntax-highlighter/dist/esm/languages/prism/sql'
-import swift from 'react-syntax-highlighter/dist/esm/languages/prism/swift'
-import tsx from 'react-syntax-highlighter/dist/esm/languages/prism/tsx'
-import typescript from 'react-syntax-highlighter/dist/esm/languages/prism/typescript'
-import yaml from 'react-syntax-highlighter/dist/esm/languages/prism/yaml'
+import {
+  MAX_SYNTAX_HIGHLIGHT_CHARS,
+  resolvePrismLanguage,
+  sanitizeMarkdownUrl,
+} from '@/lib/utils/prism-languages'
 
-import { memo, useMemo, useRef } from 'react'
+import { memo, useCallback, useMemo, useRef, useState } from 'react'
 import type {ExtraProps} from 'react-markdown'
 import type {ComponentProps, ElementType} from 'react'
 
 import { remarkCitations } from '@/lib/utils/remark-citations'
 import { createCompactReferenceLinkComponent, type ReferenceType } from '@/lib/utils/source-references'
-
-const LANGUAGES = {
-  bash, c, cpp, csharp, css, diff, docker, go, java, javascript, json, jsx,
-  kotlin, markdown, markup, php, python, r, ruby, rust, sql, swift, tsx,
-  typescript, yaml,
-}
-for (const [name, language] of Object.entries(LANGUAGES)) {
-  SyntaxHighlighter.registerLanguage(name, language)
-}
 
 type Components = {
   [Key in Extract<ElementType, string>]?: ElementType<ComponentProps<Key> & ExtraProps>
@@ -80,13 +47,102 @@ const CLOSING_FENCE = /\n[ \t>]*(`{3,}|~{3,})[ \t]*$/
 
 // While an answer streams in, an unfinished fenced block runs to the end of the
 // text. Only a block whose closing fence has arrived is complete enough to draw.
-function isFenceClosed(markdown: string, node: ExtraProps['node']): boolean {
-  const start = node?.position?.start.offset
-  const end = node?.position?.end.offset
-  if (start === undefined || end === undefined) {
-    return true
+// Marca blocos `mermaid` fechados diretamente no AST (sem ler refs no render).
+function remarkMermaidFence() {
+  return (tree: unknown, file: unknown) => {
+    const raw = typeof file === 'object' && file !== null && 'value' in file ? String((file as { value?: unknown }).value ?? '') : String(file ?? '')
+    const visit = (node: unknown) => {
+      if (!node || typeof node !== 'object') return
+      const n = node as {
+        type?: string
+        lang?: string
+        position?: { start?: { offset?: number }; end?: { offset?: number } }
+        data?: { hProperties?: Record<string, unknown> }
+        children?: unknown[]
+      }
+      if (n.type === 'code' && n.lang?.toLowerCase() === 'mermaid') {
+        const start = n.position?.start?.offset
+        const end = n.position?.end?.offset
+        const closed =
+          start === undefined || end === undefined
+            ? true
+            : CLOSING_FENCE.test(raw.slice(start, end))
+        n.data = n.data ?? {}
+        n.data.hProperties = {
+          ...(n.data.hProperties ?? {}),
+          'data-fence-closed': closed ? 'true' : 'false',
+        }
+      }
+      if (Array.isArray(n.children)) {
+        for (const child of n.children) visit(child)
+      }
+    }
+    visit(tree)
   }
-  return CLOSING_FENCE.test(markdown.slice(start, end))
+}
+
+function CodeBlock({
+  code,
+  language,
+  isDark,
+}: {
+  code: string
+  language: string
+  isDark: boolean
+}) {
+  const [copied, setCopied] = useState(false)
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const handleCopy = useCallback(async () => {
+    try {
+      await navigator.clipboard?.writeText(code)
+      setCopied(true)
+      if (timerRef.current) clearTimeout(timerRef.current)
+      timerRef.current = setTimeout(() => setCopied(false), 1800)
+    } catch {
+      // Clipboard API pode não estar disponível em ambientes headless ou HTTP não local
+    }
+  }, [code])
+
+  const shouldHighlight = language !== 'text' && code.length <= MAX_SYNTAX_HIGHLIGHT_CHARS
+  const theme = isDark ? themes.oneDark : themes.oneLight
+
+  return (
+    <div className="group relative my-2 max-w-full">
+      <button
+        type="button"
+        data-testid="copy-code-btn"
+        onClick={() => void handleCopy()}
+        aria-label={copied ? 'Código copiado' : 'Copiar código'}
+        className="absolute right-2 top-2 z-10 rounded border border-border bg-background/85 px-2 py-0.5 text-xs text-muted-foreground opacity-90 transition hover:bg-muted hover:text-foreground focus:opacity-100"
+      >
+        {copied ? 'Copiado' : 'Copiar'}
+      </button>
+      {shouldHighlight ? (
+        <Highlight theme={theme} code={code} language={language}>
+          {({ className: highlightClassName, style, tokens, getLineProps, getTokenProps }) => (
+            <pre
+              className={`${highlightClassName} m-0 max-w-full overflow-x-auto whitespace-pre rounded border border-border p-3 pr-16 font-mono text-sm`}
+              style={style}
+            >
+              <code>
+                {tokens.map((line, i) => (
+                  <span key={i} {...getLineProps({ line })} className="block">
+                    {line.map((token, key) => (
+                      <span key={key} {...getTokenProps({ token })} />
+                    ))}
+                  </span>
+                ))}
+              </code>
+            </pre>
+          )}
+        </Highlight>
+      ) : (
+        <pre className="m-0 max-w-full overflow-x-auto whitespace-pre rounded border border-border bg-muted/40 p-3 pr-16 font-mono text-sm text-foreground">
+          <code>{code}</code>
+        </pre>
+      )}
+    </div>
+  )
 }
 
 // Memoized: each render parses the whole Markdown string again, which takes
@@ -97,12 +153,6 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ children, compo
   const { getEffectiveTheme } = useThemeStore()
   const isDark = getEffectiveTheme() === 'dark'
   const markdown = String(children)
-
-  // The `code` renderer reads the current text through a ref. React treats a
-  // renderer with a new identity as a different component type and remounts
-  // what it drew, so the renderer must not change when only the text does.
-  const markdownRef = useRef(markdown)
-  markdownRef.current = markdown
 
   // Stable between renders (it only changes with the theme, or when the caller
   // hands in a different click handler). Built inline, the `code` renderer was a
@@ -132,23 +182,33 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ children, compo
     tr: ({ children }) => <tr className="border-b border-border">{children}</tr>,
     th: ({ children }) => <th className="border border-border px-3 py-2 text-left font-semibold">{children}</th>,
     td: ({ children }) => <td className="border border-border px-3 py-2">{children}</td>,
-    code: ({ children, className, node }) => {
-      const match = /language-(\w+)/.exec(className || '')
-      const isBlock = match || String(children).includes('\n')
-      if (!isBlock) {
-        return <code className="bg-border rounded px-1 py-0.5">{children}</code>
+    // Evita <pre> duplicado porque CodeBlock já renderiza seu próprio <pre> com whitespace-pre e scroll.
+    pre: ({ children }) => <>{children}</>,
+    img: ({ src, alt }) => {
+      if (!src) {
+        return (
+          <span className="inline-block rounded border border-border bg-muted px-2 py-0.5 text-xs text-muted-foreground">
+            [Imagem não autorizada bloqueada{alt ? `: ${alt}` : ''}]
+          </span>
+        )
       }
-      const codeBlock = (
-        <SyntaxHighlighter
-          language={match ? match[1] : 'text'}
-          style={isDark ? darkTheme : lightTheme}
-          PreTag="div"
-          className="text-sm border border-border max-w-full overflow-x-auto"
-        >
-          {String(children)}
-        </SyntaxHighlighter>
+      return (
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={src} alt={alt ?? ''} className="my-2 max-w-full rounded border border-border" />
       )
-      return match?.[1] === 'mermaid' && isFenceClosed(markdownRef.current, node) ? (
+    },
+    code: ({ children, className, ...props }) => {
+      const match = /language-([^\s]+)/.exec(className || '')
+      const isBlock = Boolean(match) || String(children).includes('\n')
+      if (!isBlock) {
+        return <code className="bg-border rounded px-1 py-0.5 font-mono text-[0.9em]">{children}</code>
+      }
+      const language = resolvePrismLanguage(match?.[1])
+      const code = String(children).replace(/\n$/, '')
+      const codeBlock = <CodeBlock code={code} language={language} isDark={isDark} />
+      const fenceClosedAttr = (props as Record<string, unknown>)['data-fence-closed']
+      const fenceClosed = fenceClosedAttr !== 'false'
+      return match?.[1]?.toLowerCase() === 'mermaid' && fenceClosed ? (
         <MermaidBlock source={String(children).trim()} isDark={isDark} codeBlock={codeBlock} />
       ) : (
         codeBlock
@@ -160,9 +220,10 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ children, compo
     <div className="prose prose-sm prose-neutral dark:prose-invert max-w-none break-words prose-headings:font-semibold prose-a:text-primary prose-a:break-all prose-code:before:content-none prose-code:after:content-none prose-pre:p-0 prose-pre:bg-transparent prose-p:mb-4 prose-p:leading-7 prose-li:mb-2">
         <ReactMarkdown
           remarkPlugins={onReferenceClick
-            ? [remarkGfm, remarkCjkFriendly, remarkMath, remarkCitations]
-            : [remarkGfm, remarkCjkFriendly, remarkMath]}
+            ? [remarkGfm, remarkCjkFriendly, remarkMath, remarkMermaidFence, remarkCitations]
+            : [remarkGfm, remarkCjkFriendly, remarkMath, remarkMermaidFence]}
           rehypePlugins={[[rehypeKatex, KATEX_OPTIONS]]}
+          urlTransform={sanitizeMarkdownUrl}
           components={{ ...defaultComponents, ...components }}
         >
           {markdown}

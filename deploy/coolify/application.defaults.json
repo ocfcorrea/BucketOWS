@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "target_coolify_api": "v1",
+  "build_pack": "dockercompose",
+  "base_directory": "/deploy",
+  "docker_compose_location": "/compose.coolify.yml",
+  "git_branch": "main",
+  "published_service": "bucketows-web",
+  "internal_port": 3010,
+  "ports_exposes": "3010",
+  "application_settings_policy": {
+    "build_pack": "dockercompose",
+    "base_directory": "/deploy",
+    "docker_compose_location": "/compose.coolify.yml",
+    "git_branch": "main",
+    "ports_exposes": "3010",
+    "is_auto_deploy_enabled": false,
+    "is_preview_deployments_enabled": false,
+    "connect_to_docker_network": false,
+    "is_raw_compose_deployment_enabled": false,
+    "redact_all_env_values_in_logs": true,
+    "is_env_sorting_enabled": true
+  },
+  "manual_or_conditional_checks": [
+    "Domínio HTTPS publicado exclusivamente no serviço bucketows-web (porta interna 3010 via WEB_PORT).",
+    "Certificado TLS válido no proxy Traefik e confiança para acessos internos/corporativos.",
+    "Build Secrets / BuildKit: os 11 segredos obrigatórios devem permanecer com is_buildtime=false e is_runtime=true.",
+    "Validar no painel do Coolify que nenhum Deployment Preview herda ou reutiliza segredos, storage ou domínio de Production.",
+    "Confirmar no host Linux de destino: montagem física dedicada, .bucketows-storage-identity alinhado a EXPECTED_STORAGE_ID e TRUSTED_PROXY_IPS exato do Traefik."
+  ]
+}

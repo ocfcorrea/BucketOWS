@@ -22,9 +22,9 @@ Antes de consultar índices textuais ou vetoriais no SurrealDB, o `PolicyDecisio
 
 O arquivo permanece bloqueado em quarentena (`vault/quarantine`). Com `CLAMAV_REQUIRED=true`, indisponibilidade ou erro de leitura mantém o upload retido em quarentena e impede indexação, preview ou download.
 
-## 6. Posso testar tudo no Windows com Docker Desktop sem placa NVIDIA?
+## 6. Posso implantar sem GPU NVIDIA ou sem Coolify?
 
-Sim. Use os perfis CPU (`deploy/compose.development.yml` / `deploy/compose.cpu.yml`) com projetos isolados (`bucketows-dev`, `bucketows-test`, `bucketows-integration`, `bucketows-e2e`). A transcrição usa CPU por padrão (`int8`).
+Sim. O BucketOWS é **Docker-Native First**: em produção, utilize Docker Engine + Docker Compose (`deploy/compose.production.yml` + `deploy/compose.production.cpu.yml`) em qualquer host Linux sem GPU dedicada e sem Coolify. Para desenvolvimento local no Windows/Linux, utilize `deploy/compose.development.yml` + `deploy/compose.cpu.yml`. A transcrição executa em CPU por padrão (`int8`). O Coolify permanece suportado como integração opcional (`deploy/compose.coolify.yml`).
 
 ## 7. O login com Google já está ativo?
 

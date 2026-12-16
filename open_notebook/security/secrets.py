@@ -5,7 +5,8 @@ from __future__ import annotations
 import os
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 import httpx
 from loguru import logger
@@ -74,11 +75,56 @@ class EnvironmentSecretProvider(DockerSecretsProvider):
     """Provedor inicial padrão compatível com Coolify Secrets e Docker Secrets."""
 
 
+PRODUCTION_ENV_NAMES = frozenset({"production", "prod", "staging"})
+
+
+def _resolve_production_policy(app_env: Optional[str] = None) -> tuple[bool, str]:
+    """Determina modo efetivo sem permitir rebaixamento por APP_ENV quando política de produção estiver ativa."""
+    env_mode = (app_env or os.environ.get("APP_ENV") or "production").strip().lower()
+    enforced = (
+        os.environ.get("BUCKETOWS_ENFORCE_PRODUCTION_POLICY", "false").strip().lower()
+        == "true"
+    )
+    if enforced and env_mode not in PRODUCTION_ENV_NAMES:
+        raise SecretConfigurationError(
+            f"BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true proíbe APP_ENV={env_mode!r}; "
+            "controles de produção não podem ser relaxados."
+        )
+    return (enforced or env_mode in PRODUCTION_ENV_NAMES), env_mode
+
+
+def validate_openbao_addr(
+    addr: str,
+    *,
+    app_env: Optional[str] = None,
+) -> str:
+    """Valida URL do OpenBao exigindo HTTPS obrigatório em produção/staging e bloqueando credenciais embutidas."""
+    cleaned = (addr or "").strip().rstrip("/")
+    if not cleaned:
+        raise SecretConfigurationError("SECRET_PROVIDER=openbao exige OPENBAO_ADDR configurado.")
+
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http") or not parsed.netloc or not parsed.hostname:
+        raise SecretConfigurationError(f"OPENBAO_ADDR inválido: {addr!r}.")
+    if parsed.username or parsed.password:
+        raise SecretConfigurationError(
+            "OPENBAO_ADDR não pode conter credenciais embutidas na URL."
+        )
+
+    require_https, env_mode = _resolve_production_policy(app_env)
+    if require_https and scheme != "https":
+        raise SecretConfigurationError(
+            f"OPENBAO_ADDR deve usar esquema https:// em ambiente '{env_mode}' (encontrado {scheme}://)."
+        )
+    return cleaned
+
+
 class OpenBaoSecretProvider(SecretProvider):
     """Adaptador preparado para OpenBao (KV v2 via AppRole ou token).
 
-    Mantém fallback local controlado caso configurado como secundário, mas falha de forma
-    segura quando OpenBao estiver explicitamente selecionado e indisponível.
+    Exige HTTPS em produção/staging, valida CA configurada (nunca verify=False) e não
+    segue redirecionamentos HTTP 3xx ao transmitir AppRole/token.
     """
 
     def __init__(
@@ -90,18 +136,45 @@ class OpenBaoSecretProvider(SecretProvider):
         secret_id: Optional[str] = None,
         token: Optional[str] = None,
         timeout_seconds: float = 5.0,
+        ca_bundle: Optional[str | Path] = None,
+        app_env: Optional[str] = None,
+        transport: Optional[httpx.BaseTransport] = None,
     ) -> None:
-        self.addr = addr.rstrip("/")
+        self.app_env = (app_env or os.environ.get("APP_ENV") or "production").strip().lower()
+        self.addr = validate_openbao_addr(addr, app_env=self.app_env)
         self.mount = mount.strip("/")
         self.path = path.strip("/")
         self.role_id = role_id or DockerSecretsProvider().get_secret("OPENBAO_ROLE_ID")
         self.secret_id = secret_id or DockerSecretsProvider().get_secret("OPENBAO_SECRET_ID")
         self._token = token or DockerSecretsProvider().get_secret("OPENBAO_TOKEN")
         self.timeout_seconds = timeout_seconds
+
+        raw_ca = ca_bundle if ca_bundle is not None else os.environ.get("OPENBAO_CA_BUNDLE", "").strip()
+        self.verify: bool | str = True
+        if raw_ca:
+            ca_path = Path(raw_ca)
+            if not ca_path.is_file():
+                raise SecretConfigurationError(
+                    f"Arquivo de CA do OpenBao (OPENBAO_CA_BUNDLE) não encontrado: {ca_path}"
+                )
+            self.verify = str(ca_path)
+
+        self._transport = transport
         self.allow_env_fallback = (
             os.environ.get("OPENBAO_ALLOW_ENV_FALLBACK", "false").strip().lower() == "true"
         )
         self._cache: Dict[str, str] = {}
+
+    def _make_client(self) -> httpx.Client:
+        kwargs: Dict[str, Any] = {
+            "timeout": self.timeout_seconds,
+            "follow_redirects": False,
+        }
+        if self._transport is not None:
+            kwargs["transport"] = self._transport
+        else:
+            kwargs["verify"] = self.verify
+        return httpx.Client(**kwargs)
 
     def _authenticate(self) -> str:
         if self._token:
@@ -110,11 +183,16 @@ class OpenBaoSecretProvider(SecretProvider):
             raise SecretConfigurationError(
                 "OpenBao selecionado sem OPENBAO_TOKEN ou AppRole (ROLE_ID/SECRET_ID)."
             )
-        resp = httpx.post(
-            f"{self.addr}/v1/auth/approle/login",
-            json={"role_id": self.role_id, "secret_id": self.secret_id},
-            timeout=self.timeout_seconds,
-        )
+        validate_openbao_addr(self.addr, app_env=self.app_env)
+        with self._make_client() as client:
+            resp = client.post(
+                f"{self.addr}/v1/auth/approle/login",
+                json={"role_id": self.role_id, "secret_id": self.secret_id},
+            )
+        if 300 <= resp.status_code < 400:
+            raise SecretConfigurationError(
+                f"Redirecionamento HTTP ({resp.status_code}) recusado no login AppRole do OpenBao."
+            )
         resp.raise_for_status()
         client_token = resp.json().get("auth", {}).get("client_token")
         if not client_token:
@@ -123,12 +201,17 @@ class OpenBaoSecretProvider(SecretProvider):
         return self._token
 
     def refresh(self) -> None:
+        validate_openbao_addr(self.addr, app_env=self.app_env)
         token = self._authenticate()
-        resp = httpx.get(
-            f"{self.addr}/v1/{self.mount}/data/{self.path}",
-            headers={"X-Vault-Token": token},
-            timeout=self.timeout_seconds,
-        )
+        with self._make_client() as client:
+            resp = client.get(
+                f"{self.addr}/v1/{self.mount}/data/{self.path}",
+                headers={"X-Vault-Token": token},
+            )
+        if 300 <= resp.status_code < 400:
+            raise SecretConfigurationError(
+                f"Redirecionamento HTTP ({resp.status_code}) recusado ao ler KV do OpenBao."
+            )
         resp.raise_for_status()
         data = resp.json().get("data", {}).get("data", {})
         if isinstance(data, dict):
@@ -235,11 +318,11 @@ def validate_startup_secrets(
 ) -> Dict[str, str]:
     """Valida segredos críticos na inicialização; falha fechado em produção."""
     sec_provider = provider or get_secret_provider()
-    env_mode = (app_env or os.environ.get("APP_ENV") or "production").strip().lower()
+    is_prod_policy, env_mode = _resolve_production_policy(app_env)
     required = ["APP_SECRET", "SESSION_SECRET", "OPEN_NOTEBOOK_ENCRYPTION_KEY"]
 
     resolved: Dict[str, str] = {}
-    if env_mode in ("production", "prod", "staging"):
+    if is_prod_policy:
         for name in required:
             resolved[name] = sec_provider.require_secret(name, min_length=16)
         surreal_pass = sec_provider.get_secret("SURREAL_PASSWORD") or ""

@@ -66,9 +66,7 @@ async def get_notebooks(
 ):
     """Get all notebooks with optional filtering and ordering."""
     try:
-        # Normalize through the central validator (SurrealQL injection guard),
-        # then apply this endpoint's stricter allowlist: a single clause on one
-        # of the sortable notebook fields.
+        # Strict allowlist parsing (field + optional direction) mapped to static queries
         allowed_fields = {"name", "created", "updated"}
         allowed_message = (
             f"Allowed fields: {', '.join(sorted(allowed_fields))}. "
@@ -77,23 +75,62 @@ async def get_notebooks(
         invalid = InvalidInputError(
             f"Invalid order_by: '{order_by}'. {allowed_message}"
         )
-        try:
-            validated_order_by = Notebook._validate_order_by(order_by)
-        except InvalidInputError:
-            raise invalid from None
-        if (
-            "," in validated_order_by
-            or validated_order_by.split()[0] not in allowed_fields
-        ):
+        parts = order_by.strip().lower().split()
+        if not parts or len(parts) > 2:
+            raise invalid
+        sort_field = parts[0]
+        sort_dir = parts[1] if len(parts) == 2 else "asc"
+        if sort_field not in allowed_fields or sort_dir not in ("asc", "desc"):
             raise invalid
 
-        # Build the query with counts
-        query = f"""
+        # Build the query with counts using literal query branches (no dynamic SQL interpolation)
+        if sort_field == "name" and sort_dir == "asc":
+            query = """
             SELECT *,
             count(<-reference.in) as source_count,
             count(<-artifact.in) as note_count
             FROM notebook
-            ORDER BY {validated_order_by}
+            ORDER BY name asc
+        """
+        elif sort_field == "name" and sort_dir == "desc":
+            query = """
+            SELECT *,
+            count(<-reference.in) as source_count,
+            count(<-artifact.in) as note_count
+            FROM notebook
+            ORDER BY name desc
+        """
+        elif sort_field == "created" and sort_dir == "asc":
+            query = """
+            SELECT *,
+            count(<-reference.in) as source_count,
+            count(<-artifact.in) as note_count
+            FROM notebook
+            ORDER BY created asc
+        """
+        elif sort_field == "created" and sort_dir == "desc":
+            query = """
+            SELECT *,
+            count(<-reference.in) as source_count,
+            count(<-artifact.in) as note_count
+            FROM notebook
+            ORDER BY created desc
+        """
+        elif sort_field == "updated" and sort_dir == "asc":
+            query = """
+            SELECT *,
+            count(<-reference.in) as source_count,
+            count(<-artifact.in) as note_count
+            FROM notebook
+            ORDER BY updated asc
+        """
+        else:
+            query = """
+            SELECT *,
+            count(<-reference.in) as source_count,
+            count(<-artifact.in) as note_count
+            FROM notebook
+            ORDER BY updated desc
         """
 
         result = await repo_query(query)
