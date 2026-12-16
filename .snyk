@@ -1,0 +1,11 @@
+# Snyk (https://snyk.io) policy file, patches or ignores known vulnerabilities.
+version: v1.25.1
+ignore: {}
+patch: {}
+# Exclui exclusivamente falsos positivos comprovados em dicionarios i18n e fixtures de teste:
+# - frontend/src/lib/locales/**: rotulos de UI traduzidos (ex.: apiKey, getApiKey)
+# - tests/**: credenciais, URLs e comandos sinteticos intencionais das suites de teste
+exclude:
+  code:
+    - frontend/src/lib/locales/**
+    - tests/**

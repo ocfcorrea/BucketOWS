@@ -211,3 +211,6 @@ compose.override.yml
 /config/local/
 /config/private/
 /config/secrets/
+
+# Cache local Snyk CLI
+.dccache
