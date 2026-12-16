@@ -6,40 +6,22 @@ import remarkGfm from 'remark-gfm'
 import remarkMath from 'remark-math'
 import rehypeKatex from 'rehype-katex'
 
+import { Highlight, Prism, themes } from 'prism-react-renderer'
+
 import { MermaidBlock } from '@/components/ui/mermaid-block'
 import { useThemeStore } from '@/lib/stores/theme-store'
 import { KATEX_OPTIONS } from '@/lib/utils/katex-options'
-import { oneDark as darkTheme } from 'react-syntax-highlighter/dist/esm/styles/prism'
-import { oneLight as lightTheme } from 'react-syntax-highlighter/dist/esm/styles/prism'
-// PrismLight with an explicit language set instead of the full Prism build:
-// bundling every refractor grammar costs ~600KB of client JS. Unregistered
-// languages fall back to unhighlighted text.
-import SyntaxHighlighter from 'react-syntax-highlighter/dist/esm/prism-light'
-import bash from 'react-syntax-highlighter/dist/esm/languages/prism/bash'
-import c from 'react-syntax-highlighter/dist/esm/languages/prism/c'
-import cpp from 'react-syntax-highlighter/dist/esm/languages/prism/cpp'
-import csharp from 'react-syntax-highlighter/dist/esm/languages/prism/csharp'
-import css from 'react-syntax-highlighter/dist/esm/languages/prism/css'
-import diff from 'react-syntax-highlighter/dist/esm/languages/prism/diff'
-import docker from 'react-syntax-highlighter/dist/esm/languages/prism/docker'
-import go from 'react-syntax-highlighter/dist/esm/languages/prism/go'
-import java from 'react-syntax-highlighter/dist/esm/languages/prism/java'
-import javascript from 'react-syntax-highlighter/dist/esm/languages/prism/javascript'
-import json from 'react-syntax-highlighter/dist/esm/languages/prism/json'
-import jsx from 'react-syntax-highlighter/dist/esm/languages/prism/jsx'
-import kotlin from 'react-syntax-highlighter/dist/esm/languages/prism/kotlin'
-import markdown from 'react-syntax-highlighter/dist/esm/languages/prism/markdown'
-import markup from 'react-syntax-highlighter/dist/esm/languages/prism/markup'
-import php from 'react-syntax-highlighter/dist/esm/languages/prism/php'
-import python from 'react-syntax-highlighter/dist/esm/languages/prism/python'
-import r from 'react-syntax-highlighter/dist/esm/languages/prism/r'
-import ruby from 'react-syntax-highlighter/dist/esm/languages/prism/ruby'
-import rust from 'react-syntax-highlighter/dist/esm/languages/prism/rust'
-import sql from 'react-syntax-highlighter/dist/esm/languages/prism/sql'
-import swift from 'react-syntax-highlighter/dist/esm/languages/prism/swift'
-import tsx from 'react-syntax-highlighter/dist/esm/languages/prism/tsx'
-import typescript from 'react-syntax-highlighter/dist/esm/languages/prism/typescript'
-import yaml from 'react-syntax-highlighter/dist/esm/languages/prism/yaml'
+// Inicializa globalThis.Prism antes de registrar gramáticas extras em ESM.
+import '@/lib/utils/prism-init'
+import 'prismjs/components/prism-markup-templating'
+import 'prismjs/components/prism-bash'
+import 'prismjs/components/prism-csharp'
+import 'prismjs/components/prism-diff'
+import 'prismjs/components/prism-docker'
+import 'prismjs/components/prism-java'
+import 'prismjs/components/prism-php'
+import 'prismjs/components/prism-r'
+import 'prismjs/components/prism-ruby'
 
 import { memo, useMemo, useRef } from 'react'
 import type {ExtraProps} from 'react-markdown'
@@ -47,15 +29,6 @@ import type {ComponentProps, ElementType} from 'react'
 
 import { remarkCitations } from '@/lib/utils/remark-citations'
 import { createCompactReferenceLinkComponent, type ReferenceType } from '@/lib/utils/source-references'
-
-const LANGUAGES = {
-  bash, c, cpp, csharp, css, diff, docker, go, java, javascript, json, jsx,
-  kotlin, markdown, markup, php, python, r, ruby, rust, sql, swift, tsx,
-  typescript, yaml,
-}
-for (const [name, language] of Object.entries(LANGUAGES)) {
-  SyntaxHighlighter.registerLanguage(name, language)
-}
 
 type Components = {
   [Key in Extract<ElementType, string>]?: ElementType<ComponentProps<Key> & ExtraProps>
@@ -138,15 +111,30 @@ export const MarkdownRenderer = memo(function MarkdownRenderer({ children, compo
       if (!isBlock) {
         return <code className="bg-border rounded px-1 py-0.5">{children}</code>
       }
+      const rawLanguage = match ? match[1].toLowerCase() : 'text'
+      const language = rawLanguage in Prism.languages ? rawLanguage : 'text'
+      const code = String(children).replace(/\n$/, '')
       const codeBlock = (
-        <SyntaxHighlighter
-          language={match ? match[1] : 'text'}
-          style={isDark ? darkTheme : lightTheme}
-          PreTag="div"
-          className="text-sm border border-border max-w-full overflow-x-auto"
+        <Highlight
+          theme={isDark ? themes.oneDark : themes.oneLight}
+          code={code}
+          language={language}
         >
-          {String(children)}
-        </SyntaxHighlighter>
+          {({ className: highlightClassName, style, tokens, getLineProps, getTokenProps }) => (
+            <div
+              className={`${highlightClassName} text-sm border border-border max-w-full overflow-x-auto rounded p-3`}
+              style={style}
+            >
+              {tokens.map((line, i) => (
+                <div key={i} {...getLineProps({ line })}>
+                  {line.map((token, key) => (
+                    <span key={key} {...getTokenProps({ token })} />
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+        </Highlight>
       )
       return match?.[1] === 'mermaid' && isFenceClosed(markdownRef.current, node) ? (
         <MermaidBlock source={String(children).trim()} isDark={isDark} codeBlock={codeBlock} />
