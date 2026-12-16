@@ -322,3 +322,117 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
         _run(["docker", "network", "rm", net_name], check=False)
         for img in (init_img, model_init_img, whisper_img, api_img):
             _run(["docker", "rmi", "-f", img], check=False)
+
+
+def test_standalone_docker_compose_production_cpu_and_nvidia_without_coolify(tmp_path: Path) -> None:
+    """Valida geração .env via scripts/setup e resolução real `docker compose config` CPU e NVIDIA sem Coolify."""
+    _ensure_release_gate_enabled()
+
+    from scripts.setup.cli import main as setup_main
+
+    env_path = tmp_path / "standalone-prod.env"
+    storage_dir = tmp_path / "host-storage"
+    storage_dir.mkdir()
+
+    assert (
+        setup_main(
+            [
+                "storage",
+                "--storage-root",
+                str(storage_dir),
+                "--init-identity",
+                "--storage-id",
+                "standalone-rg-disk",
+                "--authorize",
+            ]
+        )
+        == 0
+    )
+
+    assert (
+        setup_main(
+            [
+                "generate",
+                "--adapter",
+                "compose",
+                "--target",
+                "production",
+                "--hardware",
+                "cpu",
+                "--mode",
+                "new",
+                "--non-interactive",
+                "--base-url",
+                "https://kb.standalone.invalid",
+                "--storage-root",
+                storage_dir.as_posix(),
+                "--expected-storage-id",
+                "standalone-rg-disk",
+                "--output",
+                str(env_path),
+            ]
+        )
+        == 0
+    )
+
+    # Validação real contra binário Docker Compose para perfil CPU, perfil NVIDIA e exposição loopback
+    _run(
+        [
+            "docker",
+            "compose",
+            "--env-file",
+            str(env_path),
+            "-f",
+            "deploy/compose.production.yml",
+            "-f",
+            "deploy/compose.production.cpu.yml",
+            "config",
+            "--quiet",
+        ]
+    )
+    _run(
+        [
+            "docker",
+            "compose",
+            "--env-file",
+            str(env_path),
+            "-f",
+            "deploy/compose.production.yml",
+            "-f",
+            "deploy/compose.production.nvidia.yml",
+            "config",
+            "--quiet",
+        ]
+    )
+    _run(
+        [
+            "docker",
+            "compose",
+            "--env-file",
+            str(env_path),
+            "-f",
+            "deploy/compose.production.yml",
+            "-f",
+            "deploy/compose.production.cpu.yml",
+            "-f",
+            "deploy/compose.production.localhost.yml",
+            "config",
+            "--quiet",
+        ]
+    )
+
+    assert (
+        setup_main(
+            [
+                "preflight",
+                "--env-file",
+                str(env_path),
+                "--target",
+                "production",
+                "--hardware",
+                "cpu",
+                "--check-docker-config",
+            ]
+        )
+        == 0
+    )

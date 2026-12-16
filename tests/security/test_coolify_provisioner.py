@@ -356,7 +356,7 @@ def test_recovery_and_update_never_regenerate_missing_or_locked_secrets() -> Non
         report, code = format_preflight_report(items)
         assert code == 0
         assert "[NOT VERIFIED] Segredos independentes (valores bloqueados na API)" in report
-        assert "[NOT VERIFIED] Identidade física e montagem XFS" in report
+        assert "[NOT VERIFIED] Identidade física e montagem" in report
 
         # Execução repetida -> idempotente (nenhuma alteração necessária!)
         plan_again = build_plan(
@@ -600,7 +600,7 @@ def test_client_timeout_invalid_json_and_schema_drift_detection(tmp_path: Path) 
         with pytest.raises(CoolifyProtocolError):
             cli.list_applications()
 
-    # 2. Divergência sintética entre compose.coolify.yml e variables.schema.json falha na validação
+    # 2. Divergência sintética entre compose.production.yml e variables.schema.json falha na validação
     import shutil
 
     fake_repo = tmp_path / "repo"
@@ -608,10 +608,14 @@ def test_client_timeout_invalid_json_and_schema_drift_detection(tmp_path: Path) 
     (fake_repo / "docs" / "reference").mkdir(parents=True)
     (fake_repo / "docker").mkdir(parents=True)
     for rel in (
+        "deploy/compose.production.yml",
+        "deploy/compose.production.cpu.yml",
+        "deploy/compose.production.nvidia.yml",
+        "deploy/compose.production.localhost.yml",
         "deploy/compose.coolify.yml",
-        "deploy/coolify/variables.schema.json",
+        "deploy/variables.schema.json",
+        "deploy/defaults.env",
         "deploy/coolify/application.defaults.json",
-        "deploy/coolify/defaults.env",
         ".env.example",
         "docs/reference/environment-variables.md",
     ):
@@ -619,14 +623,12 @@ def test_client_timeout_invalid_json_and_schema_drift_detection(tmp_path: Path) 
     for df in (REPO_ROOT / "docker").glob("*.Dockerfile"):
         shutil.copy2(df, fake_repo / "docker" / df.name)
 
-    compose_txt = (fake_repo / "deploy" / "compose.coolify.yml").read_text(encoding="utf-8")
-    compose_txt += "\n# teste\n# ${UNDECLARED_DRIFT_VAR:-x}\n"
-    # Injetar diretamente em environment de bucketows-api
+    compose_txt = (fake_repo / "deploy" / "compose.production.yml").read_text(encoding="utf-8")
     compose_txt = compose_txt.replace(
         "- APP_NAME=${APP_NAME:-BucketOWS}",
         "- APP_NAME=${APP_NAME:-BucketOWS}\n      - UNDECLARED_DRIFT_VAR=${UNDECLARED_DRIFT_VAR:-x}",
     )
-    (fake_repo / "deploy" / "compose.coolify.yml").write_text(compose_txt, encoding="utf-8")
+    (fake_repo / "deploy" / "compose.production.yml").write_text(compose_txt, encoding="utf-8")
     drift_errors = validate_schema_sync(fake_repo)
     assert any("UNDECLARED_DRIFT_VAR" in e for e in drift_errors)
 
