@@ -1,4 +1,4 @@
-"""Validador CLI de sincronização declarativa Coolify <-> Compose <-> .env.example <-> Documentação."""
+"""Compatibilidade para validador de schema declarativo em `scripts/setup/schema.py`."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts.coolify.schema import (  # noqa: E402
+from scripts.setup.schema import (  # noqa: E402
     load_variables_schema,
     validate_schema_sync,
 )
@@ -19,7 +19,7 @@ from scripts.coolify.schema import (  # noqa: E402
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Valida sincronização entre deploy/coolify/*, deploy/compose.coolify.yml, .env.example e Dockerfiles."
+        description="Valida sincronização entre deploy/variables.schema.json, arquivos Compose, .env.example e Dockerfiles."
     )
     parser.add_argument("--json", action="store_true", help="Emite saída estruturada em JSON.")
     args = parser.parse_args(argv)
@@ -44,10 +44,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif errors:
         for err in errors:
-            print(f"ERRO COOLIFY SCHEMA: {err}", file=sys.stderr)
+            print(f"ERRO SCHEMA: {err}", file=sys.stderr)
     else:
         print(
-            f"OK: schema declarativo Coolify sincronizado ({managed_count} variáveis gerenciáveis, "
+            f"OK: schema declarativo sincronizado ({managed_count} variáveis gerenciáveis, "
             f"{fixed_count} fixas/alias) com Compose, Dockerfiles, .env.example e documentação."
         )
     return 1 if errors else 0
