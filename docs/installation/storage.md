@@ -12,29 +12,26 @@ findmnt -T /srv/bucketows/storage
 df -h /srv/bucketows/storage
 ```
 
-> **Importante:** Uma montagem distinta de `/` no `mountinfo` ou `findmnt` **não comprova isoladamente** que o disco físico esperado está montado (ex.: uma subpasta tmpfs/overlay ou outro volume montado no mesmo caminho). A validação física completa exige sempre a combinação **mountpoint dedicado + `.bucketows-storage-identity` íntegro + `EXPECTED_STORAGE_ID` correspondente + espaço livre suficiente**, verificáveis no servidor destino via `uv run python scripts/setup/cli.py preflight --env-file .env --validation-scope local-host`.
+> **Importante:** Uma montagem distinta de `/` no `mountinfo` ou `findmnt` **não comprova isoladamente** que o disco físico esperado está montado (ex.: uma subpasta tmpfs/overlay ou outro volume montado no mesmo caminho). A validação física completa exige sempre a combinação **mountpoint dedicado + `.bucketows-storage-identity` íntegro + `EXPECTED_STORAGE_ID` correspondente + espaço livre suficiente**, verificáveis no servidor destino via `uv run python scripts/setup/cli.py preflight --env-file deploy/private/.env --validation-scope local-host --require-host-ready`.
 
 - **Espaço mínimo configurado por padrão:** `MIN_FREE_SPACE_MB=1024` no Compose (`2048` MB recomendado para 1º boot + modelos).
 - **Dimensionamento típico:** reserve ao menos `10–25 GB` livres para imagens/modelos Ollama (`gemma4:e2b-it-qat`, `embeddinggemma`), Faster Whisper (`small`), base ClamAV, RocksDB do SurrealDB e cofre de documentos.
 
 ## 2. Criar Identidade Física do Armazenamento (Operação Única)
 
-Crie o arquivo `.bucketows-storage-identity` no disco montado **antes do primeiro `docker compose up`** (o `bucketows-init` nunca cria este arquivo automaticamente para não mascarar disco desmontado):
+Confirme primeiro a montagem dedicada e delegue a criação ao provisionador (que grava em arquivo temporário com `fsync`, publica atomicamente via `os.link`/`O_EXCL` sem sobrescrever identidade concorrente e valida o mountpoint):
 
 ```bash
 sudo mkdir -p /srv/bucketows/storage
-STORAGE_ID="bucketows-prod-$(openssl rand -hex 8)"
-printf 'BUCKETOWS_STORAGE_ID=%s\nCREATED_AT=%s\n' "$STORAGE_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-  | sudo tee /srv/bucketows/storage/.bucketows-storage-identity >/dev/null
-sudo chmod 640 /srv/bucketows/storage/.bucketows-storage-identity
-echo "Configure no .env: STORAGE_HOST_ROOT=/srv/bucketows/storage e EXPECTED_STORAGE_ID=$STORAGE_ID"
+findmnt -T /srv/bucketows/storage
+sudo chown "$(id -u)":"$(id -g)" /srv/bucketows/storage && sudo chmod 750 /srv/bucketows/storage
+uv run python scripts/setup/cli.py storage --storage-root /srv/bucketows/storage --init-identity --require-dedicated-mount --authorize --min-free-space-mb 2048
+grep -m1 '^BUCKETOWS_STORAGE_ID=' /srv/bucketows/storage/.bucketows-storage-identity
 ```
 
-Ou via CLI do assistente no host destino (apenas mediante `--authorize` explícito; utiliza criação exclusiva e nunca sobrescreve uma identidade já existente, mesmo vazia ou inválida):
+*(Caso o host não possua Python/`uv`, grave primeiro em arquivo temporário `0640` no mesmo filesystem e publique apenas de forma exclusiva sem sobrescrita com `ln` + `rm` do temporário após confirmar `findmnt -T` != `/`.)*
 
-```bash
-uv run python scripts/setup/cli.py storage --storage-root /srv/bucketows/storage --init-identity --authorize --min-free-space-mb 2048
-```
+*(Leitura no preflight: garanta que o usuário ou grupo que executa `preflight --validation-scope local-host` mantenha acesso de leitura à raiz `/srv/bucketows/storage/.bucketows-storage-identity` — ou execute o `preflight` com `sudo` quando o diretório já tiver sido apropriado pelo `bucketows-init`.)*
 
 Estados possíveis auditados por `inspect_storage` e `bucketows-init`:
 - `valid`: arquivo regular (sem symlink/hardlink), `BUCKETOWS_STORAGE_ID` único e igual a `EXPECTED_STORAGE_ID`.

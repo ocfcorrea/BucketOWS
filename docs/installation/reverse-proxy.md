@@ -15,12 +15,18 @@
 
 ## 2. Exemplos por Proxy Reverso Externo
 
-- **Proxy no mesmo host Linux:** utilize [`deploy/compose.production.localhost.yml`](../../deploy/compose.production.localhost.yml) vinculando estritamente `127.0.0.1:3010` e encaminhando para `127.0.0.1:${WEB_PORT:-3010}`.
+- **Proxy no mesmo host Linux:** utilize [`deploy/compose.production.localhost.yml`](../../deploy/compose.production.localhost.yml) vinculando estritamente `127.0.0.1:3010` com comando completo:
+  ```bash
+  # CPU:
+  docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml -f deploy/compose.production.localhost.yml up -d --build
+  # Ou NVIDIA:
+  docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml -f deploy/compose.production.localhost.yml up -d --build
+  ```
 - **Proxy em outro container Docker:** **não** presuma que o nome lógico no YAML (`bucketows-public-net`) é o nome físico no Docker Engine (o Compose prefixa com o nome do projeto, ex.: `bucketows-prod_bucketows-public-net`). Identifique a rede física exata antes de conectar apenas o container do proxy reverso:
   ```bash
   docker network ls --filter name=bucketows-public-net
   ```
-  Nunca conecte o proxy reverso às redes internas (`bucketows-data-net`, `bucketows-ai-net`, `bucketows-ops-net`).
+  Nunca conecte o proxy reverso às redes internas (`bucketows-edge-net`, `bucketows-db-net`, `bucketows-ai-net`, `bucketows-scan-net`, `bucketows-egress-net`).
 
 ### Caddy (TLS Automático ou Certificado Interno)
 ```caddyfile

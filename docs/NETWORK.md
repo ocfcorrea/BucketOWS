@@ -17,5 +17,6 @@
 - A comunicação interna entre `bucketows-web` e `bucketows-api` ocorre em HTTP sobre a rede Docker isolada `bucketows-edge-net` (`internal: true`) em host único; risco residual documentado como `R-08` em `docs/RISKS.md`.
 - Cabeçalhos `X-Forwarded-For` e `X-Forwarded-Host` só são aceitos quando o peer TCP pertence a CIDRs explícitos configurados em `TRUSTED_PROXY_IPS` (ou nomes resolvidos em `TRUSTED_PROXY_HOSTS`; curinga `*` rejeitado).
 - `bucketows-db`, `bucketows-ollama` e `bucketows-transcriber` **não possuem** rota para a internet.
+- **`SECRET_PROVIDER=openbao` (`FINAL-05`):** como `bucketows-api`, `bucketows-worker` e `bucketows-transcriber` utilizam apenas redes `internal: true` e o cliente OpenBao não roteia via `bucketows-egress`, a integração com OpenBao **externo** é **experimental / pendente de homologação** nesta topologia; não libere acesso irrestrito à internet na API nem habilite *Connect to Predefined Network*.
 - `EGRESS_GATEWAY_URL` e validadores SSRF rejeitam IPs decimais/octais/hexadecimais, loopback, RFC1918, ULA e link-local antes da conexão.
 - Em gerenciadores opcionais (como o Coolify), nunca ativar *Connect to Predefined Network* nos serviços internos.

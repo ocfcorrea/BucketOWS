@@ -43,13 +43,20 @@ test ! -e "$TARGET_ENV" || { echo "ERRO: $TARGET_ENV já existe." >&2; exit 1; }
 TMP_ENV="$(mktemp deploy/private/.env.tmp.XXXXXX)"
 trap 'rm -f "$TMP_ENV"' EXIT
 chmod 600 "$TMP_ENV"
-KEYS_RE="SURREAL_ROOT_PASSWORD|SURREAL_MIGRATION_PASSWORD|SURREAL_PASSWORD|SURREAL_BACKUP_PASSWORD|APP_SECRET|SESSION_SECRET|OPEN_NOTEBOOK_ENCRYPTION_KEY|BOOTSTRAP_TOKEN|EGRESS_SHARED_TOKEN|BACKUP_COORD_TOKEN|RESTIC_PASSWORD"
+KEYS_RE="SURREAL_ROOT_PASSWORD|SURREAL_MIGRATION_PASSWORD|SURREAL_PASSWORD|SURREAL_BACKUP_PASSWORD|APP_SECRET|SESSION_SECRET|OPEN_NOTEBOOK_ENCRYPTION_KEY|BOOTSTRAP_TOKEN|EGRESS_SHARED_TOKEN|BACKUP_COORD_TOKEN|RESTIC_PASSWORD|APP_BASE_URL|STORAGE_HOST_ROOT|EXPECTED_STORAGE_ID"
 grep -Ev "^(${KEYS_RE})=" .env.example > "$TMP_ENV"
+{
+  printf 'APP_BASE_URL=%s\n' "https://bucket.example.com"
+  printf 'STORAGE_HOST_ROOT=%s\n' "/srv/bucketows/storage"
+  printf 'EXPECTED_STORAGE_ID=%s\n' "${EXPECTED_STORAGE_ID:?Defina EXPECTED_STORAGE_ID antes de gerar}"
+} >> "$TMP_ENV"
 for var in SURREAL_ROOT_PASSWORD SURREAL_MIGRATION_PASSWORD SURREAL_PASSWORD \
            SURREAL_BACKUP_PASSWORD APP_SECRET SESSION_SECRET \
            OPEN_NOTEBOOK_ENCRYPTION_KEY BOOTSTRAP_TOKEN EGRESS_SHARED_TOKEN \
            BACKUP_COORD_TOKEN RESTIC_PASSWORD; do
-  printf '%s=%s\n' "$var" "$(openssl rand -hex 32)" >> "$TMP_ENV"
+  val="$(openssl rand -hex 32)"
+  test -n "$val" || { echo "ERRO: falha ao gerar $var." >&2; exit 1; }
+  printf '%s=%s\n' "$var" "$val" >> "$TMP_ENV"
 done
 mv -n "$TMP_ENV" "$TARGET_ENV"
 trap - EXIT
@@ -64,6 +71,7 @@ echo "[OK] $TARGET_ENV criado com modo 0600 (11 segredos independentes sem dupli
 - Nunca inclua segredos em `build.args` (`ARG`) de Dockerfiles nem marque `Build Variable` (`is_buildtime=true`) no Coolify.
 - **Interpolação durante `docker compose build`:** com `--env-file deploy/private/.env` no Docker Compose puro, as variáveis obrigatórias `${VAR:?}` presentes em `environment:` são resolvidas para validar o YAML **sem** serem passadas como `ARG` de build nas imagens (apenas `build.args` é enviado ao Docker BuildKit). Valores contendo `$` no `.env` do Compose são escapados automaticamente como `$$` por `format_env_value(..., target_format="compose")` para impedir expansão silenciosa.
 - **Escopo real de `SECRET_PROVIDER` (`environment` vs. `docker_secrets` / `openbao`):**
-  - `environment` (`.env` `0600` / Coolify Secrets): **suporte completo** em todos os `14` containers.
-  - `docker_secrets` (`<NAME>_FILE`) e `openbao` (`OPENBAO_ADDR` com **`https://` obrigatório** em produção, `OPENBAO_CA_BUNDLE` e bloqueio `3xx`): **suporte parcial apenas nos serviços Python** (`bucketows-api`, `bucketows-worker`, `bucketows-transcriber`); os demais containers (`bucketows-db`, `bucketows-backup`/Restic, `bucketows-egress`) e a interpolação `${VAR:?}` de `deploy/compose.production.yml` ainda exigem os segredos fornecidos via variáveis de ambiente.
+  - `environment` (`.env` `0600` / Coolify Secrets): **suporte completo** e único método homologado em produção para todos os `14` containers.
+  - `docker_secrets` (`<NAME>_FILE`): suporte parcial apenas nos serviços Python (`bucketows-api`, `bucketows-worker`, `bucketows-transcriber`); SurrealDB, Restic, `bucketows-egress` e a interpolação `${VAR:?}` de `deploy/compose.production.yml` ainda exigem variáveis de ambiente.
+  - `openbao` (`OPENBAO_ADDR` com **`https://` obrigatório** em produção, `OPENBAO_CA_BUNDLE` e bloqueio `3xx`): **EXPERIMENTAL / PENDENTE DE HOMOLOGAÇÃO (`FINAL-05`)**. Embora [`OpenBaoSecretProvider`](../../open_notebook/security/secrets.py) valide HTTPS e AppRole em código, os serviços `bucketows-api`, `bucketows-worker` e `bucketows-transcriber` participam exclusivamente de redes Docker `internal: true` sem rota direta para OpenBao externo; **não** libere saída geral à internet na API nem ative *Connect to Predefined Network* no Coolify para contornar essa topologia.
 - Em instalações existentes, faça cópia segura de `OPEN_NOTEBOOK_ENCRYPTION_KEY` e `RESTIC_PASSWORD` em cofre separado do volume de backups.

@@ -10,9 +10,17 @@
 ## Composição
 
 ```bash
-docker compose --env-file .env \
+# Proxy em rede Docker:
+docker compose --env-file deploy/private/.env -p bucketows-prod \
   -f deploy/compose.production.yml \
   -f deploy/compose.production.nvidia.yml \
+  up -d --build
+
+# Ou com proxy reverso instalado no próprio host Linux (publica estritamente 127.0.0.1:3010):
+docker compose --env-file deploy/private/.env -p bucketows-prod \
+  -f deploy/compose.production.yml \
+  -f deploy/compose.production.nvidia.yml \
+  -f deploy/compose.production.localhost.yml \
   up -d --build
 ```
 
@@ -22,8 +30,16 @@ docker compose --env-file .env \
 - **Hardware de referência do projeto:** a **NVIDIA T1000 (4 GB VRAM)** é utilizada como referência para dimensionamento (`OLLAMA_MAX_LOADED_MODELS=1`, `OLLAMA_NUM_PARALLEL=1`, `OLLAMA_CONTEXT_LENGTH=4096` ou `2048`), mas **não é requisito obrigatório** — qualquer GPU NVIDIA compatível com espaço de VRAM suficiente para os modelos escolhidos pode ser usada, ou opte pelo [Perfil CPU](cpu.md).
 - **Whisper em CPU por padrão:** mesmo no perfil NVIDIA, `bucketows-transcriber` mantém `WHISPER_DEVICE=cpu` (`int8`) para não competir com a VRAM do Ollama; ativação em GPU (`cuda`) permanece experimental e exige opt-in explícito (`WHISPER_ALLOW_EXPERIMENTAL_GPU=true`).
 
-## Geração Automática de `.env` para NVIDIA
+## Geração Automática e Preflight para NVIDIA
 
 ```bash
-uv run python scripts/setup/cli.py generate --adapter compose --target production --hardware nvidia --mode new --output .env
+uv run python scripts/setup/cli.py generate \
+  --adapter compose --target production --hardware nvidia --mode new \
+  --base-url https://bucket.example.com \
+  --storage-root /srv/bucketows/storage \
+  --expected-storage-id "$STORAGE_ID" \
+  --output deploy/private/.env
+uv run python scripts/setup/cli.py preflight \
+  --env-file deploy/private/.env --target production --hardware nvidia \
+  --validation-scope local-host --require-host-ready --check-docker-config
 ```

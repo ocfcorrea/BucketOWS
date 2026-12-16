@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-16 (`FINAL-03`..`FINAL-07` — Fechamento Docker-Native, Política de Produção, OpenBao, Whisper Recovery & CodeRabbit PR #18)
+
+### Security, Reliability & Fixed
+- **Variáveis Docker-Native sem acoplamento (`FINAL-03`):**
+  - `scripts/setup/environment.py`: substituída a filtragem por `coolify_managed` por `is_configurable_env_var` (`FIXED_OR_ALIAS_CATEGORIES`) em `validate_env_bundle`, `build_env_bundle` e `format_dotenv_file`, garantindo validação, preservação (`recover`/`update`) e exportação de `WEB_BIND_HOST`, `NVIDIA_GPU_COUNT` e demais variáveis exclusivas de Docker Compose.
+- **Política obrigatória de produção e OpenBao experimental (`FINAL-04`, `FINAL-05`):**
+  - `scripts/setup/adapters/coolify.py`, `deploy/compose.{production,coolify,coolify.cpu}.yml`, `open_notebook/security/secrets.py`, `api/v1/runtime.py` e `scripts/init-stack`: política obrigatória `enforce_production_policy=True` / `BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true` impedindo que `APP_ENV=development` ou `test` relaxe HTTPS (OpenBao/FQDN), ClamAV, montagem dedicada ou validação de segredos em planejamento, preflight, Compose e runtime.
+  - `docs/installation/secrets.md`, `docs/NETWORK.md`, `docs/RISKS.md`, `deploy/variables.schema.json`, `scripts/setup/adapters/{coolify,docker_compose}.py`: `SECRET_PROVIDER=openbao` externo documentado explicitamente como **experimental / pendente de homologação** por isolamento `internal: true` das redes Compose (sem liberar acesso irrestrito à internet na API).
+- **Recuperação offline do Whisper após queda entre renomes (`FINAL-06`):**
+  - `open_notebook/transcriber/model_store.py` e `scripts/prepare-whisper-model`: adicionada `recover_interrupted_whisper_swap` e pós-verificação em `_atomic_swap_directory`, restaurando atomicamente `.previous-local-<modelo>-*` íntegro offline caso ocorra interrupção entre `os.replace`, sem remover modelos anteriores antes de confirmar o novo modelo ativo.
+- **Endurecimentos do CodeRabbit (`7ddeaaa`) & Guia Unificado (`FINAL-07`):**
+  - Escrita não-sobrescrita sem fallback para `os.replace` (`environment.py`), parsing de comentários no `.env` (`schema.py`), captura de falha do `openssl` (`secrets.py`), escrita temporária + publicação atômica em `create_storage_identity` (`storage.py`) e `_load_or_init_dev_secrets` (`runtime.py`), verificação estrita de `remote_host_probe` / endpoint Docker remoto em `docker_compose.py`, ordenação de confirmação pré-cópia e prioridade `resolved_known_values` em `cli.py`/`coolify.py`, verificação Whisper via container no Gate B (`test_coolify_release_gate_nonroot.py`), instrução `--require-dedicated-mount` em `scripts/init-stack` e alinhamento de `README.md`, `README.en.md`, `docs/installation/{docker-compose,storage,nvidia,reverse-proxy,secrets}.md`.
+
 ## [0.1.1-alpha] — 2026-12-16 (`STAB-01`..`STAB-28` — Estabilização Docker-Native, Escopos de Preflight, Gate B Real e Hardening Snyk)
 
 ### Security, Reliability & Fixed
