@@ -1,0 +1,334 @@
+"""Construção, validação e gravação protegida de mapas de variáveis de ambiente."""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from open_notebook.security.crypto import _validate_key_id
+from open_notebook.security.secrets import (
+    INDEPENDENT_CREDENTIAL_NAMES,
+    INSECURE_PLACEHOLDERS,
+)
+from scripts.setup.schema import load_variables_schema, parse_env_file_vars
+from scripts.setup.secrets import (
+    ExistingSecretMissingError,
+    generate_independent_secret,
+    validate_independent_secrets_map,
+)
+
+HEADER_LABELS = {
+    "aplicacao": "Aplicação e Rede Pública",
+    "banco": "Banco de Dados (SurrealDB v2)",
+    "segredos": "Segredos Independentes (Runtime Only — NUNCA marcar Build Variable)",
+    "seguranca": "Segurança, Cookies, Proxies e Rotação de Chaves",
+    "armazenamento": "Armazenamento Persistente (Volume / Disco Dedicado)",
+    "antivirus": "Quarentena e Antivírus (ClamAV)",
+    "ia_local": "IA Local e Workers (Ollama)",
+    "transcricao": "Transcrição Local (Faster Whisper)",
+    "privacidade": "Privacidade e Gateway de Egresso",
+    "oidc": "Google OIDC (Desabilitado por Padrão)",
+    "segredos_provider": "Provedor de Segredos (OpenBao)",
+    "backup": "Backup Criptografado 3-2-1 (Restic)",
+}
+
+
+class EnvValidationError(ValueError):
+    """Levantado quando a configuração viola regras do schema declarativo."""
+
+
+def _validate_single_var(name: str, value: str, spec: dict[str, Any], *, require_prod_https: bool) -> str | None:
+    validation = spec.get("validation") or {}
+    vtype = str(spec.get("type") or "string")
+    clean = value.strip()
+
+    if spec.get("secret") and value:
+        if "\n" in value or "\r" in value:
+            return f"{name}: valor multiline não permitido para variável single-line."
+        if clean.lower() in INSECURE_PLACEHOLDERS:
+            return f"{name}: placeholder inseguro rejeitado."
+
+    if not clean:
+        if spec.get("required"):
+            return f"{name}: variável obrigatória sem valor definido."
+        return None
+
+    min_len = validation.get("min_length")
+    if isinstance(min_len, int) and len(clean) < min_len:
+        return f"{name}: exige ao menos {min_len} caracteres (atual={len(clean)})."
+
+    allowed_enum = validation.get("enum")
+    if isinstance(allowed_enum, list) and clean not in allowed_enum:
+        return f"{name}: valor inválido {clean!r}; esperado um de {allowed_enum}."
+
+    pattern = validation.get("pattern")
+    if isinstance(pattern, str) and not re.match(pattern, clean):
+        return f"{name}: formato inválido para padrão {pattern!r}."
+
+    if vtype == "int":
+        try:
+            num = int(clean)
+        except ValueError:
+            return f"{name}: deve ser número inteiro."
+        min_i = validation.get("min_int")
+        max_i = validation.get("max_int")
+        if isinstance(min_i, int) and num < min_i:
+            return f"{name}: valor mínimo permitido é {min_i}."
+        if isinstance(max_i, int) and num > max_i:
+            return f"{name}: valor máximo permitido é {max_i}."
+
+    rule = validation.get("rule")
+    if rule == "https_url_in_prod":
+        parsed = urlparse(clean)
+        if not parsed.scheme or not parsed.netloc:
+            return f"{name}: URL inválida ({clean!r})."
+        if require_prod_https and parsed.scheme.lower() != "https":
+            return f"{name}: em produção exige-se esquema https:// (encontrado {parsed.scheme}://)."
+
+    if rule == "no_wildcard_proxy":
+        tokens = [t.strip() for t in clean.split(",") if t.strip()]
+        if not tokens:
+            return f"{name}: não pode ser vazio quando informado."
+        for tok in tokens:
+            if tok in ("*", "0.0.0.0/0", "::/0"):
+                return f"{name}: wildcard '{tok}' proibido por segurança."
+            if name == "TRUSTED_PROXY_IPS":
+                try:
+                    ipaddress.ip_network(tok, strict=False)
+                except ValueError:
+                    return f"{name}: IP/CIDR inválido ({tok!r})."
+
+    if rule == "no_colon_or_space_in_key_id":
+        try:
+            _validate_key_id(clean, name)
+        except Exception as exc:
+            return f"{name}: {exc}"
+
+    if rule == "absolute_host_path":
+        is_posix_abs = clean.startswith("/")
+        is_win_abs = bool(re.match(r"^[A-Za-z]:[/\\]", clean))
+        if not (is_posix_abs or is_win_abs):
+            return f"{name}: exige caminho absoluto no host (ex.: /srv/bucketows/storage)."
+
+    return None
+
+
+def validate_env_bundle(
+    values: dict[str, str],
+    schema: dict[str, Any] | None = None,
+    *,
+    locked_remote_keys: set[str] | None = None,
+    strict_https: bool = True,
+) -> list[str]:
+    """Valida completude, independência dos 11 segredos e regras condicionais."""
+    sch = schema or load_variables_schema()
+    errors: list[str] = []
+    variables: dict[str, dict[str, Any]] = sch.get("variables") or {}
+    locked = locked_remote_keys or set()
+
+    app_env = (values.get("APP_ENV") or "production").strip().lower()
+    require_https = strict_https and app_env in ("production", "prod", "staging")
+
+    for name, spec in variables.items():
+        if not spec.get("coolify_managed"):
+            continue
+        val = values.get(name, "")
+        if not val and name in locked:
+            continue
+        err = _validate_single_var(name, val, spec, require_prod_https=require_https)
+        if err:
+            errors.append(err)
+
+    errors.extend(validate_independent_secrets_map(values, locked_keys=locked))
+
+    if (values.get("REQUIRE_DEDICATED_MOUNT") or "true").strip().lower() == "true":
+        if not (values.get("EXPECTED_STORAGE_ID") or "").strip():
+            errors.append("EXPECTED_STORAGE_ID é obrigatório quando REQUIRE_DEDICATED_MOUNT=true.")
+
+    if (values.get("GOOGLE_AUTH_ENABLED") or "false").strip().lower() == "true":
+        if not (values.get("GOOGLE_CLIENT_ID") or "").strip():
+            errors.append("GOOGLE_CLIENT_ID é obrigatório quando GOOGLE_AUTH_ENABLED=true.")
+        if not (values.get("GOOGLE_CLIENT_SECRET") or "").strip() and "GOOGLE_CLIENT_SECRET" not in locked:
+            errors.append("GOOGLE_CLIENT_SECRET é obrigatório quando GOOGLE_AUTH_ENABLED=true.")
+
+    if (values.get("SECRET_PROVIDER") or "environment").strip().lower() == "openbao":
+        if not (values.get("OPENBAO_ADDR") or "").strip():
+            errors.append("OPENBAO_ADDR é obrigatório quando SECRET_PROVIDER=openbao.")
+        if not (values.get("OPENBAO_ROLE_ID") or "").strip():
+            errors.append("OPENBAO_ROLE_ID é obrigatório quando SECRET_PROVIDER=openbao.")
+        if not (values.get("OPENBAO_SECRET_ID") or "").strip() and "OPENBAO_SECRET_ID" not in locked:
+            errors.append("OPENBAO_SECRET_ID é obrigatório quando SECRET_PROVIDER=openbao.")
+
+    if (values.get("BACKUP_ENABLED") or "false").strip().lower() == "true":
+        if not (values.get("RESTIC_REPOSITORY") or "").strip():
+            errors.append("RESTIC_REPOSITORY é obrigatório quando BACKUP_ENABLED=true.")
+
+    if (values.get("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS") or "").strip():
+        raw_prev = values["OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS"].strip()
+        if raw_prev.startswith("{"):
+            try:
+                parsed = json.loads(raw_prev)
+                if not isinstance(parsed, dict):
+                    errors.append("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS JSON deve ser um objeto {kid: secret}.")
+            except json.JSONDecodeError as exc:
+                errors.append(f"OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS JSON inválido: {exc}")
+
+    return errors
+
+
+def build_env_bundle(
+    *,
+    mode: str,
+    existing_values: dict[str, str] | None = None,
+    locked_remote_keys: set[str] | None = None,
+    overrides: dict[str, str] | None = None,
+    schema: dict[str, Any] | None = None,
+    allow_generate_missing_secrets_on_update: bool = False,
+) -> tuple[dict[str, str], dict[str, Any]]:
+    """Constrói mapa completo respeitando políticas de preservação (new|recover|update)."""
+    if mode not in ("new", "recover", "update"):
+        raise ValueError(f"Modo inválido '{mode}'. Use new, recover ou update.")
+
+    sch = schema or load_variables_schema()
+    variables: dict[str, dict[str, Any]] = sch.get("variables") or {}
+    existing = dict(existing_values or {})
+    locked = set(locked_remote_keys or set())
+    ovr = dict(overrides or {})
+
+    bundle: dict[str, str] = {}
+    used_secrets: set[str] = {
+        v.strip()
+        for k, v in list(existing.items()) + list(ovr.items())
+        if k in INDEPENDENT_CREDENTIAL_NAMES and v and v.strip()
+    }
+    generated_keys: list[str] = []
+    preserved_keys: list[str] = []
+    missing_locked_keys: list[str] = []
+    missing_preserved_secrets: list[str] = []
+
+    for name, spec in variables.items():
+        if not spec.get("coolify_managed"):
+            continue
+
+        if name in ovr and ovr[name] != "":
+            bundle[name] = ovr[name]
+            if name in existing and existing[name] == ovr[name]:
+                preserved_keys.append(name)
+            continue
+
+        if name in existing and existing[name] != "":
+            bundle[name] = existing[name]
+            if spec.get("preserve_existing"):
+                preserved_keys.append(name)
+            continue
+
+        if name in locked:
+            missing_locked_keys.append(name)
+            bundle[name] = ""
+            continue
+
+        if spec.get("generate") == "hex32":
+            if mode == "new" or allow_generate_missing_secrets_on_update:
+                bundle[name] = generate_independent_secret(used_secrets)
+                generated_keys.append(name)
+            else:
+                missing_preserved_secrets.append(name)
+                bundle[name] = ""
+            continue
+
+        default_val = spec.get("recommended") if "recommended" in spec else spec.get("default")
+        bundle[name] = "" if default_val is None else str(default_val)
+
+    if missing_preserved_secrets and mode == "recover":
+        raise ExistingSecretMissingError(
+            "Recuperação bloqueada: segredos existentes ausentes da origem informada e não trancados remotamente: "
+            + ", ".join(sorted(missing_preserved_secrets))
+            + ". Forneça os valores existentes via arquivo protegido ou prompt seguro (nunca substituir silenciosamente)."
+        )
+
+    metadata = {
+        "mode": mode,
+        "generated_keys": generated_keys,
+        "preserved_keys": preserved_keys,
+        "locked_remote_keys": missing_locked_keys,
+        "missing_preserved_secrets": missing_preserved_secrets,
+    }
+    return bundle, metadata
+
+
+def format_env_value(value: str) -> str:
+    if "\n" in value or "\r" in value:
+        raise EnvValidationError("Valor multiline não é compatível com formato single-line.")
+    if value == "":
+        return ""
+    needs_quotes = any(ch.isspace() or ch in ('"', "'", "#", "$") for ch in value)
+    if not needs_quotes:
+        return value
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def format_dotenv_file(
+    values: dict[str, str],
+    schema: dict[str, Any] | None = None,
+    *,
+    include_empty_optional: bool = True,
+) -> str:
+    """Renderiza arquivo `.env` padrão para Docker Compose (portável, sem diretivas proprietárias)."""
+    sch = schema or load_variables_schema()
+    variables: dict[str, dict[str, Any]] = sch.get("variables") or {}
+
+    lines: list[str] = [
+        "# BucketOWS — Configuração de Ambiente (Docker Engine + Docker Compose)",
+        "# ATENÇÃO: Este arquivo contém segredos criptográficos e senhas reais de produção.",
+        "# Proteja com chmod 600 e NUNCA comite este arquivo no Git.",
+        "",
+    ]
+
+    last_category: str | None = None
+    for name, spec in variables.items():
+        if not spec.get("coolify_managed"):
+            continue
+        val = values.get(name, "")
+        if val == "" and not include_empty_optional and not spec.get("required"):
+            continue
+
+        cat = str(spec.get("category") or "outros")
+        if cat != last_category:
+            label = HEADER_LABELS.get(cat, cat)
+            if lines[-1] != "":
+                lines.append("")
+            lines.append(f"# === {label} ===")
+            last_category = cat
+        lines.append(f"{name}={format_env_value(val)}")
+
+    lines.append("")
+    return "\n".join(lines)
+
+
+def write_protected_env_file(path: Path, content: str, *, overwrite: bool = True) -> None:
+    """Grava arquivo local com permissões restritivas (0o600) e quebra LF."""
+    if path.exists() and not overwrite:
+        raise FileExistsError(f"Arquivo '{path}' já existe e overwrite=False.")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8", newline="\n")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def load_env_or_json(path: Path) -> dict[str, str]:
+    if not path.is_file():
+        raise FileNotFoundError(f"Arquivo de configuração local não encontrado: {path}")
+    if path.suffix.lower() == ".json":
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            return {str(k): str(v) for k, v in loaded.items() if v is not None}
+        return {}
+    return parse_env_file_vars(path)

@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "target_coolify_api": "v1",
-  "target_compose": "deploy/compose.coolify.yml",
+  "target_compose": "deploy/compose.production.yml",
   "independent_secret_group": [
     "SURREAL_ROOT_PASSWORD",
     "SURREAL_MIGRATION_PASSWORD",
@@ -34,8 +34,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_length": 1 },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "min_length": 1
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -56,8 +60,20 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["production", "staging", "development", "test"] },
-      "consumers": ["bucketows-api", "bucketows-db-migrate", "bucketows-worker", "bucketows-transcriber"],
+      "validation": {
+        "enum": [
+          "production",
+          "staging",
+          "development",
+          "test"
+        ]
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-db-migrate",
+        "bucketows-worker",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -78,8 +94,16 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["pt-BR", "en-US"] },
-      "consumers": ["bucketows-api", "bucketows-web"],
+      "validation": {
+        "enum": [
+          "pt-BR",
+          "en-US"
+        ]
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-web"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -100,8 +124,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_length": 3 },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "min_length": 3
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -112,7 +140,10 @@
       "default": "",
       "required": true,
       "required_when": "always",
-      "depends_on": ["COOKIE_SECURE", "WEB_PORT"],
+      "depends_on": [
+        "COOKIE_SECURE",
+        "WEB_PORT"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -122,8 +153,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "rule": "https_url_in_prod" },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "rule": "https_url_in_prod"
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -144,19 +179,26 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1024, "max_int": 65535 },
-      "consumers": ["bucketows-web"],
+      "validation": {
+        "min_int": 1024,
+        "max_int": 65535
+      },
+      "consumers": [
+        "bucketows-web"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
-    "COOKIE_SECURE": {
-      "description": "Exige flag Secure nos cookies de sessão e CSRF (obrigatório true atrás de HTTPS).",
-      "category": "seguranca",
-      "type": "boolean",
-      "default": "true",
+    "WEB_BIND_HOST": {
+      "description": "Endereço IP local para publicação opcional atrás de proxy no próprio host (apenas com compose.production.localhost.yml).",
+      "category": "aplicacao",
+      "type": "string",
+      "default": "127.0.0.1",
       "required": false,
-      "required_when": "recommended_true_in_production",
-      "depends_on": ["APP_BASE_URL"],
+      "required_when": "optional_localhost_proxy_override",
+      "depends_on": [
+        "WEB_PORT"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -166,8 +208,43 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "min_length": 1
+      },
+      "consumers": [
+        "bucketows-web"
+      ],
+      "coolify_managed": false,
+      "compose_interpolation": "default"
+    },
+    "COOKIE_SECURE": {
+      "description": "Exige flag Secure nos cookies de sessão e CSRF (obrigatório true atrás de HTTPS).",
+      "category": "seguranca",
+      "type": "boolean",
+      "default": "true",
+      "required": false,
+      "required_when": "recommended_true_in_production",
+      "depends_on": [
+        "APP_BASE_URL"
+      ],
+      "secret": false,
+      "is_buildtime": false,
+      "is_runtime": true,
+      "is_literal": true,
+      "is_multiline": false,
+      "is_preview": false,
+      "is_shown_once": false,
+      "generate": "none",
+      "preserve_existing": false,
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -188,8 +265,18 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["error", "warn", "info", "debug", "trace"] },
-      "consumers": ["bucketows-db"],
+      "validation": {
+        "enum": [
+          "error",
+          "warn",
+          "info",
+          "debug",
+          "trace"
+        ]
+      },
+      "consumers": [
+        "bucketows-db"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -200,7 +287,9 @@
       "default": "bucketows",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["SURREAL_DATABASE"],
+      "depends_on": [
+        "SURREAL_DATABASE"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -210,8 +299,16 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "pattern": "^[A-Za-z0-9_]{2,64}$" },
-      "consumers": ["bucketows-db-migrate", "bucketows-api", "bucketows-worker", "bucketows-transcriber", "bucketows-backup"],
+      "validation": {
+        "pattern": "^[A-Za-z0-9_]{2,64}$"
+      },
+      "consumers": [
+        "bucketows-db-migrate",
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber",
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -222,7 +319,9 @@
       "default": "bucketows",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["SURREAL_NAMESPACE"],
+      "depends_on": [
+        "SURREAL_NAMESPACE"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -232,8 +331,16 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "pattern": "^[A-Za-z0-9_]{2,64}$" },
-      "consumers": ["bucketows-db-migrate", "bucketows-api", "bucketows-worker", "bucketows-transcriber", "bucketows-backup"],
+      "validation": {
+        "pattern": "^[A-Za-z0-9_]{2,64}$"
+      },
+      "consumers": [
+        "bucketows-db-migrate",
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber",
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -244,7 +351,9 @@
       "default": "root",
       "required": true,
       "required_when": "always",
-      "depends_on": ["SURREAL_ROOT_PASSWORD"],
+      "depends_on": [
+        "SURREAL_ROOT_PASSWORD"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -254,8 +363,13 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "min_length": 2 },
-      "consumers": ["bucketows-db", "bucketows-db-migrate"],
+      "validation": {
+        "min_length": 2
+      },
+      "consumers": [
+        "bucketows-db",
+        "bucketows-db-migrate"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -266,7 +380,9 @@
       "default": "",
       "required": true,
       "required_when": "always",
-      "depends_on": ["SURREAL_ROOT_USER"],
+      "depends_on": [
+        "SURREAL_ROOT_USER"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -276,8 +392,14 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-db", "bucketows-db-migrate"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-db",
+        "bucketows-db-migrate"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -288,7 +410,9 @@
       "default": "bucketows_migrator",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["SURREAL_MIGRATION_PASSWORD"],
+      "depends_on": [
+        "SURREAL_MIGRATION_PASSWORD"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -298,8 +422,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "min_length": 3 },
-      "consumers": ["bucketows-db-migrate"],
+      "validation": {
+        "min_length": 3
+      },
+      "consumers": [
+        "bucketows-db-migrate"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -310,7 +438,9 @@
       "default": "",
       "required": true,
       "required_when": "always",
-      "depends_on": ["SURREAL_MIGRATION_USER"],
+      "depends_on": [
+        "SURREAL_MIGRATION_USER"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -320,8 +450,13 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-db-migrate"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-db-migrate"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -332,7 +467,9 @@
       "default": "bucketows_app",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["SURREAL_PASSWORD"],
+      "depends_on": [
+        "SURREAL_PASSWORD"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -342,8 +479,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "min_length": 3 },
-      "consumers": ["bucketows-db-migrate", "bucketows-api", "bucketows-worker", "bucketows-transcriber"],
+      "validation": {
+        "min_length": 3
+      },
+      "consumers": [
+        "bucketows-db-migrate",
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -354,7 +498,9 @@
       "default": "",
       "required": true,
       "required_when": "always",
-      "depends_on": ["SURREAL_USER"],
+      "depends_on": [
+        "SURREAL_USER"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -364,8 +510,16 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-db-migrate", "bucketows-api", "bucketows-worker", "bucketows-transcriber"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-db-migrate",
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -376,7 +530,9 @@
       "default": "bucketows_backup",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["SURREAL_BACKUP_PASSWORD"],
+      "depends_on": [
+        "SURREAL_BACKUP_PASSWORD"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -386,8 +542,13 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "min_length": 3 },
-      "consumers": ["bucketows-db-migrate", "bucketows-backup"],
+      "validation": {
+        "min_length": 3
+      },
+      "consumers": [
+        "bucketows-db-migrate",
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -398,7 +559,9 @@
       "default": "",
       "required": true,
       "required_when": "always",
-      "depends_on": ["SURREAL_BACKUP_USER"],
+      "depends_on": [
+        "SURREAL_BACKUP_USER"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -408,8 +571,14 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-db-migrate", "bucketows-backup"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-db-migrate",
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -420,7 +589,9 @@
       "default": "",
       "required": true,
       "required_when": "always",
-      "depends_on": ["BOOTSTRAP_TOKEN_TTL_HOURS"],
+      "depends_on": [
+        "BOOTSTRAP_TOKEN_TTL_HOURS"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -430,8 +601,13 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -442,7 +618,9 @@
       "default": "24",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["BOOTSTRAP_TOKEN"],
+      "depends_on": [
+        "BOOTSTRAP_TOKEN"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -452,8 +630,13 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 168 },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 168
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -474,8 +657,13 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -496,8 +684,13 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -508,7 +701,9 @@
       "default": "",
       "required": true,
       "required_when": "always",
-      "depends_on": ["OPEN_NOTEBOOK_ENCRYPTION_KEY_ID"],
+      "depends_on": [
+        "OPEN_NOTEBOOK_ENCRYPTION_KEY_ID"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -518,8 +713,14 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-api", "bucketows-worker"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -530,7 +731,9 @@
       "default": "k1",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["OPEN_NOTEBOOK_ENCRYPTION_KEY"],
+      "depends_on": [
+        "OPEN_NOTEBOOK_ENCRYPTION_KEY"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -540,8 +743,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "rule": "no_colon_or_space_in_key_id" },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "rule": "no_colon_or_space_in_key_id"
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -552,7 +759,9 @@
       "default": "",
       "required": false,
       "required_when": "during_key_rotation",
-      "depends_on": ["OPEN_NOTEBOOK_ENCRYPTION_KEY"],
+      "depends_on": [
+        "OPEN_NOTEBOOK_ENCRYPTION_KEY"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -563,7 +772,9 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -584,8 +795,14 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-api", "bucketows-backup"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -606,8 +823,14 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-api", "bucketows-egress"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-egress"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -618,7 +841,9 @@
       "default": "",
       "required": false,
       "required_when": "when_allow_external_ai_true",
-      "depends_on": ["ALLOW_EXTERNAL_AI"],
+      "depends_on": [
+        "ALLOW_EXTERNAL_AI"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -629,7 +854,9 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-egress"],
+      "consumers": [
+        "bucketows-egress"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -640,7 +867,9 @@
       "default": "127.0.0.1/32",
       "required": false,
       "required_when": "recommended_traefik_cidr_in_production",
-      "depends_on": ["TRUSTED_PROXY_HOSTS"],
+      "depends_on": [
+        "TRUSTED_PROXY_HOSTS"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -650,8 +879,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "rule": "no_wildcard_proxy" },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "rule": "no_wildcard_proxy"
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -662,7 +895,9 @@
       "default": "bucketows-web",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["TRUSTED_PROXY_IPS"],
+      "depends_on": [
+        "TRUSTED_PROXY_IPS"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -672,19 +907,26 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "rule": "no_wildcard_proxy" },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "rule": "no_wildcard_proxy"
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
     "STORAGE_HOST_ROOT": {
-      "description": "Diretório absoluto do disco físico dedicado no servidor hospedeiro (DEC-043).",
+      "description": "Diretório absoluto no host dedicado aos dados persistentes do BucketOWS (ex.: /srv/bucketows/storage).",
       "category": "armazenamento",
       "type": "path",
-      "default": "/mnt/storage-dockers/SISTEMAS/bucketows",
+      "default": "",
       "required": true,
       "required_when": "always_in_production",
-      "depends_on": ["REQUIRE_DEDICATED_MOUNT", "EXPECTED_STORAGE_ID"],
+      "depends_on": [
+        "REQUIRE_DEDICATED_MOUNT",
+        "EXPECTED_STORAGE_ID"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -694,7 +936,9 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "pattern": "^/.*" },
+      "validation": {
+        "rule": "absolute_host_path"
+      },
       "consumers": [
         "bucketows-init",
         "bucketows-db",
@@ -709,7 +953,8 @@
         "bucketows-backup"
       ],
       "coolify_managed": true,
-      "compose_interpolation": "default"
+      "compose_interpolation": "required",
+      "recommended": "/srv/bucketows/storage"
     },
     "REQUIRE_DEDICATED_MOUNT": {
       "description": "Exige montagem dedicada distinta de '/' e validação de .bucketows-storage-identity.",
@@ -718,7 +963,10 @@
       "default": "true",
       "required": false,
       "required_when": "always_true_in_production",
-      "depends_on": ["EXPECTED_STORAGE_ID", "STORAGE_HOST_ROOT"],
+      "depends_on": [
+        "EXPECTED_STORAGE_ID",
+        "STORAGE_HOST_ROOT"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -728,8 +976,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-init"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -740,7 +995,10 @@
       "default": "",
       "required": false,
       "required_when": "when_require_dedicated_mount_true",
-      "depends_on": ["REQUIRE_DEDICATED_MOUNT", "STORAGE_HOST_ROOT"],
+      "depends_on": [
+        "REQUIRE_DEDICATED_MOUNT",
+        "STORAGE_HOST_ROOT"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -750,8 +1008,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "min_length": 4 },
-      "consumers": ["bucketows-init"],
+      "validation": {
+        "min_length": 4
+      },
+      "consumers": [
+        "bucketows-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -763,7 +1025,9 @@
       "recommended": "2048",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["STORAGE_HOST_ROOT"],
+      "depends_on": [
+        "STORAGE_HOST_ROOT"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -773,8 +1037,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 64 },
-      "consumers": ["bucketows-init"],
+      "validation": {
+        "min_int": 64
+      },
+      "consumers": [
+        "bucketows-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -795,8 +1063,13 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 24 },
-      "consumers": ["bucketows-clamav-updater"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 24
+      },
+      "consumers": [
+        "bucketows-clamav-updater"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -817,8 +1090,16 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-api", "bucketows-worker"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -829,7 +1110,10 @@
       "default": "true",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["OLLAMA_ALLOW_MODEL_DOWNLOAD", "WHISPER_ALLOW_MODEL_DOWNLOAD"],
+      "depends_on": [
+        "OLLAMA_ALLOW_MODEL_DOWNLOAD",
+        "WHISPER_ALLOW_MODEL_DOWNLOAD"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -839,8 +1123,16 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-model-init", "bucketows-whisper-init"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-model-init",
+        "bucketows-whisper-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -851,7 +1143,9 @@
       "default": "true",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["AUTO_PREPARE_MODELS"],
+      "depends_on": [
+        "AUTO_PREPARE_MODELS"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -861,8 +1155,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-model-init"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-model-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -873,7 +1174,9 @@
       "default": "true",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["AUTO_PREPARE_MODELS"],
+      "depends_on": [
+        "AUTO_PREPARE_MODELS"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -883,8 +1186,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-whisper-init"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-whisper-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -895,7 +1205,11 @@
       "default": "false",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["DEFAULT_CHAT_MODEL", "DEFAULT_EMBEDDING_MODEL", "WHISPER_MODEL"],
+      "depends_on": [
+        "DEFAULT_CHAT_MODEL",
+        "DEFAULT_EMBEDDING_MODEL",
+        "WHISPER_MODEL"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -905,8 +1219,16 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-model-init", "bucketows-whisper-init"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-model-init",
+        "bucketows-whisper-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -927,8 +1249,14 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 20 },
-      "consumers": ["bucketows-model-init", "bucketows-whisper-init"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 20
+      },
+      "consumers": [
+        "bucketows-model-init",
+        "bucketows-whisper-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -939,7 +1267,9 @@
       "default": "3",
       "required": false,
       "required_when": "compat_only",
-      "depends_on": ["MODEL_PREP_RETRIES"],
+      "depends_on": [
+        "MODEL_PREP_RETRIES"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -949,8 +1279,14 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 20 },
-      "consumers": ["bucketows-model-init", "bucketows-whisper-init"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 20
+      },
+      "consumers": [
+        "bucketows-model-init",
+        "bucketows-whisper-init"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "nested"
     },
@@ -971,9 +1307,70 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 512, "max_int": 131072 },
-      "consumers": ["bucketows-ollama"],
+      "validation": {
+        "min_int": 512,
+        "max_int": 131072
+      },
+      "consumers": [
+        "bucketows-ollama"
+      ],
       "coolify_managed": true,
+      "compose_interpolation": "default"
+    },
+    "OLLAMA_FLASH_ATTENTION": {
+      "description": "Habilita Flash Attention no Ollama (0 no perfil CPU, 1 no perfil NVIDIA GPU).",
+      "category": "ia_local",
+      "type": "enum",
+      "default": "0",
+      "required": false,
+      "required_when": "optional",
+      "depends_on": [],
+      "secret": false,
+      "is_buildtime": false,
+      "is_runtime": true,
+      "is_literal": true,
+      "is_multiline": false,
+      "is_preview": false,
+      "is_shown_once": false,
+      "generate": "none",
+      "preserve_existing": false,
+      "validation": {
+        "enum": [
+          "0",
+          "1"
+        ]
+      },
+      "consumers": [
+        "bucketows-ollama"
+      ],
+      "coolify_managed": true,
+      "compose_interpolation": "default"
+    },
+    "NVIDIA_GPU_COUNT": {
+      "description": "Quantidade de GPUs NVIDIA reservadas para bucketows-ollama no perfil GPU.",
+      "category": "ia_local",
+      "type": "int",
+      "default": "1",
+      "required": false,
+      "required_when": "when_nvidia_gpu_profile",
+      "depends_on": [],
+      "secret": false,
+      "is_buildtime": false,
+      "is_runtime": true,
+      "is_literal": true,
+      "is_multiline": false,
+      "is_preview": false,
+      "is_shown_once": false,
+      "generate": "none",
+      "preserve_existing": false,
+      "validation": {
+        "min_int": 1,
+        "max_int": 16
+      },
+      "consumers": [
+        "bucketows-ollama"
+      ],
+      "coolify_managed": false,
       "compose_interpolation": "default"
     },
     "DEFAULT_CHAT_MODEL": {
@@ -993,8 +1390,13 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "min_length": 2 },
-      "consumers": ["bucketows-model-init", "bucketows-api"],
+      "validation": {
+        "min_length": 2
+      },
+      "consumers": [
+        "bucketows-model-init",
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1015,8 +1417,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "min_length": 2 },
-      "consumers": ["bucketows-model-init", "bucketows-api", "bucketows-worker", "bucketows-transcriber"],
+      "validation": {
+        "min_length": 2
+      },
+      "consumers": [
+        "bucketows-model-init",
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1038,7 +1447,9 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-model-init"],
+      "consumers": [
+        "bucketows-model-init"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1049,7 +1460,9 @@
       "default": "small",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["WHISPER_MODEL_REVISION"],
+      "depends_on": [
+        "WHISPER_MODEL_REVISION"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1059,8 +1472,19 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "enum": ["tiny", "base", "small", "medium", "large-v3"] },
-      "consumers": ["bucketows-whisper-init", "bucketows-transcriber"],
+      "validation": {
+        "enum": [
+          "tiny",
+          "base",
+          "small",
+          "medium",
+          "large-v3"
+        ]
+      },
+      "consumers": [
+        "bucketows-whisper-init",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1071,7 +1495,9 @@
       "default": "",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["WHISPER_MODEL"],
+      "depends_on": [
+        "WHISPER_MODEL"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1082,7 +1508,10 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-whisper-init", "bucketows-transcriber"],
+      "consumers": [
+        "bucketows-whisper-init",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1093,7 +1522,9 @@
       "default": "cpu",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["WHISPER_ALLOW_EXPERIMENTAL_GPU"],
+      "depends_on": [
+        "WHISPER_ALLOW_EXPERIMENTAL_GPU"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1103,8 +1534,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["cpu", "cuda"] },
-      "consumers": ["bucketows-transcriber"],
+      "validation": {
+        "enum": [
+          "cpu",
+          "cuda"
+        ]
+      },
+      "consumers": [
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1115,7 +1553,9 @@
       "default": "false",
       "required": false,
       "required_when": "when_whisper_device_cuda",
-      "depends_on": ["WHISPER_DEVICE"],
+      "depends_on": [
+        "WHISPER_DEVICE"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1125,8 +1565,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-transcriber"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1137,7 +1584,9 @@
       "default": "int8",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["WHISPER_DEVICE"],
+      "depends_on": [
+        "WHISPER_DEVICE"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1147,8 +1596,17 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["int8", "float16", "float32", "int8_float16"] },
-      "consumers": ["bucketows-transcriber"],
+      "validation": {
+        "enum": [
+          "int8",
+          "float16",
+          "float32",
+          "int8_float16"
+        ]
+      },
+      "consumers": [
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1169,8 +1627,13 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 8 },
-      "consumers": ["bucketows-worker"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 8
+      },
+      "consumers": [
+        "bucketows-worker"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1191,8 +1654,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 4 },
-      "consumers": ["bucketows-api", "bucketows-worker", "bucketows-transcriber"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 4
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1213,8 +1683,13 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 4096 },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 4096
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1225,7 +1700,10 @@
       "default": "false",
       "required": false,
       "required_when": "recommended_false",
-      "depends_on": ["EGRESS_ALLOWED_DOMAINS", "EGRESS_SHARED_TOKEN"],
+      "depends_on": [
+        "EGRESS_ALLOWED_DOMAINS",
+        "EGRESS_SHARED_TOKEN"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1235,8 +1713,17 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-api", "bucketows-worker", "bucketows-egress"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-egress"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1247,7 +1734,10 @@
       "default": "false",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"],
+      "depends_on": [
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1257,8 +1747,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1269,7 +1766,10 @@
       "default": "",
       "required": false,
       "required_when": "when_google_auth_enabled_true",
-      "depends_on": ["GOOGLE_AUTH_ENABLED", "GOOGLE_CLIENT_SECRET"],
+      "depends_on": [
+        "GOOGLE_AUTH_ENABLED",
+        "GOOGLE_CLIENT_SECRET"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1280,7 +1780,9 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1291,7 +1793,10 @@
       "default": "",
       "required": false,
       "required_when": "when_google_auth_enabled_true",
-      "depends_on": ["GOOGLE_AUTH_ENABLED", "GOOGLE_CLIENT_ID"],
+      "depends_on": [
+        "GOOGLE_AUTH_ENABLED",
+        "GOOGLE_CLIENT_ID"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1302,7 +1807,9 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1313,7 +1820,11 @@
       "default": "environment",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["OPENBAO_ADDR", "OPENBAO_ROLE_ID", "OPENBAO_SECRET_ID"],
+      "depends_on": [
+        "OPENBAO_ADDR",
+        "OPENBAO_ROLE_ID",
+        "OPENBAO_SECRET_ID"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1323,8 +1834,16 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "enum": ["environment", "docker_secrets", "openbao"] },
-      "consumers": ["bucketows-api"],
+      "validation": {
+        "enum": [
+          "environment",
+          "docker_secrets",
+          "openbao"
+        ]
+      },
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1335,7 +1854,9 @@
       "default": "",
       "required": false,
       "required_when": "when_secret_provider_openbao",
-      "depends_on": ["SECRET_PROVIDER"],
+      "depends_on": [
+        "SECRET_PROVIDER"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1346,7 +1867,9 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1357,7 +1880,11 @@
       "default": "",
       "required": false,
       "required_when": "when_secret_provider_openbao",
-      "depends_on": ["SECRET_PROVIDER", "OPENBAO_ADDR", "OPENBAO_SECRET_ID"],
+      "depends_on": [
+        "SECRET_PROVIDER",
+        "OPENBAO_ADDR",
+        "OPENBAO_SECRET_ID"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1368,7 +1895,9 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1379,7 +1908,11 @@
       "default": "",
       "required": false,
       "required_when": "when_secret_provider_openbao",
-      "depends_on": ["SECRET_PROVIDER", "OPENBAO_ADDR", "OPENBAO_ROLE_ID"],
+      "depends_on": [
+        "SECRET_PROVIDER",
+        "OPENBAO_ADDR",
+        "OPENBAO_ROLE_ID"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1390,7 +1923,9 @@
       "generate": "none",
       "preserve_existing": true,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1401,7 +1936,11 @@
       "default": "false",
       "required": false,
       "required_when": "only_after_manual_backup_homologation",
-      "depends_on": ["RESTIC_REPOSITORY", "RESTIC_PASSWORD", "BACKUP_COORD_TOKEN"],
+      "depends_on": [
+        "RESTIC_REPOSITORY",
+        "RESTIC_PASSWORD",
+        "BACKUP_COORD_TOKEN"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1411,8 +1950,16 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-api", "bucketows-backup"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1423,7 +1970,9 @@
       "default": "24",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["BACKUP_ENABLED"],
+      "depends_on": [
+        "BACKUP_ENABLED"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1433,8 +1982,13 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 168 },
-      "consumers": ["bucketows-backup"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 168
+      },
+      "consumers": [
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1445,7 +1999,10 @@
       "default": "36",
       "required": false,
       "required_when": "optional",
-      "depends_on": ["BACKUP_ENABLED", "BACKUP_INTERVAL_HOURS"],
+      "depends_on": [
+        "BACKUP_ENABLED",
+        "BACKUP_INTERVAL_HOURS"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1455,8 +2012,14 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "min_int": 1, "max_int": 720 },
-      "consumers": ["bucketows-api", "bucketows-backup"],
+      "validation": {
+        "min_int": 1,
+        "max_int": 720
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1467,7 +2030,9 @@
       "default": "true",
       "required": false,
       "required_when": "always_true_in_production",
-      "depends_on": ["BACKUP_COORD_TOKEN"],
+      "depends_on": [
+        "BACKUP_COORD_TOKEN"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1477,8 +2042,15 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": false,
-      "validation": { "enum": ["true", "false"] },
-      "consumers": ["bucketows-backup"],
+      "validation": {
+        "enum": [
+          "true",
+          "false"
+        ]
+      },
+      "consumers": [
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1489,7 +2061,10 @@
       "default": "/backup/restic-repo",
       "required": false,
       "required_when": "recommended_independent_destination_before_production_data",
-      "depends_on": ["RESTIC_PASSWORD", "BACKUP_ENABLED"],
+      "depends_on": [
+        "RESTIC_PASSWORD",
+        "BACKUP_ENABLED"
+      ],
       "secret": false,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1499,8 +2074,12 @@
       "is_shown_once": false,
       "generate": "none",
       "preserve_existing": true,
-      "validation": { "min_length": 2 },
-      "consumers": ["bucketows-backup"],
+      "validation": {
+        "min_length": 2
+      },
+      "consumers": [
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
@@ -1511,7 +2090,9 @@
       "default": "",
       "required": true,
       "required_when": "always",
-      "depends_on": ["RESTIC_REPOSITORY"],
+      "depends_on": [
+        "RESTIC_REPOSITORY"
+      ],
       "secret": true,
       "is_buildtime": false,
       "is_runtime": true,
@@ -1521,8 +2102,13 @@
       "is_shown_once": true,
       "generate": "hex32",
       "preserve_existing": true,
-      "validation": { "min_length": 16, "rule": "must_be_independent_secret" },
-      "consumers": ["bucketows-backup"],
+      "validation": {
+        "min_length": 16,
+        "rule": "must_be_independent_secret"
+      },
+      "consumers": [
+        "bucketows-backup"
+      ],
       "coolify_managed": true,
       "compose_interpolation": "required"
     },
@@ -1544,7 +2130,12 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-db-migrate", "bucketows-api", "bucketows-worker", "bucketows-transcriber"],
+      "consumers": [
+        "bucketows-db-migrate",
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1566,7 +2157,12 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-db-migrate", "bucketows-api", "bucketows-worker", "bucketows-transcriber"],
+      "consumers": [
+        "bucketows-db-migrate",
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1588,7 +2184,11 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api", "bucketows-worker", "bucketows-transcriber"],
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1610,7 +2210,9 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-web"],
+      "consumers": [
+        "bucketows-web"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1632,7 +2234,10 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-ollama", "bucketows-model-init"],
+      "consumers": [
+        "bucketows-ollama",
+        "bucketows-model-init"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1654,7 +2259,10 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api", "bucketows-worker"],
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1676,7 +2284,10 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api", "bucketows-worker"],
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1698,7 +2309,10 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api", "bucketows-worker"],
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1720,7 +2334,10 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api", "bucketows-worker"],
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1742,7 +2359,10 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-whisper-init", "bucketows-transcriber"],
+      "consumers": [
+        "bucketows-whisper-init",
+        "bucketows-transcriber"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1764,7 +2384,9 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1786,7 +2408,9 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1808,7 +2432,10 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api", "bucketows-worker"],
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     },
@@ -1830,9 +2457,18 @@
       "generate": "none",
       "preserve_existing": false,
       "validation": {},
-      "consumers": ["bucketows-api"],
+      "consumers": [
+        "bucketows-api"
+      ],
       "coolify_managed": false,
       "compose_interpolation": "none"
     }
+  },
+  "compose_profiles": {
+    "production_base": "deploy/compose.production.yml",
+    "production_cpu": "deploy/compose.production.cpu.yml",
+    "production_nvidia": "deploy/compose.production.nvidia.yml",
+    "production_localhost": "deploy/compose.production.localhost.yml",
+    "coolify_optional": "deploy/compose.coolify.yml"
   }
 }
