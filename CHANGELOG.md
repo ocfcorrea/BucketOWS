@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+- **Hardening pós-varredura Snyk (`Snyk Code` e `Snyk Test`):**
+  - `api/v1/runtime.py`: substituídos os fallbacks fixos de desenvolvimento/teste (`OPEN_NOTEBOOK_ENCRYPTION_KEY` e `SESSION_SECRET`) por tokens gerados dinamicamente com `secrets.token_hex(32)` (preservando a falha fechada obrigatória em `production`/`prod`/`staging`).
+  - `open_notebook/processing/extractors.py` + `pyproject.toml`: substituído `xml.etree.ElementTree` por `defusedxml.ElementTree` para bloquear XXE e entity expansion na extração de `.xml`.
+  - `frontend/src/components/ui/mermaid-block.tsx` (+ teste): bloqueio explícito de todos os esquemas `data:*` em atributos de URL durante a sanitização de SVGs Mermaid.
+  - `api/routers/notebooks.py` e `api/routers/sources.py`: eliminação de interpolação residual em `ORDER BY` (uso de consultas literais/allowlist estática) e restrição do cleanup de upload falho a entradas enumeradas diretamente dentro de `UPLOADS_FOLDER`.
+  - `frontend/package.json` / `package-lock.json`: atualização via `overrides` de `postcss-selector-parser` para `6.1.6` (`SNYK-JS-POSTCSSSELECTORPARSER-23775765`, High) e `parse5` para `8.1.1` (`SNYK-JS-PARSE5-22742152`, High), mantendo `0` vulnerabilidades altas/críticas no frontend (`highlight.js@10.7.3` via `react-syntax-highlighter@16.1.2` permanece apenas em severidade média sem patch upstream disponível).
+
 ## [0.1.1-alpha] — 2026-12-16 (`INC-01`..`INC-24` — Hardening de Transporte, Escrita Atômica, Reconciliação e Gate Sem Falsos Positivos)
 
 ### Security & Fixed

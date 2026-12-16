@@ -90,7 +90,8 @@
     "ajv": "6.15.0",
     "@eslint/plugin-kit": "0.7.2",
     "postcss": "8.5.23",
-    "postcss-selector-parser": "6.1.5",
+    "postcss-selector-parser": "6.1.6",
+    "parse5": "8.1.1",
     "katex": "^0.19.1"
   }
 }
