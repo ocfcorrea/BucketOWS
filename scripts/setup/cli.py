@@ -380,6 +380,7 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
             return 0
 
         if plan.has_changes:
+            backup_target: str | None = None
             if plan.newly_generated_secrets:
                 backup_target = getattr(args, "save_generated_secrets", None)
                 if not backup_target:
@@ -394,21 +395,6 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
                         "Arquivo protegido para salvar cópia local dos novos segredos ANTES de aplicar no Coolify",
                         "deploy/private/.coolify.generated.env",
                     )
-                backup_path = Path(backup_target)
-                backup_map: dict[str, str] = {}
-                if backup_path.is_file() and bool(getattr(args, "force", False)):
-                    # Preserva segredos anteriores completos em arquivo existente sem truncar para subconjunto novo
-                    backup_map.update(load_env_or_json(backup_path))
-                backup_map.update(plan.resolved_known_values)
-                backup_map.update(local_import)
-                backup_map.update(overrides)
-                backup_map.update(plan.newly_generated_secrets)
-                write_protected_env_file(
-                    backup_path,
-                    format_dotenv_file(backup_map, schema=schema),
-                    overwrite=bool(getattr(args, "force", False)),
-                )
-                print(f"[OK] Cópia protegida dos novos segredos salva em '{backup_target}' antes do bloqueio is_shown_once.")
 
             if not args.yes:
                 if not interactive:
@@ -427,6 +413,25 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
                 if confirm != "APLICAR":
                     print("Operação cancelada.")
                     return 1
+
+            if plan.newly_generated_secrets and backup_target:
+                backup_path = Path(backup_target)
+                backup_map: dict[str, str] = {}
+                if backup_path.is_file() and bool(getattr(args, "force", False)):
+                    # Preserva segredos anteriores completos em arquivo existente sem truncar para subconjunto novo
+                    backup_map.update(load_env_or_json(backup_path))
+                # Prioriza os valores confirmados no plano sobre local_import antigo (`STAB-21` / CR-12)
+                backup_map.update(local_import)
+                backup_map.update(plan.resolved_known_values)
+                backup_map.update(overrides)
+                backup_map.update(plan.newly_generated_secrets)
+                write_protected_env_file(
+                    backup_path,
+                    format_dotenv_file(backup_map, schema=schema),
+                    overwrite=bool(getattr(args, "force", False)),
+                )
+                print(f"[OK] Cópia protegida dos novos segredos salva em '{backup_target}' antes do bloqueio is_shown_once.")
+
             res = apply_plan(client, plan, dry_run=False)
             print(f"[APLICADO] Variáveis confirmadas: {res['envs_applied']}.")
 

@@ -10,10 +10,26 @@ STORAGE_ROOT="${1:-/storage-root}"
 REQUIRE_DEDICATED_MOUNT="${REQUIRE_DEDICATED_MOUNT:-true}"
 MIN_FREE_SPACE_MB="${MIN_FREE_SPACE_MB:-1024}"
 EXPECTED_STORAGE_ID="${EXPECTED_STORAGE_ID:-}"
+BUCKETOWS_ENFORCE_PRODUCTION_POLICY="${BUCKETOWS_ENFORCE_PRODUCTION_POLICY:-false}"
 IDENTITY_FILE="${STORAGE_ROOT}/.bucketows-storage-identity"
 LEGACY_SENTINEL="${STORAGE_ROOT}/.bucketows-storage-verified"
 
 echo "[BucketOWS Init] Verificando armazenamento persistente em '${STORAGE_ROOT}'..."
+
+APP_ENV_NORM="$(printf '%s' "${APP_ENV:-production}" | tr '[:upper:]' '[:lower:]')"
+if [ "${BUCKETOWS_ENFORCE_PRODUCTION_POLICY}" = "true" ]; then
+  case "${APP_ENV_NORM}" in
+    production|prod|staging) ;;
+    *)
+      echo "ERRO CRÍTICO: BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true proíbe APP_ENV='${APP_ENV_NORM}'." >&2
+      exit 1
+      ;;
+  esac
+  if [ "${REQUIRE_DEDICATED_MOUNT}" != "true" ]; then
+    echo "ERRO CRÍTICO: BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true exige REQUIRE_DEDICATED_MOUNT=true." >&2
+    exit 1
+  fi
+fi
 
 case "${REQUIRE_DEDICATED_MOUNT}" in
   true|false) ;;
@@ -123,8 +139,8 @@ if [ "${REQUIRE_DEDICATED_MOUNT}" = "true" ]; then
 
   if [ -z "${ACTUAL_ID}" ]; then
     echo "ERRO CRÍTICO: Identidade do armazenamento físico ausente em '${IDENTITY_FILE}'." >&2
-    echo "Procedimento obrigatório único no host antes do 1º deploy (ajuste o caminho de STORAGE_HOST_ROOT):" >&2
-    echo "  uv run python scripts/setup/cli.py storage --storage-root \"\${STORAGE_HOST_ROOT}\" --init-identity --authorize" >&2
+    echo "Confirme primeiro no host que o disco dedicado está montado (findmnt -T \"\${STORAGE_HOST_ROOT}\") e execute:" >&2
+    echo "  uv run python scripts/setup/cli.py storage --storage-root \"\${STORAGE_HOST_ROOT}\" --init-identity --require-dedicated-mount --authorize" >&2
     exit 1
   fi
 

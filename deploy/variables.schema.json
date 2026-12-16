@@ -1814,7 +1814,7 @@
       "compose_interpolation": "default"
     },
     "SECRET_PROVIDER": {
-      "description": "Provedor de segredos em runtime (environment | docker_secrets | openbao).",
+      "description": "Provedor de segredos em runtime (environment | docker_secrets | openbao). Nota: openbao externo é experimental/pendente de homologação por isolamento internal:true das redes Compose.",
       "category": "segredos_provider",
       "type": "enum",
       "default": "environment",
@@ -1848,7 +1848,7 @@
       "compose_interpolation": "default"
     },
     "OPENBAO_ADDR": {
-      "description": "URL do servidor OpenBao quando SECRET_PROVIDER=openbao (exige https:// em produção/staging).",
+      "description": "URL HTTPS do OpenBao quando SECRET_PROVIDER=openbao (experimental/pendente de homologação fora de rede interna dedicada; exige https:// em produção/staging).",
       "category": "segredos_provider",
       "type": "url",
       "default": "",

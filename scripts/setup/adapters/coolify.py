@@ -933,6 +933,8 @@ def build_plan(
                 patch_payload["value"] = desired_val
                 op = "recover_empty_secret" if action_op == "recover_empty_secret" else "update_value_and_flags"
                 reason = ", ".join(flag_diffs + [action_reason_suffix])
+                if is_secret and name in meta.get("generated_keys", []) and desired_val:
+                    plan.newly_generated_secrets[name] = desired_val
             else:
                 op = "update_flags"
                 reason = ", ".join(flag_diffs) + f" ({action_reason_suffix})"
@@ -947,15 +949,15 @@ def build_plan(
                 )
             )
 
-    # Validação unificada no estado EFETIVO pós-aplicação (`INC-06`, `INC-09`, `INC-13`)
-    strict_https = (post_apply_values.get("APP_ENV") or "production").strip().lower() in ("production", "prod", "staging")
+    # Política obrigatória de produção (`FINAL-04`): APP_ENV=development/test NUNCA relaxa produção no Coolify
     val_errors = list(id_errors)
     val_errors.extend(
         validate_env_bundle(
             post_apply_values,
             sch,
             locked_remote_keys=locked_remote_keys,
-            strict_https=strict_https,
+            strict_https=True,
+            enforce_production_policy=True,
         )
     )
     if recoverable_empty and not recover_empty_secrets:
@@ -1306,14 +1308,14 @@ def run_coolify_preflight(
         }
     )
 
-    # Regra unificada: aplica exatamente `validate_env_bundle` sobre os valores efetivos legíveis!
-    app_env_val = (readable_prod_values.get("APP_ENV") or "production").strip().lower()
-    strict_https = app_env_val in ("production", "prod", "staging")
+    # Regra unificada + Política obrigatória de produção (`FINAL-04`):
+    # APP_ENV=development/test nunca relaxa HTTPS/ClamAV/montagem dedicada no Coolify
     unified_errors = validate_env_bundle(
         readable_prod_values,
         sch,
         locked_remote_keys=locked_prod_keys,
-        strict_https=strict_https,
+        strict_https=True,
+        enforce_production_policy=True,
     )
     if unified_errors:
         items.append(
@@ -1516,7 +1518,7 @@ def run_coolify_preflight(
 
     fqdn_val = str(_extract_app_setting(application, "fqdn") or "").strip()
     if fqdn_val:
-        if strict_https and fqdn_val.lower().startswith("http://"):
+        if fqdn_val.lower().startswith("http://"):
             items.append(
                 PreflightItem("FAIL", "Domínio HTTPS no Coolify", f"fqdn={fqdn_val!r} usa http:// em produção.", mandatory=True)
             )
@@ -1579,7 +1581,7 @@ def run_coolify_preflight(
     storage_root_val = str(readable_prod_values.get("STORAGE_HOST_ROOT") or "").strip()
     req_ded_val = str(readable_prod_values.get("REQUIRE_DEDICATED_MOUNT") or "true").strip().lower()
     exp_id_val = str(readable_prod_values.get("EXPECTED_STORAGE_ID") or "").strip()
-    storage_cfg_ok = bool(storage_root_val) and (not strict_https or req_ded_val == "true") and (req_ded_val != "true" or bool(exp_id_val))
+    storage_cfg_ok = bool(storage_root_val) and (req_ded_val == "true") and bool(exp_id_val)
     items.append(
         PreflightItem(
             "PASS" if storage_cfg_ok else "FAIL",
@@ -1588,6 +1590,16 @@ def run_coolify_preflight(
             mandatory=not storage_cfg_ok,
         )
     )
+
+    secret_provider = str(readable_prod_values.get("SECRET_PROVIDER") or "environment").strip().lower()
+    if secret_provider == "openbao":
+        items.append(
+            PreflightItem(
+                "WARN",
+                "Provedor OpenBao externo em topologia isolada (FINAL-05)",
+                "Experimental/pendente de homologação: bucketows-api/worker/transcriber participam apenas de redes Docker internal:true sem rota direta para internet externa; não ative Connect to Predefined Network para contornar.",
+            )
+        )
 
     items.append(
         PreflightItem(

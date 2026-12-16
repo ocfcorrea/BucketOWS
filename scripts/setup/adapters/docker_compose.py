@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -350,12 +351,21 @@ def run_docker_compose_preflight(
         )
 
     secret_provider = (values.get("SECRET_PROVIDER") or "environment").strip().lower()
-    if secret_provider in ("docker_secrets", "openbao"):
+    if secret_provider == "openbao":
         items.append(
             PreflightItem(
                 "WARN",
-                f"Provedor de segredos ({secret_provider})",
-                "Suporte parcial: apenas serviços Python leem <NAME>_FILE/OpenBao; SurrealDB, Restic, Egress e `${VAR:?}` no Compose ainda exigem variáveis de ambiente.",
+                "Provedor de segredos (openbao — experimental)",
+                "Experimental/pendente de homologação: API, worker e transcriber participam apenas de redes Docker internal:true sem rota direta para OpenBao externo, e SurrealDB/Restic/Egress/`${VAR:?}` ainda exigem variáveis de ambiente.",
+                scope="advisory",
+            )
+        )
+    elif secret_provider == "docker_secrets":
+        items.append(
+            PreflightItem(
+                "WARN",
+                "Provedor de segredos (docker_secrets)",
+                "Suporte parcial: apenas serviços Python leem <NAME>_FILE; SurrealDB, Restic, Egress e `${VAR:?}` no Compose ainda exigem variáveis de ambiente.",
                 scope="advisory",
             )
         )
@@ -473,24 +483,60 @@ def run_docker_compose_preflight(
                     )
                 )
         else:
+            def _strict_bool(key: str) -> bool | None:
+                v = remote_host_probe.get(key)
+                return v if isinstance(v, bool) else None
+
+            def _strict_int(key: str) -> int | None:
+                v = remote_host_probe.get(key)
+                if isinstance(v, bool):
+                    return None
+                return v if isinstance(v, int) else None
+
+            def _norm_probe_path(p: str) -> str:
+                return str(p).strip().rstrip("/\\")
+
+            probe_path_raw = remote_host_probe.get("storage_root")
+            probe_path_ok = (
+                isinstance(probe_path_raw, str)
+                and bool(probe_path_raw.strip())
+                and _norm_probe_path(probe_path_raw) == _norm_probe_path(storage_root)
+            )
+            free_mb_val = _strict_int("free_mb")
+            b_exists = _strict_bool("storage_exists")
+            b_dir = _strict_bool("storage_is_dir")
+            b_sym = _strict_bool("storage_is_symlink")
+            b_wr = _strict_bool("storage_writable")
+            b_ded = _strict_bool("dedicated_mount")
+            probe_types_ok = (
+                b_exists is not None
+                and b_dir is not None
+                and b_sym is not None
+                and b_wr is not None
+                and (not req_ded or b_ded is not None)
+                and free_mb_val is not None
+            )
             probe_storage_ok = (
-                bool(remote_host_probe.get("storage_exists"))
-                and bool(remote_host_probe.get("storage_is_dir"))
-                and not bool(remote_host_probe.get("storage_is_symlink"))
-                and bool(remote_host_probe.get("storage_writable"))
-                and (not req_ded or bool(remote_host_probe.get("dedicated_mount")))
+                probe_path_ok
+                and probe_types_ok
+                and b_exists is True
+                and b_dir is True
+                and b_sym is False
+                and b_wr is True
+                and (not req_ded or b_ded is True)
                 and (not req_ded or remote_host_probe.get("identity_id") == exp_id)
-                and (int(remote_host_probe.get("free_mb") or 0) >= min_free_mb)
+                and (free_mb_val is not None and free_mb_val >= min_free_mb)
             )
             items.append(
                 PreflightItem(
                     "PASS" if probe_storage_ok else "FAIL",
                     "Armazenamento e identidade física no host remoto",
-                    f"path={storage_root}, probe_ok={probe_storage_ok}, id={remote_host_probe.get('identity_id')!r}",
+                    f"path={storage_root}, probe_path={probe_path_raw!r}, probe_ok={probe_storage_ok}, id={remote_host_probe.get('identity_id')!r}",
                     scope="host",
                 )
             )
-            docker_ok = bool(remote_host_probe.get("docker_ok"))
+            docker_ok_raw = _strict_bool("docker_ok")
+            docker_ok = docker_ok_raw is True
             items.append(
                 PreflightItem(
                     "PASS" if docker_ok else "FAIL",
@@ -500,7 +546,8 @@ def run_docker_compose_preflight(
                 )
             )
             if hardware_profile == "nvidia":
-                gpu_ok = bool(remote_host_probe.get("nvidia_ok"))
+                gpu_ok_raw = _strict_bool("nvidia_ok")
+                gpu_ok = gpu_ok_raw is True
                 items.append(
                     PreflightItem(
                         "PASS" if gpu_ok else "FAIL",
@@ -570,17 +617,40 @@ def run_docker_compose_preflight(
             )
 
         docker_bin = shutil.which("docker")
+        docker_endpoint_remote = False
         if not docker_bin:
             items.append(PreflightItem("FAIL", "Docker Engine no host", "Binário `docker` não encontrado no PATH.", scope="host"))
         else:
             ctx_proc = subprocess.run([docker_bin, "context", "show"], capture_output=True, text=True, check=False)
+            ctx_name = (ctx_proc.stdout or "default").strip()
+            ep_proc = subprocess.run(
+                [docker_bin, "context", "inspect", ctx_name, "--format", "{{.Endpoints.docker.Host}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            docker_host_env = os.environ.get("DOCKER_HOST", "").strip()
+            effective_ep = docker_host_env or (ep_proc.stdout or "").strip()
+            if effective_ep.lower().startswith(("ssh://", "tcp://", "http://", "https://")):
+                docker_endpoint_remote = True
+
             info_proc = subprocess.run(
                 [docker_bin, "info", "--format", "{{.ServerVersion}}"],
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            if info_proc.returncode != 0:
+            if docker_endpoint_remote:
+                items.append(
+                    PreflightItem(
+                        "FAIL",
+                        "Docker Engine e contexto no host",
+                        f"Endpoint Docker aponta para daemon remoto ({effective_ep!r}, contexto={ctx_name}); "
+                        "proibido combinar armazenamento local com daemon remoto em `--validation-scope local-host`. Execute no host destino ou use `--validation-scope remote-host`.",
+                        scope="host",
+                    )
+                )
+            elif info_proc.returncode != 0:
                 items.append(
                     PreflightItem(
                         "FAIL",
@@ -590,7 +660,6 @@ def run_docker_compose_preflight(
                     )
                 )
             else:
-                ctx_name = (ctx_proc.stdout or "default").strip()
                 items.append(
                     PreflightItem(
                         "PASS",
@@ -601,38 +670,48 @@ def run_docker_compose_preflight(
                 )
 
         if hardware_profile == "nvidia":
-            nvidia_smi = shutil.which("nvidia-smi")
-            smi_ok = False
-            if nvidia_smi:
-                smi_proc = subprocess.run([nvidia_smi, "-L"], capture_output=True, text=True, check=False)
-                smi_ok = smi_proc.returncode == 0 and bool(smi_proc.stdout.strip())
-            runtime_ok = False
-            if docker_bin:
-                rt_proc = subprocess.run(
-                    [docker_bin, "info", "--format", "{{json .Runtimes}}"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                runtime_ok = rt_proc.returncode == 0 and "nvidia" in rt_proc.stdout.lower()
-            if smi_ok and runtime_ok:
+            if docker_endpoint_remote:
                 items.append(
                     PreflightItem(
-                        "PASS",
-                        "Driver NVIDIA e NVIDIA Container Toolkit",
-                        "GPU detectada via `nvidia-smi` e runtime `nvidia` ativo no Docker.",
+                        "FAIL",
+                        "Driver NVIDIA e NVIDIA Container Toolkit no host",
+                        "Endpoint Docker remoto detectado em `local-host`; execute `preflight` diretamente no servidor com GPU ou forneça sonda remota.",
                         scope="host",
                     )
                 )
             else:
-                items.append(
-                    PreflightItem(
-                        "FAIL",
-                        "Driver NVIDIA e NVIDIA Container Toolkit",
-                        f"smi_ok={smi_ok}, docker_nvidia_runtime={runtime_ok}.",
-                        scope="host",
+                nvidia_smi = shutil.which("nvidia-smi")
+                smi_ok = False
+                if nvidia_smi:
+                    smi_proc = subprocess.run([nvidia_smi, "-L"], capture_output=True, text=True, check=False)
+                    smi_ok = smi_proc.returncode == 0 and bool(smi_proc.stdout.strip())
+                runtime_ok = False
+                if docker_bin:
+                    rt_proc = subprocess.run(
+                        [docker_bin, "info", "--format", "{{json .Runtimes}}"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
                     )
-                )
+                    runtime_ok = rt_proc.returncode == 0 and "nvidia" in rt_proc.stdout.lower()
+                if smi_ok and runtime_ok:
+                    items.append(
+                        PreflightItem(
+                            "PASS",
+                            "Driver NVIDIA e NVIDIA Container Toolkit no host",
+                            "GPU detectada via nvidia-smi e runtime 'nvidia' ativo no Docker.",
+                            scope="host",
+                        )
+                    )
+                else:
+                    items.append(
+                        PreflightItem(
+                            "FAIL",
+                            "Driver NVIDIA e NVIDIA Container Toolkit no host",
+                            f"smi_ok={smi_ok}, docker_nvidia_runtime={runtime_ok}.",
+                            scope="host",
+                        )
+                    )
 
     backup_enabled = (values.get("BACKUP_ENABLED") or "false").strip().lower()
     items.append(

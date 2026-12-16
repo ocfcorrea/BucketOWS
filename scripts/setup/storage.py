@@ -251,19 +251,39 @@ def create_storage_identity(
         )
 
     id_file = storage_root / IDENTITY_FILENAME
+    tmp_file = storage_root / f".{IDENTITY_FILENAME}.tmp.{secrets.token_hex(8)}"
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     payload = f"BUCKETOWS_STORAGE_ID={new_id}\nCREATED_AT={now_iso}\n"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd: int | None = None
     try:
-        fd = os.open(str(id_file), flags, 0o640)
+        fd = os.open(str(tmp_file), flags, 0o640)
+        if os.name == "posix":
+            os.chmod(tmp_file, 0o640)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fd = None
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
         if os.name == "posix":
-            os.chmod(id_file, 0o640)
+            os.chmod(tmp_file, 0o640)
+        try:
+            os.link(str(tmp_file), str(id_file))
+        except FileExistsError:
+            status_after, id_after, detail_after = classify_storage_identity(storage_root)
+            if status_after == "valid" and id_after is not None:
+                return id_after, False
+            raise FileExistsError(
+                f"Concorrência detectada ao criar '{id_file}' (estado={status_after}): {detail_after}"
+            ) from None
+        except OSError:
+            excl_fd = os.open(str(id_file), flags, 0o640)
+            with os.fdopen(excl_fd, "w", encoding="utf-8", newline="\n") as dst_fh:
+                dst_fh.write(payload)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+            if os.name == "posix":
+                os.chmod(id_file, 0o640)
     except FileExistsError:
         status_after, id_after, detail_after = classify_storage_identity(storage_root)
         if status_after == "valid" and id_after is not None:
@@ -278,4 +298,6 @@ def create_storage_identity(
             except OSError:
                 pass
         raise
+    finally:
+        tmp_file.unlink(missing_ok=True)
     return new_id, True

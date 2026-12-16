@@ -118,17 +118,36 @@ def _load_or_init_dev_secrets(dev_root: Path) -> tuple[str, str]:
         },
         ensure_ascii=False,
     )
+    tmp_secret = dev_root / f".bucketows-dev-secrets.json.tmp.{secrets.token_hex(8)}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd: Optional[int] = None
     try:
-        fd = os.open(str(secret_file), flags, 0o600)
+        fd = os.open(str(tmp_secret), flags, 0o600)
         if os.name == "posix":
-            os.chmod(secret_file, 0o600)
+            os.chmod(tmp_secret, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fd = None
             fh.write(payload)
             fh.flush()
             os.fsync(fh.fileno())
+        if os.name == "posix":
+            os.chmod(tmp_secret, 0o600)
+        try:
+            os.link(str(tmp_secret), str(secret_file))
+        except FileExistsError:
+            existing_race = _read_existing()
+            if existing_race is not None:
+                return existing_race
+            raise
+        except OSError:
+            # Sistemas sem hardlink: fallback exclusivo ainda usa O_EXCL e não publica vazio antes de escrever
+            excl_fd = os.open(str(secret_file), flags, 0o600)
+            with os.fdopen(excl_fd, "w", encoding="utf-8", newline="\n") as dst_fh:
+                dst_fh.write(payload)
+                dst_fh.flush()
+                os.fsync(dst_fh.fileno())
+            if os.name == "posix":
+                os.chmod(secret_file, 0o600)
     except FileExistsError:
         existing_race = _read_existing()
         if existing_race is not None:
@@ -141,6 +160,8 @@ def _load_or_init_dev_secrets(dev_root: Path) -> tuple[str, str]:
             except OSError:
                 pass
         raise
+    finally:
+        tmp_secret.unlink(missing_ok=True)
     created = _read_existing()
     if created is None:
         raise RuntimeError("Falha ao ler segredos persistidos de desenvolvimento.")
@@ -161,6 +182,19 @@ class BucketOWSRuntime:
         app_env = os.environ.get("APP_ENV", "production").strip().lower()
         in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
         should_persist = (not in_pytest) if persist is None else persist
+        enforce_prod_policy = (
+            os.environ.get("BUCKETOWS_ENFORCE_PRODUCTION_POLICY", "false").strip().lower()
+            == "true"
+        )
+        if enforce_prod_policy:
+            if app_env not in ("production", "prod", "staging"):
+                raise RuntimeError(
+                    f"BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true proíbe APP_ENV={app_env!r} (exigido 'production' ou 'staging')."
+                )
+            if os.environ.get("CLAMAV_REQUIRED", "true").strip().lower() != "true":
+                raise RuntimeError(
+                    "BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true proíbe CLAMAV_REQUIRED=false."
+                )
 
         if not in_pytest:
             validate_startup_secrets(sec_provider, app_env=app_env)

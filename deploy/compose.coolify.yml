@@ -10,6 +10,8 @@ services:
       context: ..
       dockerfile: docker/init.Dockerfile
     environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
+      - APP_ENV=${APP_ENV:-production}
       - REQUIRE_DEDICATED_MOUNT=${REQUIRE_DEDICATED_MOUNT:-true}
       - MIN_FREE_SPACE_MB=${MIN_FREE_SPACE_MB:-1024}
       - EXPECTED_STORAGE_ID=${EXPECTED_STORAGE_ID:-}
@@ -67,6 +69,7 @@ services:
       context: ..
       dockerfile: docker/api.Dockerfile
     environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
       - APP_ENV=${APP_ENV:-production}
       - SURREAL_URL=ws://bucketows-db:8000/rpc
       - SURREAL_STORAGE_ENGINE=rocksdb
@@ -241,6 +244,7 @@ services:
       context: ..
       dockerfile: docker/api.Dockerfile
     environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
       - APP_NAME=${APP_NAME:-BucketOWS}
       - APP_ENV=${APP_ENV:-production}
       - APP_LOCALE=${APP_LOCALE:-pt-BR}
@@ -364,6 +368,7 @@ services:
       context: ..
       dockerfile: docker/worker.Dockerfile
     environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
       - APP_ENV=${APP_ENV:-production}
       - SURREAL_URL=ws://bucketows-db:8000/rpc
       - SURREAL_STORAGE_ENGINE=rocksdb
@@ -421,6 +426,7 @@ services:
       context: ..
       dockerfile: docker/transcriber.Dockerfile
     environment:
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
       - APP_ENV=${APP_ENV:-production}
       - SURREAL_URL=ws://bucketows-db:8000/rpc
       - SURREAL_STORAGE_ENGINE=rocksdb

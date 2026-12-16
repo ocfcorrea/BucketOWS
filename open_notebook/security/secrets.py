@@ -78,6 +78,21 @@ class EnvironmentSecretProvider(DockerSecretsProvider):
 PRODUCTION_ENV_NAMES = frozenset({"production", "prod", "staging"})
 
 
+def _resolve_production_policy(app_env: Optional[str] = None) -> tuple[bool, str]:
+    """Determina modo efetivo sem permitir rebaixamento por APP_ENV quando política de produção estiver ativa."""
+    env_mode = (app_env or os.environ.get("APP_ENV") or "production").strip().lower()
+    enforced = (
+        os.environ.get("BUCKETOWS_ENFORCE_PRODUCTION_POLICY", "false").strip().lower()
+        == "true"
+    )
+    if enforced and env_mode not in PRODUCTION_ENV_NAMES:
+        raise SecretConfigurationError(
+            f"BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true proíbe APP_ENV={env_mode!r}; "
+            "controles de produção não podem ser relaxados."
+        )
+    return (enforced or env_mode in PRODUCTION_ENV_NAMES), env_mode
+
+
 def validate_openbao_addr(
     addr: str,
     *,
@@ -97,8 +112,8 @@ def validate_openbao_addr(
             "OPENBAO_ADDR não pode conter credenciais embutidas na URL."
         )
 
-    env_mode = (app_env or os.environ.get("APP_ENV") or "production").strip().lower()
-    if env_mode in PRODUCTION_ENV_NAMES and scheme != "https":
+    require_https, env_mode = _resolve_production_policy(app_env)
+    if require_https and scheme != "https":
         raise SecretConfigurationError(
             f"OPENBAO_ADDR deve usar esquema https:// em ambiente '{env_mode}' (encontrado {scheme}://)."
         )
@@ -303,11 +318,11 @@ def validate_startup_secrets(
 ) -> Dict[str, str]:
     """Valida segredos críticos na inicialização; falha fechado em produção."""
     sec_provider = provider or get_secret_provider()
-    env_mode = (app_env or os.environ.get("APP_ENV") or "production").strip().lower()
+    is_prod_policy, env_mode = _resolve_production_policy(app_env)
     required = ["APP_SECRET", "SESSION_SECRET", "OPEN_NOTEBOOK_ENCRYPTION_KEY"]
 
     resolved: Dict[str, str] = {}
-    if env_mode in ("production", "prod", "staging"):
+    if is_prod_policy:
         for name in required:
             resolved[name] = sec_provider.require_secret(name, min_length=16)
         surreal_pass = sec_provider.get_secret("SURREAL_PASSWORD") or ""

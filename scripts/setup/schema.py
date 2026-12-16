@@ -122,10 +122,14 @@ def parse_dotenv_text(
             rtrimmed = val_ltrim.rstrip()
             values[key] = rtrimmed[1:-1]
         else:
-            if unescape_compose_dollar and "$" in val_clean:
-                values[key] = val_clean.strip().replace("$$", "$")
+            if val_ltrim.startswith("#"):
+                unquoted = ""
             else:
-                values[key] = val_clean.strip()
+                unquoted = re.split(r"\s+#", val_clean, maxsplit=1)[0].strip()
+            if unescape_compose_dollar and "$" in unquoted:
+                values[key] = unquoted.replace("$$", "$")
+            else:
+                values[key] = unquoted
     return values
 
 

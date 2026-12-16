@@ -47,6 +47,15 @@ HEADER_LABELS = {
     "backup": "Backup Criptografado 3-2-1 (Restic)",
 }
 
+FIXED_OR_ALIAS_CATEGORIES = frozenset({"internal_fixed", "build_internal", "compat_alias"})
+
+
+def is_configurable_env_var(spec: dict[str, Any]) -> bool:
+    """Identifica variáveis configuráveis no Compose/runtime independentemente do Coolify."""
+    if spec.get("category") in FIXED_OR_ALIAS_CATEGORIES:
+        return False
+    return spec.get("compose_interpolation") != "none" or bool(spec.get("coolify_managed"))
+
 
 class EnvValidationError(ValueError):
     """Levantado quando a configuração viola regras do schema declarativo."""
@@ -146,6 +155,7 @@ def validate_env_bundle(
     *,
     locked_remote_keys: set[str] | None = None,
     strict_https: bool = True,
+    enforce_production_policy: bool = False,
 ) -> list[str]:
     """Valida completude, independência dos 11 segredos e regras condicionais (núcleo único)."""
     sch = schema or load_variables_schema()
@@ -155,11 +165,16 @@ def validate_env_bundle(
     normalized = normalize_legacy_aliases(values)
 
     app_env = (normalized.get("APP_ENV") or "production").strip().lower()
-    is_prod_like = app_env in ("production", "prod", "staging")
-    require_https = strict_https and is_prod_like
+    is_prod_like = app_env in ("production", "prod", "staging") or enforce_production_policy
+    require_https = enforce_production_policy or (strict_https and is_prod_like)
+
+    if enforce_production_policy and app_env not in ("production", "prod", "staging"):
+        errors.append(
+            f"APP_ENV={app_env!r} não é permitido em instalação/reconciliação de produção (exigido 'production' ou 'staging')."
+        )
 
     for name, spec in variables.items():
-        if not spec.get("coolify_managed"):
+        if not is_configurable_env_var(spec):
             continue
         val = normalized.get(name, "")
         if not val and name in locked:
@@ -205,6 +220,12 @@ def validate_env_bundle(
     if req_ded_val == "true" or is_prod_like:
         if not (normalized.get("EXPECTED_STORAGE_ID") or "").strip():
             errors.append("EXPECTED_STORAGE_ID é obrigatório quando REQUIRE_DEDICATED_MOUNT=true.")
+
+    if enforce_production_policy:
+        if (normalized.get("CLAMAV_REQUIRED") or "true").strip().lower() != "true":
+            errors.append("CLAMAV_REQUIRED=false não é permitido pela política obrigatória de produção.")
+        if (normalized.get("COOKIE_SECURE") or "true").strip().lower() != "true":
+            errors.append("COOKIE_SECURE=false não é permitido pela política obrigatória de produção.")
 
     if (normalized.get("GOOGLE_AUTH_ENABLED") or "false").strip().lower() == "true":
         if not (normalized.get("GOOGLE_CLIENT_ID") or "").strip():
@@ -294,7 +315,7 @@ def build_env_bundle(
     missing_preserved_secrets: list[str] = []
 
     for name, spec in variables.items():
-        if not spec.get("coolify_managed"):
+        if not is_configurable_env_var(spec):
             continue
 
         if name in ovr and ovr[name] != "":
@@ -393,7 +414,7 @@ def format_dotenv_file(
 
     last_category: str | None = None
     for name, spec in variables.items():
-        if not spec.get("coolify_managed"):
+        if not is_configurable_env_var(spec):
             continue
         val = values.get(name, "")
         if val == "" and not include_empty_optional and not spec.get("required"):
@@ -579,11 +600,41 @@ def write_protected_env_file(path: Path, content: str, *, overwrite: bool = Fals
                 os.link(str(tmp_path), str(path))
             except FileExistsError:
                 raise FileExistsError(f"Destino '{path}' foi criado concorrentemente durante a gravação.") from None
-            except OSError:
+            except OSError as link_exc:
                 if path.exists():
                     raise FileExistsError(f"Destino '{path}' já existe.") from None
-                os.replace(str(tmp_path), str(path))
-            else:
+                # Sistemas de arquivos sem suporte a hard link não devem fazer fallback para os.replace()
+                excl_fd: int | None = None
+                try:
+                    excl_fd = os.open(str(path), flags_create, 0o600)
+                    if os.name == "posix":
+                        os.chmod(path, 0o600)
+                    elif os.name == "nt":
+                        os.close(excl_fd)
+                        excl_fd = None
+                        win_account = _apply_windows_owner_acl(path)
+                        excl_fd = os.open(
+                            str(path),
+                            os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                            0o600,
+                        )
+                    with os.fdopen(excl_fd, "w", encoding="utf-8", newline="\n") as dst_fh:
+                        excl_fd = None
+                        dst_fh.write(content)
+                        dst_fh.flush()
+                        os.fsync(dst_fh.fileno())
+                except FileExistsError:
+                    raise FileExistsError(f"Destino '{path}' foi criado concorrentemente durante a gravação.") from None
+                except OSError as exc:
+                    if excl_fd is not None:
+                        try:
+                            os.close(excl_fd)
+                        except OSError:
+                            pass
+                    raise PermissionError(
+                        f"Não foi possível publicar '{path}' atomicamente sem risco de sobrescrita ({link_exc}; {exc})."
+                    ) from exc
+            finally:
                 tmp_path.unlink(missing_ok=True)
 
         if os.name == "posix":
