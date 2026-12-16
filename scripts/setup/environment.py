@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -145,10 +146,15 @@ def _validate_single_var(name: str, value: str, spec: dict[str, Any], *, require
         is_win_abs = bool(re.match(r"^[A-Za-z]:[/\\]", clean))
         if not (is_posix_abs or is_win_abs):
             return f"{name}: exige caminho absoluto no host (ex.: /srv/bucketows/storage)."
-        if is_posix_abs and clean.rstrip("/") == "":
-            return f"{name}: não pode apontar diretamente para a raiz '/' do sistema operacional."
-        if any(tok in clean for tok in ("..", "\n", "\r", "\t", "`", "$(", "${", ";", "|", "&", ">", "<")):
+        if any(tok in clean for tok in ("\n", "\r", "\t", "\x00", "`", "$(", "${", ";", "|", "&", ">", "<")):
             return f"{name}: caminho contém sequência ou metacaractere proibido."
+        norm_slashes = clean.replace("\\", "/")
+        if ".." in [seg for seg in norm_slashes.split("/") if seg]:
+            return f"{name}: caminho não pode conter componentes de navegação '..'."
+        if is_posix_abs and posixpath.normpath(clean) in ("/", "//"):
+            return f"{name}: não pode apontar diretamente para a raiz '/' do sistema operacional."
+        if is_win_abs and posixpath.normpath(norm_slashes[2:]) in ("/", "//"):
+            return f"{name}: não pode apontar diretamente para a raiz de unidade."
 
     return None
 

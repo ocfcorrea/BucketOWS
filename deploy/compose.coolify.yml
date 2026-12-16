@@ -12,6 +12,7 @@ services:
     environment:
       - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
       - APP_ENV=${APP_ENV:-production}
+      - STORAGE_HOST_ROOT=${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}
       - REQUIRE_DEDICATED_MOUNT=${REQUIRE_DEDICATED_MOUNT:-true}
       - MIN_FREE_SPACE_MB=${MIN_FREE_SPACE_MB:-1024}
       - EXPECTED_STORAGE_ID=${EXPECTED_STORAGE_ID:-}
@@ -50,8 +51,6 @@ services:
       - type: bind
         source: ${STORAGE_HOST_ROOT}/database
         target: /mydata
-        bind:
-          create_host_path: false
     networks:
       - bucketows-db-net
     depends_on:
@@ -117,8 +116,6 @@ services:
       - type: bind
         source: ${STORAGE_HOST_ROOT}/clamav
         target: /var/lib/clamav
-        bind:
-          create_host_path: false
     networks:
       - bucketows-outbound-net
     depends_on:
@@ -147,8 +144,6 @@ services:
       - type: bind
         source: ${STORAGE_HOST_ROOT}/clamav
         target: /var/lib/clamav
-        bind:
-          create_host_path: false
     networks:
       - bucketows-scan-net
     depends_on:
@@ -182,8 +177,6 @@ services:
       - type: bind
         source: ${STORAGE_HOST_ROOT}/models/ollama
         target: /root/.ollama
-        bind:
-          create_host_path: false
     networks:
       - bucketows-outbound-net
     depends_on:
@@ -212,8 +205,6 @@ services:
       - type: bind
         source: ${STORAGE_HOST_ROOT}/models/whisper
         target: /models/whisper
-        bind:
-          create_host_path: false
     entrypoint: ["/bin/sh", "/usr/local/bin/prepare-whisper-model"]
     networks:
       - bucketows-outbound-net
@@ -240,8 +231,6 @@ services:
       - type: bind
         source: ${STORAGE_HOST_ROOT}/models/ollama
         target: /root/.ollama
-        bind:
-          create_host_path: false
     networks:
       - bucketows-ai-net
     depends_on:
@@ -323,53 +312,35 @@ services:
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/originals
         target: /data/vault/originals
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/quarantine
         target: /data/vault/quarantine
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/derivatives
         target: /data/vault/derivatives
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/extracted
         target: /data/vault/extracted
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/transcripts
         target: /data/vault/transcripts
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/previews
         target: /data/vault/previews
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/exports
         target: /data/vault/exports
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/backups/manifests
         target: /backup/manifests
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/logs
         target: /app/logs
-        bind:
-          create_host_path: false
     networks:
       - bucketows-edge-net
       - bucketows-db-net
@@ -458,48 +429,30 @@ services:
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/originals
         target: /data/vault/originals
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/quarantine
         target: /data/vault/quarantine
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/derivatives
         target: /data/vault/derivatives
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/extracted
         target: /data/vault/extracted
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/previews
         target: /data/vault/previews
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/exports
         target: /data/vault/exports
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/tmp
         target: /data/vault/tmp
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/models/embeddings
         target: /models/embeddings
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/models/ocr
         target: /models/ocr
-        bind:
-          create_host_path: false
     networks:
       - bucketows-db-net
       - bucketows-ai-net
@@ -553,23 +506,15 @@ services:
         source: ${STORAGE_HOST_ROOT}/vault/originals
         target: /data/vault/originals
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/transcripts
         target: /data/vault/transcripts
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/tmp
         target: /data/vault/tmp
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/models/whisper
         target: /models/whisper
-        bind:
-          create_host_path: false
     networks:
       - bucketows-db-net
       - bucketows-ai-net
@@ -637,25 +582,17 @@ services:
         source: ${STORAGE_HOST_ROOT}/vault/originals
         target: /data/vault/originals
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/extracted
         target: /data/vault/extracted
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/vault/transcripts
         target: /data/vault/transcripts
         read_only: true
-        bind:
-          create_host_path: false
       - type: bind
         source: ${STORAGE_HOST_ROOT}/backups
         target: /backup
-        bind:
-          create_host_path: false
     networks:
       - bucketows-db-net
       - bucketows-edge-net

@@ -233,6 +233,97 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
         )
         assert chk_pre.stdout.strip() == "dado-preexistente"
 
+        # 3b. HOTFIX-COOLIFY-03.1: validações estritas de STORAGE_HOST_ROOT, identidade divergente e raiz limpa sem subdiretórios
+        for bad_env_val, expected_msg in (
+            ("", "STORAGE_HOST_ROOT informado está vazio"),
+            ("relative/storage", "caminho absoluto"),
+            ("/", "não pode apontar para '/'"),
+            ("/././", "não pode apontar para '/'"),
+            ("/srv/../etc", "componentes de navegação '..'"),
+            ("${EVIL_EXPR}", "metacaractere incompatível"),
+            ("$(id)", "metacaractere incompatível"),
+            ("/srv/bad;id", "metacaractere incompatível"),
+        ):
+            bad_hr = _run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "-v",
+                    f"{host_storage}:/storage-root",
+                    "-e",
+                    f"STORAGE_HOST_ROOT={bad_env_val}",
+                    "-e",
+                    "REQUIRE_DEDICATED_MOUNT=true",
+                    "-e",
+                    f"EXPECTED_STORAGE_ID={sid}",
+                    "-e",
+                    "MIN_FREE_SPACE_MB=64",
+                    init_img,
+                    "/storage-root",
+                ],
+                cwd=tmp_path,
+                check=False,
+            )
+            assert bad_hr.returncode == 1, f"STORAGE_HOST_ROOT={bad_env_val!r} deveria falhar"
+            assert expected_msg in bad_hr.stderr, (bad_env_val, bad_hr.stderr)
+
+        div_id = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{host_storage}:/storage-root",
+                "-e",
+                f"STORAGE_HOST_ROOT={host_storage.as_posix()}",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                "EXPECTED_STORAGE_ID=divergent-storage-id",
+                "-e",
+                "MIN_FREE_SPACE_MB=64",
+                init_img,
+                "/storage-root",
+            ],
+            cwd=tmp_path,
+            check=False,
+        )
+        assert div_id.returncode == 1
+        assert "Identidade do armazenamento divergente" in div_id.stderr
+
+        # Instalação nova contendo somente o diretório raiz e a identidade (zero subdiretórios pré-criados)
+        clean_only_root = tmp_path / "clean_only_root"
+        clean_only_root.mkdir()
+        clean_sid, _ = create_storage_identity(clean_only_root, storage_id=f"clean-{suffix}", authorize_create=True)
+        clean_init = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{clean_only_root}:/storage-root",
+                "-e",
+                f"STORAGE_HOST_ROOT={clean_only_root.as_posix()}",
+                "-e",
+                "BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true",
+                "-e",
+                "APP_ENV=production",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                f"EXPECTED_STORAGE_ID={clean_sid}",
+                "-e",
+                "MIN_FREE_SPACE_MB=64",
+                init_img,
+                "/storage-root",
+            ],
+            cwd=tmp_path,
+        )
+        assert "UID 10001 e UID 1000 verificados" in clean_init.stdout
+        assert (clean_only_root / "database").is_dir()
+        assert (clean_only_root / "vault" / "originals").is_dir()
+
         # 4. SurrealDB v2.7.0 com bind mount EXATO de produção (`database:/mydata`), UID 10001:10001, cap_drop ALL, no-new-privileges
         _run(
             [
@@ -513,6 +604,124 @@ def test_standalone_docker_compose_production_cpu_and_nvidia_without_coolify(tmp
     for internal_svc in ("bucketows-db", "bucketows-api", "bucketows-ollama", "bucketows-clamav", "bucketows-egress"):
         assert not (lh_services.get(internal_svc) or {}).get("ports"), (
             f"Serviço interno {internal_svc} não deve publicar portas no host"
+        )
+
+    # Gate A (Coolify CPU & NVIDIA + inicialização real em raiz limpa somente com identidade)
+    coolify_cpu_cfg = json.loads(
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                "deploy/compose.coolify.cpu.yml",
+                "config",
+                "--format",
+                "json",
+            ]
+        ).stdout
+    )
+    assert "nvidia" not in json.dumps((coolify_cpu_cfg.get("services") or {}).get("bucketows-ollama") or {}).lower()
+
+    coolify_nv_cfg = json.loads(
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                "deploy/compose.coolify.yml",
+                "config",
+                "--format",
+                "json",
+            ]
+        ).stdout
+    )
+    coolify_nv_devs = (
+        ((((coolify_nv_cfg.get("services") or {}).get("bucketows-ollama") or {}).get("deploy") or {})
+        .get("resources", {})
+        .get("reservations", {})
+        .get("devices", []))
+    )
+    assert any(isinstance(d, dict) and d.get("driver") == "nvidia" for d in coolify_nv_devs)
+
+    # Verifica inicialização real (bucketows-init -> bucketows-db) em instalação limpa contendo somente raiz + identidade
+    # sem pré-criar subdiretórios (confirmando que os binds de subdiretórios não bloqueiam o init antes de executá-lo).
+    fresh_coolify_root = tmp_path / "fresh-coolify-only-identity"
+    fresh_coolify_root.mkdir()
+    from scripts.setup.storage import create_storage_identity
+
+    fresh_sid, _ = create_storage_identity(fresh_coolify_root, storage_id="coolify-fresh-id", authorize_create=True)
+    fresh_env = tmp_path / "fresh-coolify.env"
+    env_text = env_path.read_text(encoding="utf-8")
+    env_text = env_text.replace(f"STORAGE_HOST_ROOT={storage_dir.as_posix()}", f"STORAGE_HOST_ROOT={fresh_coolify_root.as_posix()}")
+    env_text = env_text.replace("EXPECTED_STORAGE_ID=standalone-rg-disk", f"EXPECTED_STORAGE_ID={fresh_sid}")
+    env_text += "\nMIN_FREE_SPACE_MB=64\n"
+    fresh_env.write_text(env_text, encoding="utf-8")
+
+    # Confirma também que diretório inexistente falha fechado no create_host_path: false de bucketows-init
+    missing_env = tmp_path / "missing-coolify.env"
+    missing_env.write_text(
+        env_text.replace(f"STORAGE_HOST_ROOT={fresh_coolify_root.as_posix()}", "STORAGE_HOST_ROOT=/tmp/bucketows-missing-root-gate"),
+        encoding="utf-8",
+    )
+    miss_proj = f"bws-coolify-miss-{uuid.uuid4().hex[:6]}"
+    try:
+        miss_up = _run(
+            ["docker", "compose", "--env-file", str(missing_env), "-p", miss_proj, "-f", "deploy/compose.coolify.cpu.yml", "up", "--no-build", "bucketows-init"],
+            check=False,
+        )
+        assert miss_up.returncode != 0
+        assert "bind source path does not exist" in miss_up.stderr or "invalid mount config" in miss_up.stderr
+    finally:
+        _run(
+            ["docker", "compose", "--env-file", str(missing_env), "-p", miss_proj, "-f", "deploy/compose.coolify.cpu.yml", "down", "-v", "--remove-orphans"],
+            check=False,
+        )
+
+    coolify_proj = f"bws-coolify-fresh-{uuid.uuid4().hex[:6]}"
+    try:
+        assert not (fresh_coolify_root / "database").exists()
+        up_fresh = _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(fresh_env),
+                "-p",
+                coolify_proj,
+                "-f",
+                "deploy/compose.coolify.cpu.yml",
+                "up",
+                "-d",
+                "--wait",
+                "--wait-timeout",
+                "90",
+                "bucketows-db",
+            ],
+            check=False,
+        )
+        assert up_fresh.returncode == 0, f"Falha em instalação limpa Coolify:\nSTDOUT:{up_fresh.stdout}\nSTDERR:{up_fresh.stderr}"
+        assert (fresh_coolify_root / "database").is_dir()
+        assert (fresh_coolify_root / "vault" / "originals").is_dir()
+    finally:
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(fresh_env),
+                "-p",
+                coolify_proj,
+                "-f",
+                "deploy/compose.coolify.cpu.yml",
+                "down",
+                "-v",
+                "--remove-orphans",
+            ],
+            check=False,
         )
 
 

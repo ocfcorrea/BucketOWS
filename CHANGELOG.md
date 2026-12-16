@@ -5,14 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.1.1-alpha] — 2026-12-16 (`HOTFIX-COOLIFY-03` — Compatibilidade do Parser de Volumes do Coolify)
+## [0.1.1-alpha] — 2026-12-16 (`HOTFIX-COOLIFY-03` & `03.1` — Compatibilidade Real do Parser e Inicialização Coolify)
 
 ### Fixed & Security
-- **Compatibilidade real dos volumes Coolify (`deploy/compose.coolify.yml`, `deploy/compose.coolify.cpu.yml`):**
+- **Compatibilidade real dos volumes Coolify e falha na CI (`deploy/compose.coolify.yml`, `deploy/compose.coolify.cpu.yml`):**
   - Removidas expressões `${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}` da seção `volumes:` nos arquivos Compose específicos do Coolify (rejeitadas pelo validador `validateDockerComposeForInjection` / `validateComposeArrayVolumeSource` do Coolify com `contains forbidden character '${'`), preservando o Compose Docker-Native (`deploy/compose.production.yml`) inalterado e estrito.
-  - Convertidos os bind mounts de armazenamento dos arquivos Coolify para sintaxe longa explícita (`type: bind`, `source: ${STORAGE_HOST_ROOT}` / `${STORAGE_HOST_ROOT}/<subcaminho>`, `read_only: true` quando aplicável e `bind.create_host_path: false`), evitando que o `applicationParser` do Coolify classifique binds de sintaxe curta como volumes nomeados quando `STORAGE_HOST_ROOT` ainda não foi preenchido no cadastro e impedindo criação silenciosa de diretórios no `/` caso falte a variável.
-  - `scripts/setup/environment.py`: reforçada a regra `absolute_host_path` para rejeitar `/` direto, `..` e metacaracteres de shell em `STORAGE_HOST_ROOT`.
-  - `scripts/validate_compose.py` e `tests/security/test_coolify_volume_parser.py`: adicionada validação do parser Coolify (`validate_coolify_compose_parser_compatibility`), normalização estrutural de equivalência (`_canonicalize_volumes_for_equivalence`) sem enfraquecimento e testes de regressão negativos para `STORAGE_HOST_ROOT` ausente, vazio ou inválido.
+  - Transferida a obrigatoriedade em tempo de resolução para `bucketows-init.environment` (`- STORAGE_HOST_ROOT=${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}`), garantindo falha imediata em `docker compose config --quiet` (Docker Compose v2 e v5) mesmo com `STORAGE_HOST_ROOT` ausente ou vazio.
+  - Mantida sintaxe longa explícita (`type: bind`, `${STORAGE_HOST_ROOT}` / `${STORAGE_HOST_ROOT}/<subcaminho>`, `read_only: true` quando aplicável) nos volumes Coolify, restringindo `bind.create_host_path: false` exclusivamente ao bind principal `/storage-root` de `bucketows-init` para que instalações novas contendo somente a raiz e `.bucketows-storage-identity` não falhem durante a criação dos containers consumidores antes de `bucketows-init` preparar os subdiretórios.
+  - `scripts/init-stack`: adicionada validação estrita de `STORAGE_HOST_ROOT` quando presente no ambiente (não vazio, caminho absoluto, bloqueio de `/` e `/./`, `..`, caracteres de controle e metacaracteres de shell sem nunca executá-lo).
+  - `scripts/setup/environment.py`: normalização POSIX com `posixpath.normpath` antes da rejeição de `/` / raiz de unidade e bloqueio explícito de `..` e metacaracteres em `STORAGE_HOST_ROOT`.
+  - `scripts/validate_compose.py`, `tests/security/test_coolify_volume_parser.py` e `tests/e2e/test_coolify_release_gate_nonroot.py`: validação do parser Coolify (`validate_coolify_compose_parser_compatibility`), preservação completa de opções semânticas (`bind.propagation`, `selinux`, `consistency`, modos curtos) na equivalência (`_canonicalize_volumes_for_equivalence`), testes isolados com `--env-file` vazio e validação real em Docker Desktop de instalação nova apenas com raiz + identidade.
+  - Documentação (`docs/DEPLOYMENT-COOLIFY.md`, `docs/installation/{coolify,compatibility-matrix}.md`, `docs/TESTING.md`): requisito explícito Coolify `v4.5.0`+ (`#7127` e `#12135`) e registro da validação PHP upstream (`php:8.3-cli-alpine`).
 
 ## [0.1.1-alpha] — 2026-12-16 (`FINAL-03`..`FINAL-07` — Fechamento Docker-Native, Política de Produção, OpenBao, Whisper Recovery & CodeRabbit PR #18)
 
