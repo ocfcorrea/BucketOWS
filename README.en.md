@@ -22,7 +22,11 @@
     <img src="https://img.shields.io/badge/Next.js-16-0F172A?style=flat-square&logo=nextdotjs&logoColor=white" alt="Next.js 16" />
     <img src="https://img.shields.io/badge/SurrealDB-v2.7.0-FF00A0?style=flat-square" alt="SurrealDB v2.7.0" />
     <img src="https://img.shields.io/badge/Ollama-Local%20AI-06B6D4?style=flat-square" alt="Ollama Local AI" />
-    <img src="https://img.shields.io/badge/Docker%20%26%20Coolify-Ready-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker & Coolify" />
+    <img src="https://img.shields.io/badge/Docker%20Native-First-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Native First" />
+    <img src="https://img.shields.io/badge/Docker%20Compose-Production-1D63ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Compose Production" />
+    <img src="https://img.shields.io/badge/CPU-Supported-10B981?style=flat-square" alt="CPU Supported" />
+    <img src="https://img.shields.io/badge/NVIDIA%20GPU-Optional-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="NVIDIA GPU Optional" />
+    <img src="https://img.shields.io/badge/Coolify-Compatible-6B4FBB?style=flat-square" alt="Coolify Compatible" />
     <img src="https://img.shields.io/badge/Privacy-Local--First-10B981?style=flat-square" alt="Privacy First" />
   </p>
 
@@ -35,7 +39,7 @@
 
 ## Overview
 
-**BucketOWS** is a hardened, multi-user, self-hosted fork of [Open Notebook](https://github.com/lfnovo/open-notebook) (MIT License, frozen at commit `214788ab66734d9e17d30a3a6c851472eaf0b382`), engineered for private deployments on Docker and Coolify.
+**BucketOWS** is a hardened, multi-user, self-hosted fork of [Open Notebook](https://github.com/lfnovo/open-notebook) (MIT License, frozen at commit `214788ab66734d9e17d30a3a6c851472eaf0b382`), engineered for platform-independent deployments on **Docker Engine + Docker Compose** (with **Coolify** supported as an optional integration).
 
 While inspired by Google NotebookLM, BucketOWS focuses on **data sovereignty**, **default-deny backend authorization**, and **local-first AI execution**:
 
@@ -72,9 +76,33 @@ docker compose -p bucketows-dev -f deploy/compose.development.yml up -d
 
 Access `http://localhost:3010` (or the port configured via `WEB_PORT`) after bootstrap. See [docs/getting-started/quickstart.md](docs/getting-started/quickstart.md) and [docs/installation/docker-desktop.md](docs/installation/docker-desktop.md) (`pt-BR`).
 
-### Production Self-Hosting (Coolify)
+### Production Self-Hosting (Primary Method — Docker Engine + Docker Compose)
 
-Use [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml), configure independent secrets automatically with `uv run python scripts/coolify/configure.py` (declarative schema in [`deploy/coolify/`](deploy/coolify/README.md) synced with [`.env.example`](.env.example)), prepare the persistent host storage identity sentinel, and expose only `bucketows-web` (internal port `3010`, configurable via `WEB_PORT`) behind HTTPS. See [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
+BucketOWS is **Docker-Native First**: any Linux host with Docker Engine + Docker Compose v2 can run the complete 14-container stack **without Coolify, Kubernetes, or external orchestrators**:
+
+```bash
+# 1. Create dedicated host storage and physical disk identity sentinel
+sudo mkdir -p /srv/bucketows/storage
+STORAGE_ID="bucketows-prod-$(openssl rand -hex 8)"
+printf 'BUCKETOWS_STORAGE_ID=%s\nCREATED_AT=%s\n' "$STORAGE_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  | sudo tee /srv/bucketows/storage/.bucketows-storage-identity >/dev/null
+sudo chmod 640 /srv/bucketows/storage/.bucketows-storage-identity
+
+# 2. Generate .env with 11 independent secrets (setup wizard or manual openssl)
+uv run python scripts/setup/cli.py generate --adapter compose --mode new --base-url https://bucket.example.com --storage-host-root /srv/bucketows/storage --expected-storage-id "$STORAGE_ID" --output .env
+
+# 3A. Start CPU profile (any compatible Linux server)
+docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
+
+# 3B. Or start NVIDIA GPU profile (requires NVIDIA Container Toolkit)
+docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
+```
+
+Expose only `bucketows-web` (internal port `3010`, configurable via `WEB_PORT`) behind an HTTPS reverse proxy (Traefik, Nginx, Caddy, or Apache). See [docs/installation/docker-compose.md](docs/installation/docker-compose.md), [CPU / NVIDIA Profiles](docs/installation/cpu.md), [Storage Guide](docs/installation/storage.md), [Secrets Guide](docs/installation/secrets.md), and [Compatibility Matrix](docs/installation/compatibility-matrix.md) (`pt-BR`).
+
+### Optional Integration: Coolify
+
+If you already manage your server with **Coolify**, use [`deploy/compose.coolify.yml`](deploy/compose.coolify.yml) (1:1 equivalence-verified derivative of `compose.production.yml` + `nvidia` profile) with `uv run python scripts/setup/cli.py --adapter coolify` (or the backward-compatible `scripts/coolify/configure.py` wrapper). See [docs/installation/coolify.md](docs/installation/coolify.md) and [docs/DEPLOYMENT-COOLIFY.md](docs/DEPLOYMENT-COOLIFY.md).
 
 ---
 
@@ -99,7 +127,7 @@ Full integration, SurrealDB concurrency stress, Playwright E2E, and Coolify comp
 ## Current Status (`0.1.1-alpha`)
 
 - Validated locally on Docker Desktop (CPU profile, SurrealDB RocksDB & Memory, Playwright Chromium E2E, and Restic restore into an isolated second stack).
-- Production Coolify deployment benchmarking with **NVIDIA T1000 (4 GB VRAM)**, operational OpenBao secret backend, Google OIDC over HTTPS, and off-site 3-2-1 backup destination remain pending on the target host.
+- Dedicated **NVIDIA T1000 (4 GB VRAM)** server benchmarking, optional Coolify live-server verification, operational OpenBao secret backend, Google OIDC over HTTPS, and off-site 3-2-1 backup destination remain pending on the target host.
 
 ---
 

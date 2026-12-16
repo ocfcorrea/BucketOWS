@@ -2,7 +2,7 @@
 
 ## Estratégia 3-2-1 com Restic
 
-1. **Cópia 1:** Volumes de produção em `/mnt/storage-dockers/SISTEMAS/bucketows`.
+1. **Cópia 1:** Volumes de produção no diretório configurado em `STORAGE_HOST_ROOT` (ex.: `/srv/bucketows/storage`).
 2. **Cópia 2:** Repositório Restic criptografado em disco secundário / NAS independente.
 3. **Cópia 3:** Repositório Restic criptografado off-site (S3 compatível / Backblaze B2 / servidor remoto, preferencialmente com imutabilidade/Object Lock).
 

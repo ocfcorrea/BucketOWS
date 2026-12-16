@@ -14,7 +14,8 @@
 | `APP_LOCALE` | string | Não | `pt-BR` | Pública | Idioma padrão da interface |
 | `APP_TIMEZONE` | string | Não | `America/Sao_Paulo` | Operacional | Fuso horário usado em auditoria e agendas |
 | `APP_BASE_URL` | URL | Produção | *(vazio)* | Operacional | URL pública da interface web no Coolify |
-| `WEB_PORT` | int | Não | `3010` | Operacional | Porta HTTP do `bucketows-web` (`3010` por padrão no container/Coolify e em desenvolvimento local) |
+| `WEB_PORT` | int | Não | `3010` | Operacional | Porta HTTP do `bucketows-web` (`3010` por padrão) |
+| `WEB_BIND_HOST` | string | Não | `127.0.0.1` | Operacional | Endereço de bind opcional com `compose.production.localhost.yml` atrás de proxy no host |
 | `API_PORT` | int | Não | `5055` | Desenvolvimento | Porta local do `bucketows-api` |
 
 ## Banco de Dados (`SurrealDB v2`)
@@ -61,7 +62,7 @@
 | Variável | Tipo | Obrigatória | Padrão | Classificação | Descrição |
 |---|---|---|---|---|---|
 | `STORAGE_ROOT` | caminho | Sim | `/data/vault` | Interna | Caminho montado dentro dos containers |
-| `STORAGE_HOST_ROOT` | caminho | Produção | `/mnt/storage-dockers/SISTEMAS/bucketows` | Operacional | Raiz persistente obrigatória no servidor (`DEC-043`) |
+| `STORAGE_HOST_ROOT` | caminho | Produção | *(vazio)* | Operacional | Raiz persistente dedicada no servidor host (ex.: `/srv/bucketows/storage`) |
 | `REQUIRE_DEDICATED_MOUNT` | bool | Produção | `true` | Segurança | Falha `bucketows-init` se o diretório raiz não for montagem dedicada |
 | `EXPECTED_STORAGE_ID` | string | Produção | *(vazio)* | Segurança | ID obrigatório que deve coincidir com `BUCKETOWS_STORAGE_ID` em `.bucketows-storage-identity` |
 | `MIN_FREE_SPACE_MB` | int | Não | `2048` | Segurança | Espaço livre mínimo exigido no volume persistente durante `bucketows-init` |
@@ -79,7 +80,9 @@
 |---|---|---|---|---|---|
 | `OLLAMA_BASE_URL` | URL | Sim | `http://bucketows-ollama:11434` | Interna | URL do Ollama local |
 | `OLLAMA_API_BASE` | URL | Sim | `http://bucketows-ollama:11434` | Interna | Alias compatível com clientes IA |
-| `OLLAMA_CONTEXT_LENGTH` | int | Não | `4096` | Operacional | Janela de contexto padrão dos modelos locais Ollama (`4096` ou `2048` na T1000) |
+| `OLLAMA_CONTEXT_LENGTH` | int | Não | `4096` | Operacional | Janela de contexto padrão dos modelos locais Ollama (`4096` ou `2048` em GPUs compactas) |
+| `OLLAMA_FLASH_ATTENTION` | enum | Não | `0` | Operacional | Flash Attention no Ollama (`0` no perfil CPU, `1` recomendado no perfil NVIDIA GPU) |
+| `NVIDIA_GPU_COUNT` | int | Não | `1` | Operacional | Quantidade de GPUs NVIDIA reservadas para `bucketows-ollama` no perfil NVIDIA |
 | `DEFAULT_CHAT_MODEL` | string | Não | `gemma4:e2b-it-qat` | Operacional | Modelo padrão de chat local |
 | `DEFAULT_EMBEDDING_MODEL` | string | Não | `embeddinggemma` | Operacional | Modelo padrão de embeddings |
 | `OLLAMA_EXTRA_MODELS` | string | Não | *(vazio)* | Operacional | Modelos Ollama extras para pull automático em `bucketows-model-init` |
