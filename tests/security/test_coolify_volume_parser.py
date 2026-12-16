@@ -206,6 +206,26 @@ def test_compose_equivalence_detects_volume_and_production_regressions(tmp_path:
     errs_prop = validate_compose_equivalence(prod, mut_prop, nvidia)
     assert any("Volumes de 'bucketows-db'" in e for e in errs_prop), errs_prop
 
+    mut_selinux = tmp_path / "compose.coolify.selinux.yml"
+    selinux_txt = coolify.read_text(encoding="utf-8").replace(
+        "target: /mydata",
+        "target: /mydata\n        bind:\n          selinux: z",
+        1,
+    )
+    mut_selinux.write_text(selinux_txt, encoding="utf-8")
+    errs_selinux = validate_compose_equivalence(prod, mut_selinux, nvidia)
+    assert any("Volumes de 'bucketows-db'" in e for e in errs_selinux), errs_selinux
+
+    mut_consistency = tmp_path / "compose.coolify.consistency.yml"
+    consistency_txt = coolify.read_text(encoding="utf-8").replace(
+        "target: /mydata",
+        "target: /mydata\n        consistency: cached",
+        1,
+    )
+    mut_consistency.write_text(consistency_txt, encoding="utf-8")
+    errs_consistency = validate_compose_equivalence(prod, mut_consistency, nvidia)
+    assert any("Volumes de 'bucketows-db'" in e for e in errs_consistency), errs_consistency
+
     mut_init_env = tmp_path / "compose.coolify.noinitenv.yml"
     mut_init_env.write_text(
         coolify.read_text(encoding="utf-8").replace(
