@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import pathlib
 import posixpath
+import re
 import sys
 from typing import Any
 
@@ -96,6 +97,44 @@ FORBIDDEN_CHECKOUT_ROOT_COMPONENTS = frozenset(
     {"scripts", "api", "open_notebook", "commands", "frontend"}
 )
 
+COOLIFY_DANGEROUS_SHELL_TOKENS: tuple[tuple[str, str], ...] = (
+    ("`", "backtick (command substitution)"),
+    ("$(", "command substitution"),
+    ("${", "variable substitution with potential command injection"),
+    ("|", "pipe operator"),
+    ("&", "background/AND operator"),
+    (";", "command separator"),
+    ("\n", "newline (command separator)"),
+    ("\r", "carriage return"),
+    ("\t", "tab (token separator)"),
+    (">", "output redirection"),
+    ("<", "input redirection"),
+)
+_COOLIFY_SIMPLE_OR_SUBPATH_VAR_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}[/\w.\-]*$")
+_COOLIFY_DEFAULT_VAR_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*:-([^}]*)\}$")
+_COOLIFY_SHORT_SIMPLE_VAR_RE = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}")
+_COOLIFY_SHORT_DEFAULT_VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?-([^}]*))?\}")
+_COOLIFY_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1F\x7F]")
+_COOLIFY_SERVICE_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]*$")
+_COOLIFY_VALID_SHORT_MODES = frozenset(
+    {
+        "ro",
+        "rw",
+        "z",
+        "Z",
+        "rslave",
+        "rprivate",
+        "rshared",
+        "slave",
+        "private",
+        "shared",
+        "cached",
+        "delegated",
+        "consistent",
+    }
+)
+_STORAGE_REQUIRED_EXPR = "${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}"
+
 
 def parse_strict_yaml(path: pathlib.Path) -> dict[str, Any]:
     raw = path.read_text(encoding="utf-8")
@@ -148,6 +187,273 @@ def _extract_volume_source(vol: Any) -> str:
     if isinstance(vol, dict):
         return str(vol.get("source") or "")
     return str(vol).split(":", 1)[0]
+
+
+def _validate_coolify_shell_safe_path(value: str, context: str) -> None:
+    """Espelha `validateShellSafePath()` do Coolify (bootstrap/helpers/shared.php)."""
+    for token, desc in COOLIFY_DANGEROUS_SHELL_TOKENS:
+        if token in value:
+            raise ValueError(
+                f"Invalid {context}: contains forbidden character '{token}' ({desc}). "
+                "Shell metacharacters are not allowed for security reasons."
+            )
+
+
+def _split_coolify_short_volume(volume_str: str) -> tuple[str, str, str | None]:
+    """Divide sintaxe curta preservando `${...}` como faz `parseDockerVolumeString()` do Coolify."""
+    masked_vars: list[str] = []
+
+    def _mask(match: re.Match[str]) -> str:
+        masked_vars.append(match.group(0))
+        return f"\x00{len(masked_vars) - 1}\x00"
+
+    masked = re.sub(r"\$\{[^}]*\}", _mask, volume_str.strip())
+
+    def _restore(part: str | None) -> str:
+        if part is None:
+            return ""
+        return re.sub(r"\x00(\d+)\x00", lambda m: masked_vars[int(m.group(1))], part)
+
+    colon_count = masked.count(":")
+    if colon_count == 0:
+        restored = _restore(masked)
+        return restored, restored, None
+    if colon_count == 1:
+        raw_src, raw_tgt = masked.split(":", 1)
+        return _restore(raw_src), _restore(raw_tgt), None
+
+    first_colon = masked.find(":")
+    raw_src = masked[:first_colon]
+    remaining = masked[first_colon + 1 :]
+    last_colon = remaining.rfind(":")
+    mode: str | None = None
+    if last_colon != -1:
+        candidate_mode = remaining[last_colon + 1 :]
+        mode_tokens = [m.strip() for m in candidate_mode.split(",") if m.strip()]
+        if mode_tokens and all(m in _COOLIFY_VALID_SHORT_MODES for m in mode_tokens):
+            mode = _restore(candidate_mode)
+            raw_tgt = remaining[:last_colon]
+        else:
+            raw_tgt = remaining
+    else:
+        raw_tgt = remaining
+    return _restore(raw_src), _restore(raw_tgt), mode
+
+
+def validate_coolify_compose_parser_compatibility(path: pathlib.Path) -> list[str]:
+    """Reproduz regras do validador Coolify (`parsers.php`) e impede regressão para volume nomeado."""
+    errors: list[str] = []
+    data = parse_strict_yaml(path)
+    services = data.get("services") or {}
+    if not isinstance(services, dict) or not services:
+        return [f"{path.name}: seção 'services' ausente ou inválida."]
+
+    for svc_name, svc_cfg in services.items():
+        svc_str = str(svc_name)
+        try:
+            _validate_coolify_shell_safe_path(svc_str, "service name")
+        except ValueError as exc:
+            errors.append(f"Service {svc_str} ({path.name}): {exc}")
+        if not _COOLIFY_SERVICE_NAME_RE.match(svc_str):
+            errors.append(f"Service {svc_str} ({path.name}): nome de serviço inválido para o Coolify/Docker.")
+        if not isinstance(svc_cfg, dict):
+            continue
+
+        for vol in (svc_cfg.get("volumes") or []):
+            if isinstance(vol, str):
+                src, tgt, _mode = _split_coolify_short_volume(vol)
+                if "${" in tgt:
+                    errors.append(
+                        f"Service {svc_str} ({path.name}): target '{tgt}' não pode conter variável no Coolify."
+                    )
+                try:
+                    _validate_coolify_shell_safe_path(tgt, "volume target")
+                    resolved_src = _COOLIFY_SHORT_DEFAULT_VAR_RE.sub(
+                        lambda m: m.group(2) if m.group(2) else f"${{{m.group(1)}}}",
+                        src,
+                    )
+                    cleaned_src = _COOLIFY_SHORT_SIMPLE_VAR_RE.sub("", resolved_src)
+                    _validate_coolify_shell_safe_path(cleaned_src, "volume source")
+                except ValueError as exc:
+                    errors.append(
+                        f"Service {svc_str} ({path.name}): Invalid Docker volume definition: {exc}"
+                    )
+                if "${STORAGE_HOST_ROOT" in src:
+                    errors.append(
+                        f"Service {svc_str} ({path.name}): sintaxe curta com STORAGE_HOST_ROOT ({vol!r}) faz o "
+                        "Coolify classificar como volume nomeado; utilize type: bind com bind.create_host_path: false."
+                    )
+            elif isinstance(vol, dict):
+                vtype = str(vol.get("type") or "")
+                src = str(vol.get("source") or "")
+                tgt = str(vol.get("target") or "")
+                if _COOLIFY_CONTROL_CHAR_RE.search(src):
+                    errors.append(f"Service {svc_str} ({path.name}): caractere de controle proibido em volume.source.")
+                elif src:
+                    if _COOLIFY_SIMPLE_OR_SUBPATH_VAR_RE.match(src):
+                        pass
+                    elif m_def := _COOLIFY_DEFAULT_VAR_RE.match(src):
+                        try:
+                            _validate_coolify_shell_safe_path(m_def.group(1), "volume source")
+                        except ValueError as exc:
+                            errors.append(
+                                f"Service {svc_str} ({path.name}): Invalid Docker volume definition (array syntax): {exc}"
+                            )
+                    else:
+                        try:
+                            _validate_coolify_shell_safe_path(src, "volume source")
+                        except ValueError as exc:
+                            errors.append(
+                                f"Service {svc_str} ({path.name}): Invalid Docker volume definition (array syntax): {exc}"
+                            )
+                if "${" in tgt:
+                    errors.append(
+                        f"Service {svc_str} ({path.name}): Invalid Docker volume definition (array syntax): target '{tgt}' contém variável."
+                    )
+                try:
+                    _validate_coolify_shell_safe_path(tgt, "volume target")
+                except ValueError as exc:
+                    errors.append(
+                        f"Service {svc_str} ({path.name}): Invalid Docker volume definition (array syntax): {exc}"
+                    )
+                if "${STORAGE_HOST_ROOT" in src:
+                    if vtype != "bind":
+                        errors.append(
+                            f"Service {svc_str} ({path.name}): mount STORAGE_HOST_ROOT deve declarar type: bind."
+                        )
+                    raw_bind_cfg = vol.get("bind")
+                    create_hp = raw_bind_cfg.get("create_host_path") if isinstance(raw_bind_cfg, dict) else None
+                    if tgt == "/storage-root":
+                        if create_hp is not False:
+                            errors.append(
+                                f"Service {svc_str} ({path.name}): mount principal /storage-root ({src}) deve definir bind.create_host_path: false."
+                            )
+                    elif create_hp is False:
+                        errors.append(
+                            f"Service {svc_str} ({path.name}): subdiretório {tgt} ({src}) não deve definir bind.create_host_path: false "
+                            "(impediria criação na inicialização antes de bucketows-init executar)."
+                        )
+            else:
+                errors.append(f"Service {svc_str} ({path.name}): definição de volume inválida ({type(vol).__name__}).")
+
+    init_env = _env_to_dict((services.get("bucketows-init") or {}).get("environment"))
+    if init_env.get("STORAGE_HOST_ROOT") != _STORAGE_REQUIRED_EXPR:
+        errors.append(
+            f"Service bucketows-init ({path.name}): environment deve declarar STORAGE_HOST_ROOT={_STORAGE_REQUIRED_EXPR}."
+        )
+
+    return errors
+
+
+_SHORT_PROPAGATION_MODES = frozenset({"rslave", "rprivate", "rshared", "slave", "private", "shared"})
+_SHORT_CONSISTENCY_MODES = frozenset({"cached", "delegated", "consistent"})
+_SHORT_SELINUX_MODES = frozenset({"z", "Z"})
+
+
+def _canonicalize_volume(vol: Any, *, normalize_coolify_storage: bool) -> dict[str, Any]:
+    """Normaliza volume curto ou longo preservando opções semânticas para comparação estrutural."""
+    if isinstance(vol, dict):
+        vtype = str(vol.get("type") or "volume")
+        src = str(vol.get("source") or "")
+        tgt = str(vol.get("target") or "")
+        read_only = bool(vol.get("read_only", False))
+        raw_bind = vol.get("bind")
+        bind_opts: dict[str, Any] = copy.deepcopy(raw_bind) if isinstance(raw_bind, dict) else {}
+        create_host_path = bind_opts.pop("create_host_path", None)
+        consistency = vol.get("consistency")
+        extra_opts = {
+            k: copy.deepcopy(v)
+            for k, v in vol.items()
+            if k not in ("type", "source", "target", "read_only", "bind", "consistency")
+        }
+        selinux = bind_opts.pop("selinux", None)
+    else:
+        src, tgt, mode = _split_coolify_short_volume(str(vol))
+        vtype = "bind" if (src.startswith(("/", "./", "../", "~", "${STORAGE_HOST_ROOT"))) else "volume"
+        mode_tokens = [m.strip() for m in (mode or "").split(",") if m.strip()]
+        read_only = "ro" in mode_tokens
+        create_host_path = None
+        bind_opts = {}
+        consistency = None
+        selinux = None
+        extra_opts = {}
+        unknown_tokens: list[str] = []
+        for tok in mode_tokens:
+            if tok in ("ro", "rw"):
+                continue
+            elif tok in _SHORT_PROPAGATION_MODES:
+                bind_opts["propagation"] = tok
+            elif tok in _SHORT_CONSISTENCY_MODES:
+                consistency = tok
+            elif tok in _SHORT_SELINUX_MODES:
+                selinux = tok
+            elif tok == "nocopy" and vtype == "volume":
+                extra_opts["volume"] = {"nocopy": True}
+            else:
+                unknown_tokens.append(tok)
+        if unknown_tokens:
+            extra_opts["unknown_short_modes"] = unknown_tokens
+
+    if normalize_coolify_storage and src.startswith("${STORAGE_HOST_ROOT}") and (
+        src == "${STORAGE_HOST_ROOT}" or src.startswith("${STORAGE_HOST_ROOT}/")
+    ):
+        src = _STORAGE_REQUIRED_EXPR + src[len("${STORAGE_HOST_ROOT}") :]
+
+    return {
+        "type": vtype,
+        "source": src,
+        "target": tgt,
+        "read_only": read_only,
+        "create_host_path": create_host_path,
+        "bind_opts": bind_opts,
+        "selinux": selinux,
+        "consistency": consistency,
+        "extra_opts": extra_opts,
+    }
+
+
+def _canonicalize_volumes_for_equivalence(vols: Any, *, is_coolify: bool) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for vol in (vols or []):
+        norm = _canonicalize_volume(vol, normalize_coolify_storage=is_coolify)
+        # Somente `/storage-root` exige explicitamente `create_host_path: false`; nos demais
+        # subdiretórios preserva-se o comportamento default (`None`/`True`) do Compose nativo.
+        if norm["target"] != "/storage-root" and norm["create_host_path"] in (None, True):
+            norm.pop("create_host_path", None)
+        result.append(norm)
+    return result
+
+
+def _compare_service_subset_equivalence(
+    prod_services: dict[str, Any],
+    target_services: dict[str, Any],
+    *,
+    target_name: str,
+) -> list[str]:
+    """Compara 1:1 os serviços entre `compose.production.yml` e derivado Coolify com diferenças justificadas."""
+    errors: list[str] = []
+    for svc_name in sorted(prod_services):
+        p_svc = copy.deepcopy(prod_services[svc_name])
+        c_svc = copy.deepcopy(target_services[svc_name])
+        p_env = _env_to_dict(p_svc.get("environment"))
+        c_env = _env_to_dict(c_svc.get("environment"))
+        if svc_name == "bucketows-init":
+            if c_env.get("STORAGE_HOST_ROOT") != _STORAGE_REQUIRED_EXPR:
+                errors.append(
+                    f"Variável STORAGE_HOST_ROOT ausente/divergente em 'bucketows-init' de {target_name}."
+                )
+            c_env.pop("STORAGE_HOST_ROOT", None)
+        if p_env != c_env:
+            errors.append(f"Variáveis de '{svc_name}' divergem entre compose.production.yml e {target_name}.")
+        p_svc.pop("environment", None)
+        c_svc.pop("environment", None)
+        p_vols = _canonicalize_volumes_for_equivalence(p_svc.pop("volumes", None), is_coolify=False)
+        c_vols = _canonicalize_volumes_for_equivalence(c_svc.pop("volumes", None), is_coolify=True)
+        if p_vols != c_vols:
+            errors.append(f"Volumes de '{svc_name}' em {target_name} divergem de compose.production.yml.")
+        if p_svc != c_svc:
+            errors.append(f"Configuração do serviço '{svc_name}' em {target_name} diverge de compose.production.yml.")
+    return errors
 
 
 def validate_production_compose(path: pathlib.Path) -> list[str]:
@@ -233,6 +539,16 @@ def validate_production_compose(path: pathlib.Path) -> list[str]:
     if "/mnt/storage-dockers/SISTEMAS/bucketows" in raw_text:
         errors.append(f"{path.name}: caminho específico do mantenedor proibido no Compose oficial")
 
+    is_coolify_file = path.name in ("compose.coolify.yml", "compose.coolify.cpu.yml")
+    if is_coolify_file:
+        errors.extend(validate_coolify_compose_parser_compatibility(path))
+    else:
+        init_src = _extract_volume_source((init_vols or [{}])[0]) if init_vols else ""
+        if _STORAGE_REQUIRED_EXPR not in init_src:
+            errors.append(
+                f"{path.name}: bucketows-init no Compose Docker-Native deve exigir {_STORAGE_REQUIRED_EXPR}"
+            )
+
     return errors
 
 
@@ -276,15 +592,13 @@ def validate_compose_equivalence(
         )
         return errors
 
-    for svc_name in sorted(prod_services):
-        p_svc = copy.deepcopy(prod_services[svc_name])
-        c_svc = copy.deepcopy(cool_services[svc_name])
-        if _env_to_dict(p_svc.get("environment")) != _env_to_dict(c_svc.get("environment")):
-            errors.append(f"Variáveis de '{svc_name}' divergem entre compose.production.yml e compose.coolify.yml.")
-        p_svc.pop("environment", None)
-        c_svc.pop("environment", None)
-        if p_svc != c_svc:
-            errors.append(f"Configuração do serviço '{svc_name}' em compose.coolify.yml diverge de compose.production.yml.")
+    errors.extend(
+        _compare_service_subset_equivalence(
+            prod_services,
+            cool_services,
+            target_name="compose.coolify.yml",
+        )
+    )
 
     # Confirma perfil CPU explícito sem reservas GPU
     cpu_path = production_path.parent / "compose.production.cpu.yml"
@@ -304,15 +618,13 @@ def validate_compose_equivalence(
         if set(raw_prod_services.keys()) != set(cool_cpu_services.keys()):
             errors.append("Conjunto de serviços em compose.coolify.cpu.yml diverge de compose.production.yml.")
         else:
-            for svc_name in sorted(raw_prod_services):
-                p_svc = copy.deepcopy(raw_prod_services[svc_name])
-                c_svc = copy.deepcopy(cool_cpu_services[svc_name])
-                if _env_to_dict(p_svc.get("environment")) != _env_to_dict(c_svc.get("environment")):
-                    errors.append(f"Variáveis de '{svc_name}' em compose.coolify.cpu.yml divergem de compose.production.yml.")
-                p_svc.pop("environment", None)
-                c_svc.pop("environment", None)
-                if p_svc != c_svc:
-                    errors.append(f"Configuração de '{svc_name}' em compose.coolify.cpu.yml diverge de compose.production.yml.")
+            errors.extend(
+                _compare_service_subset_equivalence(
+                    raw_prod_services,
+                    cool_cpu_services,
+                    target_name="compose.coolify.cpu.yml",
+                )
+            )
         if any(_service_has_nvidia(s) for s in cool_cpu_services.values()):
             errors.append("compose.coolify.cpu.yml não pode conter reservas de GPU NVIDIA.")
 

@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-16 (`HOTFIX-COOLIFY-03.2` — Verificação de Storage em Container e Limpeza Isolada)
+
+### Fixed & Security
+- **Gate A Linux sem `PermissionError` no runner (`tests/e2e/test_coolify_release_gate_nonroot.py`):**
+  - Substituídas as verificações diretas `Path.is_dir()` no filesystem do runner após o `bucketows-init` por contrato executado em containers isolados com os UIDs/GIDs reais dos consumidores: `10001:10001` para diretórios da aplicação, `1000:1000` para ClamAV e `0:0` para Ollama.
+  - O contrato valida, para vault, database, models, ClamAV, logs, backups e config: existência sem symlink, proprietário, grupo, modo `750` (e `755` em `models`), acesso efetivo, escrita real com sonda temporária removida e preservação dos dados/sentinelas preexistentes, sem capturar ou ignorar `PermissionError`.
+  - Limpeza dos diretórios temporários restrita à raiz exclusiva de cada execução, removida em container isolado antes da eliminação das imagens, evitando que o runner precise atravessar diretórios pertencentes a UID 10001/1000.
+  - Falha de `STORAGE_HOST_ROOT` inexistente validada com imagem de init construída para a execução e `docker compose up --no-build --no-start bucketows-db`, garantindo ausência de mutação fora da raiz autorizada inclusive durante a criação dos containers consumidores anterior ao init.
+- **Prevenção de falhas equivalentes (`tests/e2e/test_coolify_production_gate.py` e `tests/security/test_coolify_volume_parser.py`):**
+  - Leituras diretas do vault após `init-stack` no gate E2E de produção passaram a ocorrer em container como UID `10001:10001`, acompanhadas de limpeza isolada dos diretórios temporários das stacks.
+  - Equivalência de volumes reforçada com regressões explícitas para `bind.selinux` e `consistency`, preservando todas as opções semânticas sem descarte pelo validador.
+
+## [0.1.1-alpha] — 2026-12-16 (`HOTFIX-COOLIFY-03` & `03.1` — Compatibilidade Real do Parser e Inicialização Coolify)
+
+### Fixed & Security
+- **Compatibilidade real dos volumes Coolify e falha na CI (`deploy/compose.coolify.yml`, `deploy/compose.coolify.cpu.yml`):**
+  - Removidas expressões `${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}` da seção `volumes:` nos arquivos Compose específicos do Coolify (rejeitadas pelo validador `validateDockerComposeForInjection` / `validateComposeArrayVolumeSource` do Coolify com `contains forbidden character '${'`), preservando o Compose Docker-Native (`deploy/compose.production.yml`) inalterado e estrito.
+  - Transferida a obrigatoriedade em tempo de resolução para `bucketows-init.environment` (`- STORAGE_HOST_ROOT=${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}`), garantindo falha imediata em `docker compose config --quiet` (Docker Compose v2 e v5) mesmo com `STORAGE_HOST_ROOT` ausente ou vazio.
+  - Mantida sintaxe longa explícita (`type: bind`, `${STORAGE_HOST_ROOT}` / `${STORAGE_HOST_ROOT}/<subcaminho>`, `read_only: true` quando aplicável) nos volumes Coolify, restringindo `bind.create_host_path: false` exclusivamente ao bind principal `/storage-root` de `bucketows-init` para que instalações novas contendo somente a raiz e `.bucketows-storage-identity` não falhem durante a criação dos containers consumidores antes de `bucketows-init` preparar os subdiretórios.
+  - `scripts/init-stack`: adicionada validação estrita de `STORAGE_HOST_ROOT` quando presente no ambiente (não vazio, caminho absoluto, bloqueio de `/` e `/./`, `..`, caracteres de controle e metacaracteres de shell sem nunca executá-lo).
+  - `scripts/setup/environment.py`: normalização POSIX com `posixpath.normpath` antes da rejeição de `/` / raiz de unidade e bloqueio explícito de `..` e metacaracteres em `STORAGE_HOST_ROOT`.
+  - `scripts/validate_compose.py`, `tests/security/test_coolify_volume_parser.py` e `tests/e2e/test_coolify_release_gate_nonroot.py`: validação do parser Coolify (`validate_coolify_compose_parser_compatibility`), preservação completa de opções semânticas (`bind.propagation`, `selinux`, `consistency`, modos curtos) na equivalência (`_canonicalize_volumes_for_equivalence`), testes isolados com `--env-file` vazio e validação real em Docker Desktop de instalação nova apenas com raiz + identidade.
+  - Documentação (`docs/DEPLOYMENT-COOLIFY.md`, `docs/installation/{coolify,compatibility-matrix}.md`, `docs/TESTING.md`): requisito explícito Coolify `v4.5.0`+ (`#7127` e `#12135`) e registro da validação PHP upstream (`php:8.3-cli-alpine`).
+
 ## [0.1.1-alpha] — 2026-12-16 (`FINAL-03`..`FINAL-07` — Fechamento Docker-Native, Política de Produção, OpenBao, Whisper Recovery & CodeRabbit PR #18)
 
 ### Security, Reliability & Fixed

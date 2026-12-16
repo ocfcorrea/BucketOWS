@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import struct
 import subprocess
 import time
@@ -37,6 +38,78 @@ def _run(cmd: list[str], *, check: bool = True, env: dict[str, str] | None = Non
     if env:
         merged.update(env)
     return subprocess.run(cmd, cwd=str(ROOT), check=check, capture_output=True, text=True, env=merged)
+
+
+def _cleanup_storage_root(storage_root: pathlib.Path, *, image: str) -> None:
+    """Remove somente o conteúdo do diretório temporário exclusivo desta execução via container."""
+    if not storage_root.exists():
+        return
+    inspect_img = _run(["docker", "image", "inspect", image], check=False)
+    if inspect_img.returncode == 0:
+        cleanup_cmd = (
+            "for entry in /cleanup-target/* /cleanup-target/.[!.]* /cleanup-target/..?*; do "
+            '[ -e "$entry" ] || [ -L "$entry" ] || continue; '
+            'rm -rf -- "$entry"; '
+            "done"
+        )
+        cleanup_result = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--user",
+                "0:0",
+                "-v",
+                f"{storage_root}:/cleanup-target",
+                "--entrypoint",
+                "/bin/sh",
+                image,
+                "-ec",
+                cleanup_cmd,
+            ],
+            check=False,
+        )
+        if cleanup_result.returncode != 0:
+            raise AssertionError(
+                f"Falha ao limpar diretório temporário {storage_root}:\n"
+                f"STDOUT:\n{cleanup_result.stdout}\nSTDERR:\n{cleanup_result.stderr}"
+            )
+        storage_root.rmdir()
+        return
+    shutil.rmtree(storage_root)
+
+
+def _assert_file_preserved_in_container(
+    image: str,
+    storage_root: pathlib.Path,
+    rel_path: str,
+    *,
+    expected: str,
+    user: str = "10001:10001",
+) -> None:
+    result = _run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--user",
+            user,
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "-v",
+            f"{storage_root}:/storage-root",
+            "--entrypoint",
+            "/bin/sh",
+            image,
+            "-ec",
+            f'cat "/storage-root/{rel_path}"',
+        ],
+        check=False,
+    )
+    assert result.returncode == 0, f"Falha ao ler {rel_path} como {user}: {result.stderr}"
+    assert result.stdout.strip() == expected
 
 
 def _csrf(client: httpx.Client) -> dict[str, str]:
@@ -203,6 +276,7 @@ def test_release_003_init_stack_requires_physical_identity_and_space(tmp_path: p
         assert lines[-2] == "10001:10001 750"
         assert lines[-1] == "1000:1000 750"
     finally:
+        _cleanup_storage_root(storage_dir, image=init_image)
         _run(["docker", "rmi", "-f", init_image], check=False)
 
 
@@ -228,6 +302,7 @@ def test_coolify_deployment_fix01_self_contained_initializers_and_recovery(tmp_p
     empty_script_dir.mkdir(parents=True, exist_ok=True)
     storage_dir = tmp_path / "recovered_storage"
     storage_dir.mkdir(parents=True, exist_ok=True)
+    ro_whisper = tmp_path / "ro_whisper"
     surreal_cname = f"bkt-fix01-db-{suffix}"
 
     try:
@@ -311,7 +386,12 @@ def test_coolify_deployment_fix01_self_contained_initializers_and_recovery(tmp_p
         )
         assert recover.returncode == 0, f"Recuperação init falhou:\nSTDOUT:{recover.stdout}\nSTDERR:{recover.stderr}"
         assert "UID 10001 e UID 1000 verificados" in recover.stdout
-        assert (storage_dir / "vault" / "originals" / "dado-preservado.txt").read_text(encoding="utf-8") == "integridade-ok-2026"
+        _assert_file_preserved_in_container(
+            init_img,
+            storage_dir,
+            "vault/originals/dado-preservado.txt",
+            expected="integridade-ok-2026",
+        )
 
         # 3. Confirma que SurrealDB RocksDB sobe estritamente como user 10001:10001 (sem root) no storage recuperado
         db_start = subprocess.run(
@@ -375,7 +455,12 @@ def test_coolify_deployment_fix01_self_contained_initializers_and_recovery(tmp_p
             check=False,
         )
         assert redeploy_init.returncode == 0, redeploy_init.stderr
-        assert (storage_dir / "vault" / "originals" / "dado-preservado.txt").read_text(encoding="utf-8") == "integridade-ok-2026"
+        _assert_file_preserved_in_container(
+            init_img,
+            storage_dir,
+            "vault/originals/dado-preservado.txt",
+            expected="integridade-ok-2026",
+        )
 
         # 5. Pós-condições Ollama e Whisper em volume vazio: modo estrito FALHA; modo não-estrito respeita contrato
         # 5a. Ollama download desabilitado + estrito -> exit != 0
@@ -526,7 +611,6 @@ def test_coolify_deployment_fix01_self_contained_initializers_and_recovery(tmp_p
         assert w_degraded.returncode == 0
 
         # 6. Diretório /models/whisper pertencente a root:root 755 (legível, sem escrita para UID 10001) -> falha imediata
-        ro_whisper = tmp_path / "ro_whisper"
         ro_whisper.mkdir(parents=True, exist_ok=True)
         _run(
             [
@@ -567,6 +651,8 @@ def test_coolify_deployment_fix01_self_contained_initializers_and_recovery(tmp_p
         assert "sem permissão de escrita efetiva" in w_perm_fail.stderr
     finally:
         _run(["docker", "rm", "-f", surreal_cname], check=False)
+        _cleanup_storage_root(storage_dir, image=init_img)
+        _cleanup_storage_root(ro_whisper, image=init_img)
         for img in (init_img, model_img, whisper_img):
             _run(["docker", "rmi", "-f", img], check=False)
 
@@ -624,6 +710,7 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
     proj_rest = f"bkt-rest-{uuid.uuid4().hex[:6]}"
     orig_storage = tmp_path / "orig_storage"
     rest_storage = tmp_path / "rest_storage"
+    restic_export_dir = tmp_path / "exported_restic_repo"
     orig_storage.mkdir(parents=True, exist_ok=True)
     rest_storage.mkdir(parents=True, exist_ok=True)
 
@@ -1084,7 +1171,6 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             _wait_doc_ready(client, post_doc_id)
 
         # RELEASE-005: Sobe SEGUNDA stack Docker completamente isolada e restaura do Restic
-        restic_export_dir = tmp_path / "exported_restic_repo"
         restic_export_dir.mkdir(parents=True, exist_ok=True)
         _compose(proj_orig, orig_env, ["cp", "bucketows-backup:/backup/restic-repo/.", str(restic_export_dir)])
 
@@ -1226,3 +1312,5 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
     finally:
         _compose(proj_rest, rest_env, ["down", "-v"], check=False)
         _compose(proj_orig, orig_env, ["down", "-v"], check=False)
+        for storage_root in (orig_storage, rest_storage, restic_export_dir):
+            _cleanup_storage_root(storage_root, image="alpine:3.21")

@@ -16,6 +16,56 @@ LEGACY_SENTINEL="${STORAGE_ROOT}/.bucketows-storage-verified"
 
 echo "[BucketOWS Init] Verificando armazenamento persistente em '${STORAGE_ROOT}'..."
 
+validate_host_root_var() {
+  raw_host_root="$1"
+  trimmed_host_root="$(printf '%s' "${raw_host_root}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+  if [ -z "${trimmed_host_root}" ]; then
+    echo "ERRO CRÍTICO: STORAGE_HOST_ROOT informado está vazio." >&2
+    exit 1
+  fi
+  case "${raw_host_root}" in
+    *'${'*|*'$('*|*'`'*|*';'*|*'|'*|*'&'*|*'>'*|*'<'*|*"'"*|*'"'*)
+      echo "ERRO CRÍTICO: STORAGE_HOST_ROOT contém expressão ou metacaractere incompatível." >&2
+      exit 1
+      ;;
+  esac
+  if [ "$(printf '%s' "${raw_host_root}" | LC_ALL=C tr -d '[:cntrl:]')" != "${raw_host_root}" ]; then
+    echo "ERRO CRÍTICO: STORAGE_HOST_ROOT contém caractere de controle proibido." >&2
+    exit 1
+  fi
+  case "${trimmed_host_root}" in
+    /*)
+      norm_host_root="$(printf '%s' "${trimmed_host_root}" | sed -e ':a' -e 's#/\./#/#g;ta' -e 's#/\.$##g' -e 's#//*#/#g')"
+      if [ "${norm_host_root}" = "/" ] || [ -z "${norm_host_root}" ]; then
+        echo "ERRO CRÍTICO: STORAGE_HOST_ROOT não pode apontar para '/'." >&2
+        exit 1
+      fi
+      ;;
+    [A-Za-z]:/*|[A-Za-z]:\\*)
+      win_rest="$(printf '%s' "${trimmed_host_root}" | sed -e 's#^[A-Za-z]:##' -e 's#\\#/#g')"
+      win_norm="$(printf '%s' "${win_rest}" | sed -e ':a' -e 's#/\./#/#g;ta' -e 's#/\.$##g' -e 's#//*#/#g')"
+      if [ "${win_norm}" = "/" ] || [ -z "${win_norm}" ]; then
+        echo "ERRO CRÍTICO: STORAGE_HOST_ROOT não pode apontar para raiz de unidade." >&2
+        exit 1
+      fi
+      ;;
+    *)
+      echo "ERRO CRÍTICO: STORAGE_HOST_ROOT deve ser um caminho absoluto no host (recebido '${trimmed_host_root}')." >&2
+      exit 1
+      ;;
+  esac
+  case "/$(printf '%s' "${trimmed_host_root}" | sed 's#\\#/#g')/" in
+    */../*)
+      echo "ERRO CRÍTICO: STORAGE_HOST_ROOT não pode conter componentes de navegação '..'." >&2
+      exit 1
+      ;;
+  esac
+}
+
+if [ "${STORAGE_HOST_ROOT+x}" = "x" ]; then
+  validate_host_root_var "${STORAGE_HOST_ROOT}"
+fi
+
 APP_ENV_NORM="$(printf '%s' "${APP_ENV:-production}" | tr '[:upper:]' '[:lower:]')"
 if [ "${BUCKETOWS_ENFORCE_PRODUCTION_POLICY}" = "true" ]; then
   case "${APP_ENV_NORM}" in

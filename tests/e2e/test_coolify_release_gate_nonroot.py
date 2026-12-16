@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import time
 import uuid
@@ -15,6 +17,29 @@ import httpx
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+APP_STORAGE_REL_DIRS = (
+    "database",
+    "vault",
+    "vault/originals",
+    "vault/quarantine",
+    "vault/derivatives",
+    "vault/extracted",
+    "vault/transcripts",
+    "vault/previews",
+    "vault/exports",
+    "vault/tmp",
+    "models/whisper",
+    "models/embeddings",
+    "models/ocr",
+    "backups",
+    "backups/staging",
+    "backups/manifests",
+    "backups/restic-repo",
+    "config",
+    "logs",
+)
+CLAMAV_STORAGE_REL_DIRS = ("clamav",)
 
 
 def _run(
@@ -48,6 +73,216 @@ def _ensure_release_gate_enabled() -> None:
         pytest.skip("Defina BUCKETOWS_RUN_DEPLOY_RELEASE_GATE=1 para executar o release gate Docker não-root.")
 
 
+def _storage_contract_script(
+    rel_dirs: tuple[str, ...],
+    *,
+    expected_uid: int,
+    expected_gid: int,
+    expected_files: dict[str, str] | None = None,
+) -> str:
+    lines = [
+        "set -eu",
+        f'EXPECTED_UID="{expected_uid}"',
+        f'EXPECTED_GID="{expected_gid}"',
+        'fail() { echo "ERRO_GATE_STORAGE: $*" >&2; exit 1; }',
+        "check_dir() {",
+        '  rel="$1"',
+        '  target="/storage-root/${rel}"',
+        '  if [ -L "${target}" ] || [ ! -d "${target}" ]; then',
+        '    fail "diretório ausente ou link simbólico: ${rel}"',
+        "  fi",
+        '  actual_uid="$(stat -c "%u" "${target}")" || fail "stat UID falhou: ${rel}"',
+        '  actual_gid="$(stat -c "%g" "${target}")" || fail "stat GID falhou: ${rel}"',
+        '  actual_mode="$(stat -c "%a" "${target}")" || fail "stat modo falhou: ${rel}"',
+        '  [ "${actual_uid}" = "${EXPECTED_UID}" ] || fail "UID divergente em ${rel}: ${actual_uid} != ${EXPECTED_UID}"',
+        '  [ "${actual_gid}" = "${EXPECTED_GID}" ] || fail "GID divergente em ${rel}: ${actual_gid} != ${EXPECTED_GID}"',
+        '  [ "${actual_mode}" = "750" ] || fail "modo divergente em ${rel}: ${actual_mode} != 750"',
+        '  ( cd "${target}" && [ -r . ] && [ -w . ] && [ -x . ] ) || fail "sem acesso efetivo em ${rel}"',
+        '  probe="$(umask 077; mktemp "${target}/.bucketows-gate-probe.XXXXXX")" || fail "sem escrita efetiva em ${rel}"',
+        '  if ! printf "ok" > "${probe}"; then rm -f "${probe}"; fail "falha ao escrever em ${rel}"; fi',
+        '  if [ "$(cat "${probe}")" != "ok" ]; then rm -f "${probe}"; fail "falha ao reler em ${rel}"; fi',
+        '  rm -f "${probe}" || fail "falha ao remover probe em ${rel}"',
+        "}",
+    ]
+    for rel_dir in rel_dirs:
+        lines.append(f"check_dir {shlex.quote(rel_dir)}")
+    for rel_file, content in (expected_files or {}).items():
+        lines.extend(
+            [
+                f'target="/storage-root/{rel_file}"',
+                f'if [ -L "$target" ] || [ ! -f "$target" ]; then fail "arquivo preservado ausente: {rel_file}"; fi',
+                f'actual="$(cat "$target")" || fail "falha ao ler arquivo preservado: {rel_file}"',
+                f'[ "$actual" = {shlex.quote(content)} ] || fail "conteúdo divergente em {rel_file}"',
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _root_storage_contract_script(expected_storage_id: str | None) -> str:
+    lines = [
+        "set -eu",
+        'fail() { echo "ERRO_GATE_STORAGE: $*" >&2; exit 1; }',
+        'models_dir="/storage-root/models"',
+        'if [ -L "${models_dir}" ] || [ ! -d "${models_dir}" ]; then fail "diretório models ausente ou link simbólico"; fi',
+        'models_mode="$(stat -c "%a" "${models_dir}")" || fail "stat modo falhou: models"',
+        '[ "${models_mode}" = "755" ] || fail "modo divergente em models: ${models_mode} != 755"',
+        'ollama_dir="/storage-root/models/ollama"',
+        'if [ -L "${ollama_dir}" ] || [ ! -d "${ollama_dir}" ]; then fail "models/ollama ausente ou link simbólico"; fi',
+        'ollama_mode="$(stat -c "%a" "${ollama_dir}")" || fail "stat modo falhou: models/ollama"',
+        'probe="$(umask 077; mktemp "${ollama_dir}/.bucketows-gate-probe.XXXXXX")" || fail "models/ollama sem escrita efetiva para UID 0 (Ollama)"',
+        'if ! printf "ok" > "${probe}"; then rm -f "${probe}"; fail "falha ao escrever em models/ollama"; fi',
+        'if [ "$(cat "${probe}")" != "ok" ]; then rm -f "${probe}"; fail "falha ao reler em models/ollama"; fi',
+        'rm -f "${probe}" || fail "falha ao remover probe em models/ollama"',
+        '[ "${ollama_mode}" = "750" ] || fail "modo divergente em models/ollama: ${ollama_mode} != 750"',
+    ]
+    if expected_storage_id is not None:
+        expected_line = f"BUCKETOWS_STORAGE_ID={expected_storage_id}"
+        lines.extend(
+            [
+                'identity="/storage-root/.bucketows-storage-identity"',
+                'if [ -L "${identity}" ] || [ ! -f "${identity}" ]; then fail "identidade de armazenamento ausente ou link simbólico"; fi',
+                f'grep -qx {shlex.quote(expected_line)} "$identity" || fail "identidade de armazenamento não preservada"',
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _run_storage_verification_container(
+    image: str,
+    storage_root: Path,
+    script: str,
+    *,
+    user: str,
+    cwd: Path,
+) -> None:
+    _run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--user",
+            user,
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "-v",
+            f"{storage_root}:/storage-root",
+            "--entrypoint",
+            "/bin/sh",
+            image,
+            "-ec",
+            script,
+        ],
+        cwd=cwd,
+    )
+
+
+def _assert_storage_contract(
+    image: str,
+    storage_root: Path,
+    *,
+    cwd: Path,
+    expected_files: dict[str, str] | None = None,
+    expected_storage_id: str | None = None,
+) -> None:
+    app_files = {k: v for k, v in (expected_files or {}).items() if not k.startswith("clamav/")}
+    clamav_files = {k: v for k, v in (expected_files or {}).items() if k.startswith("clamav/")}
+    _run_storage_verification_container(
+        image,
+        storage_root,
+        _storage_contract_script(
+            APP_STORAGE_REL_DIRS,
+            expected_uid=10001,
+            expected_gid=10001,
+            expected_files=app_files,
+        ),
+        user="10001:10001",
+        cwd=cwd,
+    )
+    _run_storage_verification_container(
+        image,
+        storage_root,
+        _storage_contract_script(
+            CLAMAV_STORAGE_REL_DIRS,
+            expected_uid=1000,
+            expected_gid=1000,
+            expected_files=clamav_files,
+        ),
+        user="1000:1000",
+        cwd=cwd,
+    )
+    root_result = _run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--user",
+            "0:0",
+            "--security-opt",
+            "no-new-privileges:true",
+            "-v",
+            f"{storage_root}:/storage-root",
+            "--entrypoint",
+            "/bin/sh",
+            image,
+            "-ec",
+            _root_storage_contract_script(expected_storage_id),
+        ],
+        cwd=cwd,
+        check=False,
+    )
+    if root_result.returncode != 0:
+        raise AssertionError(
+            "Contrato de models/ollama ou identidade não preservado:\n"
+            f"STDOUT:\n{root_result.stdout}\nSTDERR:\n{root_result.stderr}"
+        )
+
+
+def _cleanup_storage_root(storage_root: Path, *, image: str, cwd: Path) -> None:
+    """Limpa somente o conteúdo do diretório temporário exclusivo desta execução.
+
+    A remoção ocorre em container isolado para não exigir que o usuário do runner
+    atravesse diretórios pertencentes aos UIDs 10001/1000 criados pelo init.
+    """
+    if not storage_root.exists():
+        return
+    inspect_img = _run(["docker", "image", "inspect", image], cwd=cwd, check=False)
+    if inspect_img.returncode == 0:
+        cleanup_cmd = (
+            "for entry in /cleanup-target/* /cleanup-target/.[!.]* /cleanup-target/..?*; do "
+            '[ -e "$entry" ] || [ -L "$entry" ] || continue; '
+            'rm -rf -- "$entry"; '
+            "done"
+        )
+        cleanup_result = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--user",
+                "0:0",
+                "-v",
+                f"{storage_root}:/cleanup-target",
+                "--entrypoint",
+                "/bin/sh",
+                image,
+                "-ec",
+                cleanup_cmd,
+            ],
+            cwd=cwd,
+            check=False,
+        )
+        if cleanup_result.returncode != 0:
+            raise AssertionError(
+                f"Falha ao limpar diretório temporário {storage_root}:\n"
+                f"STDOUT:\n{cleanup_result.stdout}\nSTDERR:\n{cleanup_result.stderr}"
+            )
+        storage_root.rmdir()
+        return
+    shutil.rmtree(storage_root)
+
+
 def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(tmp_path: Path) -> None:
     """Valida FIX-08/09 com `-ec`, negativos estritos reais, bind mount `database:/mydata` e RocksDB UID 10001."""
     _ensure_release_gate_enabled()
@@ -61,11 +296,23 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
     db_name = f"bucketows-rg-db-{suffix}"
 
     host_storage = tmp_path / "host_bind_storage"
+    clean_only_root = tmp_path / "clean_only_root"
     host_db_dir = host_storage / "database"
-    host_vault_orig = host_storage / "vault" / "originals"
-    host_db_dir.mkdir(parents=True)
-    host_vault_orig.mkdir(parents=True)
-    (host_vault_orig / "pre.txt").write_text("dado-preexistente", encoding="utf-8")
+    preserved_files = {
+        "database/sentinel.keep": "dado-banco",
+        "vault/originals/pre.txt": "dado-preexistente",
+        "models/whisper/sentinel.keep": "dado-whisper",
+        "models/embeddings/sentinel.keep": "dado-embeddings",
+        "models/ocr/sentinel.keep": "dado-ocr",
+        "backups/manifests/sentinel.keep": "dado-backups",
+        "config/sentinel.keep": "dado-config",
+        "logs/sentinel.keep": "dado-logs",
+        "clamav/sentinel.keep": "dado-clamav",
+    }
+    for rel_file, content in preserved_files.items():
+        fixture = host_storage / rel_file
+        fixture.parent.mkdir(parents=True, exist_ok=True)
+        fixture.write_text(content, encoding="utf-8")
 
     try:
         # 1. Build real das imagens dos inicializadores e da API (sem bind mounts de scripts)
@@ -144,7 +391,9 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
                 "/bin/sh",
                 init_img,
                 "-ec",
-                "chown -R 0:0 /storage-root/database /storage-root/vault && chmod 755 /storage-root/database",
+                "chown -R 0:0 /storage-root/database /storage-root/vault /storage-root/models "
+                "/storage-root/clamav /storage-root/logs /storage-root/backups /storage-root/config "
+                "&& chmod 755 /storage-root/database",
             ],
             cwd=tmp_path,
         )
@@ -212,6 +461,13 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
             cwd=tmp_path,
         )
         assert "UID 10001 e UID 1000 verificados" in ok_init.stdout
+        _assert_storage_contract(
+            init_img,
+            host_storage,
+            cwd=tmp_path,
+            expected_files=preserved_files,
+            expected_storage_id=sid,
+        )
 
         # Confirma preservação do dado preexistente em UID 10001 após reparo
         chk_pre = _run(
@@ -232,6 +488,100 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
             cwd=tmp_path,
         )
         assert chk_pre.stdout.strip() == "dado-preexistente"
+
+        # 3b. HOTFIX-COOLIFY-03.1: validações estritas de STORAGE_HOST_ROOT, identidade divergente e raiz limpa sem subdiretórios
+        for bad_env_val, expected_msg in (
+            ("", "STORAGE_HOST_ROOT informado está vazio"),
+            ("relative/storage", "caminho absoluto"),
+            ("/", "não pode apontar para '/'"),
+            ("/././", "não pode apontar para '/'"),
+            ("/srv/../etc", "componentes de navegação '..'"),
+            ("${EVIL_EXPR}", "metacaractere incompatível"),
+            ("$(id)", "metacaractere incompatível"),
+            ("/srv/bad;id", "metacaractere incompatível"),
+        ):
+            bad_hr = _run(
+                [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "-v",
+                    f"{host_storage}:/storage-root",
+                    "-e",
+                    f"STORAGE_HOST_ROOT={bad_env_val}",
+                    "-e",
+                    "REQUIRE_DEDICATED_MOUNT=true",
+                    "-e",
+                    f"EXPECTED_STORAGE_ID={sid}",
+                    "-e",
+                    "MIN_FREE_SPACE_MB=64",
+                    init_img,
+                    "/storage-root",
+                ],
+                cwd=tmp_path,
+                check=False,
+            )
+            assert bad_hr.returncode == 1, f"STORAGE_HOST_ROOT={bad_env_val!r} deveria falhar"
+            assert expected_msg in bad_hr.stderr, (bad_env_val, bad_hr.stderr)
+
+        div_id = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{host_storage}:/storage-root",
+                "-e",
+                f"STORAGE_HOST_ROOT={host_storage.as_posix()}",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                "EXPECTED_STORAGE_ID=divergent-storage-id",
+                "-e",
+                "MIN_FREE_SPACE_MB=64",
+                init_img,
+                "/storage-root",
+            ],
+            cwd=tmp_path,
+            check=False,
+        )
+        assert div_id.returncode == 1
+        assert "Identidade do armazenamento divergente" in div_id.stderr
+
+        # Instalação nova contendo somente o diretório raiz e a identidade (zero subdiretórios pré-criados)
+        clean_only_root.mkdir()
+        clean_sid, _ = create_storage_identity(clean_only_root, storage_id=f"clean-{suffix}", authorize_create=True)
+        clean_init = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-v",
+                f"{clean_only_root}:/storage-root",
+                "-e",
+                f"STORAGE_HOST_ROOT={clean_only_root.as_posix()}",
+                "-e",
+                "BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true",
+                "-e",
+                "APP_ENV=production",
+                "-e",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                f"EXPECTED_STORAGE_ID={clean_sid}",
+                "-e",
+                "MIN_FREE_SPACE_MB=64",
+                init_img,
+                "/storage-root",
+            ],
+            cwd=tmp_path,
+        )
+        assert "UID 10001 e UID 1000 verificados" in clean_init.stdout
+        _assert_storage_contract(
+            init_img,
+            clean_only_root,
+            cwd=tmp_path,
+            expected_storage_id=clean_sid,
+        )
 
         # 4. SurrealDB v2.7.0 com bind mount EXATO de produção (`database:/mydata`), UID 10001:10001, cap_drop ALL, no-new-privileges
         _run(
@@ -380,6 +730,8 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
     finally:
         _run(["docker", "rm", "-f", db_name], check=False)
         _run(["docker", "network", "rm", net_name], check=False)
+        for storage_root in (host_storage, clean_only_root):
+            _cleanup_storage_root(storage_root, image=init_img, cwd=tmp_path)
         for img in (init_img, model_init_img, whisper_img, api_img):
             _run(["docker", "rmi", "-f", img], check=False)
 
@@ -514,6 +866,173 @@ def test_standalone_docker_compose_production_cpu_and_nvidia_without_coolify(tmp
         assert not (lh_services.get(internal_svc) or {}).get("ports"), (
             f"Serviço interno {internal_svc} não deve publicar portas no host"
         )
+
+    # Gate A (Coolify CPU & NVIDIA + inicialização real em raiz limpa somente com identidade)
+    coolify_cpu_cfg = json.loads(
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                "deploy/compose.coolify.cpu.yml",
+                "config",
+                "--format",
+                "json",
+            ]
+        ).stdout
+    )
+    assert "nvidia" not in json.dumps((coolify_cpu_cfg.get("services") or {}).get("bucketows-ollama") or {}).lower()
+
+    coolify_nv_cfg = json.loads(
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(env_path),
+                "-f",
+                "deploy/compose.coolify.yml",
+                "config",
+                "--format",
+                "json",
+            ]
+        ).stdout
+    )
+    coolify_nv_devs = (
+        ((((coolify_nv_cfg.get("services") or {}).get("bucketows-ollama") or {}).get("deploy") or {})
+        .get("resources", {})
+        .get("reservations", {})
+        .get("devices", []))
+    )
+    assert any(isinstance(d, dict) and d.get("driver") == "nvidia" for d in coolify_nv_devs)
+
+    # Verifica inicialização real (bucketows-init -> bucketows-db) em instalação limpa contendo somente raiz + identidade
+    # sem pré-criar subdiretórios (confirmando que os binds de subdiretórios não bloqueiam o init antes de executá-lo).
+    fresh_coolify_root = tmp_path / "fresh-coolify-only-identity"
+    fresh_coolify_root.mkdir()
+    from scripts.setup.storage import create_storage_identity
+
+    fresh_sid, _ = create_storage_identity(fresh_coolify_root, storage_id="coolify-fresh-id", authorize_create=True)
+    fresh_env = tmp_path / "fresh-coolify.env"
+    env_text = env_path.read_text(encoding="utf-8")
+    env_text = env_text.replace(f"STORAGE_HOST_ROOT={storage_dir.as_posix()}", f"STORAGE_HOST_ROOT={fresh_coolify_root.as_posix()}")
+    env_text = env_text.replace("EXPECTED_STORAGE_ID=standalone-rg-disk", f"EXPECTED_STORAGE_ID={fresh_sid}")
+    env_text += "\nMIN_FREE_SPACE_MB=64\n"
+    fresh_env.write_text(env_text, encoding="utf-8")
+
+    # Confirma também que diretório inexistente falha fechado no create_host_path: false de bucketows-init
+    # e que nenhum subdiretório é criado fora da raiz autorizada durante a criação dos containers
+    # consumidores (bucketows-db) antes de o inicializador executar.
+    missing_root = (
+        Path(f"/tmp/bucketows-missing-root-gate-{uuid.uuid4().hex[:8]}")
+        if os.name == "nt"
+        else tmp_path / "missing-coolify-only-identity"
+    )
+    missing_env = tmp_path / "missing-coolify.env"
+    missing_env.write_text(
+        env_text.replace(
+            f"STORAGE_HOST_ROOT={fresh_coolify_root.as_posix()}",
+            f"STORAGE_HOST_ROOT={missing_root.as_posix()}",
+        ),
+        encoding="utf-8",
+    )
+    miss_proj = f"bws-coolify-miss-{uuid.uuid4().hex[:6]}"
+    miss_init_img = f"{miss_proj}-bucketows-init:latest"
+    assert not missing_root.exists()
+    try:
+        _run(["docker", "build", "-f", "docker/init.Dockerfile", "-t", miss_init_img, "."])
+        if _run(["docker", "image", "inspect", "surrealdb/surrealdb:v2.7.0"], check=False).returncode != 0:
+            _run(["docker", "pull", "surrealdb/surrealdb:v2.7.0"])
+        miss_up = _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(missing_env),
+                "-p",
+                miss_proj,
+                "-f",
+                "deploy/compose.coolify.cpu.yml",
+                "up",
+                "--no-build",
+                "--no-start",
+                "bucketows-db",
+            ],
+            check=False,
+        )
+        assert miss_up.returncode != 0
+        assert "bind source path does not exist" in miss_up.stderr or "invalid mount config" in miss_up.stderr
+        assert not missing_root.exists(), "STORAGE_HOST_ROOT inválido produziu mutação fora da raiz autorizada"
+    finally:
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(missing_env),
+                "-p",
+                miss_proj,
+                "-f",
+                "deploy/compose.coolify.cpu.yml",
+                "down",
+                "-v",
+                "--remove-orphans",
+            ],
+            check=False,
+        )
+        _cleanup_storage_root(missing_root, image="alpine:3.21", cwd=tmp_path)
+        _run(["docker", "rmi", "-f", miss_init_img], check=False)
+
+    coolify_proj = f"bws-coolify-fresh-{uuid.uuid4().hex[:6]}"
+    try:
+        assert not (fresh_coolify_root / "database").exists()
+        up_fresh = _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(fresh_env),
+                "-p",
+                coolify_proj,
+                "-f",
+                "deploy/compose.coolify.cpu.yml",
+                "up",
+                "-d",
+                "--wait",
+                "--wait-timeout",
+                "90",
+                "bucketows-db",
+            ],
+            check=False,
+        )
+        assert up_fresh.returncode == 0, f"Falha em instalação limpa Coolify:\nSTDOUT:{up_fresh.stdout}\nSTDERR:{up_fresh.stderr}"
+        _assert_storage_contract(
+            "alpine:3.21",
+            fresh_coolify_root,
+            cwd=tmp_path,
+            expected_storage_id=fresh_sid,
+        )
+    finally:
+        _run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                str(fresh_env),
+                "-p",
+                coolify_proj,
+                "-f",
+                "deploy/compose.coolify.cpu.yml",
+                "down",
+                "-v",
+                "--remove-orphans",
+            ],
+            check=False,
+        )
+        _cleanup_storage_root(fresh_coolify_root, image="alpine:3.21", cwd=tmp_path)
+        _cleanup_storage_root(storage_dir, image="alpine:3.21", cwd=tmp_path)
 
 
 def _csrf(client: httpx.Client) -> dict[str, str]:
@@ -817,3 +1336,4 @@ def test_production_compose_cpu_standalone_14_services_without_coolify(tmp_path:
             assert any(h.get("document_id") == doc_id for h in (search_after.json().get("hits") or []))
     finally:
         _run([*compose_args, "down", "-v", "--remove-orphans"], check=False)
+        _cleanup_storage_root(storage_dir, image="alpine:3.21", cwd=tmp_path)

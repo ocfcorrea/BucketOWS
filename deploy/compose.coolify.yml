@@ -12,12 +12,13 @@ services:
     environment:
       - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=true
       - APP_ENV=${APP_ENV:-production}
+      - STORAGE_HOST_ROOT=${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}
       - REQUIRE_DEDICATED_MOUNT=${REQUIRE_DEDICATED_MOUNT:-true}
       - MIN_FREE_SPACE_MB=${MIN_FREE_SPACE_MB:-1024}
       - EXPECTED_STORAGE_ID=${EXPECTED_STORAGE_ID:-}
     volumes:
       - type: bind
-        source: ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}
+        source: ${STORAGE_HOST_ROOT}
         target: /storage-root
         bind:
           create_host_path: false
@@ -47,7 +48,9 @@ services:
       - rocksdb:/mydata/bucketows.db
     user: "10001:10001"
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/database:/mydata
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/database
+        target: /mydata
     networks:
       - bucketows-db-net
     depends_on:
@@ -110,7 +113,9 @@ services:
       - CLAMAV_NO_FRESHCLAMD=false
       - FRESHCLAM_CHECKS=${FRESHCLAM_CHECKS:-4}
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/clamav:/var/lib/clamav
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/clamav
+        target: /var/lib/clamav
     networks:
       - bucketows-outbound-net
     depends_on:
@@ -136,7 +141,9 @@ services:
       - CLAMD_CONF_TCPSocket=3310
       - CLAMD_CONF_TCPAddr=0.0.0.0
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/clamav:/var/lib/clamav
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/clamav
+        target: /var/lib/clamav
     networks:
       - bucketows-scan-net
     depends_on:
@@ -167,7 +174,9 @@ services:
       - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
       - OLLAMA_EXTRA_MODELS=${OLLAMA_EXTRA_MODELS:-}
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ollama:/root/.ollama
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/models/ollama
+        target: /root/.ollama
     networks:
       - bucketows-outbound-net
     depends_on:
@@ -193,7 +202,9 @@ services:
       - WHISPER_MODEL_REVISION=${WHISPER_MODEL_REVISION:-}
       - WHISPER_MODEL_PATH=/models/whisper
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/whisper:/models/whisper
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/models/whisper
+        target: /models/whisper
     entrypoint: ["/bin/sh", "/usr/local/bin/prepare-whisper-model"]
     networks:
       - bucketows-outbound-net
@@ -217,7 +228,9 @@ services:
       - OLLAMA_FLASH_ATTENTION=${OLLAMA_FLASH_ATTENTION:-1}
       - OLLAMA_CONTEXT_LENGTH=${OLLAMA_CONTEXT_LENGTH:-4096}
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ollama:/root/.ollama
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/models/ollama
+        target: /root/.ollama
     networks:
       - bucketows-ai-net
     depends_on:
@@ -296,15 +309,38 @@ services:
       - OPENBAO_ROLE_ID=${OPENBAO_ROLE_ID:-}
       - OPENBAO_SECRET_ID=${OPENBAO_SECRET_ID:-}
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/quarantine:/data/vault/quarantine
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/derivatives:/data/vault/derivatives:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/previews:/data/vault/previews:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/exports:/data/vault/exports
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/backups/manifests:/backup/manifests:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/logs:/app/logs
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/originals
+        target: /data/vault/originals
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/quarantine
+        target: /data/vault/quarantine
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/derivatives
+        target: /data/vault/derivatives
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/extracted
+        target: /data/vault/extracted
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/transcripts
+        target: /data/vault/transcripts
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/previews
+        target: /data/vault/previews
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/exports
+        target: /data/vault/exports
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/backups/manifests
+        target: /backup/manifests
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/logs
+        target: /app/logs
     networks:
       - bucketows-edge-net
       - bucketows-db-net
@@ -390,15 +426,33 @@ services:
       - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
       - ALLOW_EXTERNAL_TELEMETRY=false
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/quarantine:/data/vault/quarantine
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/derivatives:/data/vault/derivatives
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/previews:/data/vault/previews
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/exports:/data/vault/exports
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/tmp:/data/vault/tmp
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/embeddings:/models/embeddings
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/ocr:/models/ocr
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/originals
+        target: /data/vault/originals
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/quarantine
+        target: /data/vault/quarantine
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/derivatives
+        target: /data/vault/derivatives
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/extracted
+        target: /data/vault/extracted
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/previews
+        target: /data/vault/previews
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/exports
+        target: /data/vault/exports
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/tmp
+        target: /data/vault/tmp
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/models/embeddings
+        target: /models/embeddings
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/models/ocr
+        target: /models/ocr
     networks:
       - bucketows-db-net
       - bucketows-ai-net
@@ -448,10 +502,19 @@ services:
       - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
       - WORKER_CONCURRENCY=1
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/tmp:/data/vault/tmp
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/models/whisper:/models/whisper
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/originals
+        target: /data/vault/originals
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/transcripts
+        target: /data/vault/transcripts
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/tmp
+        target: /data/vault/tmp
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/models/whisper
+        target: /models/whisper
     networks:
       - bucketows-db-net
       - bucketows-ai-net
@@ -515,10 +578,21 @@ services:
       - RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-/backup/restic-repo}
       - RESTIC_PASSWORD=${RESTIC_PASSWORD:?Defina RESTIC_PASSWORD}
     volumes:
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/originals:/data/vault/originals:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/extracted:/data/vault/extracted:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts:ro
-      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/backups:/backup
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/originals
+        target: /data/vault/originals
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/extracted
+        target: /data/vault/extracted
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/vault/transcripts
+        target: /data/vault/transcripts
+        read_only: true
+      - type: bind
+        source: ${STORAGE_HOST_ROOT}/backups
+        target: /backup
     networks:
       - bucketows-db-net
       - bucketows-edge-net
