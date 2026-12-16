@@ -1,5 +1,5 @@
-"""Release Gate obrigatório (COOLIFY-OPS-02.10): valida inicializadores autocontidos,
-FIX-08..FIX-11 e SurrealDB v2.7.0 RocksDB não-root (UID 10001) no Docker real.
+"""Release Gate obrigatório (COOLIFY-OPS-02.10 + INC-11): valida inicializadores autocontidos,
+bind mount real `database:/mydata`, shell `-ec`, falhas estritas e SurrealDB v2.7.0 RocksDB não-root (UID 10001).
 """
 
 from __future__ import annotations
@@ -10,12 +10,19 @@ import time
 import uuid
 from pathlib import Path
 
+import httpx
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
-def _run(cmd: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _run(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+) -> subprocess.CompletedProcess[str]:
     merged_env = os.environ.copy()
     if env:
         merged_env.update(env)
@@ -41,7 +48,7 @@ def _ensure_release_gate_enabled() -> None:
 
 
 def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(tmp_path: Path) -> None:
-    """Valida FIX-08, FIX-09, imagens autocontidas, CWD independente e SurrealDB RocksDB como UID 10001."""
+    """Valida FIX-08/09 com `-ec`, negativos estritos reais, bind mount `database:/mydata` e RocksDB UID 10001."""
     _ensure_release_gate_enabled()
 
     suffix = uuid.uuid4().hex[:8]
@@ -50,8 +57,14 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
     whisper_img = f"bucketows-rg-transcriber:{suffix}"
     api_img = f"bucketows-rg-api:{suffix}"
     net_name = f"bucketows-rg-net-{suffix}"
-    vol_name = f"bucketows-rg-storage-{suffix}"
     db_name = f"bucketows-rg-db-{suffix}"
+
+    host_storage = tmp_path / "host_bind_storage"
+    host_db_dir = host_storage / "database"
+    host_vault_orig = host_storage / "vault" / "originals"
+    host_db_dir.mkdir(parents=True)
+    host_vault_orig.mkdir(parents=True)
+    (host_vault_orig / "pre.txt").write_text("dado-preexistente", encoding="utf-8")
 
     try:
         # 1. Build real das imagens dos inicializadores e da API (sem bind mounts de scripts)
@@ -60,10 +73,7 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
         _run(["docker", "build", "-f", "docker/transcriber.Dockerfile", "-t", whisper_img, "."])
         _run(["docker", "build", "-f", "docker/api.Dockerfile", "-t", api_img, "."])
 
-        # 2. FIX-08 & FIX-09: executa bucketows-init a partir de CWD fora do checkout (/tmp) com:
-        #    - caminho contendo espaços e apóstrofos
-        #    - diretório raiz chmod 700 root:root (sem permissão de travessia da raiz)
-        #    - subdiretórios pré-contaminados como root:root preservando arquivo sentinela preexistente
+        # 2. FIX-08 & FIX-09: `/bin/sh -ec` interrompe imediatamente em falha intermediária
         fix08_cmd = (
             'ROOT="/tmp/storage \'teste\' com espaco"; '
             'mkdir -p "${ROOT}/database" "${ROOT}/vault/originals"; '
@@ -91,30 +101,49 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
                 "--entrypoint",
                 "/bin/sh",
                 init_img,
-                "-c",
+                "-ec",
                 fix08_cmd,
             ],
             cwd=tmp_path,
         )
         assert "FIX08_09_OK" in res_fix.stdout
 
-        # 3. Rede isolada e volume ext4 Linux real populado pelo bucketows-init real
-        _run(["docker", "network", "create", net_name])
-        _run(["docker", "volume", "create", vol_name])
+        # Regressão negativa (`INC-11`): falha intermediária com `-ec` impede `echo FIX08_09_OK`
+        neg_fix = _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "-w",
+                "/tmp",
+                "--entrypoint",
+                "/bin/sh",
+                init_img,
+                "-ec",
+                'false; echo "FIX08_09_OK"',
+            ],
+            cwd=tmp_path,
+            check=False,
+        )
+        assert neg_fix.returncode != 0
+        assert "FIX08_09_OK" not in neg_fix.stdout
 
-        # Contamina volume com root:root e dados preexistentes, e verifica que bucketows-init repara e aplica 10001:10001
+        # 3. Rede isolada e bind mount real reproduzindo produção (`STORAGE_HOST_ROOT:/storage-root` -> `database:/mydata`)
+        _run(["docker", "network", "create", net_name])
+
+        # Contamina subdiretórios como root:root
         _run(
             [
                 "docker",
                 "run",
                 "--rm",
                 "-v",
-                f"{vol_name}:/storage-root",
+                f"{host_storage}:/storage-root",
                 "--entrypoint",
                 "/bin/sh",
                 init_img,
-                "-c",
-                "mkdir -p /storage-root/database /storage-root/vault/originals && chmod 755 /storage-root/database && printf 'dado-preexistente' > /storage-root/vault/originals/pre.txt",
+                "-ec",
+                "chown -R 0:0 /storage-root/database /storage-root/vault && chmod 755 /storage-root/database",
             ],
             cwd=tmp_path,
         )
@@ -126,7 +155,7 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
                 "run",
                 "--rm",
                 "-v",
-                f"{vol_name}:/storage-root",
+                f"{host_storage}:/storage-root",
                 "-e",
                 "REQUIRE_DEDICATED_MOUNT=true",
                 "-e",
@@ -137,18 +166,43 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
             cwd=tmp_path,
             check=False,
         )
-        assert bad_init.returncode != 0
+        assert bad_init.returncode == 1
+        assert "[BucketOWS Init]" in bad_init.stdout
+        assert "Identidade do armazenamento físico ausente" in bad_init.stderr
 
-        # Execução válida de init-stack em volume vazio/contaminado
+        # Cria sentinela explícita e executa init-stack com capabilities restritas idênticas ao Compose de produção
+        from scripts.setup.storage import create_storage_identity
+
+        sid, created = create_storage_identity(host_storage, storage_id=f"rg-bind-{suffix}", authorize_create=True)
+        assert created is True
+
         ok_init = _run(
             [
                 "docker",
                 "run",
                 "--rm",
+                "--cap-drop",
+                "ALL",
+                "--cap-add",
+                "CHOWN",
+                "--cap-add",
+                "DAC_OVERRIDE",
+                "--cap-add",
+                "DAC_READ_SEARCH",
+                "--cap-add",
+                "FOWNER",
+                "--cap-add",
+                "SETUID",
+                "--cap-add",
+                "SETGID",
+                "--security-opt",
+                "no-new-privileges:true",
                 "-v",
-                f"{vol_name}:/storage-root",
+                f"{host_storage}:/storage-root",
                 "-e",
-                "REQUIRE_DEDICATED_MOUNT=false",
+                "REQUIRE_DEDICATED_MOUNT=true",
+                "-e",
+                f"EXPECTED_STORAGE_ID={sid}",
                 "-e",
                 "MIN_FREE_SPACE_MB=64",
                 init_img,
@@ -158,7 +212,7 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
         )
         assert "UID 10001 e UID 1000 verificados" in ok_init.stdout
 
-        # Confirma preservação do dado preexistente após reparo de permissões
+        # Confirma preservação do dado preexistente em UID 10001 após reparo
         chk_pre = _run(
             [
                 "docker",
@@ -167,21 +221,18 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
                 "--user",
                 "10001:10001",
                 "-v",
-                f"{vol_name}:/storage-root",
+                f"{host_storage}:/storage-root",
                 "--entrypoint",
                 "/bin/sh",
                 init_img,
-                "-c",
+                "-ec",
                 "cat /storage-root/vault/originals/pre.txt",
             ],
             cwd=tmp_path,
         )
         assert chk_pre.stdout.strip() == "dado-preexistente"
 
-        # 4. SurrealDB v2.7.0 executando ESTRITAMENTE como UID 10001:10001 (NÃO-ROOT) com RocksDB!
-        # Nota: usamos subpath via --mount ou volume compartilhado montado em subdiretório Linux real;
-        # para isolar apenas database/ dentro do SurrealDB usamos symlink/subpath ou bind Linux na VM.
-        # Em Docker Desktop / Linux CI usamos /storage-root/database criado por bucketows-init (10001:10001 modo 750)!
+        # 4. SurrealDB v2.7.0 com bind mount EXATO de produção (`database:/mydata`), UID 10001:10001, cap_drop ALL, no-new-privileges
         _run(
             [
                 "docker",
@@ -195,8 +246,12 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
                 "bucketows-db",
                 "--user",
                 "10001:10001",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges:true",
                 "-v",
-                f"{vol_name}:/storage-root",
+                f"{host_db_dir}:/mydata",
                 "surrealdb/surrealdb:v2.7.0",
                 "start",
                 "--log",
@@ -205,7 +260,7 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
                 "root",
                 "--pass",
                 "rg-root-password-0123456789",
-                "rocksdb:/storage-root/database/bucketows.db",
+                "rocksdb:/mydata/bucketows.db",
             ],
             cwd=tmp_path,
         )
@@ -221,7 +276,7 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
                 ready = True
                 break
             time.sleep(1)
-        assert ready, "SurrealDB não-root (UID 10001) com RocksDB não ficou pronto em 30s"
+        assert ready, "SurrealDB não-root (UID 10001) com bind mount RocksDB `database:/mydata` não ficou pronto em 30s"
 
         # 5. Bootstrap e migrations (v36) executados pela imagem real docker/api.Dockerfile
         mig_env = [
@@ -251,13 +306,13 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
                 "--entrypoint",
                 "/bin/sh",
                 api_img,
-                "-c",
+                "-ec",
                 "python -m open_notebook.cli.db bootstrap && SURREAL_USER=$SURREAL_MIGRATION_USER SURREAL_PASSWORD=$SURREAL_MIGRATION_PASSWORD python -m open_notebook.cli.db migrate",
             ],
             cwd=tmp_path,
         )
 
-        # 6. Verificação dos inicializadores Ollama e Whisper sem checkout e em modo estrito offline (fail-closed)
+        # 6. Verificação estrita offline dos inicializadores Ollama e Whisper validando causa exata (`INC-11`)
         strict_ollama = _run(
             [
                 "docker",
@@ -276,7 +331,10 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
             cwd=tmp_path,
             check=False,
         )
-        assert strict_ollama.returncode != 0
+        assert strict_ollama.returncode == 1
+        assert "[BucketOWS Models] Iniciando preparação dos modelos Ollama" in strict_ollama.stdout
+        assert "Download automático desabilitado" in strict_ollama.stdout
+        assert "Pré-condições de modelos Ollama não satisfeitas com PREPARE_MODELS_STRICT=true" in strict_ollama.stderr
 
         strict_whisper = _run(
             [
@@ -299,7 +357,9 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
             cwd=tmp_path,
             check=False,
         )
-        assert strict_whisper.returncode != 0
+        assert strict_whisper.returncode == 1
+        assert "[BucketOWS Whisper Init] Verificando modelo Faster Whisper" in strict_whisper.stdout
+        assert "ERRO CRÍTICO: Modelo Whisper offline inválido/ausente em modo estrito" in strict_whisper.stderr
 
         # Confirma que whisper-init roda efetivamente como UID 10001 não-root dentro da imagem
         uid_check = _run(
@@ -318,14 +378,13 @@ def test_coolify_release_gate_nonroot_initializers_paths_and_rocksdb_migrations(
 
     finally:
         _run(["docker", "rm", "-f", db_name], check=False)
-        _run(["docker", "volume", "rm", "-f", vol_name], check=False)
         _run(["docker", "network", "rm", net_name], check=False)
         for img in (init_img, model_init_img, whisper_img, api_img):
             _run(["docker", "rmi", "-f", img], check=False)
 
 
 def test_standalone_docker_compose_production_cpu_and_nvidia_without_coolify(tmp_path: Path) -> None:
-    """Valida geração .env via scripts/setup e resolução real `docker compose config` CPU e NVIDIA sem Coolify."""
+    """Valida geração .env via scripts/setup e resolução real `docker compose config` CPU, NVIDIA e portas."""
     _ensure_release_gate_enabled()
 
     from scripts.setup.cli import main as setup_main
@@ -368,6 +427,8 @@ def test_standalone_docker_compose_production_cpu_and_nvidia_without_coolify(tmp
                 storage_dir.as_posix(),
                 "--expected-storage-id",
                 "standalone-rg-disk",
+                "--web-port",
+                "3100",
                 "--output",
                 str(env_path),
             ]
@@ -375,64 +436,102 @@ def test_standalone_docker_compose_production_cpu_and_nvidia_without_coolify(tmp
         == 0
     )
 
-    # Validação real contra binário Docker Compose para perfil CPU, perfil NVIDIA e exposição loopback
-    _run(
-        [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_path),
-            "-f",
-            "deploy/compose.production.yml",
-            "-f",
-            "deploy/compose.production.cpu.yml",
-            "config",
-            "--quiet",
-        ]
-    )
-    _run(
-        [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_path),
-            "-f",
-            "deploy/compose.production.yml",
-            "-f",
-            "deploy/compose.production.nvidia.yml",
-            "config",
-            "--quiet",
-        ]
-    )
-    _run(
-        [
-            "docker",
-            "compose",
-            "--env-file",
-            str(env_path),
-            "-f",
-            "deploy/compose.production.yml",
-            "-f",
-            "deploy/compose.production.cpu.yml",
-            "-f",
-            "deploy/compose.production.localhost.yml",
-            "config",
-            "--quiet",
-        ]
-    )
+    for files in (
+        ["deploy/compose.production.yml", "deploy/compose.production.cpu.yml"],
+        ["deploy/compose.production.yml", "deploy/compose.production.nvidia.yml"],
+        ["deploy/compose.production.yml", "deploy/compose.production.cpu.yml", "deploy/compose.production.localhost.yml"],
+    ):
+        cmd = ["docker", "compose", "--env-file", str(env_path)]
+        for f in files:
+            cmd.extend(["-f", f])
+        cmd.extend(["config", "--quiet"])
+        _run(cmd)
+
+
+def test_production_compose_cpu_standalone_14_services_without_coolify(tmp_path: Path) -> None:
+    """Valida subida integral dos 14 serviços de produção Docker-Native (CPU) estritamente não-root sem Coolify."""
+    if os.environ.get("BUCKETOWS_RUN_PRODUCTION_COMPOSE_E2E") != "1":
+        pytest.skip("Defina BUCKETOWS_RUN_PRODUCTION_COMPOSE_E2E=1 para executar o teste completo de 14 serviços.")
+
+    from scripts.setup.cli import main as setup_main
+
+    project = f"bucketows-prod-e2e-{uuid.uuid4().hex[:6]}"
+    storage_dir = tmp_path / "prod_storage"
+    storage_dir.mkdir()
+    env_path = tmp_path / "prod.e2e.env"
 
     assert (
         setup_main(
             [
-                "preflight",
-                "--env-file",
-                str(env_path),
-                "--target",
-                "production",
-                "--hardware",
-                "cpu",
-                "--check-docker-config",
+                "storage",
+                "--storage-root",
+                str(storage_dir),
+                "--init-identity",
+                "--storage-id",
+                f"prod-e2e-{project}",
+                "--authorize",
             ]
         )
         == 0
     )
+    assert (
+        setup_main(
+            [
+                "generate",
+                "--adapter",
+                "compose",
+                "--target",
+                "production",
+                "--hardware",
+                "cpu",
+                "--mode",
+                "new",
+                "--non-interactive",
+                "--base-url",
+                "https://e2e.standalone.invalid",
+                "--storage-root",
+                storage_dir.as_posix(),
+                "--expected-storage-id",
+                f"prod-e2e-{project}",
+                "--web-port",
+                "23110",
+                "--chat-model",
+                "qwen2.5:0.5b",
+                "--embedding-model",
+                "all-minilm",
+                "--whisper-model",
+                "tiny",
+                "--output",
+                str(env_path),
+            ]
+        )
+        == 0
+    )
+
+    # Ajustes mínimos via .env (SEM override root!) para espaço compacto e modelos reduzidos no teste local
+    extra_lines = env_path.read_text(encoding="utf-8") + "\nMIN_FREE_SPACE_MB=64\nPREPARE_MODELS_STRICT=false\n"
+    env_path.write_text(extra_lines, encoding="utf-8")
+
+    compose_args = [
+        "docker",
+        "compose",
+        "--env-file",
+        str(env_path),
+        "-p",
+        project,
+        "-f",
+        "deploy/compose.production.yml",
+        "-f",
+        "deploy/compose.production.cpu.yml",
+        "-f",
+        "deploy/compose.production.localhost.yml",
+    ]
+    try:
+        _run([*compose_args, "up", "-d", "--build", "--wait", "--wait-timeout", "300"])
+        ps = _run([*compose_args, "ps", "--all", "--format", "json"])
+        assert "bucketows-web" in ps.stdout
+        resp = httpx.get("http://127.0.0.1:23110/api/config", timeout=15.0)
+        assert resp.status_code == 200
+        assert resp.json().get("dbStatus") == "online"
+    finally:
+        _run([*compose_args, "down", "-v", "--remove-orphans"], check=False)

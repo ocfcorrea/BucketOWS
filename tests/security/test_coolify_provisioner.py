@@ -23,6 +23,7 @@ from open_notebook.transcriber.model_store import (
 from scripts.coolify.client import (
     CoolifyAuthError,
     CoolifyClient,
+    CoolifyClientError,
     CoolifyProtocolError,
     CoolifyValidationError,
     load_coolify_token,
@@ -475,6 +476,8 @@ def test_preview_isolation_duplicate_detection_unsupported_422_and_api_errors(tm
 
     tok_file = tmp_path / "coolify.tok"
     tok_file.write_text("file-tok-123\n", encoding="utf-8")
+    import os
+    os.chmod(tok_file, 0o600)
     assert load_coolify_token(token_file=tok_file, interactive=False) == "file-tok-123"
 
 
@@ -663,3 +666,559 @@ def test_interactive_assistant_menu_and_developer_view_flow(
     parsed = _parse_coolify_dev_view_like_upstream(txt)
     assert parsed["EXPECTED_STORAGE_ID"]["value"] == "storage-wizard-id"
     assert parsed["WEB_PORT"]["value"] == "3010"
+
+
+def test_inc01_token_file_permissions_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """INC-01: exige 0600 em POSIX, rejeita 0644/0666/vazio/inexistente/symlink e valida ACL Windows."""
+    import os
+    import stat as stat_mod
+
+    monkeypatch.delenv("COOLIFY_API_TOKEN", raising=False)
+
+    missing = tmp_path / "missing.tok"
+    with pytest.raises(CoolifyAuthError):
+        load_coolify_token(token_file=missing, interactive=False)
+
+    empty = tmp_path / "empty.tok"
+    empty.write_text("   \n", encoding="utf-8")
+    os.chmod(empty, 0o600)
+    with pytest.raises(CoolifyAuthError):
+        load_coolify_token(token_file=empty, interactive=False)
+
+    tok_file = tmp_path / "strict.tok"
+    tok_file.write_text("my-secret-coolify-token\n", encoding="utf-8")
+
+    # Simula validação POSIX (funciona tanto em runner Linux quanto Windows)
+    monkeypatch.setattr("scripts.setup.adapters.coolify.os.name", "posix")
+
+    class _FakeStat:
+        def __init__(self, mode: int) -> None:
+            self.st_mode = stat_mod.S_IFREG | mode
+
+    orig_stat = Path.stat
+    for bad_mode in (0o644, 0o666):
+        monkeypatch.setattr(
+            Path,
+            "stat",
+            lambda self, *_a, _m=bad_mode, **kw: _FakeStat(_m) if self == tok_file else orig_stat(self, *_a, **kw),
+        )
+        with pytest.raises(CoolifyAuthError, match="permiss"):
+            load_coolify_token(token_file=tok_file, interactive=False)
+
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self, *_a, **kw: _FakeStat(0o600) if self == tok_file else orig_stat(self, *_a, **kw),
+    )
+    assert load_coolify_token(token_file=tok_file, interactive=False) == "my-secret-coolify-token"
+
+    # Simula ACL permissiva Everyone no Windows
+    monkeypatch.setattr(Path, "stat", orig_stat)
+    monkeypatch.setattr("scripts.setup.adapters.coolify.os.name", "nt")
+    monkeypatch.setattr("scripts.setup.adapters.coolify.shutil.which", lambda _name: "icacls.exe")
+
+    class _FakeAclProc:
+        returncode = 0
+        stdout = f"{tok_file} Everyone:(R)\n"
+
+    monkeypatch.setattr("scripts.setup.adapters.coolify.subprocess.run", lambda *a, **kw: _FakeAclProc())
+    with pytest.raises(CoolifyAuthError, match="ACL permissiva"):
+        load_coolify_token(token_file=tok_file, interactive=False)
+
+
+def test_inc02_inc03_atomic_pre_restricted_export_and_stdout_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """INC-02/INC-03: escrita atômica pré-restrita, zero temp em falha, recusa overwrite/symlink e CLI sem stdout."""
+    import os
+
+    from scripts.setup.cli import main as setup_main
+    from scripts.setup.environment import write_protected_env_file
+
+    target = tmp_path / "secrets.env"
+    target.write_text("OLD_CONTENT", encoding="utf-8")
+
+    # Nunca sobrescreve silenciosamente sem overwrite=True / --force
+    with pytest.raises(FileExistsError):
+        write_protected_env_file(target, "NEW_SECRET", overwrite=False)
+    assert target.read_text(encoding="utf-8") == "OLD_CONTENT"
+
+    # Verifica recusa em link simbólico
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self == tmp_path / "sym.env")
+    with pytest.raises(PermissionError):
+        write_protected_env_file(tmp_path / "sym.env", "SECRET=x", overwrite=True)
+    monkeypatch.setattr(Path, "is_symlink", lambda _self: False)
+
+    # Falha em chmod/ACL não é ignorada e limpa o arquivo temporário
+    monkeypatch.setattr("scripts.setup.environment.os.name", "posix")
+
+    def _boom_chmod(*_a: object, **_kw: object) -> None:
+        raise PermissionError("chmod negado simulado")
+
+    monkeypatch.setattr(os, "chmod", _boom_chmod)
+    fail_target = tmp_path / "fail_secret.env"
+    with pytest.raises(PermissionError):
+        write_protected_env_file(fail_target, "APP_SECRET=topsecret", overwrite=True)
+    assert not fail_target.exists()
+    assert not list(tmp_path.glob(".*.tmp.*"))
+
+    # CLI `generate` sem --output nem --print-manual não exibe segredos em stdout
+    rc_no_out = setup_main(
+        [
+            "generate",
+            "--adapter",
+            "compose",
+            "--mode",
+            "new",
+            "--non-interactive",
+            "--base-url",
+            "https://kb.example",
+            "--storage-root",
+            "/srv/kb/storage",
+            "--expected-storage-id",
+            "disk-1",
+        ]
+    )
+    assert rc_no_out == 1
+    assert "SURREAL_ROOT_PASSWORD=" not in capsys.readouterr().out
+
+    # `--print-manual` exige intenção explícita e emite aviso
+    rc_stdout = setup_main(
+        [
+            "generate",
+            "--adapter",
+            "compose",
+            "--mode",
+            "new",
+            "--non-interactive",
+            "--base-url",
+            "https://kb.example",
+            "--storage-root",
+            "/srv/kb/storage",
+            "--expected-storage-id",
+            "disk-1",
+            "--print-manual",
+        ]
+    )
+    assert rc_stdout == 0
+    captured = capsys.readouterr()
+    assert "SURREAL_ROOT_PASSWORD=" in captured.out
+    assert "AVISO DE SEGURANÇA" in captured.err
+
+
+def test_inc04_inc05_https_enforced_redirects_blocked_and_http_errors(tmp_path: Path) -> None:
+    """INC-04/INC-05: bloqueia HTTP em Coolify e OpenBao prod/staging e trata 3xx/4xx/5xx sem vazar tokens."""
+    from open_notebook.security.secrets import (
+        OpenBaoSecretProvider,
+        SecretConfigurationError,
+    )
+
+    # 1. Coolify proíbe HTTP mesmo com allow_insecure_http=True
+    with pytest.raises(CoolifyProtocolError, match="Developer View"):
+        CoolifyClient("http://coolify.insecure.local", "tok", allow_insecure_http=True)
+
+    # CA bundle inexistente é rejeitado
+    with pytest.raises(CoolifyProtocolError):
+        CoolifyClient("https://coolify.example.com", "tok", ca_bundle=tmp_path / "missing-ca.pem")
+
+    # 2. Coolify rejeita 3xx (301/302/307/308), 400/409/429/503 e resposta parcial
+    for code in (301, 302, 307, 308):
+        def _redir_handler(_req: httpx.Request, _c: int = code) -> httpx.Response:
+            return httpx.Response(_c, headers={"Location": "https://evil.example/steal"})
+
+        with CoolifyClient("https://coolify.example.com", "tok-abc", transport=httpx.MockTransport(_redir_handler)) as cli:
+            with pytest.raises(CoolifyProtocolError, match="Redirecionamento"):
+                cli.update_application("app-1", {"git_branch": "main"})
+
+    for err_code in (400, 409, 429, 503):
+        def _err_handler(_req: httpx.Request, _ec: int = err_code) -> httpx.Response:
+            return httpx.Response(_ec, json={"message": f"erro {_ec} com tok-abc"})
+
+        with CoolifyClient("https://coolify.example.com", "tok-abc", transport=httpx.MockTransport(_err_handler)) as cli:
+            with pytest.raises(CoolifyClientError) as exc_info:
+                cli.list_applications()
+            assert "tok-abc" not in str(exc_info.value)
+
+    # Resposta parcialmente válida (item sem uuid) rejeitada
+    with CoolifyClient(
+        "https://coolify.example.com",
+        "tok-abc",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=[{"name": "sem-uuid"}])),
+    ) as cli:
+        with pytest.raises(CoolifyProtocolError, match="parcialmente"):
+            cli.list_applications()
+
+    # 3. OpenBao rejeita HTTP em production/prod/staging antes de enviar qualquer credencial
+    attempted = False
+
+    def _trap_transport(_req: httpx.Request) -> httpx.Response:
+        nonlocal attempted
+        attempted = True
+        return httpx.Response(200, json={"auth": {"client_token": "vt"}})
+
+    for env_name in ("production", "prod", "staging"):
+        with pytest.raises(SecretConfigurationError, match="https://"):
+            OpenBaoSecretProvider(
+                "http://openbao.internal:8200",
+                role_id="rid",
+                secret_id="sid",
+                app_env=env_name,
+                transport=httpx.MockTransport(_trap_transport),
+            )
+    assert attempted is False
+
+    # OpenBao também bloqueia 3xx sem redirecionar AppRole/X-Vault-Token
+    with pytest.raises(SecretConfigurationError):
+        ob = OpenBaoSecretProvider(
+            "https://openbao.internal:8200",
+            role_id="rid",
+            secret_id="sid",
+            app_env="production",
+            transport=httpx.MockTransport(lambda _r: httpx.Response(307, headers={"Location": "http://other"})),
+        )
+        ob.refresh()
+
+
+def test_inc06_inc07_inc08_inc22_unified_validation_preview_and_autodeploy() -> None:
+    """INC-06/07/08/22: unifica preflight, rejeita REQUIRE_DEDICATED_MOUNT=false em prod e exige ação manual em Preview/AutoDeploy."""
+    schema = load_variables_schema(REPO_ROOT)
+    app_defaults = load_application_defaults(REPO_ROOT)
+
+    srv = FakeCoolifyServer()
+    srv.app["git_branch"] = "main"
+    srv.app["base_directory"] = "/deploy"
+    srv.app["docker_compose_location"] = "/compose.coolify.yml"
+    srv.app["ports_exposes"] = "3010"
+    srv.app["connect_to_docker_network"] = False
+    srv.app["settings"]["is_auto_deploy_enabled"] = False
+    srv.app["settings"]["is_preview_deployments_enabled"] = False
+    srv.app["settings"]["redact_all_env_values_in_logs"] = True
+
+    transport = httpx.MockTransport(srv.handler)
+    with CoolifyClient("https://coolify.example.com", "tok", transport=transport) as cli:
+        base_ov = {**_seeded_overrides(), "GOOGLE_AUTH_ENABLED": "true"}  # GOOGLE_CLIENT_ID ausente!
+        plan = build_plan(application=cli.get_application("app-uuid-123"), remote_envs=[], mode="new", overrides=base_ov, schema=schema)
+        assert any("GOOGLE_CLIENT_ID" in e for e in plan.validation_errors)
+
+        # Se estado remoto tiver GOOGLE_AUTH_ENABLED=true sem GOOGLE_CLIENT_ID, verify TAMBÉM reprova!
+        bundle, _ = build_env_bundle(mode="new", overrides=_seeded_overrides(), schema=schema)
+        for k, v in bundle.items():
+            srv._upsert_env({"key": k, "value": v, "is_runtime": True, "is_buildtime": False, "is_literal": True})
+        srv._upsert_env({"key": "GOOGLE_AUTH_ENABLED", "value": "true", "is_runtime": True, "is_buildtime": False, "is_literal": True})
+        items_oidc = run_preflight(
+            application=cli.get_application("app-uuid-123"),
+            remote_envs=cli.list_envs("app-uuid-123"),
+            schema=schema,
+            app_defaults=app_defaults,
+            repo_root=REPO_ROOT,
+        )
+        rep_oidc, code_oidc = format_preflight_report(items_oidc)
+        assert code_oidc == 1
+        assert "READY FOR CONTROLLED DEPLOYMENT" not in rep_oidc
+
+        # Restaura GOOGLE_AUTH_ENABLED=false
+        srv._upsert_env({"key": "GOOGLE_AUTH_ENABLED", "value": "false", "is_runtime": True, "is_buildtime": False, "is_literal": True})
+
+        # INC-08: REQUIRE_DEDICATED_MOUNT=false em produção deve falhar sempre
+        req_errs = validate_env_bundle({**bundle, "APP_ENV": "production", "REQUIRE_DEDICATED_MOUNT": "false"}, schema)
+        assert any("REQUIRE_DEDICATED_MOUNT" in e for e in req_errs)
+
+        # INC-07 (Parte 1): Preview omitido (None) -> NOT VERIFIED obrigatório (código != 0, MANUAL ACTION REQUIRED)
+        app_no_prev = cli.get_application("app-uuid-123")
+        app_no_prev["settings"].pop("is_preview_deployments_enabled", None)
+        items_prev_none = run_preflight(
+            application=app_no_prev,
+            remote_envs=cli.list_envs("app-uuid-123"),
+            schema=schema,
+            app_defaults=app_defaults,
+            repo_root=REPO_ROOT,
+        )
+        rep_prev_none, code_prev_none = format_preflight_report(items_prev_none)
+        assert code_prev_none == 2
+        assert "MANUAL ACTION REQUIRED" in rep_prev_none
+
+        # INC-07 (Parte 2): chave Preview com valor VAZIO não dá FAIL falso, mas exige verificação manual (exit 2)
+        srv._upsert_env({"key": "OPEN_NOTEBOOK_ENCRYPTION_KEY", "value": "", "is_preview": True})
+        items_prev_empty = run_preflight(
+            application=cli.get_application("app-uuid-123"),
+            remote_envs=cli.list_envs("app-uuid-123"),
+            schema=schema,
+            app_defaults=app_defaults,
+            repo_root=REPO_ROOT,
+        )
+        rep_prev_empty, code_prev_empty = format_preflight_report(items_prev_empty)
+        assert code_prev_empty == 2
+        assert "MANUAL ACTION REQUIRED" in rep_prev_empty
+        srv.envs = [e for e in srv.envs if not e.get("is_preview")]
+
+        # INC-22: Auto Deploy UNSUPPORTED continuando True -> código != 0 e MANUAL ACTION REQUIRED
+        app_ad = cli.get_application("app-uuid-123")
+        app_ad["settings"]["is_auto_deploy_enabled"] = True
+        items_ad = run_preflight(
+            application=app_ad,
+            remote_envs=cli.list_envs("app-uuid-123"),
+            schema=schema,
+            app_defaults=app_defaults,
+            repo_root=REPO_ROOT,
+            unsupported_app_fields={"is_auto_deploy_enabled": "422 rejected"},
+        )
+        rep_ad, code_ad = format_preflight_report(items_ad)
+        assert code_ad == 2
+        assert "MANUAL ACTION REQUIRED" in rep_ad
+
+
+def test_inc09_inc10_inc16_inc23_inc24_recovery_reconcile_lock_redaction_and_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """INC-09/10/16/18/23/24: recuperação explícita de segredo vazio, reconciliação, is_shown_once, redação e identidade."""
+    from scripts.setup.adapters.coolify import (
+        CoolifyPartialApplyError,
+        CoolifyPlanDriftError,
+    )
+
+    schema = load_variables_schema(REPO_ROOT)
+    bundle, _ = build_env_bundle(mode="new", overrides=_seeded_overrides(), schema=schema)
+
+    srv = FakeCoolifyServer()
+    for k, v in bundle.items():
+        srv._upsert_env(
+            {
+                "key": k,
+                "value": "" if k == "APP_SECRET" else v,  # APP_SECRET vazio remotamente!
+                "is_runtime": True,
+                "is_buildtime": False,
+                "is_literal": True,
+                "is_shown_once": False,
+            }
+        )
+
+    transport = httpx.MockTransport(srv.handler)
+    with CoolifyClient("https://coolify.example.com", "tok-super-secret", transport=transport) as cli:
+        app = cli.get_application("app-uuid-123")
+        envs = cli.list_envs("app-uuid-123")
+        local_cfg = {"APP_SECRET": "a" * 64, "SESSION_SECRET": "conflicting-local-secret-value-0000"}
+
+        # INC-09 sem --recover-empty-secrets: não finge que APP_SECRET será gravado!
+        plan_blocked = build_plan(
+            application=app,
+            remote_envs=envs,
+            mode="recover",
+            local_import=local_cfg,
+            schema=schema,
+            recover_empty_secrets=False,
+        )
+        assert "APP_SECRET" in plan_blocked.recoverable_empty_secrets
+        assert any("--recover-empty-secrets" in e for e in plan_blocked.validation_errors)
+
+        # INC-09 com --recover-empty-secrets: recupera só APP_SECRET vazio, preserva SESSION_SECRET remoto e planeja is_shown_once (INC-16)
+        plan_rec = build_plan(
+            application=app,
+            remote_envs=envs,
+            mode="recover",
+            local_import=local_cfg,
+            schema=schema,
+            recover_empty_secrets=True,
+        )
+        assert not plan_rec.validation_errors
+        app_sec_act = next(a for a in plan_rec.env_actions if a.key == "APP_SECRET")
+        assert app_sec_act.operation == "recover_empty_secret"
+        assert app_sec_act.payload["value"] == "a" * 64
+
+        # INC-16: SESSION_SECRET só diverge em is_shown_once (False -> True) e gera update_flags SEM 'value'
+        sess_act = next(a for a in plan_rec.env_actions if a.key == "SESSION_SECRET")
+        assert sess_act.operation == "update_flags"
+        assert "value" not in sess_act.payload
+        assert sess_act.payload["is_shown_once"] is True
+
+        # INC-10 Drift detection: mudança remota entre plan e apply aborta antes de gravar
+        srv._upsert_env({"key": "WEB_PORT", "value": "3999", "is_runtime": True, "is_buildtime": False, "is_literal": True})
+        with pytest.raises(CoolifyPlanDriftError):
+            apply_plan(cli, plan_rec)
+        srv._upsert_env({"key": "WEB_PORT", "value": "3010", "is_runtime": True, "is_buildtime": False, "is_literal": True})
+
+        # INC-10 + INC-23: Erro 500 ecoado no bulk reconcilia estado e higieniza segredo!
+        fresh_plan = build_plan(
+            application=cli.get_application("app-uuid-123"),
+            remote_envs=cli.list_envs("app-uuid-123"),
+            mode="recover",
+            local_import=local_cfg,
+            schema=schema,
+            recover_empty_secrets=True,
+        )
+        srv.forced_status[("PATCH", "/applications/app-uuid-123/envs/bulk")] = (
+            500,
+            {"message": f"DB error echoing secret={'a'*64}"},
+        )
+        with pytest.raises(CoolifyPartialApplyError) as pexc:
+            apply_plan(cli, fresh_plan)
+        assert ("a" * 64) not in str(pexc.value)
+        assert "APP_SECRET" in pexc.value.reconciliation["env_states"]
+        srv.forced_status.clear()
+
+    # INC-24: Identidade divergente bloqueia planejamento até --adopt-existing-app
+    alien_app = dict(srv.app)
+    alien_app["build_pack"] = "nixpacks"
+    alien_app["git_repository"] = "https://github.com/other/wordpress"
+    alien_plan = build_plan(application=alien_app, remote_envs=[], mode="new", overrides=_seeded_overrides(), schema=schema)
+    assert any("build_pack" in e for e in alien_plan.validation_errors)
+    assert any("Repositório" in e for e in alien_plan.validation_errors)
+
+    # INC-18: --non-interactive apply sem --yes falha limpo sem chamar input()
+    cfg_json = tmp_path / "rec.json"
+    cfg_json.write_text(json.dumps(local_cfg), encoding="utf-8")
+    monkeypatch.setattr("builtins.input", lambda *_a: (_ for _ in ()).throw(AssertionError("Não deveria chamar input()")))
+    monkeypatch.setattr("scripts.setup.cli.CoolifyClient", lambda *a, **kw: CoolifyClient("https://coolify.example.com", "tok", transport=transport))
+    rc_nonint = configure_main(
+        [
+            "apply",
+            "--coolify-url",
+            "https://coolify.example.com",
+            "--app-uuid",
+            "app-uuid-123",
+            "--token-file",
+            str(_make_tok_file(tmp_path)),
+            "--non-interactive",
+            "--mode",
+            "recover",
+            "--config-file",
+            str(cfg_json),
+            "--recover-empty-secrets",
+        ]
+    )
+    assert rc_nonint == 1
+    assert "--yes" in capsys.readouterr().err
+
+
+def _make_tok_file(tmp_path: Path) -> Path:
+    import os
+
+    tf = tmp_path / "t.tok"
+    tf.write_text("tok-12345\n", encoding="utf-8")
+    os.chmod(tf, 0o600)
+    return tf
+
+
+def test_inc12_inc13_inc14_inc15_inc17_roundtrip_port_ids_aliases_and_keyring(tmp_path: Path) -> None:
+    """INC-12/13/14/15/17: round-trip lossless, WEB_PORT configurável, regex SurrealDB, alias MODEL_PULL_RETRIES e KeyRing."""
+    from scripts.setup.environment import (
+        format_dotenv_file,
+        format_env_value,
+        load_env_or_json,
+        normalize_legacy_aliases,
+    )
+    from scripts.setup.schema import (
+        parse_coolify_developer_view_text,
+        parse_dotenv_text,
+    )
+
+    schema = load_variables_schema(REPO_ROOT)
+
+    # INC-12: Round-trip completo de caracteres especiais
+    samples = [
+        "simples",
+        "com espaco",
+        r"a b\c",
+        "aspas 'simples'",
+        'aspas "duplas"',
+        "preco $100 #tag",
+        "chave=valor",
+        "Unicode çãõ🔐",
+        '{"k0":"v 1\\2"}',
+        "  espacos laterais  ",
+        "",
+    ]
+    for s in samples:
+        encoded = format_env_value(s)
+        assert parse_dotenv_text(f"K={encoded}\n")["K"] == s
+
+    # Round-trip completo via arquivo .env e arquivo Developer View
+    bundle, _ = build_env_bundle(
+        mode="new",
+        overrides={
+            **_seeded_overrides(),
+            "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS": '{"k0":"chave \\"antiga\\" com $espaco #1"}',
+        },
+        schema=schema,
+    )
+    dotenv_file = tmp_path / "rt.env"
+    dotenv_file.write_text(format_dotenv_file(bundle, schema=schema), encoding="utf-8")
+    assert load_env_or_json(dotenv_file)["OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS"] == bundle["OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS"]
+
+    dev_text = render_developer_view(bundle, schema=schema)
+    dev_parsed = parse_coolify_developer_view_text(dev_text)
+    assert dev_parsed["OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS"] == bundle["OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS"]
+
+    # INC-13: WEB_PORT configurável (3010, 3100, 8080 aceitos no preflight; 80 e 70000 rejeitados antes do apply)
+    srv = FakeCoolifyServer()
+    srv.app["git_branch"] = "main"
+    srv.app["base_directory"] = "/deploy"
+    srv.app["docker_compose_location"] = "/compose.coolify.yml"
+    srv.app["connect_to_docker_network"] = False
+    srv.app["settings"]["is_auto_deploy_enabled"] = False
+    srv.app["settings"]["is_preview_deployments_enabled"] = False
+    srv.app["settings"]["redact_all_env_values_in_logs"] = True
+
+    transport = httpx.MockTransport(srv.handler)
+    with CoolifyClient("https://coolify.example.com", "tok", transport=transport) as cli:
+        for port in ("3010", "3100", "8080"):
+            srv.envs.clear()
+            p_ok = build_plan(
+                application=cli.get_application("app-uuid-123"),
+                remote_envs=[],
+                mode="new",
+                overrides={**_seeded_overrides(), "WEB_PORT": port},
+                schema=schema,
+            )
+            assert not p_ok.validation_errors
+            assert p_ok.app_updates.get("ports_exposes") == port
+            apply_plan(cli, p_ok)
+            items = run_preflight(
+                application=cli.get_application("app-uuid-123"),
+                remote_envs=cli.list_envs("app-uuid-123"),
+                schema=schema,
+                repo_root=REPO_ROOT,
+            )
+            _, rc_p = format_preflight_report(items)
+            assert rc_p == 0
+
+        for bad_port in ("80", "70000", "abc"):
+            p_bad = build_plan(
+                application=cli.get_application("app-uuid-123"),
+                remote_envs=[],
+                mode="new",
+                overrides={**_seeded_overrides(), "WEB_PORT": bad_port},
+                schema=schema,
+            )
+            assert any("WEB_PORT" in e for e in p_bad.validation_errors)
+
+    # INC-14: Identificadores SurrealDB idênticos ao bootstrap db.py
+    for bad_ident_key in (
+        "SURREAL_NAMESPACE",
+        "SURREAL_DATABASE",
+        "SURREAL_ROOT_USER",
+        "SURREAL_MIGRATION_USER",
+        "SURREAL_USER",
+        "SURREAL_BACKUP_USER",
+    ):
+        for bad_val in ("12data", "bad-name", "a"):
+            errs = validate_env_bundle({**bundle, bad_ident_key: bad_val}, schema)
+            assert any(bad_ident_key in e for e in errs), f"{bad_ident_key}={bad_val} deveria falhar"
+
+    # INC-15: Precedência MODEL_PREP_RETRIES -> MODEL_PULL_RETRIES -> 3
+    assert normalize_legacy_aliases({"MODEL_PULL_RETRIES": "7"})["MODEL_PREP_RETRIES"] == "7"
+    assert normalize_legacy_aliases({"MODEL_PREP_RETRIES": "5", "MODEL_PULL_RETRIES": "7"})["MODEL_PREP_RETRIES"] == "5"
+    bundle_no_prep = {k: v for k, v in bundle.items() if k != "MODEL_PREP_RETRIES"}
+    b_alias, _ = build_env_bundle(mode="update", existing_values={**bundle_no_prep, "MODEL_PULL_RETRIES": "7"}, schema=schema)
+    assert b_alias["MODEL_PREP_RETRIES"] == "7"
+    assert any("MODEL_PULL_RETRIES" in e for e in validate_env_bundle({**bundle, "MODEL_PULL_RETRIES": "abc"}, schema))
+
+    # INC-17: OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS segue regras exatas de KeyRing
+    assert any(
+        "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS" in e
+        for e in validate_env_bundle({**bundle, "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS": '{"k0":7}'}, schema)
+    )
+    assert any(
+        "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS" in e
+        for e in validate_env_bundle({**bundle, "OPEN_NOTEBOOK_ENCRYPTION_KEY_ID": "k1", "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS": '{"k1":"outra"}'}, schema)
+    )
+    assert validate_env_bundle({**bundle, "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS": '{"k0":"val com espaco"}'}, schema) == []
