@@ -51,13 +51,17 @@ def load_application_defaults(repo_root: Path | None = None) -> dict[str, Any]:
     return dict(json.loads(path.read_text(encoding="utf-8")))
 
 
-def _unescape_double_quoted(inner: str) -> str:
-    """Decodifica escapes gerados por format_env_value preservando sequências comuns de .env."""
+def _unescape_double_quoted(inner: str, *, unescape_compose_dollar: bool = True) -> str:
+    """Decodifica escapes gerados por format_env_value preservando bytes/caracteres sem perda."""
     out: list[str] = []
     i = 0
     n = len(inner)
     while i < n:
         ch = inner[i]
+        if unescape_compose_dollar and ch == "$" and i + 1 < n and inner[i + 1] == "$":
+            out.append("$")
+            i += 2
+            continue
         if ch == "\\" and i + 1 < n:
             nxt = inner[i + 1]
             if nxt in ("\\", '"'):
@@ -81,50 +85,73 @@ def _unescape_double_quoted(inner: str) -> str:
     return "".join(out)
 
 
-def parse_dotenv_text(text: str) -> dict[str, str]:
-    """Faz parse de conteúdo `.env` padrão Docker Compose preservando valores com round-trip."""
+def parse_dotenv_text(
+    text: str,
+    *,
+    unescape_compose_dollar: bool = True,
+    reject_duplicates: bool = True,
+    reject_invalid: bool = True,
+) -> dict[str, str]:
+    """Faz parse de conteúdo `.env` com detecção de duplicidades/linhas inválidas e round-trip Docker Compose."""
     values: dict[str, str] = {}
-    for raw_line in text.splitlines():
+    for lineno, raw_line in enumerate(text.splitlines(), start=1):
         stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in raw_line:
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "=" not in raw_line:
+            if reject_invalid:
+                raise ValueError(f"Linha {lineno} inválida no arquivo .env (esperado KEY=VALUE).")
             continue
         key_part, val_part = raw_line.split("=", 1)
         key = key_part.strip()
         if not ENV_NAME_RE.match(key):
+            if reject_invalid:
+                raise ValueError(f"Linha {lineno} contém nome de variável inválido: {key!r}.")
             continue
+        if reject_duplicates and key in values:
+            raise ValueError(f"Chave duplicada detectada no arquivo .env (linha {lineno}): {key}.")
         val_clean = val_part.rstrip("\r\n")
         val_ltrim = val_clean.lstrip()
         if val_ltrim.startswith('"') and val_ltrim.rstrip().endswith('"') and len(val_ltrim.rstrip()) >= 2:
             rtrimmed = val_ltrim.rstrip()
-            values[key] = _unescape_double_quoted(rtrimmed[1:-1])
+            values[key] = _unescape_double_quoted(
+                rtrimmed[1:-1],
+                unescape_compose_dollar=unescape_compose_dollar,
+            )
         elif val_ltrim.startswith("'") and val_ltrim.rstrip().endswith("'") and len(val_ltrim.rstrip()) >= 2:
             rtrimmed = val_ltrim.rstrip()
             values[key] = rtrimmed[1:-1]
         else:
-            values[key] = val_clean.strip()
+            if unescape_compose_dollar and "$" in val_clean:
+                values[key] = val_clean.strip().replace("$$", "$")
+            else:
+                values[key] = val_clean.strip()
     return values
 
 
 def parse_coolify_developer_view_text(text: str) -> dict[str, str]:
-    """Faz parse específico de bloco Coolify Developer View validando diretivas `# coolify:`."""
+    """Faz parse específico de bloco Coolify Developer View validando diretivas `# coolify:` e duplicidades."""
     values: dict[str, str] = {}
     pending_directive = False
-    for line in text.splitlines():
+    for lineno, line in enumerate(text.splitlines(), start=1):
         stripped = line.strip()
         if stripped.startswith("# coolify:"):
             pending_directive = True
             continue
         if not stripped or stripped.startswith("#"):
             if pending_directive:
-                raise ValueError("Diretiva '# coolify:' deve preceder imediatamente uma linha KEY=VALUE.")
+                raise ValueError(f"Diretiva '# coolify:' na linha {lineno} deve preceder imediatamente KEY=VALUE.")
             continue
         if "=" not in line:
-            if pending_directive:
-                raise ValueError("Diretiva '# coolify:' sem atribuição KEY=VALUE subsequente.")
-            continue
+            raise ValueError(f"Linha {lineno} inválida no bloco Coolify Developer View (esperado KEY=VALUE).")
         pending_directive = False
-        parsed = parse_dotenv_text(line)
-        values.update(parsed)
+        parsed = parse_dotenv_text(line, unescape_compose_dollar=False, reject_duplicates=True, reject_invalid=True)
+        for k, v in parsed.items():
+            if k in values:
+                raise ValueError(f"Chave duplicada no bloco Coolify Developer View (linha {lineno}): {k}.")
+            values[k] = v
+    if pending_directive:
+        raise ValueError("Diretiva '# coolify:' no fim do arquivo sem atribuição KEY=VALUE.")
     return values
 
 

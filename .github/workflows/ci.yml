@@ -37,7 +37,7 @@ jobs:
 
       - name: Verificar ausência de arquivos de agentes e segredos rastreados
         run: |
-          if git ls-files | grep -E '(^|/)(AGENTS|CLAUDE|GEMINI)\.md$|^\.ai-local/|^\.env($|\.)' | grep -vE '^\.env\.(example|template|test\.example)$'; then
+          if git ls-files | grep -E '(^|/)(AGENTS|CLAUDE|GEMINI)\.md$|^\.ai-local/|^deploy/private/|^\.coolify\.generated\.env$|^\.env($|\.)' | grep -vE '^(deploy/private/\.gitkeep|\.env\.(example|template|test\.example))$'; then
             echo "ERRO: Arquivo proibido (agente ou .env real) rastreado no Git." >&2
             exit 1
           fi
@@ -74,12 +74,13 @@ jobs:
           STORAGE_HOST_ROOT=/tmp/bucketows-ci-storage \
           bash -c '
             for f in deploy/compose*.yml; do
-              [[ "$f" == "deploy/compose.cpu.yml" || "$f" == "deploy/compose.coolify.test-override.yml" || "$f" == "deploy/compose.production.cpu.yml" || "$f" == "deploy/compose.production.nvidia.yml" || "$f" == "deploy/compose.production.localhost.yml" ]] && continue
+              [[ "$f" == "deploy/compose.cpu.yml" || "$f" == "deploy/compose.coolify.test-override.yml" || "$f" == "deploy/compose.production.cpu.yml" || "$f" == "deploy/compose.production.nvidia.yml" || "$f" == "deploy/compose.production.localhost.yml" || "$f" == "deploy/compose.production.bind-interface.yml" ]] && continue
               docker compose -f "$f" config --quiet
             done
             docker compose -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml config --quiet
             docker compose -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml config --quiet
             docker compose -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml -f deploy/compose.production.localhost.yml config --quiet
+            WEB_BIND_HOST=127.0.0.1 docker compose -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml -f deploy/compose.production.bind-interface.yml config --quiet
             docker compose -f deploy/compose.coolify.yml -f deploy/compose.coolify.test-override.yml config --quiet
             docker compose -f deploy/compose.development.yml -f deploy/compose.cpu.yml config --quiet
           '
@@ -98,7 +99,6 @@ jobs:
   surrealdb-persistence:
     name: Integração e Concorrência SurrealDB v2.7.0 (${{ matrix.engine }})
     runs-on: ubuntu-latest
-    needs: docs-and-python
     strategy:
       fail-fast: false
       matrix:
@@ -210,9 +210,8 @@ jobs:
         run: npm run build
 
   coolify-deploy-gate:
-    name: Release Gate Deployment Não-Root (Coolify Init + SurrealDB UID 10001 + RocksDB)
+    name: Gate A — Deployment Não-Root Docker-Native & Coolify (UID 10001 + RocksDB)
     runs-on: ubuntu-latest
-    needs: docs-and-python
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -226,7 +225,28 @@ jobs:
       - name: Instalar dependências Python
         run: uv sync --frozen
 
-      - name: Executar Release Gate Não-Root (inicializadores autocontidos e RocksDB UID 10001)
+      - name: Executar Gate A (inicializadores autocontidos, perfis Compose e RocksDB UID 10001)
         env:
           BUCKETOWS_RUN_DEPLOY_RELEASE_GATE: "1"
         run: uv run pytest tests/e2e/test_coolify_release_gate_nonroot.py -v
+
+  release-readiness-gate:
+    name: Gate Obrigatório de Aprovação (Todos os Gates CI)
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - docs-and-python
+      - surrealdb-persistence
+      - frontend
+      - coolify-deploy-gate
+    steps:
+      - name: Exigir aprovação de todos os jobs independentes
+        run: |
+          if [ "${{ needs.docs-and-python.result }}" != "success" ] || \
+             [ "${{ needs.surrealdb-persistence.result }}" != "success" ] || \
+             [ "${{ needs.frontend.result }}" != "success" ] || \
+             [ "${{ needs.coolify-deploy-gate.result }}" != "success" ]; then
+            echo "ERRO: Um ou mais gates obrigatórios falharam (docs-and-python=${{ needs.docs-and-python.result }}, surrealdb-persistence=${{ needs.surrealdb-persistence.result }}, frontend=${{ needs.frontend.result }}, coolify-deploy-gate=${{ needs.coolify-deploy-gate.result }})." >&2
+            exit 1
+          fi
+          echo "OK: Todos os gates CI obrigatórios foram aprovados."

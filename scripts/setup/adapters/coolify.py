@@ -46,6 +46,7 @@ PREVIEW_FORBIDDEN_KEYS = frozenset(
 RECONCILE_PLANNED = "PLANNED"
 RECONCILE_SENT = "SENT"
 RECONCILE_CONFIRMED = "CONFIRMED"
+RECONCILE_PARTIAL_FLAGS_MASKED = "PARTIAL_FLAGS_CONFIRMED_VALUE_MASKED"
 RECONCILE_NOT_APPLIED = "NOT_APPLIED"
 RECONCILE_UNKNOWN = "UNKNOWN"
 RECONCILE_REJECTED = "REJECTED"
@@ -436,7 +437,11 @@ def render_developer_view(
         flags.append(f"runtime={'true' if spec.get('is_runtime', True) else 'false'}")
 
         try:
-            formatted = format_env_value(val, allow_multiline=bool(spec.get("is_multiline", False)))
+            formatted = format_env_value(
+                val,
+                allow_multiline=bool(spec.get("is_multiline", False)),
+                target_format="coolify",
+            )
         except EnvValidationError:
             raise
         lines.append(f"# coolify: {' '.join(flags)}")
@@ -474,6 +479,8 @@ class CoolifyPlan:
     recoverable_empty_secrets: list[str] = field(default_factory=list)
     secret_conflicts: list[str] = field(default_factory=list)
     newly_generated_secrets: dict[str, str] = field(default_factory=dict)
+    resolved_known_values: dict[str, str] = field(default_factory=dict)
+    hardware_profile: str = "nvidia"
     validation_errors: list[str] = field(default_factory=list)
     unsupported_app_fields: dict[str, str] = field(default_factory=dict)
     baseline_snapshot: dict[str, Any] = field(default_factory=dict)
@@ -542,9 +549,15 @@ def verify_application_identity(
         else:
             errors.append(msg)
 
-    if compose_loc and compose_loc not in ("/compose.coolify.yml", "compose.coolify.yml", "/docker-compose.yml"):
+    if compose_loc and compose_loc not in (
+        "/compose.coolify.yml",
+        "compose.coolify.yml",
+        "/compose.coolify.cpu.yml",
+        "compose.coolify.cpu.yml",
+        "/docker-compose.yml",
+    ):
         warnings.append(
-            f"docker_compose_location atual={compose_loc!r} diverge de '/compose.coolify.yml' (será ajustado pelo plano)."
+            f"docker_compose_location atual={compose_loc!r} diverge dos arquivos Coolify oficiais (será ajustado pelo plano)."
         )
 
     return identity, errors, warnings
@@ -640,21 +653,25 @@ def _detect_preview_isolation_issues(
 
 
 def _capture_snapshot(application: dict[str, Any], remote_envs: list[dict[str, Any]]) -> dict[str, Any]:
-    prod, _, _ = _index_remote_envs(remote_envs)
-    env_snap: dict[str, tuple[bool, bool, bool, bool, bool, str]] = {}
-    for k, v in sorted(prod.items()):
-        locked = bool(v.get("is_shown_once", False))
-        env_snap[k] = (
-            locked,
-            bool(v.get("is_buildtime", True)),
-            bool(v.get("is_runtime", True)),
-            bool(v.get("is_literal", False)),
-            bool(v.get("is_multiline", False)),
-            "<locked>" if locked else str(v.get("value") or ""),
-        )
+    prod, preview, duplicates = _index_remote_envs(remote_envs)
+    env_snap: dict[tuple[str, str], tuple[bool, bool, bool, bool, bool, str]] = {}
+    for scope_name, bucket in (("prod", prod), ("preview", preview)):
+        for k, v in sorted(bucket.items()):
+            locked = bool(v.get("is_shown_once", False))
+            env_snap[(scope_name, k)] = (
+                locked,
+                bool(v.get("is_buildtime", True)),
+                bool(v.get("is_runtime", True)),
+                bool(v.get("is_literal", False)),
+                bool(v.get("is_multiline", False)),
+                "<locked>" if locked else str(v.get("value") or ""),
+            )
     app_snap = {
         k: _extract_app_setting(application, k)
         for k in (
+            "name",
+            "git_repository",
+            "fqdn",
             "build_pack",
             "base_directory",
             "docker_compose_location",
@@ -668,7 +685,7 @@ def _capture_snapshot(application: dict[str, Any], remote_envs: list[dict[str, A
             "is_env_sorting_enabled",
         )
     }
-    return {"envs": env_snap, "app": app_snap}
+    return {"envs": env_snap, "duplicates": sorted(duplicates), "app": app_snap}
 
 
 def build_plan(
@@ -683,8 +700,11 @@ def build_plan(
     allow_generate_missing_secrets_on_update: bool = False,
     recover_empty_secrets: bool = False,
     adopt_existing: bool = False,
+    hardware_profile: str = "nvidia",
 ) -> CoolifyPlan:
     """Planeja alterações idempotentes no Coolify separando valor remoto, importado, recuperado e proposto."""
+    if hardware_profile not in ("cpu", "nvidia"):
+        raise ValueError(f"hardware_profile inválido: {hardware_profile!r}. Use 'cpu' ou 'nvidia'.")
     sch = schema or load_variables_schema()
     app_def = app_defaults or load_application_defaults()
     variables: dict[str, dict[str, Any]] = sch.get("variables") or {}
@@ -711,6 +731,12 @@ def build_plan(
 
     imported = normalize_legacy_aliases(dict(local_import or {}))
     ovr = normalize_legacy_aliases(dict(overrides or {}))
+    if hardware_profile == "cpu":
+        ovr.setdefault("OLLAMA_FLASH_ATTENTION", "0")
+        ovr.setdefault("WHISPER_DEVICE", "cpu")
+        ovr.setdefault("WHISPER_ALLOW_EXPERIMENTAL_GPU", "false")
+    elif "OLLAMA_FLASH_ATTENTION" in ovr or mode == "new":
+        ovr.setdefault("OLLAMA_FLASH_ATTENTION", "1")
 
     # Separa explicitamente origem remota mantida vs origem local importada (`INC-09`)
     seed_values: dict[str, str] = {}
@@ -783,6 +809,7 @@ def build_plan(
         duplicate_keys=duplicates,
         recoverable_empty_secrets=sorted(recoverable_empty),
         secret_conflicts=secret_conflicts,
+        hardware_profile=hardware_profile,
         baseline_snapshot=_capture_snapshot(application, remote_envs),
     )
 
@@ -944,8 +971,18 @@ def build_plan(
     plan.preview_violations = preview_violations
     plan.preview_warnings = preview_warnings
 
+    plan.resolved_known_values = {
+        k: v
+        for k, v in post_apply_values.items()
+        if v != "" and (k not in locked_remote_keys or k in ovr)
+    }
+
     effective_web_port = (post_apply_values.get("WEB_PORT") or "3010").strip()
     policy: dict[str, Any] = dict(app_def.get("application_settings_policy") or {})
+    if hardware_profile == "cpu":
+        policy["docker_compose_location"] = "/compose.coolify.cpu.yml"
+    else:
+        policy["docker_compose_location"] = "/compose.coolify.yml"
     if effective_web_port.isdigit() and 1024 <= int(effective_web_port) <= 65535:
         policy["ports_exposes"] = effective_web_port
 
@@ -958,33 +995,48 @@ def build_plan(
     return plan
 
 
-def _env_matches_action(remote_env: dict[str, Any] | None, act: EnvAction) -> bool:
+def _env_matches_action(remote_env: dict[str, Any] | None, act: EnvAction) -> tuple[bool, bool, bool]:
+    """Retorna `(flags_ok, content_verified, masked_by_policy)`.
+
+    Nunca declara conteúdo verificado quando `is_shown_once` oculta o valor na resposta da API.
+    """
     if remote_env is None:
-        return False
+        return False, False, False
     p = act.payload
     for flag in ("is_buildtime", "is_runtime", "is_literal", "is_multiline"):
         if flag in p and bool(remote_env.get(flag)) != bool(p[flag]):
-            return False
+            return False, False, False
     if p.get("is_shown_once") and not bool(remote_env.get("is_shown_once", False)):
-        return False
-    if "value" in p and not bool(remote_env.get("is_shown_once", False)):
+        return False, False, False
+    if "value" in p:
+        if bool(remote_env.get("is_shown_once", False)):
+            return True, False, True
         if str(remote_env.get("value") or "") != str(p["value"]):
-            return False
-    return True
+            return True, False, False
+    return True, True, False
 
 
 def _reconcile_envs(
     plan: CoolifyPlan,
     remote_envs: list[dict[str, Any]],
-) -> dict[str, dict[str, str]]:
+) -> dict[str, dict[str, Any]]:
     prod, _, _ = _index_remote_envs(remote_envs)
-    states: dict[str, dict[str, str]] = {}
+    states: dict[str, dict[str, Any]] = {}
     for act in plan.env_actions:
         cur = prod.get(act.key)
-        ok = _env_matches_action(cur, act)
+        flags_ok, content_ok, masked = _env_matches_action(cur, act)
+        if not flags_ok or (not content_ok and not masked):
+            state = RECONCILE_NOT_APPLIED
+        elif masked:
+            state = RECONCILE_PARTIAL_FLAGS_MASKED
+        else:
+            state = RECONCILE_CONFIRMED
         states[act.key] = {
             "operation": act.operation,
-            "state": RECONCILE_CONFIRMED if ok else RECONCILE_NOT_APPLIED,
+            "state": state,
+            "flags_confirmed": flags_ok,
+            "content_confirmed": content_ok,
+            "masked_by_is_shown_once": masked,
         }
     return states
 
@@ -1082,9 +1134,21 @@ def apply_plan(
         confirmed_envs = client.list_envs(plan.app_uuid)
         post_states = _reconcile_envs(plan, confirmed_envs)
         reconciliation["env_states"].update(post_states)
-        confirmed_count = sum(1 for v in post_states.values() if v["state"] == RECONCILE_CONFIRMED)
-        not_applied = sorted(k for k, v in post_states.items() if v["state"] != RECONCILE_CONFIRMED)
+        confirmed_count = sum(
+            1
+            for v in post_states.values()
+            if v["state"] in (RECONCILE_CONFIRMED, RECONCILE_PARTIAL_FLAGS_MASKED)
+        )
+        masked_keys = sorted(
+            k for k, v in post_states.items() if v["state"] == RECONCILE_PARTIAL_FLAGS_MASKED
+        )
+        not_applied = sorted(
+            k
+            for k, v in post_states.items()
+            if v["state"] not in (RECONCILE_CONFIRMED, RECONCILE_PARTIAL_FLAGS_MASKED)
+        )
         result["envs_applied"] = confirmed_count
+        result["masked_value_verification_pending"] = masked_keys
         if not_applied:
             raise CoolifyPartialApplyError(
                 f"Reconciliação pós-escrita detectou variáveis não confirmadas no Coolify: {', '.join(not_applied)}.",
@@ -1134,6 +1198,7 @@ def apply_plan(
 
         fresh_app_final = client.get_application(plan.app_uuid)
         applied_confirmed: list[str] = []
+        silent_unapplied: list[str] = []
         for prop, expected in plan.app_updates.items():
             if prop in plan.unsupported_app_fields:
                 continue
@@ -1143,7 +1208,13 @@ def apply_plan(
                 applied_confirmed.append(prop)
             else:
                 reconciliation["app_states"][prop] = RECONCILE_NOT_APPLIED
+                silent_unapplied.append(prop)
         result["app_fields_applied"] = sorted(applied_confirmed)
+        if silent_unapplied:
+            raise CoolifyPartialApplyError(
+                f"Propriedades da aplicação não persistidas após PATCH Coolify: {', '.join(sorted(silent_unapplied))}.",
+                reconciliation,
+            )
 
     return result
 
@@ -1157,12 +1228,14 @@ def run_coolify_preflight(
     repo_root: Path | None = None,
     unsupported_app_fields: dict[str, str] | None = None,
     adopt_existing: bool = False,
+    hardware_profile: str = "nvidia",
 ) -> list[PreflightItem]:
     """Executa verificações unificadas pós-aplicação no Coolify distinguindo FAIL / MANUAL ACTION / HOST VALIDATION."""
     sch = schema or load_variables_schema(repo_root)
     app_def = app_defaults or load_application_defaults(repo_root)
     variables: dict[str, dict[str, Any]] = sch.get("variables") or {}
     policy: dict[str, Any] = dict(app_def.get("application_settings_policy") or {})
+    policy["docker_compose_location"] = "/compose.coolify.cpu.yml" if hardware_profile == "cpu" else "/compose.coolify.yml"
     unsupported = unsupported_app_fields or {}
 
     items: list[PreflightItem] = []
@@ -1424,12 +1497,44 @@ def run_coolify_preflight(
                 mandatory=False,
             )
         )
+    elif redact_logs is None:
+        items.append(
+            PreflightItem(
+                "NOT VERIFIED",
+                "Environment values in logs ocultos",
+                "redact_all_env_values_in_logs omitido pela API Coolify; confirme manualmente no painel.",
+            )
+        )
     else:
         items.append(
             PreflightItem(
                 "PASS" if redact_logs is True else "WARN",
                 "Environment values in logs ocultos",
                 f"redact_all_env_values_in_logs={redact_logs!r}",
+            )
+        )
+
+    fqdn_val = str(_extract_app_setting(application, "fqdn") or "").strip()
+    if fqdn_val:
+        if strict_https and fqdn_val.lower().startswith("http://"):
+            items.append(
+                PreflightItem("FAIL", "Domínio HTTPS no Coolify", f"fqdn={fqdn_val!r} usa http:// em produção.", mandatory=True)
+            )
+        else:
+            items.append(PreflightItem("PASS", "Domínio configurado no Coolify", f"fqdn={fqdn_val}"))
+    else:
+        items.append(
+            PreflightItem("NOT VERIFIED", "Domínio configurado no Coolify", "fqdn ausente da resposta da API; conferir proxy/domínio no painel.")
+        )
+
+    flash_val = str(readable_prod_values.get("OLLAMA_FLASH_ATTENTION") or "").strip()
+    if hardware_profile == "cpu" and flash_val == "1":
+        items.append(
+            PreflightItem(
+                "FAIL",
+                "Perfil de hardware Coolify (CPU)",
+                "OLLAMA_FLASH_ATTENTION='1' divergente do perfil CPU (esperado '0' com /compose.coolify.cpu.yml).",
+                mandatory=True,
             )
         )
 

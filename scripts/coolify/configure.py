@@ -11,6 +11,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from scripts.setup.adapters.coolify import (  # noqa: E402
+    RECONCILE_PARTIAL_FLAGS_MASKED,
     CoolifyClient,
     CoolifyClientError,
     apply_plan,
@@ -115,6 +116,7 @@ __all__ = [
     "CoolifyClientError",
     "EnvValidationError",
     "ExistingSecretMissingError",
+    "RECONCILE_PARTIAL_FLAGS_MASKED",
     "apply_plan",
     "build_env_bundle",
     "build_plan",

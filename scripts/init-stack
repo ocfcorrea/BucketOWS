@@ -15,6 +15,30 @@ LEGACY_SENTINEL="${STORAGE_ROOT}/.bucketows-storage-verified"
 
 echo "[BucketOWS Init] Verificando armazenamento persistente em '${STORAGE_ROOT}'..."
 
+case "${REQUIRE_DEDICATED_MOUNT}" in
+  true|false) ;;
+  *)
+    echo "ERRO CRÍTICO: REQUIRE_DEDICATED_MOUNT inválido ('${REQUIRE_DEDICATED_MOUNT}'); use 'true' ou 'false'." >&2
+    exit 1
+    ;;
+esac
+
+case "${MIN_FREE_SPACE_MB}" in
+  ''|*[!0-9]*)
+    echo "ERRO CRÍTICO: MIN_FREE_SPACE_MB deve ser um número inteiro positivo (recebido '${MIN_FREE_SPACE_MB}')." >&2
+    exit 1
+    ;;
+esac
+if [ "${MIN_FREE_SPACE_MB}" -lt 1 ]; then
+  echo "ERRO CRÍTICO: MIN_FREE_SPACE_MB deve ser >= 1 MB (recebido '${MIN_FREE_SPACE_MB}')." >&2
+  exit 1
+fi
+
+if [ -L "${STORAGE_ROOT}" ]; then
+  echo "ERRO CRÍTICO: '${STORAGE_ROOT}' é um link simbólico; montagem deve apontar diretamente para diretório físico." >&2
+  exit 1
+fi
+
 if [ ! -d "${STORAGE_ROOT}" ]; then
   echo "ERRO CRÍTICO: Diretório '${STORAGE_ROOT}' não existe no host." >&2
   echo "Crie e monte o armazenamento persistente configurado em STORAGE_HOST_ROOT antes de iniciar." >&2
@@ -43,21 +67,64 @@ if [ "${REQUIRE_DEDICATED_MOUNT}" = "true" ]; then
     exit 1
   fi
 
-  # 2. Exige arquivo sentinela de identidade criado previamente pelo proprietário no disco físico.
-  # NUNCA cria esse arquivo automaticamente durante o startup.
+  # 2. Exige arquivo sentinela de identidade íntegro (sem symlink, hardlink ou duplicidade)
+  if [ -L "${IDENTITY_FILE}" ] || [ -L "${LEGACY_SENTINEL}" ]; then
+    echo "ERRO CRÍTICO: Arquivo sentinela de identidade não pode ser link simbólico." >&2
+    exit 1
+  fi
+
   ACTUAL_ID=""
-  if [ -f "${IDENTITY_FILE}" ]; then
-    ACTUAL_ID="$(sed -n 's/^BUCKETOWS_STORAGE_ID=//p' "${IDENTITY_FILE}" | head -n 1 | tr -d '[:space:]')"
-    if [ -z "${ACTUAL_ID}" ]; then
+  LEGACY_ID=""
+  if [ -e "${IDENTITY_FILE}" ]; then
+    if [ ! -f "${IDENTITY_FILE}" ]; then
+      echo "ERRO CRÍTICO: '${IDENTITY_FILE}' existe, mas não é um arquivo regular." >&2
+      exit 1
+    fi
+    HLINK_CNT="$(stat -c '%h' "${IDENTITY_FILE}" 2>/dev/null || echo 1)"
+    if [ "${HLINK_CNT}" -gt 1 ]; then
+      echo "ERRO CRÍTICO: '${IDENTITY_FILE}' possui múltiplos hardlinks (${HLINK_CNT}); rejeitado por segurança." >&2
+      exit 1
+    fi
+    ID_LINES="$(grep -c '^BUCKETOWS_STORAGE_ID=' "${IDENTITY_FILE}" || true)"
+    if [ "${ID_LINES}" -eq 0 ]; then
       echo "ERRO CRÍTICO: '${IDENTITY_FILE}' existe, mas está vazio ou sem 'BUCKETOWS_STORAGE_ID='." >&2
       exit 1
     fi
-  elif [ -f "${LEGACY_SENTINEL}" ] && [ -s "${LEGACY_SENTINEL}" ]; then
-    ACTUAL_ID="$(head -n 1 "${LEGACY_SENTINEL}" | tr -d '[:space:]')"
-  else
+    if [ "${ID_LINES}" -gt 1 ]; then
+      echo "ERRO CRÍTICO: '${IDENTITY_FILE}' possui múltiplas entradas BUCKETOWS_STORAGE_ID (${ID_LINES}); identidade duplicada." >&2
+      exit 1
+    fi
+    ACTUAL_ID="$(sed -n 's/^BUCKETOWS_STORAGE_ID=//p' "${IDENTITY_FILE}" | head -n 1 | tr -d '\r\n')"
+    if [ -z "${ACTUAL_ID}" ] || printf '%s' "${ACTUAL_ID}" | grep -q '[[:space:]]'; then
+      echo "ERRO CRÍTICO: '${IDENTITY_FILE}' contém BUCKETOWS_STORAGE_ID vazio ou inválido." >&2
+      exit 1
+    fi
+  fi
+
+  if [ -e "${LEGACY_SENTINEL}" ]; then
+    if [ ! -f "${LEGACY_SENTINEL}" ] || [ ! -s "${LEGACY_SENTINEL}" ]; then
+      echo "ERRO CRÍTICO: Sentinela legada '${LEGACY_SENTINEL}' inválida ou vazia." >&2
+      exit 1
+    fi
+    LEGACY_HLINKS="$(stat -c '%h' "${LEGACY_SENTINEL}" 2>/dev/null || echo 1)"
+    if [ "${LEGACY_HLINKS}" -gt 1 ]; then
+      echo "ERRO CRÍTICO: '${LEGACY_SENTINEL}' possui múltiplos hardlinks; rejeitada." >&2
+      exit 1
+    fi
+    LEGACY_ID="$(head -n 1 "${LEGACY_SENTINEL}" | tr -d '[:space:]')"
+    if [ -n "${ACTUAL_ID}" ] && [ "${LEGACY_ID}" != "${ACTUAL_ID}" ]; then
+      echo "ERRO CRÍTICO: Identidade duplicada/divergente entre '${IDENTITY_FILE}' ('${ACTUAL_ID}') e '${LEGACY_SENTINEL}' ('${LEGACY_ID}')." >&2
+      exit 1
+    fi
+    if [ -z "${ACTUAL_ID}" ]; then
+      ACTUAL_ID="${LEGACY_ID}"
+    fi
+  fi
+
+  if [ -z "${ACTUAL_ID}" ]; then
     echo "ERRO CRÍTICO: Identidade do armazenamento físico ausente em '${IDENTITY_FILE}'." >&2
     echo "Procedimento obrigatório único no host antes do 1º deploy (ajuste o caminho de STORAGE_HOST_ROOT):" >&2
-    echo "  STORAGE_ID=\"bucketows-prod-\$(openssl rand -hex 8)\"; printf 'BUCKETOWS_STORAGE_ID=%s\n' \"\$STORAGE_ID\" > \"\${STORAGE_HOST_ROOT}/.bucketows-storage-identity\"" >&2
+    echo "  uv run python scripts/setup/cli.py storage --storage-root \"\${STORAGE_HOST_ROOT}\" --init-identity --authorize" >&2
     exit 1
   fi
 
@@ -108,13 +175,18 @@ clamav
 
 while IFS= read -r rel_dir; do
   [ -n "${rel_dir}" ] || continue
-  mkdir -p "${STORAGE_ROOT}/${rel_dir}"
+  target_sub="${STORAGE_ROOT}/${rel_dir}"
+  if [ -L "${target_sub}" ]; then
+    echo "ERRO CRÍTICO: Subdiretório '${target_sub}' é link simbólico proibido." >&2
+    exit 1
+  fi
+  mkdir -p "${target_sub}"
 done <<EOF
 ${ALL_REL_DIRS}
 EOF
 
-# Corrige propriedade e diretórios parcialmente criados por deploys interrompidos sem apagar dados existentes
-chown -R 10001:10001 \
+# Corrige propriedade sem seguir symlinks (-h/-P) e sem apagar dados preexistentes
+chown -RP 10001:10001 \
   "${STORAGE_ROOT}/database" \
   "${STORAGE_ROOT}/vault" \
   "${STORAGE_ROOT}/backups" \
@@ -124,10 +196,10 @@ chown -R 10001:10001 \
   "${STORAGE_ROOT}/models/embeddings" \
   "${STORAGE_ROOT}/models/ocr"
 
-chown -R 1000:1000 "${STORAGE_ROOT}/clamav"
+chown -RP 1000:1000 "${STORAGE_ROOT}/clamav"
 
-# Permissões restritivas apenas em diretórios (preserva modos de arquivos de dados existentes, sem chmod 777)
-find \
+# Permissões restritivas apenas em diretórios reais (preserva dados existentes, sem seguir symlinks)
+find -P \
   "${STORAGE_ROOT}/database" \
   "${STORAGE_ROOT}/vault" \
   "${STORAGE_ROOT}/backups" \
@@ -142,9 +214,10 @@ find \
 chmod 755 "${STORAGE_ROOT}/models"
 chmod 750 "${STORAGE_ROOT}/models/ollama"
 
-# 4. Pós-condições obrigatórias (FIX-04): existência, propriedade UID:GID, modo restritivo e escrita efetiva
+# 4. Pós-condições obrigatórias: existência, propriedade UID:GID, modo restritivo e escrita como consumidor real
+CURRENT_UID="$(id -u)"
 IS_ROOT="false"
-if [ "$(id -u)" -eq 0 ]; then
+if [ "${CURRENT_UID}" -eq 0 ]; then
   IS_ROOT="true"
 fi
 
@@ -152,8 +225,8 @@ verify_dir_contract() {
   target_dir="$1"
   expected_owner="$2"
   expected_mode="$3"
-  if [ ! -d "${target_dir}" ]; then
-    echo "ERRO CRÍTICO: Diretório obrigatório não encontrado após inicialização: '${target_dir}'." >&2
+  if [ -L "${target_dir}" ] || [ ! -d "${target_dir}" ]; then
+    echo "ERRO CRÍTICO: Diretório obrigatório ausente ou é link simbólico: '${target_dir}'." >&2
     exit 1
   fi
   if [ "${IS_ROOT}" = "true" ]; then
@@ -178,42 +251,65 @@ ${BUCKETOWS_REL_DIRS}
 EOF
 verify_dir_contract "${STORAGE_ROOT}/clamav" "1000:1000" "750"
 
-if [ ! -d "${STORAGE_ROOT}/models/ollama" ] || [ ! -w "${STORAGE_ROOT}/models/ollama" ]; then
-  echo "ERRO CRÍTICO: Diretório '${STORAGE_ROOT}/models/ollama' ausente ou sem permissão de escrita." >&2
+if [ -L "${STORAGE_ROOT}/models/ollama" ] || [ ! -d "${STORAGE_ROOT}/models/ollama" ] || [ ! -w "${STORAGE_ROOT}/models/ollama" ]; then
+  echo "ERRO CRÍTICO: Diretório '${STORAGE_ROOT}/models/ollama' ausente, symlink ou sem permissão de escrita." >&2
   exit 1
 fi
 
 verify_uid_rw() {
   target_user="$1"
-  target_dir="$2"
-  probe_name=".bucketows-write-check.$$"
-  if [ "${IS_ROOT}" = "true" ] && id "${target_user}" >/dev/null 2>&1; then
-    # Executa a partir do próprio diretório-alvo já montado para não depender de travessia da raiz (/storage-root 700)
+  expected_uid="$2"
+  expected_gid="$3"
+  target_dir="$4"
+
+  if [ "${IS_ROOT}" = "true" ]; then
+    if ! id "${target_user}" >/dev/null 2>&1; then
+      echo "ERRO CRÍTICO: Usuário obrigatório '${target_user}' ausente no contêiner inicializador; fallback para root é proibido." >&2
+      exit 1
+    fi
+    resolved_uid="$(id -u "${target_user}")"
+    resolved_gid="$(id -g "${target_user}")"
+    if [ "${resolved_uid}" != "${expected_uid}" ] || [ "${resolved_gid}" != "${expected_gid}" ]; then
+      echo "ERRO CRÍTICO: UID:GID de '${target_user}' (${resolved_uid}:${resolved_gid}) diverge de ${expected_uid}:${expected_gid}." >&2
+      exit 1
+    fi
     if ! (
       cd "${target_dir}" &&
-      su -s /bin/sh "${target_user}" -c 'touch "$1" && test -r "$1" && test -w "$1" && rm -f "$1"' -- sh "${probe_name}"
+      BKT_PROBE_UID="${expected_uid}" BKT_PROBE_GID="${expected_gid}" \
+      su -s /bin/sh "${target_user}" -c '
+        test "$(id -u)" = "${BKT_PROBE_UID}" || exit 91
+        test "$(id -g)" = "${BKT_PROBE_GID}" || exit 92
+        probe="$(mktemp ".bucketows-probe.XXXXXX")" || exit 93
+        printf "ok" > "$probe" && test -r "$probe" && test -w "$probe"
+        rc=$?
+        rm -f "$probe"
+        exit $rc
+      '
     ); then
-      echo "ERRO CRÍTICO: Usuário '${target_user}' não possui permissão efetiva de leitura/escrita em '${target_dir}'." >&2
-      rm -f "${target_dir}/${probe_name}" >/dev/null 2>&1 || true
+      echo "ERRO CRÍTICO: Usuário '${target_user}' (UID ${expected_uid}:${expected_gid}) sem escrita efetiva em '${target_dir}'." >&2
       exit 1
     fi
   else
+    if [ "${CURRENT_UID}" != "${expected_uid}" ]; then
+      echo "ERRO CRÍTICO: Execução não-root em UID ${CURRENT_UID} não comprova escrita para UID ${expected_uid} em '${target_dir}'." >&2
+      exit 1
+    fi
     if ! (
       cd "${target_dir}" &&
-      touch "${probe_name}" && test -r "${probe_name}" && test -w "${probe_name}" && rm -f "${probe_name}"
+      probe="$(mktemp ".bucketows-probe.XXXXXX")" &&
+      printf "ok" > "${probe}" && test -r "${probe}" && test -w "${probe}" && rm -f "${probe}"
     ); then
-      echo "ERRO CRÍTICO: Sem permissão efetiva de leitura/escrita em '${target_dir}'." >&2
-      rm -f "${target_dir}/${probe_name}" >/dev/null 2>&1 || true
+      echo "ERRO CRÍTICO: Sem permissão efetiva de leitura/escrita para UID ${expected_uid} em '${target_dir}'." >&2
       exit 1
     fi
   fi
 }
 
-verify_uid_rw "bucketows" "${STORAGE_ROOT}/database"
-verify_uid_rw "bucketows" "${STORAGE_ROOT}/vault/originals"
-verify_uid_rw "bucketows" "${STORAGE_ROOT}/models/whisper"
-verify_uid_rw "bucketows" "${STORAGE_ROOT}/backups/manifests"
-verify_uid_rw "bucketows" "${STORAGE_ROOT}/logs"
-verify_uid_rw "clamav" "${STORAGE_ROOT}/clamav"
+verify_uid_rw "bucketows" "10001" "10001" "${STORAGE_ROOT}/database"
+verify_uid_rw "bucketows" "10001" "10001" "${STORAGE_ROOT}/vault/originals"
+verify_uid_rw "bucketows" "10001" "10001" "${STORAGE_ROOT}/models/whisper"
+verify_uid_rw "bucketows" "10001" "10001" "${STORAGE_ROOT}/backups/manifests"
+verify_uid_rw "bucketows" "10001" "10001" "${STORAGE_ROOT}/logs"
+verify_uid_rw "clamav" "1000" "1000" "${STORAGE_ROOT}/clamav"
 
 echo "[BucketOWS Init] Armazenamento '${STORAGE_ROOT}' validado (livre=${AVAIL_MB} MB, UID 10001 e UID 1000 verificados)."

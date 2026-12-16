@@ -88,9 +88,13 @@ def generate_all_independent_secrets(
     preserved: list[str] = []
 
     for name in INDEPENDENT_CREDENTIAL_NAMES:
-        cur = existing.get(name, "").strip()
-        if preserve_existing and cur:
-            result[name] = cur
+        raw_cur = existing.get(name, "")
+        if preserve_existing and raw_cur != "":
+            if raw_cur != raw_cur.strip():
+                raise ValueError(
+                    f"Segredo '{name}' contém espaços em branco nas extremidades; rejeitado para evitar modificação silenciosa."
+                )
+            result[name] = raw_cur
             preserved.append(name)
         else:
             result[name] = generate_independent_secret(used_values)
@@ -142,15 +146,30 @@ def mask_secret_value(name: str, value: str | None, schema: dict[str, Any]) -> s
 
 
 def manual_generation_snippet() -> str:
-    """Retorna procedimento manual seguro gerando os 11 segredos independentes."""
+    """Retorna procedimento manual seguro (sem duplicar chaves, modo 0600 pré-escrita e sem eco em stdout)."""
+    keys_space = " ".join(INDEPENDENT_CREDENTIAL_NAMES)
+    keys_regex = "|".join(INDEPENDENT_CREDENTIAL_NAMES)
     return "\n".join(
         [
-            "# Alternativa OpenSSL (gera 11 valores distintos — NUNCA reutilize o mesmo valor):",
-            "for var in " + " ".join(INDEPENDENT_CREDENTIAL_NAMES) + "; do",
-            '  printf "%s=%s\\n" "$var" "$(openssl rand -hex 32)"',
+            "# Procedimento manual seguro (não sobrescreve instalação existente, cria modo 0600 antes de gravar, sem duplicatas e sem imprimir segredos):",
+            "set -euo pipefail",
+            "mkdir -p deploy/private",
+            'TARGET_ENV="deploy/private/.env"',
+            'test ! -e "$TARGET_ENV" || { echo "ERRO: $TARGET_ENV já existe; não sobrescrever." >&2; exit 1; }',
+            'TMP_ENV="$(mktemp deploy/private/.env.tmp.XXXXXX)"',
+            'trap \'rm -f "$TMP_ENV"\' EXIT',
+            'chmod 600 "$TMP_ENV"',
+            f'grep -Ev \'^({keys_regex})=\' .env.example > "$TMP_ENV"',
+            f"for var in {keys_space}; do",
+            '  printf \'%s=%s\\n\' "$var" "$(openssl rand -hex 32)" >> "$TMP_ENV"',
             "done",
+            'mv -n "$TMP_ENV" "$TARGET_ENV"',
+            "trap - EXIT",
+            'echo "[OK] $TARGET_ENV criado com modo 0600 (11 segredos independentes sem duplicação)."',
             "",
-            "# Alternativa Python 3 pura (sem dependências extras):",
-            'python3 -c \'import secrets; keys=' + repr(list(INDEPENDENT_CREDENTIAL_NAMES)) + '; print("\\n".join(f"{k}={secrets.token_hex(32)}" for k in keys))\'',
+            "# Alternativa Python 3 pura (substituindo o bloco openssl caso openssl não esteja instalado):",
+            "# python3 -c 'import secrets; keys="
+            + repr(list(INDEPENDENT_CREDENTIAL_NAMES))
+            + "; print(\"\\n\".join(f\"{k}={secrets.token_hex(32)}\" for k in keys))' >> \"$TMP_ENV\"",
         ]
     )

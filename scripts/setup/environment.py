@@ -343,7 +343,15 @@ def build_env_bundle(
     return bundle, metadata
 
 
-def format_env_value(value: str, *, allow_multiline: bool = False) -> str:
+def format_env_value(
+    value: str,
+    *,
+    allow_multiline: bool = False,
+    target_format: str = "compose",
+) -> str:
+    """Formata valor para `.env` Docker Compose (`$$` literal) ou Coolify Developer View (`target_format='coolify'`)."""
+    if target_format not in ("compose", "coolify"):
+        raise ValueError(f"target_format inválido: {target_format!r}. Use 'compose' ou 'coolify'.")
     if "\n" in value or "\r" in value:
         if not allow_multiline:
             raise EnvValidationError("Valor multiline não é compatível com formato single-line.")
@@ -359,6 +367,9 @@ def format_env_value(value: str, *, allow_multiline: bool = False) -> str:
         .replace("\n", "\\n")
         .replace("\t", "\\t")
     )
+    if target_format == "compose":
+        # Docker Compose interpola $VAR / ${VAR} mesmo dentro de aspas duplas; `$$` preserva '$' literal.
+        escaped = escaped.replace("$", "$$")
     return f'"{escaped}"'
 
 
@@ -367,8 +378,9 @@ def format_dotenv_file(
     schema: dict[str, Any] | None = None,
     *,
     include_empty_optional: bool = True,
+    preserve_unknown: dict[str, str] | None = None,
 ) -> str:
-    """Renderiza arquivo `.env` padrão para Docker Compose (portável, sem diretivas proprietárias)."""
+    """Renderiza arquivo `.env` padrão para Docker Compose preservando variáveis extras desconhecidas."""
     sch = schema or load_variables_schema()
     variables: dict[str, dict[str, Any]] = sch.get("variables") or {}
 
@@ -394,24 +406,87 @@ def format_dotenv_file(
                 lines.append("")
             lines.append(f"# === {label} ===")
             last_category = cat
-        lines.append(f"{name}={format_env_value(val)}")
+        lines.append(
+            f"{name}={format_env_value(val, allow_multiline=bool(spec.get('is_multiline', False)), target_format='compose')}"
+        )
+
+    unknown_items = [
+        (k, v)
+        for k, v in (preserve_unknown or {}).items()
+        if k not in variables and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", k)
+    ]
+    if unknown_items:
+        lines.append("")
+        lines.append("# === Variáveis Adicionais Preservadas ===")
+        for k, v in unknown_items:
+            lines.append(f"{k}={format_env_value(str(v), target_format='compose')}")
 
     lines.append("")
     return "\n".join(lines)
 
 
-def _apply_windows_owner_acl(target: Path) -> None:
-    """Restringe DACL NTFS no Windows para o usuário atual (remove herança permissiva)."""
-    icacls = shutil.which("icacls")
-    if not icacls:
-        raise PermissionError(
-            "Não foi possível restringir ACLs do arquivo no Windows: utilitário 'icacls' indisponível."
-        )
+def _resolve_windows_account() -> str:
+    whoami = shutil.which("whoami")
+    if whoami:
+        proc = subprocess.run([whoami], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
     principal = os.environ.get("USERNAME", "").strip()
     domain = os.environ.get("USERDOMAIN", "").strip()
     account = f"{domain}\\{principal}" if domain and principal else principal
     if not account:
         raise PermissionError("Não foi possível identificar o usuário proprietário para ACL no Windows.")
+    return account
+
+
+def _verify_windows_owner_acl(target: Path, expected_account: str) -> None:
+    icacls = shutil.which("icacls")
+    if not icacls:
+        raise PermissionError("Utilitário 'icacls' indisponível para verificar ACL no Windows.")
+    proc = subprocess.run(
+        [icacls, str(target)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise PermissionError(f"Falha ao inspecionar ACL de '{target}' via icacls (código {proc.returncode}).")
+
+    target_str = str(target)
+    owner_ok = False
+    forbidden_principals = ("everyone", "todos", "builtin\\users", "nt authority\\authenticated users", "usuários")
+    for raw_ln in proc.stdout.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ln.lower().startswith(target_str.lower()):
+            entry = ln[len(target_str) :].strip()
+        elif ":" in ln and "(" in ln:
+            entry = ln
+        else:
+            continue
+        lowered = entry.lower()
+        if any(fp in lowered for fp in forbidden_principals):
+            raise PermissionError(f"Arquivo '{target}' mantém ACE permissiva inesperada ({entry!r}).")
+        if expected_account.lower() in lowered and "(f)" in lowered:
+            owner_ok = True
+    if not owner_ok:
+        raise PermissionError(
+            f"Não foi possível confirmar DACL restritiva ao proprietário '{expected_account}' em '{target}' "
+            "(sistema de arquivos sem suporte a ACL NTFS?)."
+        )
+
+
+def _apply_windows_owner_acl(target: Path) -> str:
+    """Restringe DACL NTFS no Windows para o usuário atual (remove herança permissiva) e valida efetividade."""
+    icacls = shutil.which("icacls")
+    if not icacls:
+        raise PermissionError(
+            "Não foi possível restringir ACLs do arquivo no Windows: utilitário 'icacls' indisponível."
+        )
+    account = _resolve_windows_account()
     proc = subprocess.run(
         [icacls, str(target), "/inheritance:r", "/grant:r", f"{account}:(F)"],
         capture_output=True,
@@ -424,12 +499,31 @@ def _apply_windows_owner_acl(target: Path) -> None:
         raise PermissionError(
             f"Falha ao restringir ACL do arquivo protegido '{target}' via icacls (código {proc.returncode})."
         )
+    _verify_windows_owner_acl(target, account)
+    return account
+
+
+def _ensure_safe_secret_destination(path: Path) -> None:
+    """Rejeita links simbólicos e pastas rastreadas óbvias de código-fonte/docs."""
+    if path.is_symlink():
+        raise PermissionError(f"Destino '{path}' é link simbólico; gravação de segredos recusada.")
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+    target_abs = os.path.abspath(os.path.normpath(str(path)))
+    try:
+        rel = os.path.relpath(target_abs, repo_root)
+    except ValueError:
+        return
+    if not rel.startswith("..") and rel != ".":
+        top = rel.replace("\\", "/").split("/", 1)[0].lower()
+        if top in ("api", "open_notebook", "commands", "frontend", "docs", "scripts"):
+            raise PermissionError(
+                f"Destino inseguro '{path}': nunca grave segredos dentro de diretórios rastreados ({top}/). Use deploy/private/."
+            )
 
 
 def write_protected_env_file(path: Path, content: str, *, overwrite: bool = False) -> None:
-    """Grava arquivo sensível em temporário pré-restrito (`0600` POSIX / ACL Windows) no mesmo diretório com troca atômica."""
-    if path.is_symlink():
-        raise PermissionError(f"Destino '{path}' é link simbólico; gravação de segredos recusada.")
+    """Grava arquivo sensível em temporário pré-restrito (`0600` POSIX / ACL Windows pré-escrita) com troca atômica."""
+    _ensure_safe_secret_destination(path)
     if path.exists() and not overwrite:
         raise FileExistsError(
             f"Arquivo '{path}' já existe. Use --force (ou modo update/recover no mesmo destino) para evitar sobrescrita acidental."
@@ -440,17 +534,24 @@ def write_protected_env_file(path: Path, content: str, *, overwrite: bool = Fals
         raise PermissionError(f"Diretório pai '{path.parent}' é link simbólico; gravação recusada.")
 
     tmp_path = path.parent / f".{path.name}.tmp.{secrets.token_hex(8)}"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    flags_create = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd: int | None = None
+    win_account: str | None = None
     try:
-        fd = os.open(str(tmp_path), flags, 0o600)
+        fd = os.open(str(tmp_path), flags_create, 0o600)
         if os.name == "posix":
             os.chmod(tmp_path, 0o600)
-            actual_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+            actual_mode = stat.S_IMODE(tmp_path.lstat().st_mode)
             if actual_mode & 0o077:
                 raise PermissionError(
                     f"Não foi possível garantir modo 0600 antes da escrita em '{tmp_path}' (atual={oct(actual_mode)})."
                 )
+        elif os.name == "nt":
+            os.close(fd)
+            fd = None
+            win_account = _apply_windows_owner_acl(tmp_path)
+            flags_reopen = os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(tmp_path), flags_reopen, 0o600)
 
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fd = None
@@ -460,28 +561,40 @@ def write_protected_env_file(path: Path, content: str, *, overwrite: bool = Fals
 
         if os.name == "posix":
             os.chmod(tmp_path, 0o600)
-            post_mode = stat.S_IMODE(tmp_path.stat().st_mode)
+            post_mode = stat.S_IMODE(tmp_path.lstat().st_mode)
             if post_mode & 0o077:
                 raise PermissionError(
                     f"Falha ao verificar proteção 0600 no arquivo temporário '{tmp_path}' (atual={oct(post_mode)})."
                 )
-        elif os.name == "nt":
-            _apply_windows_owner_acl(tmp_path)
+        elif os.name == "nt" and win_account is not None:
+            _verify_windows_owner_acl(tmp_path, win_account)
 
         if path.is_symlink():
             raise PermissionError(f"Destino '{path}' tornou-se link simbólico durante a gravação.")
-        if path.exists() and not overwrite:
-            raise FileExistsError(f"Destino '{path}' foi criado concorrentemente durante a gravação.")
 
-        os.replace(str(tmp_path), str(path))
+        if overwrite:
+            os.replace(str(tmp_path), str(path))
+        else:
+            try:
+                os.link(str(tmp_path), str(path))
+            except FileExistsError:
+                raise FileExistsError(f"Destino '{path}' foi criado concorrentemente durante a gravação.") from None
+            except OSError:
+                if path.exists():
+                    raise FileExistsError(f"Destino '{path}' já existe.") from None
+                os.replace(str(tmp_path), str(path))
+            else:
+                tmp_path.unlink(missing_ok=True)
 
         if os.name == "posix":
             os.chmod(path, 0o600)
-            final_mode = stat.S_IMODE(path.stat().st_mode)
+            final_mode = stat.S_IMODE(path.lstat().st_mode)
             if final_mode & 0o077:
                 raise PermissionError(
                     f"Arquivo final '{path}' ficou com permissões permissivas ({oct(final_mode)})."
                 )
+        elif os.name == "nt" and win_account is not None:
+            _verify_windows_owner_acl(path, win_account)
     except BaseException:
         if fd is not None:
             try:
@@ -495,9 +608,25 @@ def write_protected_env_file(path: Path, content: str, *, overwrite: bool = Fals
         raise
 
 
-def load_env_or_json(path: Path) -> dict[str, str]:
-    if not path.is_file():
+def validate_imported_file_protection(path: Path) -> None:
+    """Valida segurança básica de arquivos locais importados (recusa symlink e alerta permissões amplas em POSIX)."""
+    if path.is_symlink():
+        raise PermissionError(f"Arquivo de entrada '{path}' é link simbólico; leitura recusada por segurança.")
+    if os.name == "posix":
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        if mode & 0o077:
+            raise PermissionError(
+                f"Arquivo '{path}' possui permissões permissivas ({oct(mode)}); restrinja para 0600 antes de importar."
+            )
+
+
+def load_env_or_json(path: Path, *, check_permissions: bool = False) -> dict[str, str]:
+    if not path.is_file() or path.is_symlink():
+        if path.is_symlink():
+            raise PermissionError(f"Arquivo '{path}' é link simbólico; leitura recusada.")
         raise FileNotFoundError(f"Arquivo de configuração local não encontrado: {path}")
+    if check_permissions:
+        validate_imported_file_protection(path)
     if path.suffix.lower() == ".json":
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):

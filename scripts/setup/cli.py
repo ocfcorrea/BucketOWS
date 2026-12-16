@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -34,7 +35,11 @@ from scripts.setup.environment import (  # noqa: E402
     validate_env_bundle,
     write_protected_env_file,
 )
-from scripts.setup.preflight import format_preflight_report  # noqa: E402
+from scripts.setup.preflight import (  # noqa: E402
+    VALID_VALIDATION_SCOPES,
+    classify_preflight_result,
+    format_preflight_report,
+)
 from scripts.setup.schema import (  # noqa: E402
     load_application_defaults,
     load_variables_schema,
@@ -124,16 +129,23 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 def _cmd_storage(args: argparse.Namespace) -> int:
     root = Path(args.storage_root)
-    insp = inspect_storage(root)
-    print(f"Diretório: {insp.path} (existe={insp.exists}, gravável={insp.writable}, livre={insp.free_mb} MB)")
+    insp = inspect_storage(root, expected_id=getattr(args, "storage_id", None))
+    print(f"Diretório: {insp.path} (existe={insp.exists}, symlink={insp.is_symlink}, gravável={insp.writable}, livre={insp.free_mb} MB)")
     print(f"Montagem: {insp.mount_detail}")
-    print(f"Identidade atual (.bucketows-storage-identity): {insp.identity_id or '<ausente>'}")
+    print(f"Identidade (.bucketows-storage-identity): status={insp.identity_status}, id={insp.identity_id or '<ausente>'} — {insp.identity_detail}")
 
     if args.init_identity:
         if not args.authorize:
             print("ERRO: passe --authorize para autorizar explicitamente a criação de .bucketows-storage-identity.", file=sys.stderr)
             return 1
-        sid, created = create_storage_identity(root, storage_id=args.storage_id, authorize_create=True)
+        sid, created = create_storage_identity(
+            root,
+            storage_id=args.storage_id,
+            authorize_create=True,
+            confirm_target_host=True,
+            require_dedicated_mount=bool(getattr(args, "require_dedicated_mount", False)),
+            min_free_space_mb=int(getattr(args, "min_free_space_mb", 0) or 0),
+        )
         action = "criada" if created else "preservada (já existia)"
         print(f"[OK] Identidade {action}: EXPECTED_STORAGE_ID={sid}")
     return 0
@@ -172,6 +184,27 @@ def _cmd_generate(args: argparse.Namespace) -> int:
         overrides.setdefault("APP_ENV", "development")
         overrides.setdefault("COOKIE_SECURE", "false")
         overrides.setdefault("REQUIRE_DEDICATED_MOUNT", "false")
+    else:
+        # Invariante STAB-19: --target production nunca pode importar políticas rebaixadas de dev
+        imp_env = (existing.get("APP_ENV") or "").strip().lower()
+        if imp_env and imp_env not in ("production", "prod", "staging"):
+            print(
+                f"ERRO: Configuração importada contém APP_ENV={imp_env!r}, incompatível com --target production.",
+                file=sys.stderr,
+            )
+            return 1
+        for guard_key, guard_expected in (
+            ("COOKIE_SECURE", "true"),
+            ("REQUIRE_DEDICATED_MOUNT", "true"),
+            ("CLAMAV_REQUIRED", "true"),
+        ):
+            imp_val = (existing.get(guard_key) or "").strip().lower()
+            if imp_val and imp_val != guard_expected:
+                print(
+                    f"ERRO: Configuração importada contém {guard_key}={imp_val!r} incompatível com --target production (exigido {guard_expected!r}).",
+                    file=sys.stderr,
+                )
+                return 1
 
     bundle, meta, env_text = generate_compose_env(
         mode=args.mode,
@@ -232,16 +265,25 @@ def _cmd_generate(args: argparse.Namespace) -> int:
             hardware_profile=hardware,
             expose_localhost=bool(getattr(args, "expose_localhost", False)),
         )
-        print("\nComandos Docker Compose recomendados:")
+        print("\nComandos Docker Compose recomendados (Bash):")
         print(f"  Validar: {cmds['validate']}")
         print(f"  Subir:   {cmds['up']}")
         print(f"  Status:  {cmds['ps']}")
+        print("Comandos PowerShell:")
+        print(f"  Validar: {cmds['powershell']['validate']}")
+        print(f"  Subir:   {cmds['powershell']['up']}")
     return 0
 
 
 def _cmd_preflight(args: argparse.Namespace) -> int:
     env_path = Path(args.env_file)
     values = load_env_or_json(env_path)
+    scope = getattr(args, "validation_scope", "configuration") or "configuration"
+    require_host = bool(getattr(args, "require_host_ready", False))
+    remote_probe = None
+    probe_file = getattr(args, "remote_probe_file", None)
+    if probe_file:
+        remote_probe = json.loads(Path(probe_file).read_text(encoding="utf-8"))
     items = run_docker_compose_preflight(
         values=values,
         env_file=env_path,
@@ -250,8 +292,36 @@ def _cmd_preflight(args: argparse.Namespace) -> int:
         expose_localhost=bool(args.expose_localhost),
         repo_root=REPO_ROOT,
         run_docker_config=bool(args.check_docker_config),
+        validation_scope=scope,
+        remote_host_probe=remote_probe,
     )
-    report, code = format_preflight_report(items, title="BUCKETOWS — PREFLIGHT DOCKER COMPOSE")
+    if bool(getattr(args, "json_output", False)):
+        summary = classify_preflight_result(
+            items,
+            validation_scope=scope,
+            require_host_ready=require_host,
+        )
+        payload = {
+            **summary,
+            "items": [
+                {
+                    "status": it.status,
+                    "label": it.label,
+                    "detail": it.detail,
+                    "mandatory": it.mandatory,
+                    "scope": it.scope,
+                }
+                for it in items
+            ],
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return int(summary["exit_code"])
+    report, code = format_preflight_report(
+        items,
+        title="BUCKETOWS — PREFLIGHT DOCKER COMPOSE",
+        validation_scope=scope,
+        require_host_ready=require_host,
+    )
     print(report)
     return code
 
@@ -273,6 +343,7 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
         app = resolve_application(client, app_uuid=args.app_uuid, app_name=args.app_name)
         envs = client.list_envs(str(app["uuid"]))
 
+        hw_profile = getattr(args, "hardware", "nvidia") or "nvidia"
         if args.coolify_action == "verify":
             items = run_coolify_preflight(
                 application=app,
@@ -280,6 +351,7 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
                 schema=schema,
                 app_defaults=app_defaults,
                 repo_root=REPO_ROOT,
+                hardware_profile=hw_profile,
             )
             report, code = format_preflight_report(items, title="BUCKETOWS — COOLIFY PREFLIGHT")
             print(report)
@@ -296,6 +368,7 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
             allow_generate_missing_secrets_on_update=bool(getattr(args, "generate_missing", False)),
             recover_empty_secrets=bool(getattr(args, "recover_empty_secrets", False)),
             adopt_existing=bool(getattr(args, "adopt_existing_app", False)),
+            hardware_profile=hw_profile,
         )
         print(format_plan_summary(plan, schema))
         if plan.validation_errors or plan.preview_violations:
@@ -319,13 +392,19 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
                         return 1
                     backup_target = _prompt(
                         "Arquivo protegido para salvar cópia local dos novos segredos ANTES de aplicar no Coolify",
-                        ".coolify.generated.env",
+                        "deploy/private/.coolify.generated.env",
                     )
-                backup_map = dict(local_import)
+                backup_path = Path(backup_target)
+                backup_map: dict[str, str] = {}
+                if backup_path.is_file() and bool(getattr(args, "force", False)):
+                    # Preserva segredos anteriores completos em arquivo existente sem truncar para subconjunto novo
+                    backup_map.update(load_env_or_json(backup_path))
+                backup_map.update(plan.resolved_known_values)
+                backup_map.update(local_import)
                 backup_map.update(overrides)
                 backup_map.update(plan.newly_generated_secrets)
                 write_protected_env_file(
-                    Path(backup_target),
+                    backup_path,
                     format_dotenv_file(backup_map, schema=schema),
                     overwrite=bool(getattr(args, "force", False)),
                 )
@@ -359,6 +438,7 @@ def _cmd_coolify(args: argparse.Namespace) -> int:
             repo_root=REPO_ROOT,
             unsupported_app_fields=plan.unsupported_app_fields,
             adopt_existing=bool(getattr(args, "adopt_existing_app", False)),
+            hardware_profile=hw_profile,
         )
         report, code = format_preflight_report(items, title="BUCKETOWS — COOLIFY PREFLIGHT")
         print(report)
@@ -425,10 +505,14 @@ def run_interactive_wizard() -> int:
                 hardware=hardware,
                 expose_localhost=False,
                 check_docker_config=False,
+                validation_scope="configuration",
+                require_host_ready=False,
+                remote_probe_file=None,
+                json_output=False,
             )
         )
 
-    default_out = ".coolify.local.env" if adapter == "coolify" else ".env"
+    default_out = "deploy/private/.coolify.local.env" if adapter == "coolify" else "deploy/private/.env"
     out_file = _prompt(t["ask_output"], default_out)
     existing_cfg = _prompt("Importar arquivo existente (opcional, Enter para pular)") if op in ("recover", "update") else ""
     return _cmd_generate(
@@ -482,10 +566,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("manual-secrets", help="Exibe comando seguro para gerar os 11 segredos independentes manualmente.")
 
     st = sub.add_parser("storage", help="Inspeciona e opcionalmente prepara .bucketows-storage-identity no host.")
-    st.add_argument("--storage-root", required=True, help="Caminho raiz do armazenamento no host.")
+    st.add_argument("--storage-root", required=True, help="Caminho raiz absoluto do armazenamento no host.")
     st.add_argument("--init-identity", action="store_true", help="Cria .bucketows-storage-identity se ausente.")
     st.add_argument("--storage-id", help="Valor opcional para BUCKETOWS_STORAGE_ID.")
     st.add_argument("--authorize", action="store_true", help="Autorização explícita para gravar identidade no disco.")
+    st.add_argument("--require-dedicated-mount", action="store_true", help="Exige confirmação prévia de mountpoint dedicado em /proc/self/mountinfo.")
+    st.add_argument("--min-free-space-mb", type=int, default=0, help="Espaço livre mínimo exigido antes de criar sentinela.")
 
     gen = sub.add_parser("generate", help="Gera arquivo .env (Docker Compose) ou bloco Developer View (Coolify).")
     gen.add_argument("--adapter", choices=["compose", "coolify"], default="compose")
@@ -506,7 +592,20 @@ def main(argv: list[str] | None = None) -> int:
     pf.add_argument("--target", choices=["production", "development"], default="production")
     pf.add_argument("--hardware", choices=["cpu", "nvidia"], default="cpu")
     pf.add_argument("--expose-localhost", action="store_true")
-    pf.add_argument("--check-docker-config", action="store_true", help="Executa `docker compose --env-file ... config --quiet`.")
+    pf.add_argument("--check-docker-config", action="store_true", help="Executa `docker compose --env-file ... config`.")
+    pf.add_argument(
+        "--validation-scope",
+        choices=list(VALID_VALIDATION_SCOPES),
+        default="configuration",
+        help="Escopo: 'configuration' (administrativo/CI), 'local-host' (servidor destino) ou 'remote-host'.",
+    )
+    pf.add_argument(
+        "--require-host-ready",
+        action="store_true",
+        help="Retorna código 3 se a aprovação física do host não puder ser comprovada neste escopo.",
+    )
+    pf.add_argument("--remote-probe-file", help="Arquivo JSON autorizado com inspeção do host remoto (para --validation-scope remote-host).")
+    pf.add_argument("--json", dest="json_output", action="store_true", help="Emite veredito e itens estruturados em JSON.")
 
     co = sub.add_parser("coolify", help="Adaptador opcional para API oficial do Coolify.")
     co.add_argument("coolify_action", choices=["plan", "apply", "verify"])
@@ -517,6 +616,7 @@ def main(argv: list[str] | None = None) -> int:
     co.add_argument("--allow-insecure-http", action="store_true", help="Descontinuado para API autenticada (use HTTPS ou Developer View local).")
     co.add_argument("--ca-bundle")
     co.add_argument("--mode", choices=["new", "recover", "update"], default="recover")
+    co.add_argument("--hardware", choices=["cpu", "nvidia"], default="nvidia", help="Perfil no Coolify: 'cpu' (/compose.coolify.cpu.yml) ou 'nvidia' (/compose.coolify.yml).")
     co.add_argument("--dry-run", action="store_true")
     co.add_argument("--yes", action="store_true")
     co.add_argument("--force", action="store_true", help="Autoriza sobrescrever --save-generated-secrets se já existir.")

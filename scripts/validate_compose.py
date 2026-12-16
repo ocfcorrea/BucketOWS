@@ -118,6 +118,14 @@ def _env_to_dict(env_spec: Any) -> dict[str, str]:
     return out
 
 
+def _service_has_nvidia(svc_cfg: dict[str, Any]) -> bool:
+    deploy = svc_cfg.get("deploy") or {}
+    resources = deploy.get("resources") or {}
+    reservations = resources.get("reservations") or {}
+    devices = reservations.get("devices") or []
+    return any(isinstance(d, dict) and d.get("driver") == "nvidia" for d in devices)
+
+
 def is_forbidden_runtime_source_mount(vol_src: str) -> bool:
     """Detecta bind mounts de código-fonte/scripts do checkout normalizando separadores e componentes."""
     cleaned = vol_src.strip().replace("\\", "/")
@@ -285,6 +293,51 @@ def validate_compose_equivalence(
         if "nvidia" in cpu_raw.lower():
             errors.append("compose.production.cpu.yml não pode conter reservas de GPU NVIDIA.")
 
+    # Confirma equivalência 1:1 entre compose.production.yml e compose.coolify.cpu.yml (sem GPU)
+    coolify_cpu_path = production_path.parent / "compose.coolify.cpu.yml"
+    if coolify_cpu_path.exists():
+        cool_cpu = parse_strict_yaml(coolify_cpu_path)
+        if prod.get("networks") != cool_cpu.get("networks"):
+            errors.append("Definição de redes em compose.coolify.cpu.yml diverge de compose.production.yml.")
+        raw_prod_services = prod.get("services") or {}
+        cool_cpu_services = cool_cpu.get("services") or {}
+        if set(raw_prod_services.keys()) != set(cool_cpu_services.keys()):
+            errors.append("Conjunto de serviços em compose.coolify.cpu.yml diverge de compose.production.yml.")
+        else:
+            for svc_name in sorted(raw_prod_services):
+                p_svc = copy.deepcopy(raw_prod_services[svc_name])
+                c_svc = copy.deepcopy(cool_cpu_services[svc_name])
+                if _env_to_dict(p_svc.get("environment")) != _env_to_dict(c_svc.get("environment")):
+                    errors.append(f"Variáveis de '{svc_name}' em compose.coolify.cpu.yml divergem de compose.production.yml.")
+                p_svc.pop("environment", None)
+                c_svc.pop("environment", None)
+                if p_svc != c_svc:
+                    errors.append(f"Configuração de '{svc_name}' em compose.coolify.cpu.yml diverge de compose.production.yml.")
+        if any(_service_has_nvidia(s) for s in cool_cpu_services.values()):
+            errors.append("compose.coolify.cpu.yml não pode conter reservas de GPU NVIDIA.")
+
+    # Confirma loopback estrito em compose.production.localhost.yml (STAB-18)
+    lh_path = production_path.parent / "compose.production.localhost.yml"
+    if lh_path.exists():
+        lh_yaml = parse_strict_yaml(lh_path)
+        lh_svcs = lh_yaml.get("services") or {}
+        if set(lh_svcs.keys()) != {"bucketows-web"}:
+            errors.append("compose.production.localhost.yml só pode configurar portas em bucketows-web.")
+        lh_ports = (lh_svcs.get("bucketows-web") or {}).get("ports") or []
+        non_comment_lh = "\n".join(
+            ln for ln in lh_path.read_text(encoding="utf-8").splitlines() if not ln.lstrip().startswith("#")
+        )
+        if not lh_ports or any(not str(p).startswith("127.0.0.1:") for p in lh_ports) or "WEB_BIND_HOST" in non_comment_lh:
+            errors.append("compose.production.localhost.yml deve fixar exclusivamente 127.0.0.1:${WEB_PORT:-3010}:${WEB_PORT:-3010}.")
+
+    # Confirma que compose.production.bind-interface.yml expõe somente bucketows-web
+    bind_path = production_path.parent / "compose.production.bind-interface.yml"
+    if bind_path.exists():
+        bind_yaml = parse_strict_yaml(bind_path)
+        bind_svcs = bind_yaml.get("services") or {}
+        if set(bind_svcs.keys()) != {"bucketows-web"}:
+            errors.append("compose.production.bind-interface.yml só pode publicar bucketows-web.")
+
     return errors
 
 
@@ -312,8 +365,9 @@ def main() -> int:
 
     prod_file = deploy_dir / "compose.production.yml"
     coolify_file = deploy_dir / "compose.coolify.yml"
+    coolify_cpu_file = deploy_dir / "compose.coolify.cpu.yml"
     nvidia_file = deploy_dir / "compose.production.nvidia.yml"
-    for target in (prod_file, coolify_file):
+    for target in (prod_file, coolify_file, coolify_cpu_file):
         if target.exists():
             try:
                 all_errors.extend(validate_production_compose(target))

@@ -207,10 +207,19 @@ $RECYCLE.BIN/
 docker-compose.override.yml
 compose.override.yml
 /deploy/local/
-/deploy/private/
+/deploy/private/*
+!/deploy/private/.gitkeep
 /config/local/
 /config/private/
 /config/secrets/
+.coolify.generated.env
+.coolify*.env
+*.generated.env
+*.local.env
+*.restic-pass
+*.recovery.*
+*.bak.env
+*.prev-keys*
 
 # Cache local Snyk CLI
 .dccache
