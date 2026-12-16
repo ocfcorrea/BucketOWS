@@ -81,21 +81,25 @@ Access `http://localhost:3010` (or the port configured via `WEB_PORT`) after boo
 BucketOWS is **Docker-Native First**: any Linux host with Docker Engine + Docker Compose v2 can run the complete 14-container stack **without Coolify, Kubernetes, or external orchestrators**:
 
 ```bash
-# 1. Create dedicated host storage and physical disk identity sentinel
+# 1. Create dedicated host storage and physical disk identity sentinel (never overwrite existing identity)
 sudo mkdir -p /srv/bucketows/storage
+test ! -e /srv/bucketows/storage/.bucketows-storage-identity || { echo "ERROR: identity already exists; preserve existing ID." >&2; exit 1; }
 STORAGE_ID="bucketows-prod-$(openssl rand -hex 8)"
 printf 'BUCKETOWS_STORAGE_ID=%s\nCREATED_AT=%s\n' "$STORAGE_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   | sudo tee /srv/bucketows/storage/.bucketows-storage-identity >/dev/null
 sudo chmod 640 /srv/bucketows/storage/.bucketows-storage-identity
 
-# 2. Generate .env with 11 independent secrets (setup wizard or manual openssl)
-uv run python scripts/setup/cli.py generate --adapter compose --mode new --base-url https://bucket.example.com --storage-host-root /srv/bucketows/storage --expected-storage-id "$STORAGE_ID" --output .env
+# 2. Generate deploy/private/.env with 11 independent secrets (setup wizard or manual openssl in docs/installation/secrets.md)
+uv run python scripts/setup/cli.py generate --adapter compose --target production --hardware cpu --mode new --base-url https://bucket.example.com --storage-root /srv/bucketows/storage --expected-storage-id "$STORAGE_ID" --output deploy/private/.env
 
-# 3A. Start CPU profile (any compatible Linux server)
-docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
+# 3. Run destination-host preflight (--require-host-ready enforces exit 0 before starting stack)
+uv run python scripts/setup/cli.py preflight --env-file deploy/private/.env --target production --hardware cpu --validation-scope local-host --require-host-ready --check-docker-config
 
-# 3B. Or start NVIDIA GPU profile (requires NVIDIA Container Toolkit)
-docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
+# 4A. Start CPU profile (any compatible Linux server) keeping consistent -p bucketows-prod
+docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
+
+# 4B. Or start NVIDIA GPU profile (requires NVIDIA Container Toolkit and --hardware nvidia in .env)
+docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
 ```
 
 Expose only `bucketows-web` (internal port `3010`, configurable via `WEB_PORT`) behind an HTTPS reverse proxy (Traefik, Nginx, Caddy, or Apache). See [docs/installation/docker-compose.md](docs/installation/docker-compose.md), [CPU / NVIDIA Profiles](docs/installation/cpu.md), [Storage Guide](docs/installation/storage.md), [Secrets Guide](docs/installation/secrets.md), and [Compatibility Matrix](docs/installation/compatibility-matrix.md) (`pt-BR`).

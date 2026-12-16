@@ -15,7 +15,12 @@
 
 ## 2. Exemplos por Proxy Reverso Externo
 
-Conecte seu proxy reverso à rede Docker `bucketows-public-net` (ou utilize [`deploy/compose.production.localhost.yml`](../../deploy/compose.production.localhost.yml) vinculando `127.0.0.1:3010` quando o proxy rodar diretamente no host Linux):
+- **Proxy no mesmo host Linux:** utilize [`deploy/compose.production.localhost.yml`](../../deploy/compose.production.localhost.yml) vinculando estritamente `127.0.0.1:3010` e encaminhando para `127.0.0.1:${WEB_PORT:-3010}`.
+- **Proxy em outro container Docker:** **não** presuma que o nome lógico no YAML (`bucketows-public-net`) é o nome físico no Docker Engine (o Compose prefixa com o nome do projeto, ex.: `bucketows-prod_bucketows-public-net`). Identifique a rede física exata antes de conectar apenas o container do proxy reverso:
+  ```bash
+  docker network ls --filter name=bucketows-public-net
+  ```
+  Nunca conecte o proxy reverso às redes internas (`bucketows-data-net`, `bucketows-ai-net`, `bucketows-ops-net`).
 
 ### Caddy (TLS Automático ou Certificado Interno)
 ```caddyfile

@@ -44,7 +44,7 @@ Estados possíveis auditados por `inspect_storage` e `bucketows-init`:
 
 - **Preservação em redeploys:** nunca recrie `.bucketows-storage-identity` nem apague subdiretórios (`database/`, `vault/`, `backups/`, `models/`, `clamav/`) durante atualizações; altere apenas código/imagens.
 - **Execução não-root:** `bucketows-init` aplica `10001:10001` e modo `750` nos diretórios de dados/Vault/Whisper/OCR/Backups e `1000:1000` modo `750` em `clamav/`, validando leitura e escrita reais via `su` dentro dos diretórios-alvo (`FIX-09`).
-- **Recuperação de deploy interrompido:** se diretórios parciais tiverem sido criados como `root:root`, mantenha os arquivos existentes (sem `chmod 777`) e execute novamente o `bucketows-init` via `docker compose ... up -d`.
+- **Recuperação de deploy interrompido:** se diretórios parciais tiverem sido criados como `root:root`, mantenha os arquivos existentes (sem `chmod 777`) e execute novamente o `bucketows-init` com o comando completo do seu perfil (`docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d`).
 
 ## 4. Modalidades de Avaliação Local (Sem Disco Dedicado)
 

@@ -150,21 +150,25 @@ Acesse `http://localhost:3010` (ou a porta configurada em `WEB_PORT`) após conc
 O BucketOWS é **Docker-Native First** (`DEC-058`): basta qualquer servidor Linux com Docker Engine + Docker Compose v2 — **sem exigir Coolify, Kubernetes ou orquestradores externos**. Os arquivos [`deploy/compose.production.yml`](deploy/compose.production.yml) + perfis [`compose.production.cpu.yml`](deploy/compose.production.cpu.yml) ou [`compose.production.nvidia.yml`](deploy/compose.production.nvidia.yml) provisionam os 14 serviços autocontidos (`init`, `model-init`, `whisper-init`, `db-migrate`, `db`, `api`, `web`, `worker`, `transcriber`, `ollama`, `clamav`, `clamav-updater`, `egress` e `backup`).
 
 ```bash
-# 1. Prepare o diretório físico dedicado e gere a identidade do disco (sem Python obrigatório no servidor)
+# 1. Prepare o diretório físico dedicado e gere a identidade SEM sobrescrever arquivo existente
 sudo mkdir -p /srv/bucketows/storage
+test ! -e /srv/bucketows/storage/.bucketows-storage-identity || { echo "ERRO: identidade já existe; preserve o ID existente." >&2; exit 1; }
 STORAGE_ID="bucketows-prod-$(openssl rand -hex 8)"
 printf 'BUCKETOWS_STORAGE_ID=%s\nCREATED_AT=%s\n' "$STORAGE_ID" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   | sudo tee /srv/bucketows/storage/.bucketows-storage-identity >/dev/null
 sudo chmod 640 /srv/bucketows/storage/.bucketows-storage-identity
 
-# 2. Gere .env seguro com os 11 segredos independentes (via assistente local ou openssl manual)
-uv run python scripts/setup/cli.py generate --adapter compose --mode new --base-url https://bucket.example.com --storage-host-root /srv/bucketows/storage --expected-storage-id "$STORAGE_ID" --output .env
+# 2. Gere deploy/private/.env seguro com os 11 segredos independentes (ou use OpenSSL manual em docs/installation/secrets.md)
+uv run python scripts/setup/cli.py generate --adapter compose --target production --hardware cpu --mode new --base-url https://bucket.example.com --storage-root /srv/bucketows/storage --expected-storage-id "$STORAGE_ID" --output deploy/private/.env
 
-# 3A. Suba em modo CPU (qualquer servidor Linux compatível)
-docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
+# 3. Execute preflight no host de destino (exige código 0 com --require-host-ready)
+uv run python scripts/setup/cli.py preflight --env-file deploy/private/.env --target production --hardware cpu --validation-scope local-host --require-host-ready --check-docker-config
 
-# 3B. Ou suba com aceleração NVIDIA GPU (exige NVIDIA Container Toolkit no host)
-docker compose --env-file .env -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
+# 4A. Suba em modo CPU (qualquer servidor Linux compatível) mantendo -p bucketows-prod consistente
+docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.cpu.yml up -d --build
+
+# 4B. Ou suba com aceleração NVIDIA GPU (exige NVIDIA Container Toolkit no host e --hardware nvidia no .env)
+docker compose --env-file deploy/private/.env -p bucketows-prod -f deploy/compose.production.yml -f deploy/compose.production.nvidia.yml up -d --build
 ```
 
 Publique apenas `bucketows-web:3010` atrás do seu proxy reverso HTTPS (`Traefik`, `Nginx`, `Caddy` ou `Apache`) e finalize o primeiro acesso em `/login` com `BOOTSTRAP_TOKEN`. Veja o passo a passo completo em [docs/installation/docker-compose.md](docs/installation/docker-compose.md), [Perfis CPU / NVIDIA](docs/installation/cpu.md) e [Proxy Reverso](docs/installation/reverse-proxy.md).
