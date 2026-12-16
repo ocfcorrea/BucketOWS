@@ -21,9 +21,10 @@ uv run python scripts/setup/cli.py --adapter coolify
 uv run python scripts/coolify/configure.py generate --mode new --base-url https://bucket.example.com --storage-host-root /srv/bucketows/storage --expected-storage-id bucketows-prod-id --output .coolify.local.env
 
 # 4. Planejar, aplicar e verificar via API oficial do Coolify (tokens solicitados sem eco ou por arquivo protegido)
-uv run python scripts/coolify/configure.py plan --coolify-url https://coolify.example.com --app-uuid <UUID>
-uv run python scripts/coolify/configure.py apply --coolify-url https://coolify.example.com --app-uuid <UUID>
-uv run python scripts/coolify/configure.py verify --coolify-url https://coolify.example.com --app-uuid <UUID>
+export APP_UUID="substitua-pelo-uuid-da-aplicacao"
+uv run python scripts/coolify/configure.py plan --coolify-url https://coolify.example.com --app-uuid "$APP_UUID"
+uv run python scripts/coolify/configure.py apply --coolify-url https://coolify.example.com --app-uuid "$APP_UUID" --yes
+uv run python scripts/coolify/configure.py verify --coolify-url https://coolify.example.com --app-uuid "$APP_UUID"
 ```
 
 > [!CAUTION]

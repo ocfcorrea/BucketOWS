@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-16 (`INC-01`..`INC-24` — Hardening de Transporte, Escrita Atômica, Reconciliação e Gate Sem Falsos Positivos)
+
+### Security & Fixed
+- **Transporte seguro e credenciais (`INC-01`, `INC-04`, `INC-05`, `INC-23`):**
+  - `load_coolify_token` rejeita arquivos permissivos (`0644`/`0666`), symlinks, vazios e ACLs `Everyone` no Windows (`tests/security/test_coolify_provisioner.py` atualizado para preparar token `chmod 0o600` na CI Linux).
+  - `CoolifyClient` exige exclusivamente `https://` em todas as chamadas autenticadas (desabilitando envio de `Authorization: Bearer` por HTTP plano, mantendo `--ca-bundle` e direcionando instâncias HTTP para o modo offline Developer View), bloqueia redirecionamentos `3xx` sem encaminhar tokens, aceita apenas status `2xx` (tratando `400/401/403/404/409/422/429/500/503`/timeout/JSON parcial) e higieniza erros contra eco de segredos.
+  - `OpenBaoSecretProvider` (`open_notebook/security/secrets.py`) passa a exigir `https://` para `OPENBAO_ADDR` em `production`/`prod`/`staging`, suporta `OPENBAO_CA_BUNDLE` e bloqueia redirecionamentos `3xx` antes de transmitir `AppRole` ou `X-Vault-Token`.
+- **Escrita atômica pré-restrita, round-trip e recuperação (`INC-02`, `INC-03`, `INC-09`, `INC-12`):**
+  - `write_protected_env_file` cria arquivo temporário já em modo `0600` (`O_CREAT|O_EXCL|O_NOFOLLOW`) no mesmo diretório (e DACL `icacls` no Windows) **antes** de gravar credenciais, limpa temporários em qualquer falha/interrupção, recusa symlinks e sobrescrita silenciosa sem `--force`, e `generate` não imprime segredos em stdout sem `--print-manual`/`--stdout`.
+  - Parsers separados `.env` / Developer View / JSON (`parse_dotenv_text`, `parse_coolify_developer_view_text`) com round-trip lossless para espaços, `\`, `'`, `"`, `$`, `#`, `=` e Unicode; fluxo `build_plan` separa valor remoto, importado e recuperação explícita (`--recover-empty-secrets`) validando exclusivamente o estado efetivo pós-aplicação.
+- **Preflight unificado, reconciliação, locks e contratos (`INC-06`–`INC-08`, `INC-10`, `INC-13`–`INC-18`, `INC-22`, `INC-24`):**
+  - `run_coolify_preflight` unifica as regras do `validate_env_bundle` (OIDC, `REQUIRE_DEDICATED_MOUNT` em produção, OpenBao, `KeyRing` em `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS`, identificadores SurrealDB `^[a-zA-Z_][a-zA-Z0-9_]{1,63}$`, `MODEL_PREP_RETRIES`/`MODEL_PULL_RETRIES` e `WEB_PORT` configurável `1024..65535`).
+  - Vereditos objetivos em `scripts/setup/preflight.py` (`NOT READY`, `MANUAL ACTION REQUIRED`, `HOST VALIDATION REQUIRED`, `READY FOR CONTROLLED DEPLOYMENT`): controles obrigatórios como `Auto Deploy` (`UNSUPPORTED`) ou `Preview` (`None`/chaves vazias auto-criadas) nunca retornam código `0`.
+  - `apply_plan` detecta drift antes de mutar (`CoolifyPlanDriftError`) e reconcilia falhas parciais consultando estado remoto (`CoolifyPartialApplyError`) sem retries cegos; `build_plan` planeja `is_shown_once=true` isolado sem `value`, verifica identidade do app (`--adopt-existing-app`), `--non-interactive` sem `--yes` falha sem `input()`, e placeholders `<UUID>`/`<...>` de documentação corrigidos para sintaxe Bash segura (`INC-19`).
+- **Release Gate Não-Root sem falsos positivos (`INC-11`):**
+  - `tests/e2e/test_coolify_release_gate_nonroot.py` usa `/bin/sh -ec` (com regressão negativa comprovando interrupção em falha intermediária), valida diagnósticos exatos + exit code `1` em Ollama/Whisper offline estrito, reproduz o bind mount real de produção `database:/mydata` em `UID 10001:10001` + `cap-drop ALL` + `no-new-privileges:true` e inclui o teste integrado dos 14 serviços de produção CPU sem Coolify.
+
 ## [0.1.1-alpha] — 2026-12-15 (`DOCKER-NATIVE FIRST` — Docker Engine + Docker Compose como método principal)
 
 ### Added & Changed

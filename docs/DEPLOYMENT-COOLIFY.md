@@ -47,18 +47,24 @@ Para evitar o cadastro manual repetitivo das dezenas de variáveis de ambiente, 
 1. Confirme a preparação única do storage físico e a criação de `.bucketows-storage-identity`.
 2. Cadastre o recurso **Docker Compose** no Coolify apontando `Base directory` = `/deploy`, `Docker Compose location` = `/compose.coolify.yml`, `Branch` = `main`.
 3. Escolha o modo de provisionamento:
-   - **Modo API oficial (recomendado):** gere/importe variáveis, revise com `plan`, aplique com `apply` e audite com `verify` (o token Bearer é lido sem eco via prompt ou `--token-file` `chmod 600`; nenhum segredo recebe `is_buildtime=true` e nenhum deploy é disparado automaticamente):
+   - **Modo API oficial (recomendado, HTTPS obrigatório):** gere/importe variáveis, revise com `plan`, aplique com `apply` e audite com `verify` (o token Bearer é lido sem eco via prompt ou `--token-file` `chmod 600`; aceita `--ca-bundle` para CA privada; nenhum segredo recebe `is_buildtime=true` e nenhum deploy é disparado automaticamente):
      ```bash
-     uv run python scripts/coolify/configure.py plan --coolify-url https://coolify.example.com --app-name bucketows-prod --mode new
-     uv run python scripts/coolify/configure.py apply --coolify-url https://coolify.example.com --app-name bucketows-prod --mode new
-     uv run python scripts/coolify/configure.py verify --coolify-url https://coolify.example.com --app-name bucketows-prod
+     export APP_UUID="substitua-pelo-uuid-da-aplicacao"
+     uv run python scripts/coolify/configure.py plan --coolify-url https://coolify.example.com --app-uuid "$APP_UUID" --mode new
+     uv run python scripts/coolify/configure.py apply --coolify-url https://coolify.example.com --app-uuid "$APP_UUID" --mode new --save-generated-secrets .coolify.generated.env
+     uv run python scripts/coolify/configure.py verify --coolify-url https://coolify.example.com --app-uuid "$APP_UUID"
      ```
-   - **Modo Developer View (manual assistido):** caso prefira não habilitar token da API do Coolify, gere o bloco completo com diretivas `# coolify: literal buildtime=false runtime=true` (nunca inserir linhas em branco/comentários entre `# coolify:` e `KEY=value`) e cole no editor **Developer View** da aba *Environment Variables*:
+     > **Segurança e limitações da API Coolify (`INC-04`, `INC-10`, `INC-16`, `INC-21`, `INC-22`):**
+     > - **HTTPS obrigatório:** a API nunca envia `Authorization: Bearer` por `http://`. Para painel Coolify apenas HTTP, utilize exclusivamente o modo offline **Developer View**.
+     > - **Sem transações atômicas na API:** se ocorrer falha parcial ou timeout em `apply`, o assistente consulta novamente `GET /applications/{uuid}` e `GET /envs` e reconcilia o estado (`CONFIRMED`, `NOT_APPLIED`, `UNKNOWN`, `REJECTED`), exigindo novo `plan` se houver alteração concorrente no servidor; alterações de repo não são revertidas por `git revert`.
+     > - **Vereditos objetivos do preflight:** `NOT READY` (`exit 1`, há `[FAIL]`), `MANUAL ACTION REQUIRED` (`exit 2`, controle obrigatório como `Auto Deploy` ou `Preview` retornou `UNSUPPORTED` ou `NOT VERIFIED` e exige ação manual no painel), `HOST VALIDATION REQUIRED` (`exit 0`, configuração válida aguardando validação física/TLS/backup no servidor) e `READY FOR CONTROLLED DEPLOYMENT` (`exit 0`, tudo confirmado).
+     > - **Build vs Runtime (`INC-21`):** os 11 segredos ficam `is_buildtime=false, is_runtime=true`. Versões do Coolify v4 que não suportam interpolação de `${VAR:?}` durante `docker compose build` sem marcá-las como *Build Variable* exigem upgrade do Coolify ou deploy via Docker Compose nativo ([docker-compose.md](installation/docker-compose.md)); **nunca** marque segredos como `Build Variable` (`is_buildtime=true`).
+   - **Modo Developer View (manual assistido ou painel HTTP):** gere o bloco completo com diretivas `# coolify: literal buildtime=false runtime=true` (nunca inserir linhas em branco/comentários entre `# coolify:` e `KEY=value`) em arquivo pré-protegido (`0600` POSIX / ACL de proprietário no Windows) e cole no editor **Developer View** da aba *Environment Variables*:
      ```bash
      uv run python scripts/coolify/configure.py generate --mode new --output .coolify.local.env
      ```
-     > **Limites do Developer View:** colar o bloco no editor preenche valores e flags `literal`/`buildtime=false`/`runtime=true` de **Production**; as propriedades da aplicação no painel (*Build strategy*, *Base directory*, *Compose location*, *Hide all env values in logs*, *Auto Deploy = false*, *Preview Deployments = false*, *Connect to Predefined Network = false*, domínio exclusivo em `bucketows-web:3010` e lock `is_shown_once` dos segredos) devem ser conferidas no painel do Coolify.
-4. Publique **apenas** o domínio HTTPS apontando para `bucketows-web` na porta interna `3010`.
+     > **Limites do Developer View:** colar o bloco no editor preenche valores e flags `literal`/`buildtime=false`/`runtime=true` de **Production**; as propriedades da aplicação no painel (*Build strategy*, *Base directory*, *Compose location*, *Hide all env values in logs*, *Auto Deploy = false*, *Preview Deployments = false*, *Connect to Predefined Network = false*, domínio exclusivo em `bucketows-web` com porta `WEB_PORT` padrão `3010` e lock `is_shown_once` dos segredos) devem ser conferidas no painel do Coolify.
+4. Publique **apenas** o domínio HTTPS apontando para `bucketows-web` na porta configurada em `WEB_PORT` (padrão `3010`).
 5. Recomenda-se na primeira implantação definir `PREPARE_MODELS_STRICT=true` caso queira garantir que a stack só suba após baixar e validar todos os modelos locais (`gemma4:e2b-it-qat`, `embeddinggemma` e Faster Whisper `small`).
 6. Execute o **Deploy** manualmente no Coolify e acompanhe a transição dos `4` inicializadores (`Exited 0`) e dos `10` serviços permanentes (`healthy`).
 7. Conclua o primeiro acesso em `https://<seu-dominio>/login` utilizando `BOOTSTRAP_TOKEN`.
@@ -74,7 +80,7 @@ Para evitar o cadastro manual repetitivo das dezenas de variáveis de ambiente, 
 Se uma tentativa anterior tiver falhado e deixado subdiretórios vazios ou parcialmente criados como `root:root` (por exemplo `database/`, `clamav/`, `vault/` ou `models/whisper/`) ou flags incorretas de ambiente:
 
 1. **Não apague** o diretório configurado em `STORAGE_HOST_ROOT`, não rotacione `OPEN_NOTEBOOK_ENCRYPTION_KEY`/`RESTIC_PASSWORD` e não use `chmod 777` manualmente.
-2. Execute o fluxo de recuperação no assistente (`uv run python scripts/coolify/configure.py` → opção **2. Recuperar implantação interrompida**, ou `configure.py plan/apply --mode recover`): ele preserva segredos e identidade física existentes, corrige apenas flags (`is_buildtime=false`, `is_runtime=true`, `is_literal=true`) e propriedades do recurso, sem sobrescrever segredos trancados (`is_shown_once=true`).
+2. Execute o fluxo de recuperação no assistente (`uv run python scripts/coolify/configure.py` → opção **2. Recuperar implantação interrompida**, ou `configure.py plan/apply --mode recover --config-file .coolify.local.env --recover-empty-secrets`): ele preserva segredos válidos e trancados existentes, preenche eventual segredo remoto vazio apenas mediante autorização explícita (`--recover-empty-secrets`), corrige flags (`is_buildtime=false`, `is_runtime=true`, `is_literal=true`, `is_shown_once=true`) e propriedades do recurso.
 3. Confirme os pré-requisitos ausentes (ex.: `EXPECTED_STORAGE_ID`) com `configure.py verify` e dispare um novo **Redeploy** autorizado no Coolify.
 4. O container `bucketows-init` executará `mkdir -p`, `chown -R 10001:10001` (dados/aplicação/Whisper/OCR), `chown -R 1000:1000` (`clamav/`), `chmod 750` nos diretórios e validará escrita efetiva como UID `10001` e UID `1000` dentro dos diretórios-alvo (`FIX-09`) antes de liberar o `bucketows-db` (que roda como `10001:10001`), preservando integralmente eventuais dados já gravados.
 

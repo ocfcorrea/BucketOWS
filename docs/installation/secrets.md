@@ -24,7 +24,12 @@
 uv run python scripts/setup/cli.py generate --adapter compose --hardware cpu --mode new --output .env
 ```
 
-O núcleo em `scripts/setup/secrets.py` usa `secrets.token_hex(32)`, garante valores únicos entre os 11 segredos e **nunca** regenera segredos existentes nos modos `recover` e `update`.
+O núcleo em [`scripts/setup/secrets.py`](../../scripts/setup/secrets.py) usa `secrets.token_hex(32)`, garante valores únicos entre os `11` segredos e **nunca** regenera segredos existentes nos modos `recover` e `update` (exigindo autorização explícita `--force` para sobrescrever arquivos existentes em `new` e `--print-manual` para exibição intencional em terminal).
+
+### Proteção da Gravação em Disco (POSIX vs. Windows)
+
+- **Linux / macOS (POSIX):** o arquivo temporário é criado no mesmo diretório **já com modo `0600`** (`O_CREAT | O_EXCL | O_NOFOLLOW` via `os.open(..., 0o600)`) **antes de gravar qualquer segredo**, validado antes e após `os.replace` e removido em caso de erro ou interrupção. Links simbólicos e falhas de permissão são sempre recusados.
+- **Windows:** `os.chmod(0o600)` **não** isola ACLs NTFS no Windows; portanto, o assistente aplica explicitamente restrição DACL via `icacls` (`OWNER:(F)` com herança removida `/inheritance:r`) no arquivo temporário antes da substituição atômica. Mesmo assim, armazene arquivos de produção preferencialmente no servidor Linux de destino ou em diretório de usuário protegido.
 
 ## Opção B — Geração Manual Sem Python (OpenSSL)
 
@@ -42,8 +47,10 @@ chmod 600 .env
 
 *(Edite `.env` mantendo apenas uma definição final de cada chave, ou use `uv run python scripts/setup/cli.py manual-secrets`.)*
 
-## Regras Invioláveis
+## Regras Invioláveis e Build vs. Runtime (`INC-04`, `INC-21`)
 
 - Nunca versione `.env`, `.coolify.local*` ou `*.coolify.env` no Git.
-- Nunca inclua segredos em `build.args` (`ARG`) de Dockerfiles nem marque `Build Variable` (`is_buildtime=true`) em gerenciadores externos.
+- Nunca inclua segredos em `build.args` (`ARG`) de Dockerfiles nem marque `Build Variable` (`is_buildtime=true`) no Coolify.
+- **Interpolação durante `docker compose build`:** com `--env-file .env` no Docker Compose puro, as variáveis obrigatórias `${VAR:?}` presentes em `environment:` são resolvidas para validar o YAML **sem** serem passadas como `ARG` de build nas imagens (apenas `build.args` é enviado ao Docker BuildKit). No Coolify, utilize versões com suporte à interpolação de variáveis de runtime sem `is_buildtime=true` (nunca ative *Build Variable* como contorno).
+- **OpenBao (`SECRET_PROVIDER=openbao`):** `OPENBAO_ADDR` exige **`https://` obrigatório** em `APP_ENV=production|prod|staging` tanto no provisionamento quanto no provedor de runtime (`OpenBaoSecretProvider`), com CA configurável via `OPENBAO_CA_BUNDLE` e bloqueio de redirecionamentos `3xx`.
 - Em instalações existentes, faça cópia segura de `OPEN_NOTEBOOK_ENCRYPTION_KEY` e `RESTIC_PASSWORD` em cofre separado do volume de backups.
