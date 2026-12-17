@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import threading
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from uuid import uuid4
@@ -130,6 +131,47 @@ class SecurityEvent(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
 
 
+def parse_utc_datetime(value: Any, *, end_of_minute: bool = False) -> Optional[datetime]:
+    """Converte string/datetime de filtro para ``datetime`` UTC (precisão de minuto inclusiva).
+
+    - ``YYYY-MM-DDTHH:MM`` (sem segundos, como enviado por ``datetime-local``) é interpretado
+      como o início do minuto; com ``end_of_minute=True`` (limite superior ``until``) vale
+      59.999999s para incluir todo o minuto selecionado.
+    - Aceita ``Z``, offset explícito ou horário naive (assumido UTC).
+    - Retorna ``None`` quando vazio/inválido (o chamador valida e rejeita inválidos na API).
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    has_explicit_tz = dt.tzinfo is not None
+    if not has_explicit_tz:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    if end_of_minute and isinstance(value, str):
+        raw = value.strip()
+        # Minuto sem segundos (YYYY-MM-DDTHH:MM) → inclui o minuto inteiro
+        if len(raw) == 16 and raw[10] == "T":
+            dt = dt.replace(second=59, microsecond=999999)
+    return dt
+
+
+def _event_timestamp(event: AuditEvent) -> Optional[datetime]:
+    try:
+        return parse_utc_datetime(event.timestamp_utc)
+    except Exception:
+        return None
+
+
 class AuditLogger:
     """Coletor append-only de auditoria e eventos de segurança com persistência opcional em SurrealDB."""
 
@@ -138,6 +180,47 @@ class AuditLogger:
         self._lock = threading.RLock()
         self._events: List[AuditEvent] = []
         self._security_events: List[SecurityEvent] = []
+        self._chain_verification: Optional[Dict[str, Any]] = None
+
+    def get_chain_verification(self, *, max_age_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Resultado efetivo da última verificação integral da cadeia (com horário)."""
+        if self._chain_verification is None:
+            return None
+        checked = self._chain_verification.get("checked_monotonic")
+        if max_age_seconds is not None and checked is not None:
+            if (time.monotonic() - float(checked)) > float(max_age_seconds):
+                return None
+        return {k: v for k, v in self._chain_verification.items() if k != "checked_monotonic"}
+
+    def verify_chain_full(self, *, events_override: Optional[List[AuditEvent]] = None) -> Dict[str, Any]:
+        """Executa a verificação integral da cadeia, registra horário/resultado e retorna evidência."""
+        started = time.perf_counter()
+        events = events_override if events_override is not None else self.events
+        expected_prev = "GENESIS"
+        valid = True
+        checked_count = 0
+        for event in events:
+            checked_count += 1
+            if event.previous_hash != expected_prev or event.event_hash != event.compute_hash():
+                valid = False
+                break
+            expected_prev = event.event_hash
+        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        result: Dict[str, Any] = {
+            "valid": valid,
+            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
+            "events_checked": checked_count,
+            "events_total": len(events),
+            "duration_ms": duration_ms,
+            "scope": "full_chain",
+        }
+        with self._lock:
+            self._chain_verification = {**result, "checked_monotonic": time.monotonic()}
+        return result
+
+    @property
+    def is_persistent(self) -> bool:
+        return self._backend is not None
 
     @property
     def events(self) -> List[AuditEvent]:
@@ -241,6 +324,116 @@ class AuditLogger:
             self._events.append(event)
             return event
 
+    @staticmethod
+    def build_outbox_upsert(
+        *,
+        outbox_id: str,
+        action: str,
+        resource_type: str,
+        outcome: Literal["success", "denied", "failure"],
+        actor_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        source_ip: Optional[str] = None,
+        reason: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> tuple[str, Dict[str, Any]]:
+        """Statement SQL + params para gravar evento de auditoria numa outbox durável (mesma transação)."""
+        import json as _json
+
+        safe_details = redact_sensitive(details or {})
+        clean_details = safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        payload = {
+            "correlation_id": outbox_id,
+            "action": action,
+            "resource_type": resource_type,
+            "resource_id": resource_id,
+            "outcome": outcome,
+            "actor_id": actor_id,
+            "actor_username": actor_username,
+            "source_ip": source_ip,
+            "reason": reason,
+            "details": clean_details,
+        }
+        return (
+            "UPSERT $outbox_rid SET payload = $payload, created_at = time::now(), processed_at = NONE;",
+            {
+                "outbox_rid": f"audit_outbox:{outbox_id}",
+                "payload": _json.dumps(payload, ensure_ascii=False),
+            },
+        )
+
+    def drain_outbox(self, limit: int = 200) -> int:
+        """Reconcilia eventos pendentes da outbox para ``audit_event`` de forma idempotente.
+
+        Idempotência garantida por ``correlation_id``: se o evento já foi registrado apesar de a
+        outbox não ter sido marcada como processada, não há duplicação.
+        """
+        import json as _json
+
+        if self._backend is None:
+            return 0
+        try:
+            rows = self._backend.query(
+                "SELECT * FROM audit_outbox WHERE processed_at = NONE ORDER BY created_at ASC LIMIT $lim;",
+                {"lim": max(1, int(limit))},
+            )
+        except Exception:
+            return 0
+        drained = 0
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            rid = str(row.get("id") or "")
+            if not rid:
+                continue
+            raw_payload = row.get("payload")
+            if isinstance(raw_payload, str):
+                try:
+                    payload = _json.loads(raw_payload)
+                except Exception:
+                    payload = None
+            elif isinstance(raw_payload, dict):
+                payload = raw_payload
+            else:
+                payload = None
+            if not isinstance(payload, dict):
+                continue
+            corr_id = str(payload.get("correlation_id") or rid.split(":", 1)[-1])
+            try:
+                existing = self._backend.query(
+                    "SELECT id FROM audit_event WHERE correlation_id = $cid LIMIT 1;",
+                    {"cid": corr_id},
+                )
+                if not existing:
+                    raw_outcome = payload.get("outcome")
+                    outcome_val: Literal["success", "denied", "failure"] = (
+                        raw_outcome if raw_outcome in ("success", "denied", "failure") else "success"
+                    )
+                    self.record(
+                        action=str(payload.get("action") or "audit.outbox"),
+                        resource_type=str(payload.get("resource_type") or "system"),
+                        outcome=outcome_val,
+                        actor_id=payload.get("actor_id"),
+                        actor_username=payload.get("actor_username"),
+                        resource_id=payload.get("resource_id"),
+                        source_ip=payload.get("source_ip"),
+                        correlation_id=corr_id,
+                        reason=payload.get("reason"),
+                        details=payload.get("details") if isinstance(payload.get("details"), dict) else {},
+                    )
+                from open_notebook.database.state_store import to_record_id
+
+                self._backend.query(
+                    "UPDATE $rid SET processed_at = time::now();",
+                    {"rid": to_record_id("audit_outbox", rid)},
+                )
+                drained += 1
+            except Exception:
+                # Permanece na outbox para nova tentativa
+                continue
+        return drained
+
     def record_security(
         self,
         *,
@@ -311,10 +504,20 @@ class AuditLogger:
             filtered = [e for e in filtered if e.resource_type == resource_type]
         if resource_id:
             filtered = [e for e in filtered if e.resource_id == resource_id]
-        if since:
-            filtered = [e for e in filtered if str(e.timestamp_utc) >= since]
-        if until:
-            filtered = [e for e in filtered if str(e.timestamp_utc) <= until]
+        since_dt = parse_utc_datetime(since)
+        until_dt = parse_utc_datetime(until, end_of_minute=True)
+        if since_dt is not None or until_dt is not None:
+            temporally_filtered: List[AuditEvent] = []
+            for e in filtered:
+                ts = _event_timestamp(e)
+                if ts is None:
+                    continue
+                if since_dt is not None and ts < since_dt:
+                    continue
+                if until_dt is not None and ts > until_dt:
+                    continue
+                temporally_filtered.append(e)
+            filtered = temporally_filtered
         if search:
             q = search.strip().lower()
             filtered = [
@@ -346,41 +549,17 @@ class AuditLogger:
         offset: int = 0,
     ) -> List[AuditEvent]:
         if self._backend is not None:
-            clauses = []
-            params: Dict[str, Any] = {}
-            if actor_id:
-                clauses.append("actor_id = $actor_id")
-                params["actor_id"] = actor_id
-            if actor_username:
-                clauses.append("string::contains(string::lowercase(actor_username ?? ''), $actor_username)")
-                params["actor_username"] = actor_username.strip().lower()
-            if action:
-                clauses.append("action = $action")
-                params["action"] = action
-            if outcome:
-                clauses.append("outcome = $outcome")
-                params["outcome"] = outcome
-            if resource_type:
-                clauses.append("resource_type = $resource_type")
-                params["resource_type"] = resource_type
-            if resource_id:
-                clauses.append("resource_id = $resource_id")
-                params["resource_id"] = resource_id
-            if since:
-                clauses.append("timestamp_utc >= $since")
-                params["since"] = since
-            if until:
-                clauses.append("timestamp_utc <= $until")
-                params["until"] = until
-            if search:
-                clauses.append(
-                    "(string::contains(string::lowercase(action), $search) OR "
-                    "string::contains(string::lowercase(resource_type ?? ''), $search) OR "
-                    "string::contains(string::lowercase(resource_id ?? ''), $search) OR "
-                    "string::contains(string::lowercase(actor_username ?? ''), $search))"
-                )
-                params["search"] = search.strip().lower()
-            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            where_sql, params = self._persistent_where(
+                actor_id=actor_id,
+                actor_username=actor_username,
+                action=action,
+                outcome=outcome,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                since=since,
+                until=until,
+                search=search,
+            )
             order_sql = "ASC" if order == "asc" else "DESC"
             if limit is None:
                 rows = self._backend.query(
@@ -414,6 +593,68 @@ class AuditLogger:
         start = max(0, int(offset))
         return filtered[start : start + max(1, int(limit))]
 
+    @staticmethod
+    def _persistent_where(
+        *,
+        actor_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        action: Optional[str] = None,
+        outcome: Optional[str] = None,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> tuple[str, Dict[str, Any]]:
+        """Cláusulas WHERE + params consistentes para query e count no SurrealDB.
+
+        ``since``/``until`` são convertidos para ``datetime`` UTC (não strings) para comparar
+        corretamente com ``timestamp_utc`` tipado; ``actor_username`` casa nome OU ``actor_id``.
+        """
+        clauses: List[str] = []
+        params: Dict[str, Any] = {}
+        if actor_id:
+            clauses.append("actor_id = $actor_id")
+            params["actor_id"] = actor_id
+        if actor_username:
+            q = actor_username.strip().lower()
+            clauses.append(
+                "(string::contains(string::lowercase(actor_username ?? ''), $actor_username) OR "
+                "string::contains(string::lowercase(actor_id ?? ''), $actor_username))"
+            )
+            params["actor_username"] = q
+        if action:
+            clauses.append("action = $action")
+            params["action"] = action
+        if outcome:
+            clauses.append("outcome = $outcome")
+            params["outcome"] = outcome
+        if resource_type:
+            clauses.append("resource_type = $resource_type")
+            params["resource_type"] = resource_type
+        if resource_id:
+            clauses.append("resource_id = $resource_id")
+            params["resource_id"] = resource_id
+        since_dt = parse_utc_datetime(since)
+        until_dt = parse_utc_datetime(until, end_of_minute=True)
+        if since_dt is not None:
+            clauses.append("timestamp_utc >= $since")
+            params["since"] = since_dt
+        if until_dt is not None:
+            clauses.append("timestamp_utc <= $until")
+            params["until"] = until_dt
+        if search:
+            clauses.append(
+                "(string::contains(string::lowercase(action), $search) OR "
+                "string::contains(string::lowercase(resource_type ?? ''), $search) OR "
+                "string::contains(string::lowercase(resource_id ?? ''), $search) OR "
+                "string::contains(string::lowercase(actor_username ?? ''), $search) OR "
+                "string::contains(string::lowercase(actor_id ?? ''), $search))"
+            )
+            params["search"] = search.strip().lower()
+        where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        return where_sql, params
+
     def count(
         self,
         *,
@@ -428,41 +669,17 @@ class AuditLogger:
         search: Optional[str] = None,
     ) -> int:
         if self._backend is not None:
-            clauses = []
-            params: Dict[str, Any] = {}
-            if actor_id:
-                clauses.append("actor_id = $actor_id")
-                params["actor_id"] = actor_id
-            if actor_username:
-                clauses.append("string::contains(string::lowercase(actor_username ?? ''), $actor_username)")
-                params["actor_username"] = actor_username.strip().lower()
-            if action:
-                clauses.append("action = $action")
-                params["action"] = action
-            if outcome:
-                clauses.append("outcome = $outcome")
-                params["outcome"] = outcome
-            if resource_type:
-                clauses.append("resource_type = $resource_type")
-                params["resource_type"] = resource_type
-            if resource_id:
-                clauses.append("resource_id = $resource_id")
-                params["resource_id"] = resource_id
-            if since:
-                clauses.append("timestamp_utc >= $since")
-                params["since"] = since
-            if until:
-                clauses.append("timestamp_utc <= $until")
-                params["until"] = until
-            if search:
-                clauses.append(
-                    "(string::contains(string::lowercase(action), $search) OR "
-                    "string::contains(string::lowercase(resource_type ?? ''), $search) OR "
-                    "string::contains(string::lowercase(resource_id ?? ''), $search) OR "
-                    "string::contains(string::lowercase(actor_username ?? ''), $search))"
-                )
-                params["search"] = search.strip().lower()
-            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            where_sql, params = self._persistent_where(
+                actor_id=actor_id,
+                actor_username=actor_username,
+                action=action,
+                outcome=outcome,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                since=since,
+                until=until,
+                search=search,
+            )
             rows = self._backend.query(
                 f"SELECT count() AS total FROM audit_event{where_sql} GROUP ALL;", params
             )

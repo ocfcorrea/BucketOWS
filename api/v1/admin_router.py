@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
-from typing import List, Literal, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -393,11 +394,20 @@ async def permission_catalog(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    """Catálogo oficial de permissões com categorias e descrições (pt-BR)."""
-    perms = rt.pdp.get_system_permissions(actor.actor_id)
-    allowed = bool(
-        perms & {PermissionCatalog.ROLES_READ, PermissionCatalog.USERS_READ, PermissionCatalog.PERMISSIONS_MANAGE}
-    ) or rt.pdp.is_superadmin(actor.actor_id)
+    """Catálogo oficial de permissões com categorias e descrições (pt-BR).
+
+    Avalia cada permissão alternativa via PDP (respeitando negativas e escopos do token).
+    """
+    allowed = any(
+        rt.pdp.evaluate(actor.actor_id, perm, token_scopes=actor.token_scopes).allowed
+        for perm in (
+            PermissionCatalog.ROLES_READ,
+            PermissionCatalog.USERS_READ,
+            PermissionCatalog.PERMISSIONS_MANAGE,
+            PermissionCatalog.API_TOKENS_READ,
+            PermissionCatalog.API_TOKENS_CREATE,
+        )
+    )
     if not allowed:
         require_permission(rt, actor, PermissionCatalog.ROLES_READ)
     from open_notebook.auth.permission_catalog import catalog_payload
@@ -421,12 +431,27 @@ async def revoke_role_assignment(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+    target_preview = next((a for a in rt.pdp.assignments if a.id == assignment_id), None)
+    outbox_id = f"roles-assignment-revoke-{assignment_id}"
+    outbox_kwargs: Dict[str, Any] = {
+        "action": "roles.assignment.revoke",
+        "resource_type": target_preview.scope_type.value if target_preview else "system",
+        "resource_id": target_preview.scope_id if target_preview else None,
+        "outcome": "success",
+        "actor_id": actor.actor_id,
+        "details": {
+            "assignment_id": assignment_id,
+            "role_id": target_preview.role_id if target_preview else None,
+            "subject_id": target_preview.subject_id if target_preview else None,
+        },
+    }
     try:
         removed = rt.pdp.revoke_assignment(
             assignment_id,
             actor_id=actor.actor_id,
             actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
             actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
+            audit_outbox=(outbox_id, outbox_kwargs),
         )
         rt.rag.invalidate_cache(bump_epoch=True)
     except KeyError as exc:
@@ -435,14 +460,10 @@ async def revoke_role_assignment(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    rt.audit.record(
-        action="roles.assignment.revoke",
-        resource_type=removed.scope_type.value,
-        resource_id=removed.scope_id,
-        outcome="success",
-        actor_id=actor.actor_id,
-        details={"assignment_id": removed.id, "role_id": removed.role_id, "subject_id": removed.subject_id},
-    )
+    # Reconciliação idempotente da outbox (transação já garantiu a evidência durável)
+    rt.audit.drain_outbox()
+    if not rt.audit.is_persistent:
+        rt.audit.record(**outbox_kwargs)
     return {"id": removed.id, "revoked": True}
 
 
@@ -462,25 +483,44 @@ async def delete_permission_rule(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
+    target_preview = next((r for r in rt.pdp.rules if r.id == rule_id), None)
+    resource_node = None
+    if target_preview is not None:
+        if target_preview.scope_type == ScopeType.LIBRARY and target_preview.scope_id in rt.library.libraries:
+            resource_node = rt.library.library_node(target_preview.scope_id)
+        elif target_preview.scope_type == ScopeType.FOLDER and target_preview.scope_id in rt.library.folders:
+            resource_node = rt.library.folder_node(target_preview.scope_id)
+        elif target_preview.scope_type == ScopeType.DOCUMENT and target_preview.scope_id in rt.library.documents:
+            resource_node = rt.library.document_node(target_preview.scope_id)
+    outbox_id = f"permission-rule-remove-{rule_id}"
+    outbox_kwargs: Dict[str, Any] = {
+        "action": "permissions.rule.remove",
+        "resource_type": target_preview.scope_type.value if target_preview else "system",
+        "resource_id": target_preview.scope_id if target_preview else None,
+        "outcome": "success",
+        "actor_id": actor.actor_id,
+        "details": {
+            "rule_id": rule_id,
+            "permission": target_preview.permission if target_preview else None,
+            "effect": target_preview.effect if target_preview else None,
+        },
+    }
     try:
         removed = rt.pdp.remove_rule(
             rule_id,
             actor_id=actor.actor_id,
             actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+            resource=resource_node,
+            audit_outbox=(outbox_id, outbox_kwargs),
         )
         rt.rag.invalidate_cache(bump_epoch=True)
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    rt.audit.record(
-        action="permissions.rule.remove",
-        resource_type=removed.scope_type.value,
-        resource_id=removed.scope_id,
-        outcome="success",
-        actor_id=actor.actor_id,
-        details={"rule_id": removed.id, "permission": removed.permission, "effect": removed.effect},
-    )
+    rt.audit.drain_outbox()
+    if not rt.audit.is_persistent:
+        rt.audit.record(**outbox_kwargs)
     return {"id": removed.id, "removed": True}
 
 
@@ -607,30 +647,36 @@ async def create_group(
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
     for uid in payload.member_user_ids:
-        u = rt.auth.users.get(uid)
-        if not u:
+        if uid not in rt.auth.users:
             raise HTTPException(status_code=400, detail=f"Usuário inexistente no grupo: {uid}")
-        if not rt.pdp.is_superadmin(actor.actor_id) and rt.pdp.is_privileged_account(
-            uid, is_emergency_admin=u.is_emergency_admin
-        ):
-            raise HTTPException(
-                status_code=403,
-                detail="Somente Superadministrador pode incluir conta privilegiada em grupo.",
-            )
     grp = Group(
         name=payload.name,
         description=payload.description,
         member_user_ids=payload.member_user_ids,
     )
-    rt.pdp.groups[grp.id] = grp
-    rt.audit.record(
-        action="groups.create",
-        resource_type="group",
-        resource_id=grp.id,
-        outcome="success",
-        actor_id=actor.actor_id,
-        details={"name": grp.name, "members": len(grp.member_user_ids)},
-    )
+    try:
+        rt.pdp.authorize_group_change(
+            actor.actor_id,
+            group_id=grp.id,
+            before_members=set(),
+            after_members=set(payload.member_user_ids),
+            is_create=True,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    outbox_id = f"groups-create-{grp.id}"
+    outbox_kwargs: Dict[str, Any] = {
+        "action": "groups.create",
+        "resource_type": "group",
+        "resource_id": grp.id,
+        "outcome": "success",
+        "actor_id": actor.actor_id,
+        "details": {"name": grp.name, "members": len(grp.member_user_ids)},
+    }
+    rt.pdp.persist_group_change(grp, audit_outbox=(outbox_id, outbox_kwargs))
+    rt.audit.drain_outbox()
+    if not rt.audit.is_persistent:
+        rt.audit.record(**outbox_kwargs)
     rt.rag.invalidate_cache(bump_epoch=True)
     return grp.model_dump(mode="json")
 
@@ -639,6 +685,8 @@ class UpdateGroupRequest(BaseModel):
     name: Optional[str] = Field(default=None, min_length=1, max_length=120)
     description: Optional[str] = None
     member_user_ids: Optional[Set[str]] = None
+    expected_version: Optional[int] = Field(default=None, ge=1)
+    expected_member_user_ids: Optional[Set[str]] = None
 
 
 @router.patch("/groups/{group_id}")
@@ -652,34 +700,69 @@ async def update_group(
     grp = rt.pdp.groups.get(group_id)
     if not grp:
         raise HTTPException(status_code=404, detail="Grupo não encontrado.")
+    before_members = set(grp.member_user_ids)
+    current_version = int(getattr(grp, "version", 1) or 1)
+    # Controle de concorrência otimista: formulário desatualizado → 409
+    if payload.expected_version is not None and int(payload.expected_version) != current_version:
+        raise HTTPException(
+            status_code=409,
+            detail="Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista.",
+        )
+    if payload.expected_member_user_ids is not None and set(payload.expected_member_user_ids) != before_members:
+        raise HTTPException(
+            status_code=409,
+            detail="Os membros do grupo foram alterados por outro administrador. Recarregue a lista.",
+        )
+    new_members = set(grp.member_user_ids) if payload.member_user_ids is None else set(payload.member_user_ids)
     if payload.member_user_ids is not None:
         for uid in payload.member_user_ids:
-            u = rt.auth.users.get(uid)
-            if not u:
+            if uid not in rt.auth.users:
                 raise HTTPException(status_code=400, detail=f"Usuário inexistente no grupo: {uid}")
-            if not rt.pdp.is_superadmin(actor.actor_id) and rt.pdp.is_privileged_account(
-                uid, is_emergency_admin=u.is_emergency_admin
-            ):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Somente Superadministrador pode incluir conta privilegiada em grupo.",
-                )
-        grp.member_user_ids = payload.member_user_ids
+    try:
+        rt.pdp.authorize_group_change(
+            actor.actor_id,
+            group_id=group_id,
+            before_members=before_members,
+            after_members=new_members,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    updated = grp.model_copy(deep=True)
+    updated.member_user_ids = new_members
     if payload.name is not None:
-        grp.name = payload.name
+        updated.name = payload.name
     if payload.description is not None:
-        grp.description = payload.description
-    rt.pdp.groups[group_id] = grp
-    rt.audit.record(
-        action="groups.update",
-        resource_type="group",
-        resource_id=group_id,
-        outcome="success",
-        actor_id=actor.actor_id,
-        details={"name": grp.name, "members": len(grp.member_user_ids)},
-    )
-    rt.rag.invalidate_cache(bump_epoch=True)
-    return grp.model_dump(mode="json")
+        updated.description = payload.description
+    updated.version = current_version + 1
+    from datetime import datetime, timezone
+
+    updated.updated_at = datetime.now(timezone.utc)
+    added = new_members - before_members
+    removed = before_members - new_members
+    outbox_id = f"groups-update-{group_id}-v{updated.version}"
+    outbox_kwargs: Dict[str, Any] = {
+        "action": "groups.update",
+        "resource_type": "group",
+        "resource_id": group_id,
+        "outcome": "success",
+        "actor_id": actor.actor_id,
+        "details": {
+            "name": updated.name,
+            "members": len(updated.member_user_ids),
+            "added": sorted(added),
+            "removed": sorted(removed),
+            "version": updated.version,
+        },
+    }
+    rt.pdp.persist_group_change(updated, audit_outbox=(outbox_id, outbox_kwargs))
+    # Epoch dos usuários afetados (entraram/saíram) se o grupo concede permissões
+    if rt.pdp.group_granted_permissions(group_id):
+        rt.rag.invalidate_cache(bump_epoch=True)
+        rt.pdp.bump_user_permission_epochs(sorted(added | removed))
+    rt.audit.drain_outbox()
+    if not rt.audit.is_persistent:
+        rt.audit.record(**outbox_kwargs)
+    return updated.model_dump(mode="json")
 
 
 @router.delete("/groups/{group_id}")
@@ -687,26 +770,59 @@ async def delete_group(
     group_id: str,
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
+    expected_version: Optional[int] = Query(default=None, ge=1),
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
-    if group_id not in rt.pdp.groups:
+    grp = rt.pdp.groups.get(group_id)
+    if not grp:
         raise HTTPException(status_code=404, detail="Grupo não encontrado.")
-    # Não exclui silenciosamente: remove atribuições vinculadas ao grupo
-    removed_assignments = [
-        a for a in rt.pdp.assignments if a.subject_type == "group" and a.subject_id == group_id
-    ]
-    for assn in removed_assignments:
-        rt.pdp.assignments.remove_by_id(assn.id)
-    del rt.pdp.groups[group_id]
-    rt.audit.record(
-        action="groups.delete",
-        resource_type="group",
-        resource_id=group_id,
-        outcome="success",
-        actor_id=actor.actor_id,
-        details={"removed_assignments": len(removed_assignments)},
-    )
+    if expected_version is not None and int(expected_version) != int(getattr(grp, "version", 1) or 1):
+        raise HTTPException(
+            status_code=409,
+            detail="Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista.",
+        )
+    before_members = set(grp.member_user_ids)
+    try:
+        rt.pdp.authorize_group_change(
+            actor.actor_id,
+            group_id=group_id,
+            before_members=before_members,
+            after_members=set(),
+            is_delete=True,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    removed_assignments = rt.pdp.group_assignments(group_id)
+    outbox_id = f"groups-delete-{group_id}"
+    outbox_kwargs: Dict[str, Any] = {
+        "action": "groups.delete",
+        "resource_type": "group",
+        "resource_id": group_id,
+        "outcome": "success",
+        "actor_id": actor.actor_id,
+        "details": {
+            "name": grp.name,
+            "members": sorted(before_members),
+            "removed_assignments": len(removed_assignments),
+            "assignment_ids": [a.id for a in removed_assignments],
+            "version": int(getattr(grp, "version", 1) or 1),
+        },
+    }
+    try:
+        affected = rt.pdp.persist_group_change(
+            grp,
+            audit_outbox=(outbox_id, outbox_kwargs),
+            remove_group=True,
+            remove_group_id=group_id,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if affected:
+        rt.pdp.bump_user_permission_epochs(affected)
     rt.rag.invalidate_cache(bump_epoch=True)
+    rt.audit.drain_outbox()
+    if not rt.audit.is_persistent:
+        rt.audit.record(**outbox_kwargs)
     return {"id": group_id, "deleted": True, "removed_assignments": len(removed_assignments)}
 
 
@@ -803,6 +919,41 @@ async def integrity_diagnostic_report(
     return rt.library.diagnose_integrity()
 
 
+def _normalize_audit_time_range(since: Optional[str], until: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Valida e normaliza limites temporais (UTC ISO) para lista/conta/exportação."""
+    from open_notebook.security.audit import parse_utc_datetime
+
+    since_dt = parse_utc_datetime(since)
+    until_dt = parse_utc_datetime(until, end_of_minute=True)
+    if since and since_dt is None:
+        raise HTTPException(status_code=400, detail="Parâmetro 'since' inválido (use data/hora ISO 8601).")
+    if until and until_dt is None:
+        raise HTTPException(status_code=400, detail="Parâmetro 'until' inválido (use data/hora ISO 8601).")
+    if since_dt is not None and until_dt is not None and since_dt > until_dt:
+        raise HTTPException(status_code=400, detail="Intervalo invertido: 'since' deve ser anterior ou igual a 'until'.")
+    return (
+        since_dt.isoformat() if since_dt is not None else None,
+        until_dt.isoformat() if until_dt is not None else None,
+    )
+
+
+def _audit_export_max_events() -> int:
+    raw = os.environ.get("AUDIT_EXPORT_MAX_EVENTS", "50000")
+    try:
+        value = int(str(raw).strip() or "50000")
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Configuração AUDIT_EXPORT_MAX_EVENTS inválida (esperado inteiro positivo).",
+        ) from exc
+    if value < 1:
+        raise HTTPException(
+            status_code=500,
+            detail="Configuração AUDIT_EXPORT_MAX_EVENTS inválida (esperado inteiro positivo).",
+        )
+    return value
+
+
 @router.get("/audit")
 async def list_audit_events(
     action: Optional[str] = Query(default=None),
@@ -820,8 +971,13 @@ async def list_audit_events(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    """Consulta paginada e filtrada da trilha append-only (não apresenta últimos N como histórico total)."""
+    """Consulta paginada e filtrada da trilha append-only.
+
+    A consulta não executa verificação integral da cadeia (operação custosa separada);
+    retorna apenas o resultado da última verificação efetiva (``chain_verification``).
+    """
     require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
+    since_norm, until_norm = _normalize_audit_time_range(since, until)
     filters = dict(
         actor_id=actor_id,
         actor_username=actor_username,
@@ -829,21 +985,40 @@ async def list_audit_events(
         outcome=outcome,
         resource_type=resource_type,
         resource_id=resource_id,
-        since=since,
-        until=until,
+        since=since_norm,
+        until=until_norm,
         search=search,
     )
-    total = rt.audit.count(**filters)
-    events = rt.audit.query(**filters, order=order, limit=limit, offset=offset)
+    total = await asyncio.to_thread(rt.audit.count, **filters)
+    events = await asyncio.to_thread(rt.audit.query, **filters, order=order, limit=limit, offset=offset)
+    cached_verification = rt.audit.get_chain_verification()
     return {
-        "chain_valid": rt.audit.verify_chain(),
+        "chain_verification": cached_verification,
         "total": total,
         "limit": limit,
         "offset": offset,
         "order": order,
         "events": [e.model_dump(mode="json") for e in events],
-        "filters": {k: v for k, v in filters.items() if v},
+        "filters": {k: v for k, v in {**filters, "since": since, "until": until}.items() if v},
     }
+
+
+@router.get("/audit/chain-verify")
+async def verify_audit_chain(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Executa verificação integral explícita da cadeia de auditoria (fora do loop), com horário/resultado."""
+    require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
+    result = await asyncio.to_thread(rt.audit.verify_chain_full)
+    rt.audit.record(
+        action="audit.chain.verify",
+        resource_type="audit",
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"valid": result["valid"], "events_checked": result["events_checked"]},
+    )
+    return result
 
 
 @router.get("/audit/export")
@@ -861,9 +1036,13 @@ async def export_audit_events(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    """Exportação integral autorizada (permissão ``audit.export``) com limite operacional de segurança."""
+    """Exportação integral autorizada (permissão ``audit.export``) com limite operacional de segurança.
+
+    Não recalcula a cadeia inteira; retorna ``chain_verification`` (última verificação efetiva).
+    """
     require_permission(rt, actor, PermissionCatalog.AUDIT_EXPORT)
-    max_export = int(os.environ.get("AUDIT_EXPORT_MAX_EVENTS", "50000") or "50000")
+    max_export = _audit_export_max_events()
+    since_norm, until_norm = _normalize_audit_time_range(since, until)
     filters = dict(
         actor_id=actor_id,
         actor_username=actor_username,
@@ -871,12 +1050,12 @@ async def export_audit_events(
         outcome=outcome,
         resource_type=resource_type,
         resource_id=resource_id,
-        since=since,
-        until=until,
+        since=since_norm,
+        until=until_norm,
         search=search,
     )
-    total = rt.audit.count(**filters)
-    events = rt.audit.query(**filters, order=order, limit=max_export, offset=0)
+    total = await asyncio.to_thread(rt.audit.count, **filters)
+    events = await asyncio.to_thread(rt.audit.query, **filters, order=order, limit=max_export, offset=0)
     rt.audit.record(
         action="audit.export",
         resource_type="audit",
@@ -885,12 +1064,12 @@ async def export_audit_events(
         details={"total_matched": total, "exported": len(events), "filters": {k: v for k, v in filters.items() if v}},
     )
     return {
-        "chain_valid": rt.audit.verify_chain(),
+        "chain_verification": rt.audit.get_chain_verification(),
         "total_matched": total,
         "exported": len(events),
         "truncated": total > len(events),
         "max_export": max_export,
-        "filters": {k: v for k, v in filters.items() if v},
+        "filters": {k: v for k, v in {**filters, "since": since, "until": until}.items() if v},
         "events": [e.model_dump(mode="json") for e in events],
     }
 
@@ -902,7 +1081,9 @@ async def security_center(
 ):
     """Central de Segurança (Seção 69) — sem expor credenciais ou conteúdo privado."""
     require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
-    storage_rep = rt.storage.storage_report()
+    import asyncio
+
+    storage_rep = await asyncio.to_thread(lambda: rt.storage.storage_report(include_logical=False))
     primary_area = next(
         (a for a in storage_rep.get("areas", []) if a.get("area") == "originals"),
         next((a for a in storage_rep.get("areas", []) if a.get("area") == "quarantine"), None),
@@ -921,6 +1102,9 @@ async def security_center(
     quarantined = sum(
         1 for d in rt.library.documents.values() if d.status.value == "quarantined"
     )
+    chain_verification = rt.audit.get_chain_verification(max_age_seconds=300)
+    if chain_verification is None:
+        chain_verification = await asyncio.to_thread(rt.audit.verify_chain_full)
     return {
         "auth_mode": rt.auth.google_settings.mode.value,
         "public_registration": False,
@@ -935,7 +1119,8 @@ async def security_center(
         "emergency_kill_switch": rt.egress_guard.config.emergency_kill_switch,
         "uploads_blocked": rt.uploads_blocked,
         "maintenance_mode": rt.maintenance_mode,
-        "audit_chain_valid": rt.audit.verify_chain(),
+        "audit_chain_valid": bool(chain_verification.get("valid")),
+        "chain_verification": chain_verification,
         "disk": disk,
         "filesystems": storage_rep.get("filesystems", []),
         "storage_measured_at": storage_rep.get("measured_at"),
@@ -994,6 +1179,48 @@ async def list_service_accounts(
         }
         for svc in rt.auth.service_accounts.values()
     ]
+
+
+@router.get("/tokens/delegable-scopes")
+async def list_delegable_service_scopes(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Escopos efetivamente delegáveis a contas de serviço pelo operador atual.
+
+    Exclui ``SERVICE_ACCOUNT_FORBIDDEN_SCOPES`` e, para não-superadmin, apenas escopos que o
+    operador pode delegar no sistema (mesma regra de ``create_service_token``).
+    """
+    from open_notebook.auth.models import SERVICE_ACCOUNT_FORBIDDEN_SCOPES
+    from open_notebook.auth.permission_catalog import catalog_payload
+
+    require_permission(rt, actor, PermissionCatalog.API_TOKENS_READ)
+    payload = catalog_payload()
+    is_super = rt.pdp.is_superadmin(actor.actor_id)
+    system_scope_exempt = {
+        PermissionCatalog.MCP_ACCESS,
+        PermissionCatalog.SYSTEM_HEALTH_READ,
+        PermissionCatalog.JOBS_READ,
+    }
+    allowed_system: List[Dict[str, Any]] = []
+    scoped_documental: List[Dict[str, Any]] = []
+    for item in payload["permissions"]:
+        perm = item["permission"]
+        if perm in SERVICE_ACCOUNT_FORBIDDEN_SCOPES:
+            continue
+        category = item["category"]
+        if perm in system_scope_exempt or category in ("system", "jobs", "integrations"):
+            if is_super or rt.pdp.evaluate(actor.actor_id, perm, token_scopes=actor.token_scopes).allowed:
+                allowed_system.append(item)
+            continue
+        # Escopos documentais exigem biblioteca(s) e autorização do operador nelas
+        scoped_documental.append(item)
+    return {
+        "system_scopes": allowed_system,
+        "document_scopes": scoped_documental,
+        "requires_library_for_document_scopes": True,
+        "forbidden_count": len(SERVICE_ACCOUNT_FORBIDDEN_SCOPES) if is_super else None,
+    }
 
 
 @router.post("/tokens", status_code=201)
@@ -1085,11 +1312,12 @@ async def system_health(
     """Sondas reais (timeout curto) de API, DB, Ollama, ClamAV, worker, transcriber,
     armazenamento, egress, backup e frontend — nunca ``healthy`` fixo."""
     require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
+    import asyncio
+
     from open_notebook.admin_health import build_health_report
 
     report = await build_health_report(rt)
     components = report["components"]
-    counts = rt.queue.count_jobs_by_status()
     storage_comp = components.get("storage", {})
     storage_report = (storage_comp.get("extra") or {}).get("report") or {}
     # Métricas derivadas do relatório real de armazenamento (áreas graváveis em disco documental)
@@ -1097,15 +1325,45 @@ async def system_health(
         (a for a in storage_report.get("areas", []) if a.get("area") == "originals"),
         next((a for a in storage_report.get("areas", []) if a.get("area") == "quarantine"), None),
     )
+
+    # Contagens isoladas: uma falha (ex.: banco caiu após a autorização) não impede o relatório
+    counts: Optional[Dict[str, int]] = None
+    counts_error: Optional[str] = None
+    try:
+        counts = await asyncio.wait_for(
+            asyncio.to_thread(rt.queue.count_jobs_by_status), timeout=3.0
+        )
+    except asyncio.TimeoutError:
+        counts_error = "Timeout ao agregar a fila de jobs."
+    except Exception as exc:
+        counts_error = f"Indisponível ({type(exc).__name__})."
+    libraries_count: Optional[int] = None
+    documents_count: Optional[int] = None
+    try:
+        libraries_count = await asyncio.wait_for(
+            asyncio.to_thread(lambda: len(rt.library.libraries)), timeout=3.0
+        )
+        documents_count = await asyncio.wait_for(
+            asyncio.to_thread(lambda: len(rt.library.documents)), timeout=3.0
+        )
+    except Exception:
+        libraries_count = None
+        documents_count = None
     return {
         "status": report["status"],
         "checked_at": report["checked_at"],
         "components": components,
-        "libraries_count": len(rt.library.libraries),
-        "documents_count": len(rt.library.documents),
-        "jobs_pending": counts.get("pending", 0),
-        "jobs_running": counts.get("running", 0),
+        "unknown_components": report.get("unknown_components", []),
+        "unavailable_components": report.get("unavailable_components", []),
+        "degraded_components": report.get("degraded_components", []),
+        "libraries_count": libraries_count,
+        "documents_count": documents_count,
+        "jobs_pending": counts.get("pending") if counts is not None else None,
+        "jobs_running": counts.get("running") if counts is not None else None,
         "jobs_by_status": counts,
+        "jobs_counts_available": counts is not None,
+        "jobs_counts_error": counts_error,
+        "libraries_counts_available": libraries_count is not None and documents_count is not None,
         "gpu_active_task": rt.gpu.active_task_label,
         "gpu_coordinator_note": (
             "Tarefa conhecida apenas pelo coordenador de GPU deste processo; "
@@ -1135,8 +1393,51 @@ async def storage_report(
     return await asyncio.to_thread(rt.storage.storage_report)
 
 
+def _parse_job_query(status: Optional[str], order: str) -> tuple[Any, str]:
+    from open_notebook.processing.queue import JobStatus
+
+    try:
+        st_enum = JobStatus(status) if status else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Status de job inválido.") from exc
+    allowed_orders = {"created_asc", "created_desc", "priority_asc", "updated_desc"}
+    if order not in allowed_orders:
+        raise HTTPException(status_code=400, detail="Ordenação de jobs inválida.")
+    return st_enum, order
+
+
 @router.get("/jobs")
 async def list_processing_jobs(
+    status: Optional[str] = Query(default=None),
+    job_type: Optional[str] = Query(default=None),
+    document_id: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=120),
+    limit: int = Query(default=200, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    order: str = Query(default="created_desc"),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Lista de jobs (contrato histórico preservado: array JSON — compatível com consumidores
+    anteriores ao PR #23). Para totais agregados/paginação completa use ``/jobs/page``.
+    """
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
+    st_enum, order = _parse_job_query(status, order)
+    items = await asyncio.to_thread(
+        rt.queue.list_jobs,
+        status=st_enum,
+        limit=limit,
+        offset=offset,
+        job_type=job_type,
+        document_id=document_id,
+        search=search,
+        order=order,
+    )
+    return [j.model_dump(mode="json") for j in items]
+
+
+@router.get("/jobs/page")
+async def list_processing_jobs_page(
     status: Optional[str] = Query(default=None),
     job_type: Optional[str] = Query(default=None),
     document_id: Optional[str] = Query(default=None),
@@ -1147,17 +1448,11 @@ async def list_processing_jobs(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    """Página de jobs com total e contadores por estado (contrato novo, endpoint próprio)."""
     require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
-    from open_notebook.processing.queue import JobStatus
-
-    try:
-        st_enum = JobStatus(status) if status else None
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail="Status de job inválido.") from exc
-    allowed_orders = {"created_asc", "created_desc", "priority_asc", "updated_desc"}
-    if order not in allowed_orders:
-        raise HTTPException(status_code=400, detail="Ordenação de jobs inválida.")
-    items = rt.queue.list_jobs(
+    st_enum, order = _parse_job_query(status, order)
+    items = await asyncio.to_thread(
+        rt.queue.list_jobs,
         status=st_enum,
         limit=limit,
         offset=offset,
@@ -1166,13 +1461,14 @@ async def list_processing_jobs(
         search=search,
         order=order,
     )
-    total = rt.queue.count_jobs(
-        status=st_enum, job_type=job_type, document_id=document_id, search=search
+    total = await asyncio.to_thread(
+        rt.queue.count_jobs, status=st_enum, job_type=job_type, document_id=document_id, search=search
     )
+    counts = await asyncio.to_thread(rt.queue.count_jobs_by_status)
     return {
         "items": [j.model_dump(mode="json") for j in items],
         "total": total,
-        "counts": rt.queue.count_jobs_by_status(),
+        "counts": counts,
         "limit": limit,
         "offset": offset,
         "order": order,

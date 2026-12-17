@@ -243,6 +243,7 @@ class AuthService:
             key_extractor=lambda t: t.token_hash,
         )
         self.pdp.set_service_account_lookup(self.service_accounts)
+        self.pdp.set_user_lookup(self.users)
         self._google_settings = self._load_google_settings()
         self.google_oidc = GoogleOIDCPreparation(self._google_settings)
         self._mem_bootstrap_state: Dict[str, object] = {
@@ -1032,14 +1033,10 @@ class AuthService:
                 )
                 raise PermissionError(reason)
 
-        # Impedir desativação ou bloqueio do último superadministrador ativo
+        # Invariante unificada: impedir desativação/bloqueio do último superadmin ATIVO
         if new_status != UserStatus.ACTIVE and self.pdp.is_superadmin(target_user_id):
-            active_supers = [
-                uid
-                for uid, u in self.users.items()
-                if u.status == UserStatus.ACTIVE and self.pdp.is_superadmin(uid)
-            ]
-            if len(active_supers) <= 1 and target_user_id in active_supers:
+            active_supers = self.pdp.active_superadmin_user_ids()
+            if target_user_id in active_supers and len(active_supers) <= 1:
                 raise ValueError(
                     "Operação bloqueada: não é permitido desativar o último superadministrador."
                 )
@@ -1443,6 +1440,9 @@ class AuthService:
             )
 
         clean_libs = {lid for lid in library_ids if lid}
+        # Nota: library_ids vazio é permitido (fail-closed: nenhuma biblioteca autorizada).
+        # A UI administrativa exige biblioteca para escopos documentais; a API preserva o
+        # contrato RG05-002 (conta sem bibliotecas não acessa nada).
         if library_service is not None and clean_libs:
             libs = getattr(library_service, "libraries", {}) or {}
             for lid in clean_libs:

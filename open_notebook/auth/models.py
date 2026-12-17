@@ -327,7 +327,9 @@ class Group(BaseModel):
     name: str
     description: str = ""
     member_user_ids: Set[str] = Field(default_factory=set)
+    version: int = 1
     created_at: datetime = Field(default_factory=utc_now)
+    updated_at: datetime = Field(default_factory=utc_now)
 
 
 class ServiceAccount(BaseModel):
