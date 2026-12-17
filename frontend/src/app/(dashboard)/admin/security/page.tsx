@@ -9,6 +9,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { getApiErrorMessage } from '@/lib/utils/error-handler'
+import {
+  auditIntegrityBadgeVariant,
+  auditIntegrityLabel,
+  resolveAuditIntegrityState,
+} from '@/lib/audit-integrity'
 import { AlertTriangle, ShieldCheck } from 'lucide-react'
 
 interface SecurityCenterData {
@@ -22,6 +27,17 @@ interface SecurityCenterData {
   uploads_blocked: boolean
   maintenance_mode: boolean
   audit_chain_valid: boolean
+  audit_chain_status?: string
+  audit_integrity_state?: string
+  audit_integrity?: {
+    state?: string
+    last_manual_verification?: { checked_at?: string } | null
+  } | null
+  audit_outbox?: {
+    available?: boolean
+    pending_count?: number | null
+    error?: string | null
+  } | null
   disk: { used_percent: number; level: string; free_bytes?: number }
   last_tested_restore_at: string | null
   security_events?: Array<Record<string, unknown>>
@@ -221,7 +237,40 @@ export default function AdminSecurityCenterPage() {
               <CardTitle className="text-sm">Integridade & Comunicação</CardTitle>
             </CardHeader>
             <CardContent className="text-sm space-y-1">
-              <div>Cadeia de Auditoria: <Badge variant={data.audit_chain_valid ? 'default' : 'destructive'}>{data.audit_chain_valid ? 'Íntegra' : 'VIOLADA'}</Badge></div>
+              {(() => {
+                const integrityState = resolveAuditIntegrityState(
+                  data.audit_integrity_state ?? data.audit_chain_status ?? data.audit_integrity?.state,
+                  data.audit_chain_valid,
+                )
+                const pending = data.audit_outbox?.available
+                  ? data.audit_outbox?.pending_count ?? null
+                  : null
+                return (
+                  <>
+                    <div>
+                      Cadeia de Auditoria:{' '}
+                      <Badge variant={auditIntegrityBadgeVariant(integrityState)}>
+                        {auditIntegrityLabel(integrityState)}
+                      </Badge>
+                    </div>
+                    {data.audit_integrity?.last_manual_verification?.checked_at && (
+                      <div className="text-xs text-muted-foreground">
+                        Última verificação manual: {data.audit_integrity.last_manual_verification.checked_at}
+                      </div>
+                    )}
+                    {pending !== null && pending > 0 && (
+                      <div className="text-xs text-muted-foreground">
+                        {pending} pendência(s) na outbox de auditoria
+                      </div>
+                    )}
+                    {data.audit_outbox?.available === false && (
+                      <div className="text-xs text-destructive" role="alert">
+                        Outbox indisponível{data.audit_outbox?.error ? `: ${data.audit_outbox.error}` : ''}
+                      </div>
+                    )}
+                  </>
+                )
+              })()}
               <div>IA Externa: <strong>{data.external_ai_enabled ? 'Habilitada' : 'Bloqueada'}</strong></div>
               <div>Arquivos em Quarentena: <strong>{data.quarantined_documents}</strong></div>
               <div>Disco: <strong>{data.disk.used_percent}% ({data.disk.level})</strong></div>

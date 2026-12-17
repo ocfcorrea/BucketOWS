@@ -77,12 +77,13 @@ export function StepUpDialog({
         const first = focusables[0]
         const last = focusables[focusables.length - 1]
         const active = document.activeElement
+        const atContainer = active === dialogRef.current
         if (e.shiftKey) {
-          if (active === first || !dialogRef.current.contains(active)) {
+          if (active === first || atContainer || !dialogRef.current.contains(active)) {
             e.preventDefault()
             last.focus()
           }
-        } else if (active === last || !dialogRef.current.contains(active)) {
+        } else if (active === last || atContainer || !dialogRef.current.contains(active)) {
           e.preventDefault()
           first.focus()
         }

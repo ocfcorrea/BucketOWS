@@ -50,7 +50,9 @@ describe('StepUpDialog (DEF-011)', () => {
       />,
     )
     expect(document.activeElement).toBe(screen.getByTestId('step-up-password'))
-    // Re-render com callbacks inline não deve reiniciar ciclo de foco nem focar o modal de novo
+    // Move o foco para Cancelar antes do rerender: callbacks inline não devem reiniciar o ciclo
+    const cancelButton = screen.getByRole('button', { name: 'Cancelar' })
+    cancelButton.focus()
     rerender(
       <StepUpDialog
         open
@@ -59,7 +61,7 @@ describe('StepUpDialog (DEF-011)', () => {
         onConfirm={async () => {}}
       />,
     )
-    expect(document.activeElement).toBe(screen.getByTestId('step-up-password'))
+    expect(document.activeElement).toBe(cancelButton)
     rerender(
       <StepUpDialog
         open={false}
@@ -70,6 +72,22 @@ describe('StepUpDialog (DEF-011)', () => {
     )
     expect(document.activeElement).toBe(trigger)
     trigger.remove()
+  })
+
+  it('mantém Tab/Shift+Tab dentro do modal quando o foco está no próprio contêiner', () => {
+    render(
+      <StepUpDialog open title="Confirme" onCancel={() => {}} onConfirm={async () => {}} />,
+    )
+    const dialog = screen.getByTestId('step-up-dialog')
+    const form = dialog.querySelector('form') as HTMLFormElement
+    form.focus()
+    expect(document.activeElement).toBe(form)
+    // Com senha vazia, Confirmar está desabilitado: primeiro focusable é o input, último é Cancelar
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Cancelar' }))
+    form.focus()
+    fireEvent.keyDown(document, { key: 'Tab' })
+    expect(document.activeElement).toBe(screen.getByTestId('step-up-password'))
   })
 
   it('transfere o foco para o diálogo de revelação e restaura o acionador original ao fechar o segundo modal', () => {
@@ -147,5 +165,28 @@ describe('SecretRevealDialog (DEF-012)', () => {
     unmount()
     expect(document.activeElement).toBe(trigger)
     trigger.remove()
+  })
+
+  it('usa fallbackFocusId habilitado quando o acionador fica indisponível ao fechar', () => {
+    const fallback = document.createElement('input')
+    fallback.id = 'fallback-field'
+    document.body.appendChild(fallback)
+    const trigger = document.createElement('button')
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const { unmount } = render(
+      <SecretRevealDialog
+        title="Token"
+        secret="bkt_segredo"
+        fallbackFocusId="fallback-field"
+        onClose={() => {}}
+      />,
+    )
+    // Simula botão de criação desabilitado após sucesso/reset do formulário
+    trigger.setAttribute('disabled', 'disabled')
+    unmount()
+    expect(document.activeElement).toBe(fallback)
+    trigger.remove()
+    fallback.remove()
   })
 })

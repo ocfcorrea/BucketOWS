@@ -19,6 +19,7 @@ vi.mock('@/lib/hooks/use-auth', () => ({
       'system.health.read',
       'users.read',
       'roles.read',
+      'roles.create',
       'audit.read',
       'backup.read',
       'ai.providers.read',
@@ -34,7 +35,7 @@ import AdminOverviewPage from './page'
 import AdminUsersPage from './users/page'
 import AdminGroupsPage from './groups/page'
 import AdminRolesPage from './roles/page'
-import AdminAuditPage from './audit/page'
+import AdminAuditPage, { isNewerChainVerification } from './audit/page'
 import AdminEgressPage from './egress/page'
 import AdminCredentialsPage from './credentials/page'
 import AdminJobsPage from './jobs/page'
@@ -222,7 +223,19 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
         })
       }
       if (url === '/v1/admin/permissions/catalog') {
-        return Promise.resolve({ data: { permissions: [], total: 0 } })
+        const permission = {
+          permission: 'libraries.read',
+          category: 'libraries',
+          category_label: 'Bibliotecas',
+          description: 'Ler bibliotecas',
+        }
+        return Promise.resolve({
+          data: {
+            permissions: [permission],
+            categories: [{ key: 'libraries', label: 'Bibliotecas', permissions: [permission] }],
+            total: 1,
+          },
+        })
       }
       if (url === '/v1/admin/roles/assignments') {
         return Promise.reject(new Error('Falha ao carregar atribuições.'))
@@ -232,6 +245,52 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
     render(<AdminRolesPage />)
     await waitFor(() => expect(screen.getByText('Papel Visivel')).toBeDefined())
     expect(await screen.findByText(/Falha ao carregar atribui/i)).toBeDefined()
+    // Catálogo continua disponível mesmo com falha isolada de atribuições
+    expect(screen.getByText('libraries.read')).toBeDefined()
+    expect(screen.getByTestId('assignments-count').textContent).toContain('indisponíveis')
+  })
+
+  it('exibe estado de integridade atual (verificação necessária) sem declarar cadeia íntegra', async () => {
+    mockGets({
+      '/v1/admin/audit': {
+        chain_verification: null,
+        chain_status: 'verification_required',
+        integrity_state: 'verification_required',
+        total: 0,
+        limit: 50,
+        offset: 0,
+        events: [],
+        outbox: { available: true, pending_count: 0 },
+      },
+    })
+    render(<AdminAuditPage />)
+    expect(screen.getByTestId('admin-audit-page')).toBeDefined()
+    await waitFor(() =>
+      expect(screen.getByTestId('audit-integrity-badge').textContent).toBe('Verificação necessária'),
+    )
+    expect(screen.queryByText('Cadeia íntegra')).toBeNull()
+    expect(screen.getByTestId('audit-verification-required')).toBeDefined()
+  })
+
+  it('compara verificações preservando microssegundos canônicos UTC', () => {
+    expect(
+      isNewerChainVerification(
+        { valid: true, checked_at: '2026-06-01T10:00:00.123999+00:00', events_checked: 1, events_total: 1 },
+        { valid: true, checked_at: '2026-06-01T10:00:00.123001+00:00', events_checked: 1, events_total: 1 },
+      ),
+    ).toBe(true)
+    expect(
+      isNewerChainVerification(
+        { valid: true, checked_at: '2026-06-01T10:00:00.123001+00:00', events_checked: 1, events_total: 1 },
+        { valid: true, checked_at: '2026-06-01T10:00:00.123999+00:00', events_checked: 1, events_total: 1 },
+      ),
+    ).toBe(false)
+    expect(
+      isNewerChainVerification(
+        { valid: true, checked_at: '2026-06-01T10:00:00.123999+00:00', events_checked: 1, events_total: 1 },
+        { valid: true, checked_at: '2026-06-01T10:00:00.123999+00:00', events_checked: 1, events_total: 1 },
+      ),
+    ).toBe(false)
   })
 
   it('renderiza /admin/jobs (contrato paginado /jobs/page) e exibe fila', async () => {

@@ -11,6 +11,8 @@ interface SecretRevealDialogProps {
   secret: string
   expiresInfo?: string
   onClose: () => void
+  /** Controle habilitado alternativo para restauração de foco quando o acionador não for utilizável. */
+  fallbackFocusId?: string
 }
 
 /**
@@ -24,6 +26,7 @@ export function SecretRevealDialog({
   secret,
   expiresInfo,
   onClose,
+  fallbackFocusId,
 }: SecretRevealDialogProps) {
   const [visible, setVisible] = useState(true)
   const [copied, setCopied] = useState(false)
@@ -37,7 +40,7 @@ export function SecretRevealDialog({
 
   useEffect(() => {
     // O ciclo de foco é capturado uma única vez na abertura; `onClose` inline não o reinicia.
-    const registration = registerModalFocus()
+    const registration = registerModalFocus({ fallbackFocusId })
     closeRef.current?.focus()
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -54,12 +57,13 @@ export function SecretRevealDialog({
         const first = focusables[0]
         const last = focusables[focusables.length - 1]
         const active = document.activeElement
+        const atContainer = active === dialogRef.current
         if (e.shiftKey) {
-          if (active === first || !dialogRef.current.contains(active)) {
+          if (active === first || atContainer || !dialogRef.current.contains(active)) {
             e.preventDefault()
             last.focus()
           }
-        } else if (active === last || !dialogRef.current.contains(active)) {
+        } else if (active === last || atContainer || !dialogRef.current.contains(active)) {
           e.preventDefault()
           first.focus()
         }
@@ -73,7 +77,7 @@ export function SecretRevealDialog({
         target.focus()
       }
     }
-  }, [])
+  }, [fallbackFocusId])
 
   const copy = async () => {
     try {

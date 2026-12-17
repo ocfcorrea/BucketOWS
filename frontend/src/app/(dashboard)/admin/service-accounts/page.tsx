@@ -228,6 +228,7 @@ export default function AdminServiceAccountsPage() {
           secret={createdToken.token_once}
           expiresInfo={`Validade: ${createdToken.expiresDays} dias a partir da criação · uso programático.`}
           onClose={() => setCreatedToken(null)}
+          fallbackFocusId="service-account-name"
         />
       )}
 
@@ -248,6 +249,7 @@ export default function AdminServiceAccountsPage() {
             <form onSubmit={handleCreate} className="space-y-3">
               <div className="grid gap-3 md:grid-cols-2">
                 <Input
+                  id="service-account-name"
                   placeholder="Nome da conta de serviço"
                   value={form.name}
                   onChange={(e) => setForm({ ...form, name: e.target.value })}

@@ -8,6 +8,11 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { getApiErrorMessage } from '@/lib/utils/error-handler'
+import {
+  auditIntegrityBadgeVariant,
+  auditIntegrityLabel,
+  resolveAuditIntegrityState,
+} from '@/lib/audit-integrity'
 import { Activity, Database, KeyRound, ListChecks, ScrollText, Shield, Users } from 'lucide-react'
 
 interface SecurityCenterData {
@@ -16,6 +21,9 @@ interface SecurityCenterData {
   active_sessions_count?: number
   quarantined_documents?: number
   audit_chain_valid?: boolean
+  audit_chain_status?: string
+  audit_integrity_state?: string
+  audit_integrity?: { state?: string; last_manual_verification?: { checked_at?: string } | null } | null
   uploads_blocked?: boolean
   maintenance_mode?: boolean
   external_ai_enabled?: boolean
@@ -169,8 +177,22 @@ export default function AdminOverviewPage() {
           <CardContent className="space-y-2 text-sm">
             <div className="flex justify-between">
               <span>Cadeia de auditoria</span>
-              <Badge variant={security?.audit_chain_valid ? 'default' : 'destructive'}>
-                {security ? (security.audit_chain_valid ? 'Íntegra' : 'Violada') : '—'}
+              <Badge
+                variant={auditIntegrityBadgeVariant(
+                  resolveAuditIntegrityState(
+                    security?.audit_integrity_state ?? security?.audit_chain_status ?? security?.audit_integrity?.state,
+                    security?.audit_chain_valid,
+                  ),
+                )}
+              >
+                {security
+                  ? auditIntegrityLabel(
+                      resolveAuditIntegrityState(
+                        security.audit_integrity_state ?? security.audit_chain_status ?? security.audit_integrity?.state,
+                        security.audit_chain_valid,
+                      ),
+                    )
+                  : '—'}
               </Badge>
             </div>
             <div className="flex justify-between">

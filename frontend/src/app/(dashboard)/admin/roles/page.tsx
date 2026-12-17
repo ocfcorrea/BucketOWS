@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import apiClient from '@/lib/api/client'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Button } from '@/components/ui/button'
@@ -76,8 +76,10 @@ export default function AdminRolesPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [assignmentsError, setAssignmentsError] = useState<string | null>(null)
+  const [assignmentsLoaded, setAssignmentsLoaded] = useState(false)
   const [catalogError, setCatalogError] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
+  const loadSeqRef = useRef(0)
   const [newRole, setNewRole] = useState({ name: '', description: '', permissions: [] as string[] })
   const [assign, setAssign] = useState({
     subject_type: 'user' as 'user' | 'group',
@@ -94,6 +96,7 @@ export default function AdminRolesPage() {
   const canReadLibraries = permissions.includes('libraries.read')
 
   const load = useCallback(async () => {
+    const gen = ++loadSeqRef.current
     setLoading(true)
     setError(null)
     setAssignmentsError(null)
@@ -106,6 +109,7 @@ export default function AdminRolesPage() {
         apiClient.get<CatalogResponse>('/v1/admin/permissions/catalog'),
         apiClient.get<AssignmentItem[]>('/v1/admin/roles/assignments'),
       ])
+      if (gen !== loadSeqRef.current) return
       if (rolesRes.status === 'fulfilled') {
         setRoles(rolesRes.value.data)
       } else {
@@ -118,6 +122,7 @@ export default function AdminRolesPage() {
       }
       if (assignmentsRes.status === 'fulfilled') {
         setAssignments(assignmentsRes.value.data)
+        setAssignmentsLoaded(true)
       } else {
         setAssignmentsError(
           getApiErrorMessage(assignmentsRes.reason, (k) => k, 'Falha ao carregar atribuições.'),
@@ -129,19 +134,21 @@ export default function AdminRolesPage() {
           apiClient.get<UserItem[]>('/v1/admin/users'),
           apiClient.get<GroupItem[]>('/v1/admin/groups'),
         ])
+        if (gen !== loadSeqRef.current) return
         setUsers(usersRes.status === 'fulfilled' ? usersRes.value.data : [])
         setGroups(groupsRes.status === 'fulfilled' ? groupsRes.value.data : [])
       }
       if (canReadLibraries) {
         try {
           const libsRes = await apiClient.get<LibraryItem[]>('/v1/libraries')
+          if (gen !== loadSeqRef.current) return
           setLibraries(libsRes.data)
         } catch {
-          setLibraries([])
+          if (gen === loadSeqRef.current) setLibraries([])
         }
       }
     } finally {
-      setLoading(false)
+      if (gen === loadSeqRef.current) setLoading(false)
     }
   }, [canReadUsers, canReadLibraries])
 
@@ -430,7 +437,15 @@ export default function AdminRolesPage() {
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Atribuições vigentes</CardTitle>
-          <CardDescription>{loading ? 'Carregando...' : `${assignments.length} atribuição(ões)`}</CardDescription>
+          <CardDescription data-testid="assignments-count">
+            {loading
+              ? 'Carregando...'
+              : !assignmentsLoaded
+                ? 'Atribuições indisponíveis'
+                : assignmentsError
+                  ? `${assignments.length} atribuição(ões) (desatualizadas)`
+                  : `${assignments.length} atribuição(ões)`}
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-2">
           {assignmentsError && (
@@ -455,7 +470,7 @@ export default function AdminRolesPage() {
               )}
             </div>
           ))}
-          {!loading && assignments.length === 0 && (
+          {!loading && assignmentsLoaded && !assignmentsError && assignments.length === 0 && (
             <p className="text-sm text-muted-foreground">Nenhuma atribuição registrada.</p>
           )}
         </CardContent>
