@@ -3,6 +3,9 @@
 Cada sonda retorna um dicionário padronizado:
 ``status`` ∈ {"available", "degraded", "unavailable", "disabled", "unknown"},
 ``checked_at`` (UTC ISO), ``latency_ms`` (quando medido), ``source`` e ``detail``.
+
+As sondas rodam em paralelo e independentes; uma dependência lenta ou com erro
+não impede o relatório dos componentes que concluíram.
 """
 
 from __future__ import annotations
@@ -11,13 +14,19 @@ import asyncio
 import os
 import time
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
+
+DEFAULT_PROBE_TIMEOUT_SECONDS = 2.5
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _iso_of(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _result(
@@ -27,17 +36,25 @@ def _result(
     detail: str,
     latency_ms: Optional[float] = None,
     extra: Optional[Dict[str, Any]] = None,
+    checked_at: Optional[str] = None,
 ) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "status": status,
         "source": source,
         "detail": detail,
-        "checked_at": _now_iso(),
+        "checked_at": checked_at or _now_iso(),
         "latency_ms": round(latency_ms, 2) if latency_ms is not None else None,
     }
     if extra:
         out.update(extra)
     return out
+
+
+def _probe_timeout() -> float:
+    try:
+        return max(0.5, float(os.environ.get("HEALTH_PROBE_TIMEOUT_SECONDS", str(DEFAULT_PROBE_TIMEOUT_SECONDS))))
+    except ValueError:
+        return DEFAULT_PROBE_TIMEOUT_SECONDS
 
 
 async def probe_database(backend: Any, timeout: float = 2.0) -> Dict[str, Any]:
@@ -69,25 +86,32 @@ async def probe_ollama(
         return _result("unavailable", source=url, detail=f"Timeout de {timeout:.1f}s ao consultar Ollama.")
     except Exception as exc:
         return _result("unavailable", source=url, detail=f"Falha de conexão ao Ollama: {type(exc).__name__}.")
-    if resp.status_code == 200:
-        models: list[str] = []
-        try:
-            payload = resp.json()
-            models = [str(m.get("name")) for m in payload.get("models", []) if m.get("name")]
-        except Exception:
-            pass
+    if resp.status_code != 200:
         return _result(
-            "available",
+            "degraded",
             source=url,
-            detail=f"Ollama respondeu 200 com {len(models)} modelo(s).",
+            detail=f"Ollama respondeu HTTP {resp.status_code}.",
             latency_ms=latency,
-            extra={"models_count": len(models), "model_names": models[:50]},
+        )
+    # Resposta 200 só é considerada disponível se o corpo for JSON válido no formato /api/tags
+    try:
+        payload = resp.json()
+        if not isinstance(payload, dict) or not isinstance(payload.get("models", []), list):
+            raise ValueError("formato inválido")
+        models = [str(m.get("name")) for m in payload.get("models", []) if isinstance(m, dict) and m.get("name")]
+    except Exception:
+        return _result(
+            "degraded",
+            source=url,
+            detail="Ollama respondeu 200 com corpo inválido em /api/tags (esperado JSON com lista 'models').",
+            latency_ms=latency,
         )
     return _result(
-        "degraded",
+        "available",
         source=url,
-        detail=f"Ollama respondeu HTTP {resp.status_code}.",
+        detail=f"Ollama respondeu 200 com {len(models)} modelo(s).",
         latency_ms=latency,
+        extra={"models_count": len(models), "model_names": models[:50]},
     )
 
 
@@ -114,23 +138,27 @@ async def probe_clamav(quarantine: Any, timeout: float = 3.0) -> Dict[str, Any]:
     clam = getattr(quarantine, "clamav", None)
     if clam is None:
         return _result("disabled", source="clamav", detail="Cliente ClamAV não configurado nesta instância.")
+    source = f"{getattr(clam, 'host', 'clamav')}:{getattr(clam, 'port', 3310)}"
     started = time.perf_counter()
     try:
         ok, detail = await asyncio.wait_for(asyncio.to_thread(clam.ping_and_version), timeout=timeout)
         latency = (time.perf_counter() - started) * 1000.0
     except asyncio.TimeoutError:
-        return _result("unavailable", source=f"{getattr(clam, 'host', 'clamav')}:{getattr(clam, 'port', 3310)}", detail=f"Timeout de {timeout:.1f}s ao consultar ClamAV.")
+        return _result("unavailable", source=source, detail=f"Timeout de {timeout:.1f}s ao consultar ClamAV.")
     except Exception as exc:
-        return _result("unavailable", source=f"{getattr(clam, 'host', 'clamav')}:{getattr(clam, 'port', 3310)}", detail=f"ClamAV indisponível: {type(exc).__name__}.")
-    source = f"{getattr(clam, 'host', 'clamav')}:{getattr(clam, 'port', 3310)}"
+        return _result("unavailable", source=source, detail=f"ClamAV indisponível: {type(exc).__name__}.")
     if ok:
         return _result("available", source=source, detail=f"ClamAV operante ({detail}).", latency_ms=latency)
     return _result("degraded", source=source, detail=f"ClamAV respondeu de forma degradada: {detail}", latency_ms=latency)
 
 
-async def probe_storage(storage: Any) -> Dict[str, Any]:
+async def probe_storage(storage: Any, timeout: float = 3.0) -> Dict[str, Any]:
     try:
-        report = await asyncio.to_thread(storage.storage_report)
+        report = await asyncio.wait_for(
+            asyncio.to_thread(lambda: storage.storage_report(include_logical=False)), timeout=timeout
+        )
+    except asyncio.TimeoutError:
+        return _result("unknown", source="vault", detail=f"Timeout de {timeout:.1f}s ao medir o armazenamento.")
     except Exception as exc:
         return _result("unknown", source="vault", detail=f"Não foi possível medir o armazenamento: {type(exc).__name__}.")
     areas = report.get("areas", [])
@@ -157,24 +185,25 @@ async def probe_storage(storage: Any) -> Dict[str, Any]:
 def probe_workers(rt: Any, timeout: float = 2.0) -> Dict[str, Dict[str, Any]]:
     """Deriva estado de worker/transcriber a partir de heartbeats de jobs em execução.
 
-    Não há acesso ao Docker Engine: quando não existem jobs em execução não é possível
-    comprovar que o worker está ativo (retorna ``unknown``); quando há jobs ``running``
-    com ``lease_until`` no futuro e ``updated_at`` recente, o respectivo tipo é
-    reportado como ``available``.
+    Consulta apenas jobs ``running`` diretamente na fila/banco (sem carregar todo o histórico).
+    Captura o instante de referência APÓS a consulta e o usa tanto na classificação dos leases
+    quanto no ``checked_at`` do componente.
     """
-    now = datetime.now(timezone.utc)
     heartbeat_max_age_s = float(os.environ.get("HEALTH_HEARTBEAT_MAX_AGE_SECONDS", "180") or "180")
-    out = {
-        "worker": _result("unknown", source="processing_job", detail="Sem jobs de ingestão em execução para comprovar heartbeat."),
-        "transcriber": _result("unknown", source="processing_job", detail="Sem jobs de transcrição em execução para comprovar heartbeat."),
-    }
     try:
-        jobs = rt.queue.list_jobs(status=None, limit=None)
+        running = rt.queue.list_running_jobs()
     except Exception as exc:
-        out["worker"] = _result("unknown", source="processing_job", detail=f"Não foi possível consultar a fila: {type(exc).__name__}.")
-        out["transcriber"] = _result("unknown", source="processing_job", detail=f"Não foi possível consultar a fila: {type(exc).__name__}.")
-        return out
-    running = [j for j in jobs if getattr(getattr(j, "status", None), "value", str(j.status)) == "running"]
+        checked = _now_iso()
+        return {
+            "worker": _result("unknown", source="processing_job", detail=f"Não foi possível consultar a fila: {type(exc).__name__}.", checked_at=checked),
+            "transcriber": _result("unknown", source="processing_job", detail=f"Não foi possível consultar a fila: {type(exc).__name__}.", checked_at=checked),
+        }
+    now = datetime.now(timezone.utc)
+    checked = _iso_of(now)
+    out: Dict[str, Dict[str, Any]] = {
+        "worker": _result("unknown", source="processing_job", detail="Sem jobs de ingestão em execução para comprovar heartbeat.", checked_at=checked),
+        "transcriber": _result("unknown", source="processing_job", detail="Sem jobs de transcrição em execução para comprovar heartbeat.", checked_at=checked),
+    }
     for kind in ("worker", "transcriber"):
         matched = [
             j
@@ -185,8 +214,9 @@ def probe_workers(rt: Any, timeout: float = 2.0) -> Dict[str, Dict[str, Any]]:
             continue
         fresh = []
         for j in matched:
-            lease_ok = j.lease_until is not None and (
-                (j.lease_until if j.lease_until.tzinfo else j.lease_until.replace(tzinfo=timezone.utc)) > now
+            lease_until = j.lease_until
+            lease_ok = lease_until is not None and (
+                (lease_until if lease_until.tzinfo else lease_until.replace(tzinfo=timezone.utc)) > now
             )
             updated = j.updated_at if j.updated_at.tzinfo else j.updated_at.replace(tzinfo=timezone.utc)
             age = (now - updated).total_seconds()
@@ -198,6 +228,7 @@ def probe_workers(rt: Any, timeout: float = 2.0) -> Dict[str, Dict[str, Any]]:
                 source="processing_job",
                 detail=f"{len(fresh)} job(s) com heartbeat recente.",
                 extra={"running_with_fresh_heartbeat": len(fresh), "running_total": len(matched)},
+                checked_at=checked,
             )
         else:
             out[kind] = _result(
@@ -205,6 +236,7 @@ def probe_workers(rt: Any, timeout: float = 2.0) -> Dict[str, Dict[str, Any]]:
                 source="processing_job",
                 detail=f"{len(matched)} job(s) em execução sem heartbeat válido/recente.",
                 extra={"running_with_fresh_heartbeat": 0, "running_total": len(matched)},
+                checked_at=checked,
             )
     return out
 
@@ -218,8 +250,18 @@ def probe_backup(rt: Any) -> Dict[str, Any]:
     enabled = bool(health.get("backup_enabled"))
     if not enabled:
         return _result("disabled", source="backup", detail="BACKUP_ENABLED=false.", extra={"health": health})
+    # Disponibilidade atual do repositório é avaliada separadamente da idade do snapshot
+    if health.get("repository_available") is False:
+        return _result(
+            "unavailable",
+            source="backup",
+            detail="Repositório Restic inacessível no momento (mesmo com snapshot recente confirmado).",
+            extra={"health": health},
+        )
     if health.get("latest_attempt_failed") and health.get("backup_stale"):
         return _result("unavailable", source="backup", detail="Última tentativa de backup falhou e o backup está vencido.", extra={"health": health})
+    if health.get("latest_attempt_failed"):
+        return _result("degraded", source="backup", detail="Última tentativa de backup falhou.", extra={"health": health})
     if health.get("backup_stale"):
         return _result("degraded", source="backup", detail="Backup vencido ou sem snapshot confirmado recente.", extra={"health": health})
     return _result("available", source="backup", detail="Backup recente e confirmado.", extra={"health": health})
@@ -249,32 +291,77 @@ def aggregate_status(components: Dict[str, Dict[str, Any]]) -> str:
     return "unknown"
 
 
+async def _run_probe(name: str, coro: Any, timeout: float, source: str) -> Dict[str, Any]:
+    """Executa uma sonda com limite de tempo próprio; falhas/timeout não derrubam o relatório."""
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    except asyncio.TimeoutError:
+        return _result("unavailable", source=source, detail=f"Sonda '{name}' excedeu o tempo limite de {timeout:.1f}s.")
+    except Exception as exc:
+        return _result("unknown", source=source, detail=f"Falha na sonda '{name}': {type(exc).__name__}.")
+
+
 async def build_health_report(rt: Any) -> Dict[str, Any]:
-    """Executa todas as sondas em paralelo com timeouts curtos."""
-    db_task = probe_database(rt.backend)
-    ollama_task = probe_ollama()
-    egress_task = probe_egress()
-    clam_task = probe_clamav(rt.quarantine)
-    storage_task = probe_storage(rt.storage)
-    workers = await asyncio.to_thread(probe_workers, rt)
-    backup = probe_backup(rt)
+    """Executa todas as sondas concomitantemente, cada uma com prazo próprio."""
+    timeout = _probe_timeout()
+
+    async def workers_probe() -> Dict[str, Dict[str, Any]]:
+        return await asyncio.to_thread(probe_workers, rt)
+
+    async def backup_probe() -> Dict[str, Any]:
+        return await asyncio.to_thread(probe_backup, rt)
+
+    async def frontend_probe() -> Dict[str, Any]:
+        return probe_frontend()
+
     db, ollama, egress, clam, storage = await asyncio.gather(
-        db_task, ollama_task, egress_task, clam_task, storage_task
+        _run_probe("database", probe_database(rt.backend, timeout=timeout), timeout, "surreal"),
+        _run_probe("ollama", probe_ollama(timeout=timeout), timeout, "ollama"),
+        _run_probe("egress", probe_egress(timeout=timeout), timeout, "egress-gateway"),
+        _run_probe("clamav", probe_clamav(rt.quarantine, timeout=max(timeout, 3.0)), timeout + 1.0, "clamav"),
+        _run_probe("storage", probe_storage(rt.storage, timeout=timeout), timeout + 0.5, "vault"),
     )
+    workers_res, backup_res, frontend = await asyncio.gather(
+        _run_probe(
+            "workers",
+            workers_probe(),
+            timeout,
+            "processing_job",
+        ),
+        _run_probe("backup", backup_probe(), timeout, "backup"),
+        _run_probe("frontend", frontend_probe(), timeout, "frontend"),
+    )
+    if isinstance(workers_res, dict) and "worker" in workers_res and "transcriber" in workers_res:
+        worker_comp = workers_res["worker"]
+        transcriber_comp = workers_res["transcriber"]
+    elif isinstance(workers_res, dict) and workers_res.get("status") in ("unavailable", "unknown"):
+        worker_comp = workers_res
+        transcriber_comp = workers_res
+    else:
+        worker_comp = _result("unknown", source="processing_job", detail="Sonda de workers indisponível.")
+        transcriber_comp = _result("unknown", source="processing_job", detail="Sonda de transcriber indisponível.")
     components: Dict[str, Any] = {
         "api": probe_api(),
         "database": db,
         "ollama": ollama,
         "clamav": clam,
-        "worker": workers["worker"],
-        "transcriber": workers["transcriber"],
+        "worker": worker_comp,
+        "transcriber": transcriber_comp,
         "storage": storage,
         "egress": egress,
-        "backup": backup,
-        "frontend": probe_frontend(),
+        "backup": backup_res,
+        "frontend": frontend,
     }
+    unknown_components: List[str] = [k for k, v in components.items() if v.get("status") == "unknown"]
+    unavailable_components: List[str] = [k for k, v in components.items() if v.get("status") == "unavailable"]
+    degraded_components: List[str] = [k for k, v in components.items() if v.get("status") == "degraded"]
+    disabled_components: List[str] = [k for k, v in components.items() if v.get("status") == "disabled"]
     return {
         "status": aggregate_status(components),
         "checked_at": _now_iso(),
         "components": components,
+        "unknown_components": unknown_components,
+        "unavailable_components": unavailable_components,
+        "degraded_components": degraded_components,
+        "disabled_components": disabled_components,
     }

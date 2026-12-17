@@ -961,6 +961,18 @@ class ProcessingQueue:
         start = max(0, int(offset))
         return items[start : start + int(limit)]
 
+    def list_running_jobs(self) -> List[ProcessingJob]:
+        """Retorna apenas jobs em execução (status='running') — usado pela sonda de workers.
+
+        No backend persistente filtra no banco (sem carregar o histórico) e sem limite arbitrário.
+        """
+        if self.backend is not None:
+            rows = self.backend.query(
+                "SELECT * FROM processing_job WHERE status = 'running' ORDER BY created_at ASC;"
+            )
+            return [ProcessingJob.model_validate(r) for r in (rows or [])]
+        return [j for j in self.jobs.values() if j.status == JobStatus.RUNNING]
+
     def count_jobs(
         self,
         *,

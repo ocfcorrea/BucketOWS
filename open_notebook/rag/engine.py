@@ -259,6 +259,48 @@ class IsolatedRAGEngine:
             self.chunks_by_doc.pop(document_id, None)
         self.invalidate_cache()
 
+    _PREVIEW_FIELDS = (
+        "id, document_id, document_version_id, library_id, document_title, chunk_index, content, "
+        "page_number, chapter, section, start_ms, end_ms, generation_id, fencing_token"
+    )
+
+    @staticmethod
+    def _active_chunk_where() -> str:
+        return (
+            "document_id = $did AND ((document_id.active_generation_id == NONE AND generation_id == NONE) "
+            "OR generation_id == document_id.active_generation_id)"
+        )
+
+    def document_chunks_page(
+        self, document_id: str, *, limit: int, offset: int
+    ) -> tuple[List[IndexedChunk], int]:
+        """Página de chunks ativos (sem carregar embeddings) + contagem total separada."""
+        if self.backend is not None:
+            did = to_record_id("document", document_id)
+            count_rows = self.backend.query(
+                f"SELECT count() AS total FROM extracted_chunk WHERE {self._active_chunk_where()} GROUP ALL;",
+                {"did": did},
+            )
+            total = int(count_rows[0].get("total") or 0) if count_rows and isinstance(count_rows[0], dict) else 0
+            rows = self.backend.query(
+                f"SELECT {self._PREVIEW_FIELDS} FROM extracted_chunk WHERE {self._active_chunk_where()} "
+                "ORDER BY chunk_index ASC LIMIT $lim START $off;",
+                {"did": did, "lim": max(1, int(limit)), "off": max(0, int(offset))},
+            )
+            chunks: List[IndexedChunk] = []
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    chunks.append(IndexedChunk.model_validate(row))
+                except Exception:
+                    continue
+            chunks.sort(key=lambda c: c.chunk_index)
+            return chunks, total
+        all_chunks = sorted(self.chunks_by_doc.get(document_id, []), key=lambda c: c.chunk_index)
+        start = max(0, int(offset))
+        return all_chunks[start : start + max(1, int(limit))], len(all_chunks)
+
     def document_chunks(self, document_id: str) -> List[IndexedChunk]:
         """Retorna os chunks ativos do documento (geração ativa) ordenados por chunk_index.
 
@@ -266,13 +308,8 @@ class IsolatedRAGEngine:
         """
         if self.backend is not None:
             rows = self.backend.query(
-                """
-                SELECT * FROM extracted_chunk
-                WHERE document_id = $did
-                  AND ((document_id.active_generation_id == NONE AND generation_id == NONE)
-                       OR generation_id == document_id.active_generation_id)
-                ORDER BY chunk_index ASC;
-                """,
+                f"SELECT {self._PREVIEW_FIELDS} FROM extracted_chunk WHERE {self._active_chunk_where()} "
+                "ORDER BY chunk_index ASC;",
                 {"did": to_record_id("document", document_id)},
             )
             chunks: List[IndexedChunk] = []

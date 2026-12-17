@@ -559,7 +559,8 @@ async def download_document(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     try:
-        file_path, doc = rt.library.resolve_document_file(
+        file_path, doc = await asyncio.to_thread(
+            rt.library.resolve_document_file,
             actor_id=actor.actor_id,
             document_id=document_id,
             for_download=True,
@@ -657,7 +658,9 @@ async def stream_document(
     mídia/imagem da allowlist; nunca executa HTML/SVG/PDF ativo inline.
     """
     try:
-        file_path, doc = rt.library.resolve_document_file(
+        # Resolução + verificação de integridade (SHA-256) fora do event loop.
+        file_path, doc = await asyncio.to_thread(
+            rt.library.resolve_document_file,
             actor_id=actor.actor_id,
             document_id=document_id,
             for_download=True,
@@ -734,7 +737,8 @@ async def preview_document(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     try:
-        file_path, doc = rt.library.resolve_document_file(
+        file_path, doc = await asyncio.to_thread(
+            rt.library.resolve_document_file,
             actor_id=actor.actor_id,
             document_id=document_id,
             for_download=False,
@@ -801,9 +805,9 @@ async def preview_document_content(
             actor_id=actor.actor_id,
         )
         raise HTTPException(status_code=403, detail="Permissão insuficiente para visualizar o conteúdo.")
-    chunks = rt.rag.document_chunks(document_id)
-    total = len(chunks)
-    page = chunks[offset : offset + limit]
+    page, total = await asyncio.to_thread(
+        rt.rag.document_chunks_page, document_id, limit=limit, offset=offset
+    )
     rt.audit.record(
         action="documents.preview_content",
         resource_type="document",
