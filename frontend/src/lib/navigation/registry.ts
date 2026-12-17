@@ -254,6 +254,15 @@ export const NAVIGATION_SECTIONS: NavSection[] = [
         status: 'v1',
       },
       {
+        id: 'admin-service-accounts',
+        label: 'Contas de Serviço',
+        href: '/admin/service-accounts',
+        icon: KeyRound,
+        anyPermissions: ['api.tokens.read'],
+        keywords: ['tokens', 'contas de servico', 'service accounts', 'api'],
+        status: 'v1',
+      },
+      {
         id: 'admin-jobs',
         label: 'Fila de Processamento',
         href: '/admin/jobs',

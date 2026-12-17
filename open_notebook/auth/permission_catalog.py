@@ -46,6 +46,7 @@ CATEGORY_LABELS: Dict[str, str] = {
 # Mapa explícito para permissões cujo prefixo não é a categoria de domínio.
 _DOMAIN_OVERRIDES: Dict[str, str] = {
     "permissions.manage": "roles",
+    "api.tokens.read": "tokens",
     "api.tokens.create": "tokens",
     "api.tokens.revoke": "tokens",
     "mcp.access": "integrations",
@@ -133,6 +134,7 @@ DESCRIPTIONS: Dict[str, str] = {
     "backup.delete": "Excluir backups.",
     "integrations.read": "Consultar integrações.",
     "integrations.manage": "Administrar integrações.",
+    "api.tokens.read": "Listar contas de serviço sem expor tokens.",
     "api.tokens.create": "Criar contas de serviço e tokens.",
     "api.tokens.revoke": "Revogar contas de serviço e tokens.",
     "mcp.access": "Acessar endpoint MCP somente leitura.",

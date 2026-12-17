@@ -278,38 +278,208 @@ class AuditLogger:
             expected_prev = event.event_hash
         return True
 
+    @staticmethod
+    def _filter_events(
+        items: List[AuditEvent],
+        *,
+        actor_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        action: Optional[str] = None,
+        outcome: Optional[str] = None,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        search: Optional[str] = None,
+        order: str = "desc",
+    ) -> List[AuditEvent]:
+        filtered = items
+        if actor_id:
+            filtered = [e for e in filtered if e.actor_id == actor_id]
+        if actor_username:
+            q = actor_username.strip().lower()
+            filtered = [
+                e
+                for e in filtered
+                if (e.actor_username or "").lower().find(q) >= 0 or (e.actor_id or "").lower().find(q) >= 0
+            ]
+        if action:
+            filtered = [e for e in filtered if e.action == action]
+        if outcome:
+            filtered = [e for e in filtered if e.outcome == outcome]
+        if resource_type:
+            filtered = [e for e in filtered if e.resource_type == resource_type]
+        if resource_id:
+            filtered = [e for e in filtered if e.resource_id == resource_id]
+        if since:
+            filtered = [e for e in filtered if str(e.timestamp_utc) >= since]
+        if until:
+            filtered = [e for e in filtered if str(e.timestamp_utc) <= until]
+        if search:
+            q = search.strip().lower()
+            filtered = [
+                e
+                for e in filtered
+                if q in e.action.lower()
+                or q in (e.resource_type or "").lower()
+                or q in (e.resource_id or "").lower()
+                or q in (e.actor_username or "").lower()
+            ]
+        if order == "asc":
+            return list(filtered)
+        return list(reversed(filtered))
+
     def query(
         self,
         *,
         actor_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
         action: Optional[str] = None,
         outcome: Optional[str] = None,
-        limit: int = 100,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        search: Optional[str] = None,
+        order: str = "desc",
+        limit: Optional[int] = 100,
+        offset: int = 0,
     ) -> List[AuditEvent]:
         if self._backend is not None:
             clauses = []
-            params: Dict[str, Any] = {"limit": max(1, limit)}
+            params: Dict[str, Any] = {}
             if actor_id:
                 clauses.append("actor_id = $actor_id")
                 params["actor_id"] = actor_id
+            if actor_username:
+                clauses.append("string::contains(string::lowercase(actor_username ?? ''), $actor_username)")
+                params["actor_username"] = actor_username.strip().lower()
             if action:
                 clauses.append("action = $action")
                 params["action"] = action
             if outcome:
                 clauses.append("outcome = $outcome")
                 params["outcome"] = outcome
+            if resource_type:
+                clauses.append("resource_type = $resource_type")
+                params["resource_type"] = resource_type
+            if resource_id:
+                clauses.append("resource_id = $resource_id")
+                params["resource_id"] = resource_id
+            if since:
+                clauses.append("timestamp_utc >= $since")
+                params["since"] = since
+            if until:
+                clauses.append("timestamp_utc <= $until")
+                params["until"] = until
+            if search:
+                clauses.append(
+                    "(string::contains(string::lowercase(action), $search) OR "
+                    "string::contains(string::lowercase(resource_type ?? ''), $search) OR "
+                    "string::contains(string::lowercase(resource_id ?? ''), $search) OR "
+                    "string::contains(string::lowercase(actor_username ?? ''), $search))"
+                )
+                params["search"] = search.strip().lower()
             where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
-            rows = self._backend.query(
-                f"SELECT * FROM audit_event{where_sql} ORDER BY seq DESC LIMIT $limit;",
-                params,
-            )
+            order_sql = "ASC" if order == "asc" else "DESC"
+            if limit is None:
+                rows = self._backend.query(
+                    f"SELECT * FROM audit_event{where_sql} ORDER BY seq {order_sql};", params
+                )
+            else:
+                params["limit"] = max(1, int(limit))
+                params["offset"] = max(0, int(offset))
+                rows = self._backend.query(
+                    f"SELECT * FROM audit_event{where_sql} ORDER BY seq {order_sql} LIMIT $limit START $offset;",
+                    params,
+                )
             return [AuditEvent.model_validate(r) for r in rows]
 
-        items = self._events
-        if actor_id:
-            items = [e for e in items if e.actor_id == actor_id]
-        if action:
-            items = [e for e in items if e.action == action]
-        if outcome:
-            items = [e for e in items if e.outcome == outcome]
-        return list(reversed(items))[:limit]
+        # Em memória: aplica os mesmos filtros (o armazenamento interno é em ordem de inserção)
+        filtered = self._filter_events(
+            list(self._events),
+            actor_id=actor_id,
+            actor_username=actor_username,
+            action=action,
+            outcome=outcome,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            since=since,
+            until=until,
+            search=search,
+            order=order,
+        )
+        if limit is None:
+            return filtered[max(0, int(offset)) :]
+        start = max(0, int(offset))
+        return filtered[start : start + max(1, int(limit))]
+
+    def count(
+        self,
+        *,
+        actor_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        action: Optional[str] = None,
+        outcome: Optional[str] = None,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> int:
+        if self._backend is not None:
+            clauses = []
+            params: Dict[str, Any] = {}
+            if actor_id:
+                clauses.append("actor_id = $actor_id")
+                params["actor_id"] = actor_id
+            if actor_username:
+                clauses.append("string::contains(string::lowercase(actor_username ?? ''), $actor_username)")
+                params["actor_username"] = actor_username.strip().lower()
+            if action:
+                clauses.append("action = $action")
+                params["action"] = action
+            if outcome:
+                clauses.append("outcome = $outcome")
+                params["outcome"] = outcome
+            if resource_type:
+                clauses.append("resource_type = $resource_type")
+                params["resource_type"] = resource_type
+            if resource_id:
+                clauses.append("resource_id = $resource_id")
+                params["resource_id"] = resource_id
+            if since:
+                clauses.append("timestamp_utc >= $since")
+                params["since"] = since
+            if until:
+                clauses.append("timestamp_utc <= $until")
+                params["until"] = until
+            if search:
+                clauses.append(
+                    "(string::contains(string::lowercase(action), $search) OR "
+                    "string::contains(string::lowercase(resource_type ?? ''), $search) OR "
+                    "string::contains(string::lowercase(resource_id ?? ''), $search) OR "
+                    "string::contains(string::lowercase(actor_username ?? ''), $search))"
+                )
+                params["search"] = search.strip().lower()
+            where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+            rows = self._backend.query(
+                f"SELECT count() AS total FROM audit_event{where_sql} GROUP ALL;", params
+            )
+            if rows and isinstance(rows[0], dict):
+                return int(rows[0].get("total") or 0)
+            return 0
+        return len(
+            self._filter_events(
+                list(self._events),
+                actor_id=actor_id,
+                actor_username=actor_username,
+                action=action,
+                outcome=outcome,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                since=since,
+                until=until,
+                search=search,
+            )
+        )

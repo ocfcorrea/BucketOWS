@@ -623,8 +623,91 @@ async def create_group(
         member_user_ids=payload.member_user_ids,
     )
     rt.pdp.groups[grp.id] = grp
+    rt.audit.record(
+        action="groups.create",
+        resource_type="group",
+        resource_id=grp.id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"name": grp.name, "members": len(grp.member_user_ids)},
+    )
     rt.rag.invalidate_cache(bump_epoch=True)
     return grp.model_dump(mode="json")
+
+
+class UpdateGroupRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    description: Optional[str] = None
+    member_user_ids: Optional[Set[str]] = None
+
+
+@router.patch("/groups/{group_id}")
+async def update_group(
+    group_id: str,
+    payload: UpdateGroupRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+    grp = rt.pdp.groups.get(group_id)
+    if not grp:
+        raise HTTPException(status_code=404, detail="Grupo não encontrado.")
+    if payload.member_user_ids is not None:
+        for uid in payload.member_user_ids:
+            u = rt.auth.users.get(uid)
+            if not u:
+                raise HTTPException(status_code=400, detail=f"Usuário inexistente no grupo: {uid}")
+            if not rt.pdp.is_superadmin(actor.actor_id) and rt.pdp.is_privileged_account(
+                uid, is_emergency_admin=u.is_emergency_admin
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Somente Superadministrador pode incluir conta privilegiada em grupo.",
+                )
+        grp.member_user_ids = payload.member_user_ids
+    if payload.name is not None:
+        grp.name = payload.name
+    if payload.description is not None:
+        grp.description = payload.description
+    rt.pdp.groups[group_id] = grp
+    rt.audit.record(
+        action="groups.update",
+        resource_type="group",
+        resource_id=group_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"name": grp.name, "members": len(grp.member_user_ids)},
+    )
+    rt.rag.invalidate_cache(bump_epoch=True)
+    return grp.model_dump(mode="json")
+
+
+@router.delete("/groups/{group_id}")
+async def delete_group(
+    group_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+    if group_id not in rt.pdp.groups:
+        raise HTTPException(status_code=404, detail="Grupo não encontrado.")
+    # Não exclui silenciosamente: remove atribuições vinculadas ao grupo
+    removed_assignments = [
+        a for a in rt.pdp.assignments if a.subject_type == "group" and a.subject_id == group_id
+    ]
+    for assn in removed_assignments:
+        rt.pdp.assignments.remove_by_id(assn.id)
+    del rt.pdp.groups[group_id]
+    rt.audit.record(
+        action="groups.delete",
+        resource_type="group",
+        resource_id=group_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"removed_assignments": len(removed_assignments)},
+    )
+    rt.rag.invalidate_cache(bump_epoch=True)
+    return {"id": group_id, "deleted": True, "removed_assignments": len(removed_assignments)}
 
 
 @router.get("/egress")
@@ -723,14 +806,92 @@ async def integrity_diagnostic_report(
 @router.get("/audit")
 async def list_audit_events(
     action: Optional[str] = Query(default=None),
+    actor_id: Optional[str] = Query(default=None),
+    actor_username: Optional[str] = Query(default=None),
+    outcome: Optional[str] = Query(default=None, pattern="^(success|denied|failure)$"),
+    resource_type: Optional[str] = Query(default=None),
+    resource_id: Optional[str] = Query(default=None),
+    since: Optional[str] = Query(default=None, max_length=64),
+    until: Optional[str] = Query(default=None, max_length=64),
+    search: Optional[str] = Query(default=None, max_length=120),
+    order: str = Query(default="desc", pattern="^(asc|desc)$"),
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    """Consulta paginada e filtrada da trilha append-only (não apresenta últimos N como histórico total)."""
     require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
+    filters = dict(
+        actor_id=actor_id,
+        actor_username=actor_username,
+        action=action,
+        outcome=outcome,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        since=since,
+        until=until,
+        search=search,
+    )
+    total = rt.audit.count(**filters)
+    events = rt.audit.query(**filters, order=order, limit=limit, offset=offset)
     return {
         "chain_valid": rt.audit.verify_chain(),
-        "events": [e.model_dump(mode="json") for e in rt.audit.query(action=action, limit=limit)],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "order": order,
+        "events": [e.model_dump(mode="json") for e in events],
+        "filters": {k: v for k, v in filters.items() if v},
+    }
+
+
+@router.get("/audit/export")
+async def export_audit_events(
+    action: Optional[str] = Query(default=None),
+    actor_id: Optional[str] = Query(default=None),
+    actor_username: Optional[str] = Query(default=None),
+    outcome: Optional[str] = Query(default=None, pattern="^(success|denied|failure)$"),
+    resource_type: Optional[str] = Query(default=None),
+    resource_id: Optional[str] = Query(default=None),
+    since: Optional[str] = Query(default=None, max_length=64),
+    until: Optional[str] = Query(default=None, max_length=64),
+    search: Optional[str] = Query(default=None, max_length=120),
+    order: str = Query(default="desc", pattern="^(asc|desc)$"),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Exportação integral autorizada (permissão ``audit.export``) com limite operacional de segurança."""
+    require_permission(rt, actor, PermissionCatalog.AUDIT_EXPORT)
+    max_export = int(os.environ.get("AUDIT_EXPORT_MAX_EVENTS", "50000") or "50000")
+    filters = dict(
+        actor_id=actor_id,
+        actor_username=actor_username,
+        action=action,
+        outcome=outcome,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        since=since,
+        until=until,
+        search=search,
+    )
+    total = rt.audit.count(**filters)
+    events = rt.audit.query(**filters, order=order, limit=max_export, offset=0)
+    rt.audit.record(
+        action="audit.export",
+        resource_type="audit",
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"total_matched": total, "exported": len(events), "filters": {k: v for k, v in filters.items() if v}},
+    )
+    return {
+        "chain_valid": rt.audit.verify_chain(),
+        "total_matched": total,
+        "exported": len(events),
+        "truncated": total > len(events),
+        "max_export": max_export,
+        "filters": {k: v for k, v in filters.items() if v},
+        "events": [e.model_dump(mode="json") for e in events],
     }
 
 
@@ -821,7 +982,7 @@ async def list_service_accounts(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     """Lista contas de serviço sem jamais expor tokens ou segredos."""
-    require_permission(rt, actor, PermissionCatalog.AI_PROVIDERS_READ)
+    require_permission(rt, actor, PermissionCatalog.API_TOKENS_READ)
     return [
         {
             "id": svc.id,
