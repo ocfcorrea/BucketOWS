@@ -9,7 +9,9 @@ export const bnIN = {
     delete: "মুছে ফেলুন",
     edit: "সম্পাদনা",
     theme: "থিম",
-    signOut: "সাইন আউট",
+    signOut: "সাইন আউট",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "কোনো মিল পাওয়া যায়নি",
     tryDifferentSearch: "একটি ভিন্ন অনুসন্ধান শব্দ ব্যবহার করার চেষ্টা করুন।",
     collapseColumn: "{{name}} সংকুচিত করুন",

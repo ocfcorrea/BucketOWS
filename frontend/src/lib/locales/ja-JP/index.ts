@@ -9,7 +9,9 @@ export const jaJP = {
     delete: "削除",
     edit: "編集",
     theme: "テーマ",
-    signOut: "サインアウト",
+    signOut: "サインアウト",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "一致する結果がありません",
     tryDifferentSearch: "別の検索ワードをお試しください。",
     collapseColumn: "{{name}}を折りたたむ",

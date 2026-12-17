@@ -9,6 +9,8 @@ import { ErrorBoundary } from '@/components/common/ErrorBoundary'
 import { ModalProvider } from '@/components/providers/ModalProvider'
 import { CreateDialogsProvider } from '@/lib/hooks/use-create-dialogs'
 import { CommandPalette } from '@/components/common/CommandPalette'
+import { AppShell } from '@/components/layout/AppShell'
+import { isSafeInternalRedirect } from '@/lib/navigation/registry'
 
 export default function DashboardLayout({
   children,
@@ -19,25 +21,21 @@ export default function DashboardLayout({
   const router = useRouter()
   const [hasCheckedAuth, setHasCheckedAuth] = useState(false)
 
-  // Check for version updates once per session
   useVersionCheck()
 
   useEffect(() => {
-    // Mark that we've completed the initial auth check
     if (!isLoading) {
       setHasCheckedAuth(true)
-
-      // Redirect to login if not authenticated
       if (!isAuthenticated) {
-        // Store the current path to redirect back after login
         const currentPath = window.location.pathname + window.location.search
-        sessionStorage.setItem('redirectAfterLogin', currentPath)
+        if (isSafeInternalRedirect(currentPath)) {
+          sessionStorage.setItem('redirectAfterLogin', currentPath)
+        }
         router.push('/login')
       }
     }
   }, [isAuthenticated, isLoading, router])
 
-  // Show loading spinner during initial auth check or while loading
   if (isLoading || !hasCheckedAuth) {
     return (
       <div className="min-h-screen flex items-center justify-center">
@@ -46,7 +44,6 @@ export default function DashboardLayout({
     )
   }
 
-  // Don't render anything if not authenticated (during redirect)
   if (!isAuthenticated) {
     return null
   }
@@ -54,7 +51,9 @@ export default function DashboardLayout({
   return (
     <ErrorBoundary>
       <CreateDialogsProvider>
-        {children}
+        <AppShell>
+          <ErrorBoundary>{children}</ErrorBoundary>
+        </AppShell>
         <ModalProvider />
         <CommandPalette />
       </CreateDialogsProvider>

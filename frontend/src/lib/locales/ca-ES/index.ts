@@ -9,7 +9,9 @@ export const caES = {
     delete: "Suprimeix",
     edit: "Edita",
     theme: "Tema",
-    signOut: "Tanca la sessió",
+    signOut: "Tanca la sessió",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "No s'ha trobat cap coincidència",
     tryDifferentSearch: "Prova amb un terme de cerca diferent.",
     collapseColumn: "Replega {{name}}",

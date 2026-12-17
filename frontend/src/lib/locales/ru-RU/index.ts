@@ -9,7 +9,9 @@ export const ruRU = {
     delete: "Удалить",
     edit: "Редактировать",
     theme: "Тема",
-    signOut: "Выйти",
+    signOut: "Выйти",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "Совпадений не найдено",
     tryDifferentSearch: "Попробуйте другой поисковый запрос.",
     collapseColumn: "Свернуть: {{name}}",

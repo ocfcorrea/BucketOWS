@@ -9,7 +9,9 @@ export const plPL = {
     delete: "Usuń",
     edit: "Edytuj",
     theme: "Motyw",
-    signOut: "Wyloguj się",
+    signOut: "Wyloguj się",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "Brak pasujących wyników",
     tryDifferentSearch: "Spróbuj użyć innego hasła wyszukiwania.",
     collapseColumn: "Zwiń: {{name}}",
