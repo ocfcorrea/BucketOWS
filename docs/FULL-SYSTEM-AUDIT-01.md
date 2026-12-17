@@ -1,7 +1,7 @@
 # FULL-SYSTEM-AUDIT-01 — Auditoria Integral, Correções P0 e Evidências
 
 > Referência inicial: `main` em `0e57588c34d21536ca2e3a5da0253ad1828ebc9f` (PRs #21 e #22 já integrados).
-> Trabalho incremental na branch `fix/full-system-audit-01-p0-critical` (sem alterações em `OWS-SERVER-03`,
+> Trabalho incremental na branch `feature/full-system-audit-01-p0-critical` (sem alterações em `OWS-SERVER-03`,
 > sem deploy, sem reabilitar routers legados, sem regenerar segredos).
 
 ## 1. Metodologia por camadas

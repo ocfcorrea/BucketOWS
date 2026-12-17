@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from open_notebook.processing.queue import JobStatus, ProcessingJob, ProcessingQueue
+from open_notebook.processing.queue import JobStatus, ProcessingQueue
 from open_notebook.vault.storage import StorageQuotaError, VaultStorage
 
 
@@ -103,10 +103,8 @@ def test_storage_unavailable_area_fails_closed(tmp_path: Path, monkeypatch: pyte
 def test_storage_dedup_filesystems_capacity_not_summed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Mesmo dispositivo em várias áreas não pode somar capacidade total repetidamente."""
     storage = _make_storage(tmp_path)
-    real_stat = os.stat
 
     def fake_stat(path, *args, **kwargs):
-        st = real_stat(path, *args, **kwargs)
         return SimpleNamespace(st_dev=123456)  # tudo no mesmo device
 
     def fake_disk_usage(path):
@@ -124,11 +122,9 @@ def test_storage_dedup_filesystems_capacity_not_summed(tmp_path: Path, monkeypat
 
 def test_storage_report_distinct_filesystems_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     storage = _make_storage(tmp_path)
-    real_stat = os.stat
 
     def fake_stat(path, *args, **kwargs):
         p = Path(str(path))
-        st = real_stat(path, *args, **kwargs)
         if p == storage.root:
             return SimpleNamespace(st_dev=1)
         return SimpleNamespace(st_dev=2)
