@@ -388,25 +388,181 @@ async def add_permission_rule(
     return rule.model_dump(mode="json")
 
 
+@router.get("/permissions/catalog")
+async def permission_catalog(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Catálogo oficial de permissões com categorias e descrições (pt-BR)."""
+    perms = rt.pdp.get_system_permissions(actor.actor_id)
+    allowed = bool(
+        perms & {PermissionCatalog.ROLES_READ, PermissionCatalog.USERS_READ, PermissionCatalog.PERMISSIONS_MANAGE}
+    ) or rt.pdp.is_superadmin(actor.actor_id)
+    if not allowed:
+        require_permission(rt, actor, PermissionCatalog.ROLES_READ)
+    from open_notebook.auth.permission_catalog import catalog_payload
+
+    return catalog_payload()
+
+
+@router.get("/roles/assignments")
+async def list_role_assignments(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_READ)
+    return [a.model_dump(mode="json") for a in rt.pdp.assignments]
+
+
+@router.delete("/roles/assignments/{assignment_id}")
+async def revoke_role_assignment(
+    assignment_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+    try:
+        removed = rt.pdp.revoke_assignment(
+            assignment_id,
+            actor_id=actor.actor_id,
+            actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+            actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
+        )
+        rt.rag.invalidate_cache(bump_epoch=True)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    rt.audit.record(
+        action="roles.assignment.revoke",
+        resource_type=removed.scope_type.value,
+        resource_id=removed.scope_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"assignment_id": removed.id, "role_id": removed.role_id, "subject_id": removed.subject_id},
+    )
+    return {"id": removed.id, "revoked": True}
+
+
+@router.get("/permissions/rules")
+async def list_permission_rules(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_READ)
+    return [r.model_dump(mode="json") for r in rt.pdp.rules]
+
+
+@router.delete("/permissions/rules/{rule_id}")
+async def delete_permission_rule(
+    rule_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
+    try:
+        removed = rt.pdp.remove_rule(
+            rule_id,
+            actor_id=actor.actor_id,
+            actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+        )
+        rt.rag.invalidate_cache(bump_epoch=True)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    rt.audit.record(
+        action="permissions.rule.remove",
+        resource_type=removed.scope_type.value,
+        resource_id=removed.scope_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"rule_id": removed.id, "permission": removed.permission, "effect": removed.effect},
+    )
+    return {"id": removed.id, "removed": True}
+
+
 @router.get("/access/simulate")
 async def simulate_access(
     user_id: str = Query(...),
     permission: str = Query(...),
     scope_type: ScopeType = Query(default=ScopeType.SYSTEM),
-    scope_id: str = Query(default="system"),
+    scope_id: Optional[str] = Query(default=None),
     token_scopes: Optional[List[str]] = Query(default=None),
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    """Simulador administrativo de permissões efetivas sem impersonar o usuário (Seção 24)."""
+    """Simulador administrativo de permissões efetivas sem impersonar o usuário (Seção 24).
+
+    Valida existência do usuário, permissão conhecida, existência/coerência do recurso e
+    autorização do operador sobre o recurso simulado. Nunca cai silenciosamente para
+    escopo ``system`` quando um recurso específico é inexistente.
+    """
     require_permission(rt, actor, PermissionCatalog.USERS_READ)
+
+    target_user = rt.auth.users.get(user_id)
+    if target_user is None:
+        raise HTTPException(status_code=404, detail="Usuário da simulação não encontrado.")
+    if permission not in PermissionCatalog.all_permissions():
+        raise HTTPException(status_code=400, detail="Permissão desconhecida no catálogo oficial.")
+
     node = None
-    if scope_type == ScopeType.LIBRARY and scope_id in rt.library.libraries:
-        node = rt.library.library_node(scope_id)
-    elif scope_type == ScopeType.FOLDER and scope_id in rt.library.folders:
-        node = rt.library.folder_node(scope_id)
-    elif scope_type == ScopeType.DOCUMENT and scope_id in rt.library.documents:
-        node = rt.library.document_node(scope_id)
+    effective_scope_id = scope_id
+    if scope_type == ScopeType.SYSTEM:
+        effective_scope_id = effective_scope_id or "system"
+        if effective_scope_id != "system":
+            raise HTTPException(
+                status_code=400,
+                detail="Escopo 'system' não aceita scope_id de recurso; use system.",
+            )
+    elif scope_type == ScopeType.LIBRARY:
+        if not effective_scope_id or effective_scope_id not in rt.library.libraries:
+            raise HTTPException(status_code=404, detail="Biblioteca do escopo não encontrada.")
+        node = rt.library.library_node(effective_scope_id)
+    elif scope_type == ScopeType.FOLDER:
+        if not effective_scope_id or effective_scope_id not in rt.library.folders:
+            raise HTTPException(status_code=404, detail="Pasta do escopo não encontrada.")
+        node = rt.library.folder_node(effective_scope_id)
+    elif scope_type == ScopeType.DOCUMENT:
+        if not effective_scope_id or effective_scope_id not in rt.library.documents:
+            raise HTTPException(status_code=404, detail="Documento do escopo não encontrado.")
+        node = rt.library.document_node(effective_scope_id)
+    else:
+        raise HTTPException(status_code=400, detail="Tipo de escopo não suportado pelo simulador.")
+    if node is not None and node.scope_type != scope_type:
+        raise HTTPException(
+            status_code=400,
+            detail="Identificador incompatível com o tipo de escopo informado.",
+        )
+
+    # O operador só pode simular recursos sobre os quais possui autorização de leitura.
+    if node is not None:
+        operator_permission = {
+            ScopeType.LIBRARY: PermissionCatalog.LIBRARIES_READ,
+            ScopeType.FOLDER: PermissionCatalog.FOLDERS_READ,
+            ScopeType.DOCUMENT: PermissionCatalog.DOCUMENTS_READ_METADATA,
+        }[scope_type]
+        operator_decision = rt.pdp.evaluate(
+            actor.actor_id,
+            operator_permission,
+            node,
+            token_scopes=actor.token_scopes,
+        )
+        if not operator_decision.allowed:
+            rt.audit.record(
+                action="admin.access.simulate.denied",
+                resource_type=scope_type.value,
+                resource_id=effective_scope_id,
+                outcome="denied",
+                actor_id=actor.actor_id,
+                reason=operator_decision.reason,
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Operador não possui autorização de leitura sobre o recurso simulado.",
+            )
 
     decision = rt.pdp.evaluate(
         user_id,
@@ -414,11 +570,19 @@ async def simulate_access(
         node,
         token_scopes=set(token_scopes) if token_scopes is not None else None,
     )
+    rt.audit.record(
+        action="admin.access.simulate",
+        resource_type=scope_type.value,
+        resource_id=effective_scope_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"target_user_id": user_id, "permission": permission, "allowed": decision.allowed},
+    )
     return {
         "user_id": user_id,
         "permission": permission,
         "scope_type": scope_type.value,
-        "scope_id": scope_id,
+        "scope_id": effective_scope_id,
         "allowed": decision.allowed,
         "state": decision.state,
         "reason": decision.reason,

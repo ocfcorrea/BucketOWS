@@ -1331,6 +1331,23 @@ class PersistentModelList(Generic[M]):
             return
         self._backend.query(f"DELETE FROM {self._table};")
 
+    def remove_by_id(self, item_id: str) -> bool:
+        """Remove o item cujo id (com ou sem prefixo de tabela) coincide."""
+        target = str(item_id)
+        if self._backend is None:
+            before = len(self._mem)
+            self._mem = [
+                m
+                for m in self._mem
+                if getattr(m, "id", None) not in (target, f"{self._id_prefix}:{target}")
+            ]
+            return len(self._mem) != before
+        raw = target if ":" in target else f"{self._id_prefix}:{target}"
+        rows = self._backend.query_with_retry(
+            "DELETE FROM $rid RETURN BEFORE;", {"rid": to_record_id(self._table, raw)}
+        )
+        return bool(rows)
+
     def _all(self) -> List[M]:
         if self._backend is None:
             return list(self._mem)

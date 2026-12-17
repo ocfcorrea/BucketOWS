@@ -8,6 +8,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { getApiErrorMessage } from '@/lib/utils/error-handler'
+import { StepUpDialog } from '@/components/admin/StepUpDialog'
+import { SecretRevealDialog } from '@/components/admin/SecretRevealDialog'
 
 interface AdminUser {
   id: string
@@ -132,19 +134,28 @@ export default function AdminUsersPage() {
     }
   }
 
-  const createRecoveryToken = async (user: AdminUser) => {
+  const [recoveryTarget, setRecoveryTarget] = useState<AdminUser | null>(null)
+  const [recoveryLabel, setRecoveryLabel] = useState('')
+
+  const createRecoveryToken = (user: AdminUser) => {
     setError(null)
     setInfo(null)
-    const stepUp = typeof window !== 'undefined' ? window.prompt('Confirme sua senha (step-up) para gerar o token de recuperação:') : null
-    if (stepUp === null) return
+    setRecoveryTarget(user)
+  }
+
+  const confirmRecoveryStepUp = async (stepUpPassword: string) => {
+    if (!recoveryTarget) return
     try {
-      const resp = await apiClient.post(`/v1/admin/users/${encodeURIComponent(user.id)}/recovery-token`, {
-        step_up_password: stepUp,
-      })
+      const resp = await apiClient.post(
+        `/v1/admin/users/${encodeURIComponent(recoveryTarget.id)}/recovery-token`,
+        { step_up_password: stepUpPassword },
+      )
+      setRecoveryLabel(recoveryTarget.username)
+      setRecoveryTarget(null)
       setRevealedRecovery(resp.data?.recovery_token || null)
       setInfo('Token de recuperação gerado. Ele é exibido apenas uma vez.')
     } catch (err) {
-      setError(getApiErrorMessage(err, (k) => k, 'Falha ao gerar token de recuperação.'))
+      throw new Error(getApiErrorMessage(err, (k) => k, 'Falha ao gerar token de recuperação.'))
     }
   }
 
@@ -190,11 +201,26 @@ export default function AdminUsersPage() {
         </div>
       )}
       {revealedRecovery && (
-        <div className="rounded-md border border-amber-500/50 bg-amber-500/10 p-3 text-sm">
-          <div className="font-medium">Token de recuperação (uso único):</div>
-          <code className="break-all" data-testid="recovery-token">{revealedRecovery}</code>
-        </div>
+        <SecretRevealDialog
+          title="Token de recuperação (uso único)"
+          description={`Gerado para ${recoveryLabel}`}
+          secret={revealedRecovery}
+          expiresInfo="Validade: 30 minutos · uso único · não recuperável depois de fechar."
+          onClose={() => {
+            setRevealedRecovery(null)
+            setRecoveryLabel('')
+          }}
+        />
       )}
+
+      <StepUpDialog
+        open={recoveryTarget !== null}
+        title="Confirmar identidade (step-up)"
+        description={`Informe sua senha atual para gerar o token de recuperação de ${recoveryTarget?.username ?? ''}.`}
+        confirmLabel="Gerar token"
+        onCancel={() => setRecoveryTarget(null)}
+        onConfirm={confirmRecoveryStepUp}
+      />
 
       {canCreate && (
         <Card>

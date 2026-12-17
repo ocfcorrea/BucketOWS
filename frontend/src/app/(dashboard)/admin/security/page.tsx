@@ -37,34 +37,33 @@ interface LibraryItem {
   name: string
 }
 
-const PERMISSION_OPTIONS = [
-  'documents.read_metadata',
-  'documents.preview',
-  'documents.read',
-  'documents.upload',
-  'documents.download',
-  'documents.export',
-  'documents.move',
-  'documents.delete',
-  'libraries.read',
-  'libraries.create',
-  'libraries.manage_access',
-  'ai.search',
-  'ai.chat.local',
-  'users.read',
-  'roles.read',
-  'audit.read',
-  'system.security.read',
-  'system.settings.read',
-  'jobs.read',
-  'backup.read',
-]
+interface CatalogPermission {
+  permission: string
+  category: string
+  category_label: string
+  description: string
+}
+
+interface CatalogResponse {
+  total: number
+  permissions: CatalogPermission[]
+  categories: Array<{ key: string; label: string; permissions: CatalogPermission[] }>
+}
+
+interface DocumentItem {
+  id: string
+  title: string
+  library_id: string
+}
 
 export default function AdminSecurityCenterPage() {
   const { permissions } = useAuth()
   const [data, setData] = useState<SecurityCenterData | null>(null)
   const [users, setUsers] = useState<UserItem[]>([])
   const [libraries, setLibraries] = useState<LibraryItem[]>([])
+  const [documents, setDocuments] = useState<DocumentItem[]>([])
+  const [catalog, setCatalog] = useState<CatalogResponse | null>(null)
+  const [emergencyExecuting, setEmergencyExecuting] = useState(false)
   const [simUser, setSimUser] = useState('')
   const [simPerm, setSimPerm] = useState('documents.read')
   const [simScopeType, setSimScopeType] = useState('system')
@@ -91,29 +90,38 @@ export default function AdminSecurityCenterPage() {
 
   useEffect(() => {
     if (!canRead) return
-    void loadData()
+    if (canReadSecurityCenter) void loadData()
     if (canSimulate) {
       Promise.allSettled([
         apiClient.get<UserItem[]>('/v1/admin/users'),
         apiClient.get<LibraryItem[]>('/v1/libraries'),
-      ]).then(([u, l]) => {
+        apiClient.get<DocumentItem[]>('/v1/documents'),
+        apiClient.get<CatalogResponse>('/v1/admin/permissions/catalog'),
+      ]).then(([u, l, d, c]) => {
         if (u.status === 'fulfilled') setUsers(u.value.data)
         if (l.status === 'fulfilled') setLibraries(l.value.data)
+        if (d.status === 'fulfilled') setDocuments(d.value.data)
+        if (c.status === 'fulfilled') setCatalog(c.value.data)
       })
     }
-  }, [canRead, canSimulate, loadData])
+  }, [canRead, canReadSecurityCenter, canSimulate, loadData])
 
   const runSimulation = async () => {
     if (!simUser.trim()) return
     setSimResult(null)
     setError(null)
+    // Não faz fallback silencioso: escopo específico exige recurso selecionado.
+    if (simScopeType !== 'system' && !simScopeId.trim()) {
+      setError('Selecione o recurso correspondente ao escopo antes de simular.')
+      return
+    }
     try {
       const resp = await apiClient.get('/v1/admin/access/simulate', {
         params: {
           user_id: simUser.trim(),
           permission: simPerm.trim(),
           scope_type: simScopeType,
-          scope_id: simScopeId.trim() || 'system',
+          scope_id: simScopeType === 'system' ? 'system' : simScopeId.trim(),
         },
       })
       setSimResult(
@@ -131,6 +139,7 @@ export default function AdminSecurityCenterPage() {
       setError('Informe o motivo e marque a confirmação explícita de impacto antes de acionar controles emergenciais.')
       return
     }
+    setEmergencyExecuting(true)
     try {
       await apiClient.post('/v1/admin/security-center/emergency', { [field]: next })
       setInfo(`Controle emergencial atualizado (${field}=${next}) com registro em auditoria.`)
@@ -139,6 +148,8 @@ export default function AdminSecurityCenterPage() {
       await loadData()
     } catch (err) {
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao atualizar controle emergencial.'))
+    } finally {
+      setEmergencyExecuting(false)
     }
   }
 
@@ -296,9 +307,16 @@ export default function AdminSecurityCenterPage() {
                 onChange={(e) => setSimPerm(e.target.value)}
                 aria-label="Permissão"
               >
-                {PERMISSION_OPTIONS.map((perm) => (
-                  <option key={perm} value={perm}>{perm}</option>
+                {(catalog?.categories || []).map((cat) => (
+                  <optgroup key={cat.key} label={cat.label}>
+                    {cat.permissions.map((perm) => (
+                      <option key={perm.permission} value={perm.permission}>
+                        {perm.permission} — {perm.description}
+                      </option>
+                    ))}
+                  </optgroup>
                 ))}
+                {!catalog && <option value={simPerm}>{simPerm}</option>}
               </select>
               <select
                 className="rounded-md border bg-background px-2 py-2 text-sm"
@@ -309,9 +327,10 @@ export default function AdminSecurityCenterPage() {
                 }}
                 aria-label="Escopo"
               >
-                <option value="system">system</option>
-                <option value="library">library</option>
-                <option value="document">document</option>
+                <option value="system">Sistema</option>
+                <option value="library">Biblioteca</option>
+                <option value="folder">Pasta</option>
+                <option value="document">Documento</option>
               </select>
               {simScopeType === 'library' && (
                 <select
@@ -326,15 +345,29 @@ export default function AdminSecurityCenterPage() {
                   ))}
                 </select>
               )}
-              {simScopeType !== 'system' && simScopeType !== 'library' && (
-                <Input
-                  className="max-w-xs"
-                  placeholder="scope_id"
+              {simScopeType === 'document' && (
+                <select
+                  className="rounded-md border bg-background px-2 py-2 text-sm max-w-xs"
                   value={simScopeId}
                   onChange={(e) => setSimScopeId(e.target.value)}
+                  aria-label="Documento"
+                >
+                  <option value="">Selecione documento</option>
+                  {documents.map((d) => (
+                    <option key={d.id} value={d.id}>{d.title}</option>
+                  ))}
+                </select>
+              )}
+              {simScopeType === 'folder' && (
+                <Input
+                  className="max-w-xs"
+                  placeholder="ID da pasta"
+                  value={simScopeId}
+                  onChange={(e) => setSimScopeId(e.target.value)}
+                  aria-label="Pasta"
                 />
               )}
-              <Button type="button" onClick={() => void runSimulation()} disabled={!simUser}>
+              <Button type="button" onClick={() => void runSimulation()} disabled={!simUser || !simPerm}>
                 Simular
               </Button>
             </div>

@@ -259,6 +259,34 @@ class IsolatedRAGEngine:
             self.chunks_by_doc.pop(document_id, None)
         self.invalidate_cache()
 
+    def document_chunks(self, document_id: str) -> List[IndexedChunk]:
+        """Retorna os chunks ativos do documento (geração ativa) ordenados por chunk_index.
+
+        Uso seguro: o chamador (API) já valida permissão e existência antes de expor o conteúdo.
+        """
+        if self.backend is not None:
+            rows = self.backend.query(
+                """
+                SELECT * FROM extracted_chunk
+                WHERE document_id = $did
+                  AND ((document_id.active_generation_id == NONE AND generation_id == NONE)
+                       OR generation_id == document_id.active_generation_id)
+                ORDER BY chunk_index ASC;
+                """,
+                {"did": to_record_id("document", document_id)},
+            )
+            chunks: List[IndexedChunk] = []
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    chunks.append(IndexedChunk.model_validate(row))
+                except Exception:
+                    continue
+            chunks.sort(key=lambda c: c.chunk_index)
+            return chunks
+        return sorted(self.chunks_by_doc.get(document_id, []), key=lambda c: c.chunk_index)
+
     def invalidate_cache(self, *, bump_epoch: bool = False) -> None:
         self._cache.clear()
         if bump_epoch:
