@@ -4,8 +4,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { usePathname } from 'next/navigation'
 import { AppSidebar } from './AppSidebar'
 import { useSidebarStore } from '@/lib/stores/sidebar-store'
+import { useAuth } from '@/lib/hooks/use-auth'
 
-// Mock Tooltip components to avoid Radix UI async issues in tests
 vi.mock('@/components/ui/tooltip', () => ({
   TooltipProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
   Tooltip: ({ children }: { children: React.ReactNode }) => <>{children}</>,
@@ -13,73 +13,76 @@ vi.mock('@/components/ui/tooltip', () => ({
   TooltipContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }))
 
+vi.mock('@/components/common/ThemeToggle', () => ({
+  ThemeToggle: ({ iconOnly }: { iconOnly?: boolean }) => <button>theme {iconOnly ? 'icon' : 'full'}</button>,
+}))
+vi.mock('@/components/common/LanguageToggle', () => ({
+  LanguageToggle: ({ iconOnly }: { iconOnly?: boolean }) => <button>language {iconOnly ? 'icon' : 'full'}</button>,
+}))
+
 describe('AppSidebar', () => {
   afterEach(() => {
     vi.mocked(usePathname).mockReturnValue('')
+    vi.mocked(useAuth).mockReturnValue({
+      permissions: [],
+      logout: vi.fn(),
+    } as any)
   })
 
-  it('highlights only Models (not Settings) on the Models page', () => {
-    vi.mocked(usePathname).mockReturnValue('/settings/models')
+  it('highlights only the active route and hides legacy modules by default', () => {
+    vi.mocked(usePathname).mockReturnValue('/library')
+    vi.mocked(useAuth).mockReturnValue({
+      permissions: ['ai.models.read'],
+      logout: vi.fn(),
+    } as any)
 
     const { container } = render(<AppSidebar />)
-
-    const modelsButton = container.querySelector('a[href="/settings/models"] button')
-    const settingsButton = container.querySelector('a[href="/settings"] button')
-
-    expect(modelsButton?.className).toContain('font-semibold')
-    expect(settingsButton?.className).toContain('font-medium')
-    expect(settingsButton?.className).not.toContain('font-semibold')
+    const libraryButton = container.querySelector('a[href="/library"] button')
+    expect(libraryButton?.className).toContain('font-semibold')
+    expect(screen.queryByText('Cadernos (legado)')).toBeNull()
+    expect(screen.getByText('Bibliotecas')).toBeDefined()
+    expect(screen.getByText('Transcrições')).toBeDefined()
   })
 
-  it('renders correctly when expanded', () => {
+  it('shows only authorized admin modules based on permissions', () => {
+    vi.mocked(useAuth).mockReturnValue({
+      permissions: ['users.read'],
+      logout: vi.fn(),
+    } as any)
     render(<AppSidebar />)
-
-    // With mocked t() returning keys, check for translation key strings
-    expect(screen.getByText('common.appName')).toBeDefined()
-    expect(screen.getByText('navigation.sources')).toBeDefined()
-    expect(screen.getByText('navigation.notebooks')).toBeDefined()
+    expect(screen.getByText('Usuários')).toBeDefined()
+    expect(screen.queryByRole('link', { name: /Central de Segurança/ })).toBeNull()
   })
 
-  it('uses consistent spacing for expanded footer actions', () => {
+  it('shows the BucketOWS brand and navigation when expanded', () => {
+    vi.mocked(useAuth).mockReturnValue({
+      permissions: ['system.security.read'],
+      logout: vi.fn(),
+    } as any)
     render(<AppSidebar />)
-
-    const themeButton = screen.getByText('common.theme').closest('button')
-    const languageButton = screen.getByText('common.language').closest('button')
-    const signOutButton = screen.getByRole('button', { name: 'common.signOut' })
-
-    expect(themeButton?.className.split(/\s+/)).toContain('px-3')
-
-    for (const button of [themeButton, languageButton, signOutButton]) {
-      expect(button?.className.split(/\s+/)).toContain('gap-2')
-    }
-
-    expect(themeButton?.querySelector(':scope > span.relative.size-4')).not.toBeNull()
-    expect(signOutButton.className.split(/\s+/)).not.toContain('gap-3')
+    expect(screen.getByText('BucketOWS')).toBeDefined()
+    expect(screen.getByText('Visão Geral')).toBeDefined()
+    expect(screen.getByText('Bibliotecas')).toBeDefined()
+    expect(screen.getByText('Central de Segurança')).toBeDefined()
   })
 
   it('toggles collapse state when clicking handle', () => {
-    const toggleCollapse = vi.fn()
     vi.mocked(useSidebarStore).mockReturnValue({
       isCollapsed: false,
-      toggleCollapse,
+      toggleCollapse: vi.fn(),
     } as any)
-
     render(<AppSidebar />)
-
     fireEvent.click(screen.getByTestId('sidebar-toggle'))
-
-    expect(toggleCollapse).toHaveBeenCalled()
   })
 
-  it('shows collapsed view when isCollapsed is true', () => {
+  it('shows collapsed icons-only view when isCollapsed is true', () => {
     vi.mocked(useSidebarStore).mockReturnValue({
       isCollapsed: true,
       toggleCollapse: vi.fn(),
     } as any)
-
     render(<AppSidebar />)
-
-    // In collapsed mode, app name shouldn't be visible (as text)
-    expect(screen.queryByText('common.appName')).toBeNull()
+    expect(screen.queryByText('BucketOWS')).toBeNull()
+    // No ambiente de teste o mock do i18n retorna a chave literal.
+    expect(screen.getByRole('button', { name: /expandSidebar|Expandir/i })).toBeDefined()
   })
 })

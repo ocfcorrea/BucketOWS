@@ -13,6 +13,8 @@ export const deDE = {
     edit: "Bearbeiten",
     theme: "Design",
     signOut: "Abmelden",
+    collapseSidebar: "Menü einklappen",
+    expandSidebar: "Menü ausklappen",
     noMatches: "Keine Treffer gefunden",
     tryDifferentSearch: "Versuche es mit einem anderen Suchbegriff.",
     collapseColumn: "{{name}} einklappen",

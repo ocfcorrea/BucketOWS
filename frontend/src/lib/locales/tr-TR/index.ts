@@ -9,7 +9,9 @@ export const trTR = {
     delete: "Sil",
     edit: "Düzenle",
     theme: "Tema",
-    signOut: "Çıkış Yap",
+    signOut: "Çıkış Yap",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "Eşleşme bulunamadı",
     tryDifferentSearch: "Farklı bir arama terimi deneyin.",
     collapseColumn: "{{name}} daralt",

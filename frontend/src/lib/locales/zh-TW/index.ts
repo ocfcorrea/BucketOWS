@@ -9,7 +9,9 @@ export const zhTW = {
     delete: "刪除",
     edit: "編輯",
     theme: "主題",
-    signOut: "登出",
+    signOut: "登出",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "沒有找到匹配項",
     tryDifferentSearch: "請嘗試使用不同的關鍵詞搜尋。",
     collapseColumn: "摺疊{{name}}",

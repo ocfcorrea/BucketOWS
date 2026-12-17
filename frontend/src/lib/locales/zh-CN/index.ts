@@ -9,7 +9,9 @@ export const zhCN = {
     delete: "删除",
     edit: "编辑",
     theme: "主题",
-    signOut: "退出登录",
+    signOut: "退出登录",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "未找到匹配项",
     tryDifferentSearch: "尝试使用不同的搜索词。",
     collapseColumn: "折叠{{name}}",

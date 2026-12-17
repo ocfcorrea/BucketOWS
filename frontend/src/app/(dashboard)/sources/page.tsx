@@ -6,7 +6,6 @@ import { sourcesApi, type SourceSortField } from '@/lib/api/sources'
 import { SourceListResponse } from '@/lib/types/api'
 import { LoadingSpinner } from '@/components/common/LoadingSpinner'
 import { EmptyState } from '@/components/common/EmptyState'
-import { AppShell } from '@/components/layout/AppShell'
 import { ConfirmDialog } from '@/components/common/ConfirmDialog'
 import { FileText, Trash2, ArrowDown, ArrowUp, ArrowUpDown, Plus } from 'lucide-react'
 import { formatDistanceToNow } from 'date-fns'
@@ -467,7 +466,7 @@ export default function SourcesPage() {
   }
 
   return (
-    <AppShell>
+    <>
       {renderContent()}
       <AddSourceDialog
         open={sourceDialogOpen}
@@ -476,6 +475,6 @@ export default function SourcesPage() {
           if (!open) fetchSources(true)
         }}
       />
-    </AppShell>
+    </>
   )
 }

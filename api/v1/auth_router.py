@@ -346,6 +346,35 @@ async def confirm_recovery(
     return {"message": "Senha redefinida com sucesso."}
 
 
+@router.get("/policy")
+async def get_auth_policy():
+    """Política pública de senha/sessão para validação antecipada no frontend."""
+    from open_notebook.security.passwords import PasswordService
+
+    def _int_env(name: str, default: int, *, minimum: int = 1, maximum: int = 86400) -> int:
+        raw = os.environ.get(name, "").strip()
+        try:
+            value = int(raw) if raw else default
+        except ValueError:
+            value = default
+        return max(minimum, min(maximum, value))
+
+    return {
+        "password_min_length": PasswordService.MIN_LENGTH,
+        "password_max_length": PasswordService.MAX_LENGTH,
+        "username_min_length": 3,
+        "username_max_length": 64,
+        "full_name_min_length": 2,
+        "full_name_max_length": 120,
+        "bootstrap_token_ttl_hours": _int_env("BOOTSTRAP_TOKEN_TTL_HOURS", 24, maximum=720),
+        "session_idle_timeout_seconds": _int_env(
+            "SESSION_IDLE_TIMEOUT_SECONDS", 1800, minimum=60, maximum=604800
+        ),
+        "legacy_unscoped_routers_enabled": False,
+        "mfa_totp_enabled": True,
+    }
+
+
 @router.get("/providers/settings")
 async def get_auth_provider_settings(
     actor: AuthenticatedActor = Depends(get_current_actor),

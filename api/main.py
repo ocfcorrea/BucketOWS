@@ -58,6 +58,7 @@ from api.routers import (
 from api.routers import commands as commands_router
 from api.v1 import v1_router
 from api.v1.runtime import SESSION_COOKIE_NAME
+from api.validation_errors import install_safe_validation_handler
 from open_notebook.database.async_migrate import AsyncMigrationManager
 from open_notebook.exceptions import (
     AuthenticationError,
@@ -320,6 +321,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.state.cors_headers_for_request = _cors_headers
+install_safe_validation_handler(app)
 
 
 # Custom exception handler to ensure CORS headers are included in error responses

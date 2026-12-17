@@ -9,7 +9,9 @@ export const frFR = {
     delete: "Supprimer",
     edit: "Modifier",
     theme: "Thème",
-    signOut: "Se déconnecter",
+    signOut: "Se déconnecter",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "Aucun résultat trouvé",
     tryDifferentSearch: "Essayez d'utiliser un terme de recherche différent.",
     collapseColumn: "Réduire {{name}}",

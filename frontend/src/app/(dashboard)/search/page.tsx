@@ -3,7 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
 import { useTranslation } from '@/lib/hooks/use-translation'
-import { AppShell } from '@/components/layout/AppShell'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
@@ -165,7 +164,7 @@ export default function SearchPage() {
   }, [searchParams])
 
   return (
-    <AppShell>
+    <>
       <div className="flex-1 overflow-y-auto p-4 md:p-6">
         <h1 className="font-display text-xl md:text-2xl font-bold tracking-tight mb-4 md:mb-6">{t('searchPage.askAndSearch')}</h1>
 
@@ -528,6 +527,6 @@ export default function SearchPage() {
           </TabsContent>
         </Tabs>
       </div>
-    </AppShell>
+    </>
   )
 }

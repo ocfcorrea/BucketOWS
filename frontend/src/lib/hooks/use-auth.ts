@@ -1,6 +1,7 @@
 'use client'
 
 import { useAuthStore } from '@/lib/stores/auth-store'
+import { isSafeInternalRedirect } from '@/lib/navigation/registry'
 import { useRouter } from 'next/navigation'
 import { useEffect } from 'react'
 
@@ -71,11 +72,12 @@ export function useAuth() {
     const success = await login(username, password, totpCode)
     if (success) {
       const redirectPath = sessionStorage.getItem('redirectAfterLogin')
-      if (redirectPath) {
+      if (redirectPath && isSafeInternalRedirect(redirectPath)) {
         sessionStorage.removeItem('redirectAfterLogin')
         router.push(redirectPath)
       } else {
-        router.push('/library')
+        sessionStorage.removeItem('redirectAfterLogin')
+        router.push('/dashboard')
       }
     }
     return success
@@ -90,7 +92,7 @@ export function useAuth() {
   ) => {
     const success = await bootstrapSuperadmin(username, fullName, password, email, bootstrapToken)
     if (success) {
-      router.push('/library')
+      router.push('/dashboard')
     }
     return success
   }
@@ -107,6 +109,7 @@ export function useAuth() {
     isAuthenticated,
     user,
     permissions,
+    authRequired,
     isLoading: isLoading || !hasHydrated || isCheckingAuth || !authInitialized,
     error,
     bootstrapRequired,

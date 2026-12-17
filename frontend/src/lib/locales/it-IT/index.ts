@@ -9,7 +9,9 @@ export const itIT = {
     delete: "Elimina",
     edit: "Modifica",
     theme: "Tema",
-    signOut: "Esci",
+    signOut: "Esci",    collapseSidebar: "Collapse menu",
+    expandSidebar: "Expand menu",
+
     noMatches: "Nessun risultato trovato",
     tryDifferentSearch: "Prova con un termine di ricerca diverso.",
     collapseColumn: "Comprimi {{name}}",

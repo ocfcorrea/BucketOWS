@@ -426,6 +426,15 @@ async def simulate_access(
     }
 
 
+@router.get("/groups")
+async def list_groups(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_READ)
+    return [g.model_dump(mode="json") for g in rt.pdp.groups.values()]
+
+
 @router.post("/groups", status_code=201)
 async def create_group(
     payload: CreateGroupRequest,
@@ -627,6 +636,26 @@ async def emergency_controls(
         "uploads_blocked": rt.uploads_blocked,
         "external_ai_kill_switch": rt.egress_guard.config.emergency_kill_switch,
     }
+
+
+@router.get("/tokens")
+async def list_service_accounts(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Lista contas de serviço sem jamais expor tokens ou segredos."""
+    require_permission(rt, actor, PermissionCatalog.AI_PROVIDERS_READ)
+    return [
+        {
+            "id": svc.id,
+            "name": svc.name,
+            "active": svc.active,
+            "scopes": sorted(svc.scopes),
+            "library_ids": sorted(svc.library_ids),
+            "created_at": svc.created_at.isoformat() if svc.created_at else None,
+        }
+        for svc in rt.auth.service_accounts.values()
+    ]
 
 
 @router.post("/tokens", status_code=201)
