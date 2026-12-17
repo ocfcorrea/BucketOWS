@@ -2,7 +2,6 @@
 
 import { useMemo, useState } from 'react'
 
-import { AppShell } from '@/components/layout/AppShell'
 import { NotebookList } from './components/NotebookList'
 import { RecentlyViewed } from './components/RecentlyViewed'
 import { Button } from '@/components/ui/button'
@@ -52,7 +51,7 @@ export default function NotebooksPage() {
   const isSearching = normalizedQuery.length > 0
 
   return (
-    <AppShell>
+    <>
       <div className="flex-1 overflow-y-auto">
         <div className="p-6 space-y-6">
         <div className="flex items-center justify-between">
@@ -133,6 +132,6 @@ export default function NotebooksPage() {
         open={createDialogOpen}
         onOpenChange={setCreateDialogOpen}
       />
-    </AppShell>
+    </>
   )
 }

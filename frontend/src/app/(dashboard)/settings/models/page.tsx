@@ -1,7 +1,6 @@
 'use client'
 
 import { useMemo } from 'react'
-import { AppShell } from '@/components/layout/AppShell'
 import { LoadingSpinner } from '@/components/common/LoadingSpinner'
 import { Alert, AlertTitle, AlertDescription } from '@/components/ui/alert'
 import { Key, ShieldAlert, AlertCircle } from 'lucide-react'
@@ -82,16 +81,16 @@ export default function ApiKeysPage() {
 
   if (isLoading) {
     return (
-      <AppShell>
+      <>
         <div className="flex items-center justify-center min-h-[60vh]">
           <LoadingSpinner size="lg" />
         </div>
-      </AppShell>
+      </>
     )
   }
 
   return (
-    <AppShell>
+    <>
       <div className="flex-1 overflow-y-auto">
         <div className="p-6 space-y-6">
           {/* Header */}
@@ -188,6 +187,6 @@ export default function ApiKeysPage() {
           </div>
         </div>
       </div>
-    </AppShell>
+    </>
   )
 }
