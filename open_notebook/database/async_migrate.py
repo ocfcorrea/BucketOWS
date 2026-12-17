@@ -398,11 +398,18 @@ class AsyncMigration:
                         entries = raw
                     else:
                         entries = []
-                    for entry in entries:
-                        if isinstance(entry, dict) and str(entry.get("status") or "").upper() != "OK":
-                            raise RuntimeError(f"Erro na execução da migration SQL: {entry.get('result')}")
                     if isinstance(raw, str):
                         raise RuntimeError(raw)
+                    errors = [
+                        str(entry.get("result"))
+                        for entry in entries
+                        if isinstance(entry, dict)
+                        and str(entry.get("status") or "").upper() != "OK"
+                    ]
+                    if errors:
+                        raise RuntimeError(
+                            "Erro na execução da migration SQL: " + "; ".join(errors)
+                        )
                 else:
                     res = await connection.query(self.sql)
                     if strict and isinstance(res, str):

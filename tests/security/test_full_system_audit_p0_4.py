@@ -600,6 +600,45 @@ def test_rg_p04_12_outbox_dedup_claim_and_retry_sql_guards():
     assert "_stop_thread.set()" in stop_src
 
 
+def test_rg_p04_14_runtime_binding_isolated_between_app_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    rt_a = _runtime(tmp_path / "a", monkeypatch)
+    rt_b = _runtime(tmp_path / "b", monkeypatch)
+    rt_a.auth.bootstrap_superadmin(
+        username="bind.a", full_name="Bind A", password="FraseBindAdminASegura2026!"
+    )
+    rt_b.auth.bootstrap_superadmin(
+        username="bind.b", full_name="Bind B", password="FraseBindAdminBSegura2026!"
+    )
+    # A criação do segundo app chama set_runtime(rt_b) por compatibilidade; cada instância
+    # deve continuar vinculada ao SEU runtime (middleware, dependências e CSRF).
+    client_a = TestClient(create_bucketows_app(runtime=rt_a))
+    client_b = TestClient(create_bucketows_app(runtime=rt_b))
+
+    ok_a = client_a.post(
+        "/api/v1/auth/login",
+        json={"username": "bind.a", "password": "FraseBindAdminASegura2026!"},
+    )
+    assert ok_a.status_code == 200, ok_a.text
+    cross_a = client_a.post(
+        "/api/v1/auth/login",
+        json={"username": "bind.b", "password": "FraseBindAdminBSegura2026!"},
+    )
+    assert cross_a.status_code != 200
+
+    ok_b = client_b.post(
+        "/api/v1/auth/login",
+        json={"username": "bind.b", "password": "FraseBindAdminBSegura2026!"},
+    )
+    assert ok_b.status_code == 200, ok_b.text
+    cross_b = client_b.post(
+        "/api/v1/auth/login",
+        json={"username": "bind.a", "password": "FraseBindAdminASegura2026!"},
+    )
+    assert cross_b.status_code != 200
+
+
 def test_rg_p04_13_worker_storage_startup_and_health_probes_contract():
     # Workers declaram áreas graváveis por processo e bloqueio de manutenção no loop.
     import commands.bucketows_worker as bw

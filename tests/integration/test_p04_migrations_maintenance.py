@@ -1,4 +1,4 @@
-﻿"""Testes de integração P0.4 â€” migrations atÃ´micas, manutenção e downgrade guardado.
+﻿"""Testes de integração P0.4 — migrations atômicas, manutenção e downgrade guardado.
 
 Executados em SurrealDB real (Memory/RocksDB) com conexões independentes.
 Cobre P04-01 (revisão/manutenção/concorrência), P04-02 (recuperabilidade de migrations)
@@ -175,7 +175,7 @@ async def _drop_database(database: str, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 # ---------------------------------------------------------------------------
-# P04-02 â€” Migrations atÃ´micas, v37 original/parcial, falhas, recuperação e
+# P04-02 — Migrations atômicas, v37 original/parcial, falhas, recuperação e
 # migradores concorrentes
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
@@ -199,7 +199,7 @@ async def test_p04_migrations_partial_v37_atomic_failure_and_recovery(
             """
         )
 
-        # Upgrade 36 -> 38: 37 (atÃ´mica) repara parcial + backfill, 38 atÃ´mica cria estado.
+        # Upgrade 36 -> 38: 37 (atômica) repara parcial + backfill, 38 atômica cria estado.
         await mgr.run_migration_up()
         assert await mgr.get_current_version() == 38
         g_rows = await repo_query("SELECT version, updated_at FROM user_group:mig_g;")
@@ -322,8 +322,37 @@ async def test_p04_concurrent_migrators_converge_without_partial_state(
         await _drop_database(db, monkeypatch)
 
 
+@pytest.mark.asyncio
+async def test_p04_published_37_down_marker_and_empty_queue_control(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = f"bucketows_p04_down37_{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("SURREAL_DATABASE", db)
+    try:
+        mgr = await _run_migrations(db, monkeypatch, up_to=37)
+        assert await mgr.get_current_version() == 37
+        await repo_query(
+            "CREATE audit_outbox:p04_37_pending SET correlation_id = 'p04-37-pending', "
+            "action = 'groups.create', resource_type = 'group', outcome = 'success', "
+            "attempts = 0, payload = '{json-invalido', created_at = time::now();"
+        )
+        # Migration 37 publicada permanece com seu marcador de bloqueio.
+        with pytest.raises(Exception) as blocked:
+            await mgr.runner.run_one_down()
+        assert "ROLLBACK_37_BLOCKED_PENDING_AUDIT_OUTBOX" in str(blocked.value)
+        assert await mgr.get_current_version() == 37
+        # Controle com fila vazia: rollback 37->36 permitido e re-upgrade atômico 36->38.
+        await repo_query("DELETE audit_outbox:p04_37_pending;")
+        await mgr.runner.run_one_down()
+        assert await mgr.get_current_version() == 36
+        await mgr.run_migration_up()
+        assert await mgr.get_current_version() == 38
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
 # ---------------------------------------------------------------------------
-# P04-01 â€” Revisão de política transacional, concorrência legítima, manutenção e
+# P04-01 — Revisão de política transacional, concorrência legítima, manutenção e
 # ausência de efeitos/auditoria parciais (grupos, papéis, usuários, serviço)
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
@@ -588,7 +617,7 @@ async def test_p04_policy_revision_conflicts_maintenance_and_service_accounts(
 
 
 # ---------------------------------------------------------------------------
-# P04-03/04 â€” Downgrade 38->37 guardado, marcador de outbox pendente, rollback
+# P04-03/04 — Downgrade 38->37 guardado, marcador de outbox pendente, rollback
 # simulado, roll-forward e mutação concorrente durante manutenção/downgrade
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
