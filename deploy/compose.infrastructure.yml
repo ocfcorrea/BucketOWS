@@ -70,9 +70,14 @@ services:
     environment:
       - CLAMAV_NO_FRESHCLAMD=true
       - CLAMAV_NO_CLAMD=false
-      - CLAMD_CONF_MaxFileSize=524288000
-      - CLAMD_CONF_MaxScanSize=524288000
-      - CLAMD_CONF_StreamMaxLength=524288000
+      - CLAMD_CONF_MaxFileSize=2097152000
+      - CLAMD_CONF_MaxScanSize=2097152000
+      - CLAMD_CONF_StreamMaxLength=2097152000
+      - CLAMD_CONF_AlertExceedsMax=yes
+      - CLAMD_CONF_MaxScanTime=600000
+      - CLAMD_CONF_ReadTimeout=600
+      - CLAMD_CONF_CommandReadTimeout=30
+      - CLAMD_CONF_TemporaryDirectory=/var/lib/clamav
     volumes:
       - ${STORAGE_HOST_ROOT:-/mnt/storage-dockers/SISTEMAS/bucketows}/clamav:/var/lib/clamav
     networks:

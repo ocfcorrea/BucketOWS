@@ -19,16 +19,12 @@ const nextConfig: NextConfig = {
   // Experimental features
   // Type assertion needed: proxyClientMaxBodySize is valid in Next.js 15 but types lag behind
   experimental: {
-    // Increase proxy body size limit for file uploads (default is 10MB)
-    // This allows larger files to be uploaded through the /api/* rewrite proxy to FastAPI.
-    // The Add Source dialog checks against the same value before uploading.
+    // Increase proxy body size limit for legacy multipart/rewrite uploads.
+    // Browser library uploads use the dedicated streaming route handler in
+    // src/app/api/v1/documents/upload/route.ts and are not buffered here.
     proxyClientMaxBodySize: `${PROXY_MAX_UPLOAD_MB + PROXY_REQUEST_OVERHEAD_MB}mb`,
-    // The rewrites proxy defaults to 30s (proxyTimeout || 30000 in
-    // router-utils/proxy-request.js), which is shorter than the browser
-    // client's own budget (DEFAULT_API_TIMEOUT_MS = 600000 in
-    // src/lib/api/client.ts). Slow text searches then abort with
-    // "Failed to proxy ... socket hang up" even though the API finishes.
-    proxyTimeout: 600_000,
+    // Long uploads/processing on slow links can exceed the default 30s proxy budget.
+    proxyTimeout: 3_600_000,
   } as NextConfig['experimental'],
 
   // API Rewrites: Proxy /api/* requests to FastAPI backend

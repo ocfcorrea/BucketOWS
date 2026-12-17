@@ -290,6 +290,7 @@ class TranscriberService:
         proc = subprocess.run(
             [
                 ffmpeg_bin,
+                "-nostdin",
                 "-y",
                 "-i",
                 str(media_path),
@@ -332,28 +333,54 @@ class TranscriberService:
 
             import numpy as np
 
-            with wave.open(str(wav_path), "rb") as wf:
-                raw_frames = wf.readframes(wf.getnframes())
-            audio_arr = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32) / 32768.0
             model = self._get_whisper_model()
-            raw_segments, info = model.transcribe(
-                audio_arr,
-                language=language,
-                vad_filter=True,
+            chunk_seconds = max(
+                15, int(os.environ.get("WHISPER_TRANSCRIBE_CHUNK_SECONDS", "300") or "300")
             )
             segments: List[TranscriptSegment] = []
-            for idx, seg in enumerate(raw_segments):
-                text = (seg.text or "").strip()
-                if text:
-                    segments.append(
-                        TranscriptSegment(
-                            segment_index=idx,
-                            start_ms=int(seg.start * 1000),
-                            end_ms=int(seg.end * 1000),
-                            text=text,
-                        )
+            detected_lang = language
+            with wave.open(str(wav_path), "rb") as wf:
+                sample_rate = wf.getframerate()
+                sample_width = wf.getsampwidth()
+                channels = wf.getnchannels()
+                if sample_width != 2 or channels != 1:
+                    raise TranscriptionError(
+                        "Faixa WAV extraída com formato inesperado (esperado PCM s16le mono)."
                     )
-            detected_lang = getattr(info, "language", None) or language or "pt"
+                chunk_frames = max(1, sample_rate * chunk_seconds)
+                offset_seconds = 0.0
+                segment_index = 0
+                while True:
+                    frames = wf.readframes(chunk_frames)
+                    if not frames:
+                        break
+                    chunk_samples = len(frames) // (sample_width * channels)
+                    if chunk_samples <= 0:
+                        break
+                    audio_arr = (
+                        np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+                    )
+                    raw_segments, info = model.transcribe(
+                        audio_arr,
+                        language=detected_lang,
+                        vad_filter=True,
+                    )
+                    if not detected_lang:
+                        detected_lang = getattr(info, "language", None) or language
+                    for seg in raw_segments:
+                        text = (seg.text or "").strip()
+                        if text:
+                            segments.append(
+                                TranscriptSegment(
+                                    segment_index=segment_index,
+                                    start_ms=int((offset_seconds + seg.start) * 1000),
+                                    end_ms=int((offset_seconds + seg.end) * 1000),
+                                    text=text,
+                                )
+                            )
+                            segment_index += 1
+                    offset_seconds += chunk_samples / sample_rate
+            detected_lang = detected_lang or language or "pt"
 
         transcript = Transcript(
             document_id=document_id,

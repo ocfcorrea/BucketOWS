@@ -38,6 +38,9 @@ RUN test -f /usr/local/bin/prepare-whisper-model \
 
 ENV PATH="/app/.venv/bin:$PATH" \
     VIRTUAL_ENV=/app/.venv \
+    TMPDIR=/data/vault/tmp \
+    TEMP=/data/vault/tmp \
+    TMP=/data/vault/tmp \
     WHISPER_MODEL=small \
     WHISPER_DEVICE=cpu \
     WHISPER_COMPUTE_TYPE=int8 \

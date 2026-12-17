@@ -6,7 +6,12 @@ import {
   probeFrontendProxy,
   uploadsUseFrontendProxy,
 } from './upload-proxy'
-import { PROXY_MAX_UPLOAD_BYTES, PROXY_MAX_UPLOAD_MB } from './upload-limits'
+import {
+  getConfiguredMaxUploadMb,
+  parseMaxUploadSizeMb,
+  PROXY_MAX_UPLOAD_BYTES,
+  PROXY_MAX_UPLOAD_MB,
+} from './upload-limits'
 import { GET } from '../app/api/frontend-proxy/route'
 
 const ORIGIN = 'https://notebook.example.com'
@@ -68,23 +73,38 @@ describe('frontend-proxy probe route', () => {
   })
 })
 
+describe('upload limits canonical configuration', () => {
+  it('accepts 1..2000 MiB and rejects values above the ClamAV/upload ceiling', () => {
+    expect(parseMaxUploadSizeMb('1')).toBe(1)
+    expect(parseMaxUploadSizeMb('2000')).toBe(2000)
+    expect(parseMaxUploadSizeMb('0')).toBeNull()
+    expect(parseMaxUploadSizeMb('2001')).toBeNull()
+    expect(parseMaxUploadSizeMb('2048')).toBeNull()
+    expect(parseMaxUploadSizeMb('2560')).toBeNull()
+    expect(parseMaxUploadSizeMb('abc')).toBeNull()
+    expect(getConfiguredMaxUploadMb({ MAX_UPLOAD_SIZE_MB: '1500' })).toBe(1500)
+    expect(getConfiguredMaxUploadMb({ MAX_UPLOAD_SIZE_MB: '2048' })).toBe(2000)
+    expect(getConfiguredMaxUploadMb({})).toBe(2000)
+  })
+})
+
 describe('filesTooLargeForProxy', () => {
-  const big = fileOfSize('lecture.mp3', 550 * 1024 * 1024)
+  const big = fileOfSize('lecture.mp3', 2001 * 1024 * 1024)
   const atLimit = fileOfSize('exact.mp3', PROXY_MAX_UPLOAD_BYTES)
   const justUnder = fileOfSize('under.mp3', PROXY_MAX_UPLOAD_BYTES - 2 * 1024 * 1024)
   const small = fileOfSize('notes.pdf', 2 * 1024 * 1024)
 
   it('keeps the limit in one place, matching next.config.ts', () => {
-    expect(PROXY_MAX_UPLOAD_MB).toBe(500)
-    expect(PROXY_MAX_UPLOAD_BYTES).toBe(500 * 1024 * 1024)
+    expect(PROXY_MAX_UPLOAD_MB).toBe(2000)
+    expect(PROXY_MAX_UPLOAD_BYTES).toBe(2000 * 1024 * 1024)
   })
 
   it('returns the files over the limit', () => {
     expect(filesTooLargeForProxy([big, justUnder, small])).toEqual([big])
   })
 
-  it('a file of exactly the limit is rejected, the multipart body would exceed it', () => {
-    expect(filesTooLargeForProxy([atLimit])).toEqual([atLimit])
+  it('accepts a file of exactly 2000 MiB (multipart overhead is covered separately)', () => {
+    expect(filesTooLargeForProxy([atLimit])).toEqual([])
   })
 
   it('probeFrontendProxy aplica maxUploadMb dinâmico do servidor e ignora valores inválidos', async () => {

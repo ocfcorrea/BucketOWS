@@ -14,6 +14,7 @@ from open_notebook.vault.library import (
 from open_notebook.vault.quarantine import (
     ALLOWED_EXTENSIONS,
     ClamAVClient,
+    ClamAVScanError,
     QuarantinePipeline,
     QuarantineSecurityError,
     QuarantineStatus,
@@ -24,12 +25,15 @@ from open_notebook.vault.storage import (
     IntegrityMismatchError,
     StorageQuotaError,
     StoredFileMetadata,
+    UploadIncompleteError,
+    UploadLimitExceededError,
     VaultStorage,
 )
 
 __all__ = [
     "ALLOWED_EXTENSIONS",
     "ClamAVClient",
+    "ClamAVScanError",
     "DeletionTombstone",
     "DiskStatus",
     "Document",
@@ -47,5 +51,7 @@ __all__ = [
     "ScanVerdict",
     "StorageQuotaError",
     "StoredFileMetadata",
+    "UploadIncompleteError",
+    "UploadLimitExceededError",
     "VaultStorage",
 ]

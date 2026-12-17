@@ -131,9 +131,14 @@ services:
     environment:
       - CLAMAV_NO_FRESHCLAMD=true
       - CLAMAV_NO_CLAMD=false
-      - CLAMD_CONF_MaxFileSize=524288000
-      - CLAMD_CONF_MaxScanSize=524288000
-      - CLAMD_CONF_StreamMaxLength=524288000
+      - CLAMD_CONF_MaxFileSize=2097152000
+      - CLAMD_CONF_MaxScanSize=2097152000
+      - CLAMD_CONF_StreamMaxLength=2097152000
+      - CLAMD_CONF_AlertExceedsMax=yes
+      - CLAMD_CONF_MaxScanTime=600000
+      - CLAMD_CONF_ReadTimeout=600
+      - CLAMD_CONF_CommandReadTimeout=30
+      - CLAMD_CONF_TemporaryDirectory=/var/lib/clamav
       - CLAMD_CONF_TCPSocket=3310
       - CLAMD_CONF_TCPAddr=0.0.0.0
     volumes:
@@ -268,6 +273,11 @@ services:
       - BACKUP_MAX_AGE_HOURS=${BACKUP_MAX_AGE_HOURS:-36}
       - BACKUP_MANIFESTS_DIR=/backup/manifests
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - OLLAMA_URL=http://bucketows-ollama:11434
       - OLLAMA_BASE_URL=http://bucketows-ollama:11434
       - DEFAULT_CHAT_MODEL=${DEFAULT_CHAT_MODEL:-gemma4:e2b-it-qat}
@@ -276,7 +286,6 @@ services:
       - CLAMAV_PORT=3310
       - CLAMAV_REQUIRED=${CLAMAV_REQUIRED:-true}
       - GPU_CONCURRENCY=${GPU_CONCURRENCY:-1}
-      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-500}
       - ALLOW_EXTERNAL_AI=${ALLOW_EXTERNAL_AI:-false}
       - ALLOW_PUBLIC_REGISTRATION=false
       - ALLOW_EXTERNAL_TELEMETRY=false
@@ -297,6 +306,7 @@ services:
       - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/transcripts:/data/vault/transcripts:ro
       - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/previews:/data/vault/previews:ro
       - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/exports:/data/vault/exports
+      - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/vault/tmp:/data/vault/tmp
       - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/backups/manifests:/backup/manifests:ro
       - ${STORAGE_HOST_ROOT:?Defina STORAGE_HOST_ROOT}/logs:/app/logs
     networks:
@@ -329,6 +339,7 @@ services:
       dockerfile: docker/web.Dockerfile
       args:
         - INTERNAL_API_URL=http://bucketows-api:5055
+        - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
     environment:
       - NODE_ENV=production
       - WEB_PORT=${WEB_PORT:-3010}
@@ -337,6 +348,7 @@ services:
       - INTERNAL_API_URL=http://bucketows-api:5055
       - APP_LOCALE=${APP_LOCALE:-pt-BR}
       - NEXT_TELEMETRY_DISABLED=1
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
     networks:
       - bucketows-public-net
       - bucketows-edge-net
@@ -373,6 +385,11 @@ services:
       - SURREAL_AUTH_SCOPE=database
       - OPEN_NOTEBOOK_ENCRYPTION_KEY=${OPEN_NOTEBOOK_ENCRYPTION_KEY:?Defina OPEN_NOTEBOOK_ENCRYPTION_KEY}
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - OLLAMA_URL=http://bucketows-ollama:11434
       - OLLAMA_BASE_URL=http://bucketows-ollama:11434
       - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
@@ -430,6 +447,11 @@ services:
       - SURREAL_PASSWORD=${SURREAL_PASSWORD:?Defina SURREAL_PASSWORD}
       - SURREAL_AUTH_SCOPE=database
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - OLLAMA_URL=http://bucketows-ollama:11434
       - DEFAULT_EMBEDDING_MODEL=${DEFAULT_EMBEDDING_MODEL:-embeddinggemma}
       - WHISPER_MODEL=${WHISPER_MODEL:-small}

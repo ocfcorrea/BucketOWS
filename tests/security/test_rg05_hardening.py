@@ -1165,10 +1165,10 @@ def test_rg05_env_vars_bootstrap_ttl_chunked_limits_and_trusted_proxy_origin(
     with pytest.raises(BootstrapUnavailableError):
         rt.auth.regenerate_bootstrap_token("outro-token-invalido-2026")
 
-    # 2. MAX_UPLOAD_SIZE_MB padrão 500 MB + rejeição ASGI chunked (sem Content-Length) com 413
+    # 2. MAX_UPLOAD_SIZE_MB padrão 2000 MiB + rejeição ASGI chunked (sem Content-Length) com 413
     monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
     monkeypatch.delenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", raising=False)
-    assert get_max_upload_size_bytes() == 500 * 1024 * 1024
+    assert get_max_upload_size_bytes() == 2000 * 1024 * 1024
 
     async def _dummy_app(scope, receive, send):
         while True:

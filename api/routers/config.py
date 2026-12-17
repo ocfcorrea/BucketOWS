@@ -8,6 +8,10 @@ from fastapi import APIRouter, Request
 from loguru import logger
 
 from open_notebook.database.repository import repo_query
+from open_notebook.upload_limits import (
+    get_max_upload_size_bytes,
+    get_max_upload_size_mb,
+)
 from open_notebook.utils.version_utils import (
     compare_versions,
     get_version_from_github_async,
@@ -156,4 +160,6 @@ async def get_config(request: Request):
         "latestVersion": latest_version,
         "hasUpdate": has_update,
         "dbStatus": db_status,
+        "maxUploadMb": get_max_upload_size_mb(),
+        "maxUploadBytes": get_max_upload_size_bytes(),
     }

@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { PROXY_MAX_UPLOAD_MB } from '@/lib/upload-limits'
+import { getConfiguredMaxUploadMb } from '@/lib/upload-limits'
 
 // Basic hostname/IPv4 validation (letters, digits, dots, hyphens) plus a
 // bracketed-IPv6-literal form. Host and X-Forwarded-Proto are client-
@@ -62,13 +62,14 @@ function extractHostname(hostHeader: string): string | null {
  * This allows the same Docker image to work in different deployment scenarios.
  */
 export async function GET(request: NextRequest) {
+  const maxUploadMb = getConfiguredMaxUploadMb()
   // Priority 1: Check if API_URL is explicitly set
   const envApiUrl = process.env.API_URL || process.env.NEXT_PUBLIC_API_URL
 
   if (envApiUrl) {
     return NextResponse.json({
       apiUrl: envApiUrl,
-      maxUploadMb: PROXY_MAX_UPLOAD_MB,
+      maxUploadMb,
     })
   }
 
@@ -80,7 +81,7 @@ export async function GET(request: NextRequest) {
   if (!allowDevPortAutodetect) {
     return NextResponse.json({
       apiUrl: '/api',
-      maxUploadMb: PROXY_MAX_UPLOAD_MB,
+      maxUploadMb,
     })
   }
 
@@ -101,6 +102,7 @@ export async function GET(request: NextRequest) {
         console.log(`[runtime-config] Auto-detected dev API URL: ${apiUrl} (proto=${proto}, host=${hostHeader})`)
         return NextResponse.json({
           apiUrl,
+          maxUploadMb,
         })
       }
 
@@ -112,5 +114,6 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json({
     apiUrl: 'http://localhost:5055',
+    maxUploadMb,
   })
 }

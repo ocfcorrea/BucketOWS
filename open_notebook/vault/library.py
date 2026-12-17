@@ -889,14 +889,14 @@ class LibraryService:
         )
         return doc, verdict
 
-    def read_document_bytes(
+    def resolve_document_file(
         self,
         *,
         actor_id: str,
         document_id: str,
         for_download: bool = False,
         token_scopes: Optional[Set[str]] = None,
-    ) -> Tuple[bytes, Document]:
+    ) -> Tuple[Path, Document]:
         if document_id not in self.documents:
             raise KeyError("Documento não encontrado.")
         doc = self.documents[document_id]
@@ -914,13 +914,28 @@ class LibraryService:
         file_obj = self.file_objects_by_id[ver.file_object_id]
         self.storage.verify_original_integrity(file_obj.storage_key, file_obj.sha256)
         path = self.storage.resolve_safe_path("originals", file_obj.storage_key)
-
         self.audit.record(
             action="documents.download" if for_download else "documents.preview",
             resource_type="document",
             resource_id=document_id,
             outcome="success",
             actor_id=actor_id,
+        )
+        return path, doc
+
+    def read_document_bytes(
+        self,
+        *,
+        actor_id: str,
+        document_id: str,
+        for_download: bool = False,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> Tuple[bytes, Document]:
+        path, doc = self.resolve_document_file(
+            actor_id=actor_id,
+            document_id=document_id,
+            for_download=for_download,
+            token_scopes=token_scopes,
         )
         return path.read_bytes(), doc
 
