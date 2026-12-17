@@ -8,14 +8,34 @@ import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { getApiErrorMessage } from '@/lib/utils/error-handler'
 
+interface HealthComponent {
+  status: 'available' | 'degraded' | 'unavailable' | 'disabled' | 'unknown'
+  source?: string
+  detail?: string
+  checked_at?: string
+  latency_ms?: number | null
+}
+
 interface HealthData {
   status?: string
+  checked_at?: string
+  components?: Record<string, HealthComponent>
   libraries_count?: number
   documents_count?: number
   jobs_pending?: number
+  jobs_running?: number
+  jobs_by_status?: Record<string, number>
   gpu_active_task?: string | null
-  disk_used_percent?: number
-  disk_level?: string
+  gpu_coordinator_note?: string
+  disk_used_percent?: number | null
+  disk_level?: string | null
+  disk_area?: string | null
+  disk_path?: string | null
+  disk_free_bytes?: number | null
+  disk_total_bytes?: number | null
+  disk_used_bytes?: number | null
+  disk_measured_at?: string | null
+  disk_available?: boolean | null
 }
 
 interface SecurityCenterData {
@@ -23,8 +43,40 @@ interface SecurityCenterData {
   quarantined_documents?: number
   active_sessions_count?: number
   active_users_count?: number
-  disk?: { used_percent?: number; level?: string; free_bytes?: number }
   last_tested_restore_at?: string | null
+}
+
+const COMPONENT_LABELS: Array<{ key: string; label: string }> = [
+  { key: 'api', label: 'API' },
+  { key: 'database', label: 'SurrealDB' },
+  { key: 'ollama', label: 'Ollama' },
+  { key: 'clamav', label: 'ClamAV' },
+  { key: 'worker', label: 'Worker' },
+  { key: 'transcriber', label: 'Transcriber' },
+  { key: 'storage', label: 'Armazenamento' },
+  { key: 'egress', label: 'Egress Gateway' },
+  { key: 'backup', label: 'Backup' },
+  { key: 'frontend', label: 'Frontend' },
+]
+
+const STATUS_LABEL: Record<string, string> = {
+  available: 'Disponível',
+  degraded: 'Degradado',
+  unavailable: 'Indisponível',
+  disabled: 'Desabilitado',
+  unknown: 'Desconhecido',
+}
+
+function statusVariant(status?: string): 'default' | 'secondary' | 'destructive' | 'outline' {
+  if (status === 'available') return 'default'
+  if (status === 'degraded') return 'outline'
+  if (status === 'unavailable') return 'destructive'
+  return 'secondary'
+}
+
+function formatGiB(bytes?: number | null): string {
+  if (bytes == null) return '—'
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`
 }
 
 export default function AdminHealthPage() {
@@ -34,8 +86,8 @@ export default function AdminHealthPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  const canRead = permissions.length === 0 || permissions.includes('system.health.read')
-  const canReadSecurity = permissions.length === 0 || permissions.includes('system.security.read')
+  const canRead = permissions.includes('system.health.read')
+  const canReadSecurity = permissions.includes('system.security.read')
 
   const load = useCallback(async () => {
     setError(null)
@@ -77,13 +129,16 @@ export default function AdminHealthPage() {
     )
   }
 
+  const components = health?.components || {}
+
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6 space-y-6" data-testid="admin-health-page">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Saúde dos Serviços</h1>
           <p className="text-sm text-muted-foreground">
-            Indicadores fornecidos pela API e armazenamento; não substitui healthcheck completo da stack.
+            Sondas reais com timeout curto (SurrealDB, Ollama, ClamAV, egress, storage, backup e heartbeats de fila).
+            Não substitui healthcheck de rede/TLS da implantação.
           </p>
         </div>
         <Button type="button" size="sm" variant="outline" onClick={() => void load()}>
@@ -97,34 +152,77 @@ export default function AdminHealthPage() {
         </div>
       )}
 
+      <Card>
+        <CardHeader className="pb-2">
+          <CardDescription>Estado agregado</CardDescription>
+          <CardTitle className="text-xl flex flex-wrap items-center gap-2">
+            <Badge variant={statusVariant(health?.status)} data-testid="health-aggregate">
+              {loading ? '...' : STATUS_LABEL[health?.status || ''] || health?.status || 'Desconhecido'}
+            </Badge>
+            <span className="text-xs font-normal text-muted-foreground">
+              Última verificação: {health?.checked_at || '—'}
+            </span>
+          </CardTitle>
+        </CardHeader>
+      </Card>
+
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+        {COMPONENT_LABELS.map(({ key, label }) => {
+          const comp = components[key]
+          return (
+            <Card key={key} data-testid={`health-component-${key}`}>
+              <CardHeader className="pb-2">
+                <div className="flex items-center justify-between gap-2">
+                  <CardDescription>{label}</CardDescription>
+                  <Badge variant={statusVariant(comp?.status)}>
+                    {STATUS_LABEL[comp?.status || ''] || comp?.status || 'Desconhecido'}
+                  </Badge>
+                </div>
+              </CardHeader>
+              <CardContent className="text-xs space-y-1">
+                <div className="text-muted-foreground break-words">{comp?.detail || '—'}</div>
+                <div className="text-muted-foreground">
+                  Origem: {comp?.source || '—'}
+                  {comp?.latency_ms != null ? ` · ${comp.latency_ms} ms` : ''}
+                </div>
+              </CardContent>
+            </Card>
+          )
+        })}
+      </div>
+
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>API / Sistema</CardDescription>
-            <CardTitle className="text-xl flex items-center gap-2">
-              <Badge variant={health?.status === 'healthy' ? 'default' : 'secondary'}>
-                {loading ? '...' : health?.status || 'desconhecido'}
-              </Badge>
-            </CardTitle>
           </CardHeader>
           <CardContent className="text-sm space-y-1">
             <div>Bibliotecas: <strong>{health?.libraries_count ?? '—'}</strong></div>
             <div>Documentos: <strong>{health?.documents_count ?? '—'}</strong></div>
             <div>Jobs pendentes: <strong>{health?.jobs_pending ?? '—'}</strong></div>
-            <div>Tarefa GPU ativa: <strong>{health?.gpu_active_task || 'nenhuma'}</strong></div>
+            <div>Jobs em execução: <strong>{health?.jobs_running ?? '—'}</strong></div>
+            <div className="text-xs text-muted-foreground">
+              Tarefa no coordenador de GPU: {health?.gpu_active_task || 'nenhuma'} — {health?.gpu_coordinator_note || ''}
+            </div>
           </CardContent>
         </Card>
 
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>Armazenamento</CardDescription>
-            <CardTitle className="text-xl">{health?.disk_used_percent != null ? `${health.disk_used_percent}%` : '—'}</CardTitle>
+            <CardDescription>
+              Armazenamento {health?.disk_area ? `(${health.disk_area})` : ''}
+            </CardDescription>
+            <CardTitle className="text-xl">
+              {health?.disk_used_percent != null ? `${health.disk_used_percent}%` : '—'}
+            </CardTitle>
           </CardHeader>
           <CardContent className="text-sm space-y-1">
             <div>Nível: <strong>{health?.disk_level || '—'}</strong></div>
-            {security?.disk?.free_bytes != null && (
-              <div>Livre: <strong>{(security.disk.free_bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB</strong></div>
-            )}
+            <div>Livre: <strong>{formatGiB(health?.disk_free_bytes)}</strong></div>
+            <div>Total: <strong>{formatGiB(health?.disk_total_bytes)}</strong></div>
+            <div className="text-xs text-muted-foreground break-all">
+              Caminho real: {health?.disk_path || '—'} · medido em {health?.disk_measured_at || '—'}
+            </div>
           </CardContent>
         </Card>
 

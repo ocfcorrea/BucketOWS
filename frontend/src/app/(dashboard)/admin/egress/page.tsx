@@ -28,8 +28,8 @@ export default function AdminEgressPage() {
   const [info, setInfo] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
 
-  const canRead = permissions.length === 0 || permissions.includes('system.security.read')
-  const canUpdate = permissions.length === 0 || permissions.includes('system.security.update')
+  const canRead = permissions.includes('system.security.read')
+  const canUpdate = permissions.includes('system.security.update')
 
   const load = async () => {
     setLoading(true)

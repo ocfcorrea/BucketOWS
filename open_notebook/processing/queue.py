@@ -888,20 +888,143 @@ class ProcessingQueue:
                 recovered += 1
         return recovered
 
-    def list_jobs(self, *, status: Optional[JobStatus] = None) -> List[ProcessingJob]:
+    def list_jobs(
+        self,
+        *,
+        status: Optional[JobStatus] = None,
+        limit: Optional[int] = 200,
+        offset: int = 0,
+        job_type: Optional[str] = None,
+        document_id: Optional[str] = None,
+        search: Optional[str] = None,
+        order: str = "created_desc",
+    ) -> List[ProcessingJob]:
+        """Lista tarefas com filtros e paginação real (não usa página como total global)."""
         if self.backend is not None:
+            where: List[str] = []
+            params: Dict[str, Any] = {}
             if status is not None:
-                rows = self.backend.query(
-                    "SELECT * FROM processing_job WHERE status = $st ORDER BY created_at DESC LIMIT 200;",
-                    {"st": status.value},
+                where.append("status = $st")
+                params["st"] = status.value
+            if job_type:
+                where.append("job_type = $jt")
+                params["jt"] = job_type
+            if document_id:
+                where.append("document_id = $did")
+                params["did"] = document_id
+            if search:
+                where.append(
+                    "(string::contains(string::lowercase(job_type), $q) OR "
+                    "string::contains(string::lowercase(document_id), $q) OR "
+                    "string::contains(string::lowercase(worker_id ?? ''), $q))"
                 )
-            else:
-                rows = self.backend.query(
-                    "SELECT * FROM processing_job ORDER BY created_at DESC LIMIT 200;"
-                )
+                params["q"] = search.strip().lower()
+            order_sql = {
+                "created_asc": "created_at ASC",
+                "created_desc": "created_at DESC",
+                "priority_asc": "priority ASC, created_at ASC",
+                "updated_desc": "updated_at DESC",
+            }.get(order, "created_at DESC")
+            limit_sql = "LIMIT $lim START $off" if limit is not None else ""
+            if limit is not None:
+                params["lim"] = int(limit)
+                params["off"] = max(0, int(offset))
+            sql = f"SELECT * FROM processing_job {'WHERE ' + ' AND '.join(where) if where else ''} ORDER BY {order_sql} {limit_sql};"
+            rows = self.backend.query(sql, params)
             return [ProcessingJob.model_validate(r) for r in rows]
         items = list(self.jobs.values())
         if status is not None:
             items = [j for j in items if j.status == status]
-        items.sort(key=lambda j: j.created_at, reverse=True)
-        return items
+        if job_type:
+            items = [j for j in items if j.job_type == job_type]
+        if document_id:
+            items = [j for j in items if j.document_id == document_id]
+        if search:
+            q = search.strip().lower()
+            items = [
+                j
+                for j in items
+                if q in j.job_type.lower()
+                or q in j.document_id.lower()
+                or q in (j.worker_id or "").lower()
+            ]
+        if order == "created_asc":
+            items.sort(key=lambda j: j.created_at)
+        elif order == "priority_asc":
+            items.sort(key=lambda j: (j.priority, j.created_at))
+        elif order == "updated_desc":
+            items.sort(key=lambda j: j.updated_at, reverse=True)
+        else:
+            items.sort(key=lambda j: j.created_at, reverse=True)
+        if limit is None:
+            return items[max(0, int(offset)) :]
+        start = max(0, int(offset))
+        return items[start : start + int(limit)]
+
+    def count_jobs(
+        self,
+        *,
+        status: Optional[JobStatus] = None,
+        job_type: Optional[str] = None,
+        document_id: Optional[str] = None,
+        search: Optional[str] = None,
+    ) -> int:
+        """Contagem real (aggregation no banco) com os mesmos filtros da listagem."""
+        if self.backend is not None:
+            where: List[str] = []
+            params: Dict[str, Any] = {}
+            if status is not None:
+                where.append("status = $st")
+                params["st"] = status.value
+            if job_type:
+                where.append("job_type = $jt")
+                params["jt"] = job_type
+            if document_id:
+                where.append("document_id = $did")
+                params["did"] = document_id
+            if search:
+                where.append(
+                    "(string::contains(string::lowercase(job_type), $q) OR "
+                    "string::contains(string::lowercase(document_id), $q) OR "
+                    "string::contains(string::lowercase(worker_id ?? ''), $q))"
+                )
+                params["q"] = search.strip().lower()
+            clauses = f"WHERE {' AND '.join(where)} " if where else ""
+            rows = self.backend.query(
+                f"SELECT count() AS total FROM processing_job {clauses}GROUP ALL;", params
+            )
+            if rows and isinstance(rows[0], dict):
+                return int(rows[0].get("total") or 0)
+            return 0
+        return len(
+            self.list_jobs(
+                status=status,
+                limit=None,
+                job_type=job_type,
+                document_id=document_id,
+                search=search,
+            )
+        )
+
+    def count_jobs_by_status(self) -> Dict[str, int]:
+        """Agregação por estado oficial (JobStatus), sem o limite de página de 200."""
+        counts: Dict[str, int] = {s.value: 0 for s in JobStatus}
+        if self.backend is not None:
+            rows = self.backend.query(
+                "SELECT status, count() AS total FROM processing_job GROUP BY status;"
+            )
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                st = row.get("status")
+                if isinstance(st, str) and st in counts:
+                    try:
+                        counts[st] = int(row.get("total") or 0)
+                    except (TypeError, ValueError):
+                        continue
+            return counts
+        for job in self.jobs.values():
+            key = job.status.value if isinstance(job.status, JobStatus) else str(job.status)
+            if key in counts:
+                counts[key] += 1
+        return counts

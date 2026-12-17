@@ -381,6 +381,74 @@ class PolicyDecisionPoint:
         self.rules.append(rule)
         return rule
 
+    def revoke_assignment(
+        self,
+        assignment_id: str,
+        *,
+        actor_id: str,
+        actor_is_superadmin: bool = False,
+        actor_permissions: Optional[Set[str]] = None,
+    ) -> RoleAssignment:
+        """Revoga atribuição de papel, protegendo o último superadmin ativo e a hierarquia."""
+        target = next(
+            (a for a in self.assignments if a.id == assignment_id), None
+        )
+        if target is None:
+            raise KeyError(f"Atribuição '{assignment_id}' não encontrada.")
+        role = self.roles.get(target.role_id)
+        if role is None:
+            raise ValueError(f"Papel da atribuição inválido: {target.role_id}")
+        if not actor_is_superadmin:
+            if target.role_id in PROTECTED_ADMIN_ROLES or (role.permissions & PRIVILEGED_PERMISSIONS):
+                raise PermissionError(
+                    "Somente Superadministrador pode revogar papéis administrativos privilegiados."
+                )
+            if actor_permissions is not None and not role.permissions.issubset(actor_permissions):
+                raise PermissionError("Elevação de privilégios bloqueada: papel excede permissões do operador.")
+            if target.subject_type == "user" and self.is_privileged_account(target.subject_id):
+                raise PermissionError("Somente Superadministrador pode alterar papéis de conta privilegiada.")
+        # Proteção do último superadministrador ativo no sistema
+        if target.role_id == "role:superadmin" and target.scope_type == ScopeType.SYSTEM and target.subject_type == "user":
+            remaining_superadmins = {
+                a.subject_id
+                for a in self.assignments
+                if a.id != target.id
+                and a.role_id == "role:superadmin"
+                and a.scope_type == ScopeType.SYSTEM
+                and a.subject_type == "user"
+            }
+            if not remaining_superadmins:
+                # Não há backend/auth aqui para ver status; fail-closed: impede remover o único superadmin.
+                raise PermissionError(
+                    "Não é permitido remover o último superadministrador do sistema."
+                )
+        if not self.assignments.remove_by_id(assignment_id):
+            raise KeyError(f"Atribuição '{assignment_id}' não encontrada.")
+        if self._backend is not None and target.subject_type == "user":
+            from open_notebook.database.state_store import to_record_id
+
+            self._backend.query_with_retry(
+                "UPDATE $uid SET permission_epoch += 1;",
+                {"uid": to_record_id("user", target.subject_id)},
+            )
+        return target
+
+    def remove_rule(
+        self,
+        rule_id: str,
+        *,
+        actor_id: str,
+        actor_is_superadmin: bool = False,
+    ) -> ResourcePermissionRule:
+        target = next((r for r in self.rules if r.id == rule_id), None)
+        if target is None:
+            raise KeyError(f"Regra '{rule_id}' não encontrada.")
+        if not actor_is_superadmin and target.scope_type == ScopeType.SYSTEM:
+            raise PermissionError("Somente Superadministrador pode remover regras de nível de sistema.")
+        if not self.rules.remove_by_id(rule_id):
+            raise KeyError(f"Regra '{rule_id}' não encontrada.")
+        return target
+
     def is_privileged_account(self, user_id: str, *, is_emergency_admin: bool = False) -> bool:
         if is_emergency_admin or self.is_superadmin(user_id):
             return True

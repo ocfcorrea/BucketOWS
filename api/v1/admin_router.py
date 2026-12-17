@@ -388,25 +388,181 @@ async def add_permission_rule(
     return rule.model_dump(mode="json")
 
 
+@router.get("/permissions/catalog")
+async def permission_catalog(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Catálogo oficial de permissões com categorias e descrições (pt-BR)."""
+    perms = rt.pdp.get_system_permissions(actor.actor_id)
+    allowed = bool(
+        perms & {PermissionCatalog.ROLES_READ, PermissionCatalog.USERS_READ, PermissionCatalog.PERMISSIONS_MANAGE}
+    ) or rt.pdp.is_superadmin(actor.actor_id)
+    if not allowed:
+        require_permission(rt, actor, PermissionCatalog.ROLES_READ)
+    from open_notebook.auth.permission_catalog import catalog_payload
+
+    return catalog_payload()
+
+
+@router.get("/roles/assignments")
+async def list_role_assignments(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_READ)
+    return [a.model_dump(mode="json") for a in rt.pdp.assignments]
+
+
+@router.delete("/roles/assignments/{assignment_id}")
+async def revoke_role_assignment(
+    assignment_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+    try:
+        removed = rt.pdp.revoke_assignment(
+            assignment_id,
+            actor_id=actor.actor_id,
+            actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+            actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
+        )
+        rt.rag.invalidate_cache(bump_epoch=True)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    rt.audit.record(
+        action="roles.assignment.revoke",
+        resource_type=removed.scope_type.value,
+        resource_id=removed.scope_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"assignment_id": removed.id, "role_id": removed.role_id, "subject_id": removed.subject_id},
+    )
+    return {"id": removed.id, "revoked": True}
+
+
+@router.get("/permissions/rules")
+async def list_permission_rules(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.ROLES_READ)
+    return [r.model_dump(mode="json") for r in rt.pdp.rules]
+
+
+@router.delete("/permissions/rules/{rule_id}")
+async def delete_permission_rule(
+    rule_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
+    try:
+        removed = rt.pdp.remove_rule(
+            rule_id,
+            actor_id=actor.actor_id,
+            actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+        )
+        rt.rag.invalidate_cache(bump_epoch=True)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    rt.audit.record(
+        action="permissions.rule.remove",
+        resource_type=removed.scope_type.value,
+        resource_id=removed.scope_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"rule_id": removed.id, "permission": removed.permission, "effect": removed.effect},
+    )
+    return {"id": removed.id, "removed": True}
+
+
 @router.get("/access/simulate")
 async def simulate_access(
     user_id: str = Query(...),
     permission: str = Query(...),
     scope_type: ScopeType = Query(default=ScopeType.SYSTEM),
-    scope_id: str = Query(default="system"),
+    scope_id: Optional[str] = Query(default=None),
     token_scopes: Optional[List[str]] = Query(default=None),
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    """Simulador administrativo de permissões efetivas sem impersonar o usuário (Seção 24)."""
+    """Simulador administrativo de permissões efetivas sem impersonar o usuário (Seção 24).
+
+    Valida existência do usuário, permissão conhecida, existência/coerência do recurso e
+    autorização do operador sobre o recurso simulado. Nunca cai silenciosamente para
+    escopo ``system`` quando um recurso específico é inexistente.
+    """
     require_permission(rt, actor, PermissionCatalog.USERS_READ)
+
+    target_user = rt.auth.users.get(user_id)
+    if target_user is None:
+        raise HTTPException(status_code=404, detail="Usuário da simulação não encontrado.")
+    if permission not in PermissionCatalog.all_permissions():
+        raise HTTPException(status_code=400, detail="Permissão desconhecida no catálogo oficial.")
+
     node = None
-    if scope_type == ScopeType.LIBRARY and scope_id in rt.library.libraries:
-        node = rt.library.library_node(scope_id)
-    elif scope_type == ScopeType.FOLDER and scope_id in rt.library.folders:
-        node = rt.library.folder_node(scope_id)
-    elif scope_type == ScopeType.DOCUMENT and scope_id in rt.library.documents:
-        node = rt.library.document_node(scope_id)
+    effective_scope_id = scope_id
+    if scope_type == ScopeType.SYSTEM:
+        effective_scope_id = effective_scope_id or "system"
+        if effective_scope_id != "system":
+            raise HTTPException(
+                status_code=400,
+                detail="Escopo 'system' não aceita scope_id de recurso; use system.",
+            )
+    elif scope_type == ScopeType.LIBRARY:
+        if not effective_scope_id or effective_scope_id not in rt.library.libraries:
+            raise HTTPException(status_code=404, detail="Biblioteca do escopo não encontrada.")
+        node = rt.library.library_node(effective_scope_id)
+    elif scope_type == ScopeType.FOLDER:
+        if not effective_scope_id or effective_scope_id not in rt.library.folders:
+            raise HTTPException(status_code=404, detail="Pasta do escopo não encontrada.")
+        node = rt.library.folder_node(effective_scope_id)
+    elif scope_type == ScopeType.DOCUMENT:
+        if not effective_scope_id or effective_scope_id not in rt.library.documents:
+            raise HTTPException(status_code=404, detail="Documento do escopo não encontrado.")
+        node = rt.library.document_node(effective_scope_id)
+    else:
+        raise HTTPException(status_code=400, detail="Tipo de escopo não suportado pelo simulador.")
+    if node is not None and node.scope_type != scope_type:
+        raise HTTPException(
+            status_code=400,
+            detail="Identificador incompatível com o tipo de escopo informado.",
+        )
+
+    # O operador só pode simular recursos sobre os quais possui autorização de leitura.
+    if node is not None:
+        operator_permission = {
+            ScopeType.LIBRARY: PermissionCatalog.LIBRARIES_READ,
+            ScopeType.FOLDER: PermissionCatalog.FOLDERS_READ,
+            ScopeType.DOCUMENT: PermissionCatalog.DOCUMENTS_READ_METADATA,
+        }[scope_type]
+        operator_decision = rt.pdp.evaluate(
+            actor.actor_id,
+            operator_permission,
+            node,
+            token_scopes=actor.token_scopes,
+        )
+        if not operator_decision.allowed:
+            rt.audit.record(
+                action="admin.access.simulate.denied",
+                resource_type=scope_type.value,
+                resource_id=effective_scope_id,
+                outcome="denied",
+                actor_id=actor.actor_id,
+                reason=operator_decision.reason,
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="Operador não possui autorização de leitura sobre o recurso simulado.",
+            )
 
     decision = rt.pdp.evaluate(
         user_id,
@@ -414,11 +570,19 @@ async def simulate_access(
         node,
         token_scopes=set(token_scopes) if token_scopes is not None else None,
     )
+    rt.audit.record(
+        action="admin.access.simulate",
+        resource_type=scope_type.value,
+        resource_id=effective_scope_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"target_user_id": user_id, "permission": permission, "allowed": decision.allowed},
+    )
     return {
         "user_id": user_id,
         "permission": permission,
         "scope_type": scope_type.value,
-        "scope_id": scope_id,
+        "scope_id": effective_scope_id,
         "allowed": decision.allowed,
         "state": decision.state,
         "reason": decision.reason,
@@ -459,8 +623,91 @@ async def create_group(
         member_user_ids=payload.member_user_ids,
     )
     rt.pdp.groups[grp.id] = grp
+    rt.audit.record(
+        action="groups.create",
+        resource_type="group",
+        resource_id=grp.id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"name": grp.name, "members": len(grp.member_user_ids)},
+    )
     rt.rag.invalidate_cache(bump_epoch=True)
     return grp.model_dump(mode="json")
+
+
+class UpdateGroupRequest(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=120)
+    description: Optional[str] = None
+    member_user_ids: Optional[Set[str]] = None
+
+
+@router.patch("/groups/{group_id}")
+async def update_group(
+    group_id: str,
+    payload: UpdateGroupRequest,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+    grp = rt.pdp.groups.get(group_id)
+    if not grp:
+        raise HTTPException(status_code=404, detail="Grupo não encontrado.")
+    if payload.member_user_ids is not None:
+        for uid in payload.member_user_ids:
+            u = rt.auth.users.get(uid)
+            if not u:
+                raise HTTPException(status_code=400, detail=f"Usuário inexistente no grupo: {uid}")
+            if not rt.pdp.is_superadmin(actor.actor_id) and rt.pdp.is_privileged_account(
+                uid, is_emergency_admin=u.is_emergency_admin
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Somente Superadministrador pode incluir conta privilegiada em grupo.",
+                )
+        grp.member_user_ids = payload.member_user_ids
+    if payload.name is not None:
+        grp.name = payload.name
+    if payload.description is not None:
+        grp.description = payload.description
+    rt.pdp.groups[group_id] = grp
+    rt.audit.record(
+        action="groups.update",
+        resource_type="group",
+        resource_id=group_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"name": grp.name, "members": len(grp.member_user_ids)},
+    )
+    rt.rag.invalidate_cache(bump_epoch=True)
+    return grp.model_dump(mode="json")
+
+
+@router.delete("/groups/{group_id}")
+async def delete_group(
+    group_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+    if group_id not in rt.pdp.groups:
+        raise HTTPException(status_code=404, detail="Grupo não encontrado.")
+    # Não exclui silenciosamente: remove atribuições vinculadas ao grupo
+    removed_assignments = [
+        a for a in rt.pdp.assignments if a.subject_type == "group" and a.subject_id == group_id
+    ]
+    for assn in removed_assignments:
+        rt.pdp.assignments.remove_by_id(assn.id)
+    del rt.pdp.groups[group_id]
+    rt.audit.record(
+        action="groups.delete",
+        resource_type="group",
+        resource_id=group_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"removed_assignments": len(removed_assignments)},
+    )
+    rt.rag.invalidate_cache(bump_epoch=True)
+    return {"id": group_id, "deleted": True, "removed_assignments": len(removed_assignments)}
 
 
 @router.get("/egress")
@@ -559,14 +806,92 @@ async def integrity_diagnostic_report(
 @router.get("/audit")
 async def list_audit_events(
     action: Optional[str] = Query(default=None),
+    actor_id: Optional[str] = Query(default=None),
+    actor_username: Optional[str] = Query(default=None),
+    outcome: Optional[str] = Query(default=None, pattern="^(success|denied|failure)$"),
+    resource_type: Optional[str] = Query(default=None),
+    resource_id: Optional[str] = Query(default=None),
+    since: Optional[str] = Query(default=None, max_length=64),
+    until: Optional[str] = Query(default=None, max_length=64),
+    search: Optional[str] = Query(default=None, max_length=120),
+    order: str = Query(default="desc", pattern="^(asc|desc)$"),
     limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    """Consulta paginada e filtrada da trilha append-only (não apresenta últimos N como histórico total)."""
     require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
+    filters = dict(
+        actor_id=actor_id,
+        actor_username=actor_username,
+        action=action,
+        outcome=outcome,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        since=since,
+        until=until,
+        search=search,
+    )
+    total = rt.audit.count(**filters)
+    events = rt.audit.query(**filters, order=order, limit=limit, offset=offset)
     return {
         "chain_valid": rt.audit.verify_chain(),
-        "events": [e.model_dump(mode="json") for e in rt.audit.query(action=action, limit=limit)],
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "order": order,
+        "events": [e.model_dump(mode="json") for e in events],
+        "filters": {k: v for k, v in filters.items() if v},
+    }
+
+
+@router.get("/audit/export")
+async def export_audit_events(
+    action: Optional[str] = Query(default=None),
+    actor_id: Optional[str] = Query(default=None),
+    actor_username: Optional[str] = Query(default=None),
+    outcome: Optional[str] = Query(default=None, pattern="^(success|denied|failure)$"),
+    resource_type: Optional[str] = Query(default=None),
+    resource_id: Optional[str] = Query(default=None),
+    since: Optional[str] = Query(default=None, max_length=64),
+    until: Optional[str] = Query(default=None, max_length=64),
+    search: Optional[str] = Query(default=None, max_length=120),
+    order: str = Query(default="desc", pattern="^(asc|desc)$"),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Exportação integral autorizada (permissão ``audit.export``) com limite operacional de segurança."""
+    require_permission(rt, actor, PermissionCatalog.AUDIT_EXPORT)
+    max_export = int(os.environ.get("AUDIT_EXPORT_MAX_EVENTS", "50000") or "50000")
+    filters = dict(
+        actor_id=actor_id,
+        actor_username=actor_username,
+        action=action,
+        outcome=outcome,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        since=since,
+        until=until,
+        search=search,
+    )
+    total = rt.audit.count(**filters)
+    events = rt.audit.query(**filters, order=order, limit=max_export, offset=0)
+    rt.audit.record(
+        action="audit.export",
+        resource_type="audit",
+        outcome="success",
+        actor_id=actor.actor_id,
+        details={"total_matched": total, "exported": len(events), "filters": {k: v for k, v in filters.items() if v}},
+    )
+    return {
+        "chain_valid": rt.audit.verify_chain(),
+        "total_matched": total,
+        "exported": len(events),
+        "truncated": total > len(events),
+        "max_export": max_export,
+        "filters": {k: v for k, v in filters.items() if v},
+        "events": [e.model_dump(mode="json") for e in events],
     }
 
 
@@ -577,7 +902,22 @@ async def security_center(
 ):
     """Central de Segurança (Seção 69) — sem expor credenciais ou conteúdo privado."""
     require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
-    disk = rt.storage.check_disk_status()
+    storage_rep = rt.storage.storage_report()
+    primary_area = next(
+        (a for a in storage_rep.get("areas", []) if a.get("area") == "originals"),
+        next((a for a in storage_rep.get("areas", []) if a.get("area") == "quarantine"), None),
+    )
+    disk = {
+        "used_percent": primary_area.get("used_percent") if primary_area else None,
+        "level": primary_area.get("level") if primary_area else None,
+        "free_bytes": primary_area.get("free_bytes") if primary_area else None,
+        "total_bytes": primary_area.get("total_bytes") if primary_area else None,
+        "used_bytes": primary_area.get("used_bytes") if primary_area else None,
+        "area": primary_area.get("area") if primary_area else None,
+        "path": primary_area.get("path") if primary_area else None,
+        "available": primary_area.get("available") if primary_area else None,
+        "measured_at": storage_rep.get("measured_at"),
+    }
     quarantined = sum(
         1 for d in rt.library.documents.values() if d.status.value == "quarantined"
     )
@@ -596,11 +936,9 @@ async def security_center(
         "uploads_blocked": rt.uploads_blocked,
         "maintenance_mode": rt.maintenance_mode,
         "audit_chain_valid": rt.audit.verify_chain(),
-        "disk": {
-            "used_percent": disk.used_percent,
-            "level": disk.level,
-            "free_bytes": disk.free_bytes,
-        },
+        "disk": disk,
+        "filesystems": storage_rep.get("filesystems", []),
+        "storage_measured_at": storage_rep.get("measured_at"),
         "last_tested_restore_at": (
             rt.backup.last_tested_restore_at.isoformat()
             if rt.backup.last_tested_restore_at
@@ -644,7 +982,7 @@ async def list_service_accounts(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     """Lista contas de serviço sem jamais expor tokens ou segredos."""
-    require_permission(rt, actor, PermissionCatalog.AI_PROVIDERS_READ)
+    require_permission(rt, actor, PermissionCatalog.API_TOKENS_READ)
     return [
         {
             "id": svc.id,
@@ -744,30 +1082,101 @@ async def system_health(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    """Sondas reais (timeout curto) de API, DB, Ollama, ClamAV, worker, transcriber,
+    armazenamento, egress, backup e frontend — nunca ``healthy`` fixo."""
     require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
-    disk = rt.storage.check_disk_status()
+    from open_notebook.admin_health import build_health_report
+
+    report = await build_health_report(rt)
+    components = report["components"]
+    counts = rt.queue.count_jobs_by_status()
+    storage_comp = components.get("storage", {})
+    storage_report = (storage_comp.get("extra") or {}).get("report") or {}
+    # Métricas derivadas do relatório real de armazenamento (áreas graváveis em disco documental)
+    primary_area = next(
+        (a for a in storage_report.get("areas", []) if a.get("area") == "originals"),
+        next((a for a in storage_report.get("areas", []) if a.get("area") == "quarantine"), None),
+    )
     return {
-        "status": "healthy",
+        "status": report["status"],
+        "checked_at": report["checked_at"],
+        "components": components,
         "libraries_count": len(rt.library.libraries),
         "documents_count": len(rt.library.documents),
-        "jobs_pending": len(rt.queue.list_jobs()),
+        "jobs_pending": counts.get("pending", 0),
+        "jobs_running": counts.get("running", 0),
+        "jobs_by_status": counts,
         "gpu_active_task": rt.gpu.active_task_label,
-        "disk_used_percent": disk.used_percent,
-        "disk_level": disk.level,
+        "gpu_coordinator_note": (
+            "Tarefa conhecida apenas pelo coordenador de GPU deste processo; "
+            "não comprova uso físico da GPU por outros containers."
+        ),
+        "disk_used_percent": primary_area.get("used_percent") if primary_area else None,
+        "disk_level": primary_area.get("level") if primary_area else None,
+        "disk_area": primary_area.get("area") if primary_area else None,
+        "disk_path": primary_area.get("path") if primary_area else None,
+        "disk_free_bytes": primary_area.get("free_bytes") if primary_area else None,
+        "disk_total_bytes": primary_area.get("total_bytes") if primary_area else None,
+        "disk_used_bytes": primary_area.get("used_bytes") if primary_area else None,
+        "disk_measured_at": primary_area.get("measured_at") if primary_area else None,
+        "disk_available": primary_area.get("available") if primary_area else None,
     }
+
+
+@router.get("/storage")
+async def storage_report(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Relatório de armazenamento físico deduplicado por filesystem + consumo lógico por área."""
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
+    import asyncio
+
+    return await asyncio.to_thread(rt.storage.storage_report)
 
 
 @router.get("/jobs")
 async def list_processing_jobs(
     status: Optional[str] = Query(default=None),
+    job_type: Optional[str] = Query(default=None),
+    document_id: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=120),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    order: str = Query(default="created_desc"),
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
     from open_notebook.processing.queue import JobStatus
 
-    st_enum = JobStatus(status) if status else None
-    return [j.model_dump(mode="json") for j in rt.queue.list_jobs(status=st_enum)]
+    try:
+        st_enum = JobStatus(status) if status else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Status de job inválido.") from exc
+    allowed_orders = {"created_asc", "created_desc", "priority_asc", "updated_desc"}
+    if order not in allowed_orders:
+        raise HTTPException(status_code=400, detail="Ordenação de jobs inválida.")
+    items = rt.queue.list_jobs(
+        status=st_enum,
+        limit=limit,
+        offset=offset,
+        job_type=job_type,
+        document_id=document_id,
+        search=search,
+        order=order,
+    )
+    total = rt.queue.count_jobs(
+        status=st_enum, job_type=job_type, document_id=document_id, search=search
+    )
+    return {
+        "items": [j.model_dump(mode="json") for j in items],
+        "total": total,
+        "counts": rt.queue.count_jobs_by_status(),
+        "limit": limit,
+        "offset": offset,
+        "order": order,
+    }
 
 
 @router.get("/security/routes-inventory")

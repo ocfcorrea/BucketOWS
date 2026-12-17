@@ -593,6 +593,140 @@ async def download_document(
     )
 
 
+_STREAM_MEDIA_TYPES: dict[str, str] = {
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "ogg": "audio/ogg",
+    "flac": "audio/flac",
+    "aac": "audio/aac",
+    "m4a": "audio/mp4",
+    "mp4": "video/mp4",
+    "mkv": "video/x-matroska",
+    "webm": "video/webm",
+    "avi": "video/x-msvideo",
+    "mov": "video/quicktime",
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "pdf": "application/pdf",
+}
+
+
+def _parse_single_range(header: str, total: int) -> Optional[tuple[int, int]]:
+    """Interpreta um único Range ``bytes=start-end``/``bytes=start-``/``bytes=-suffix``.
+
+    Retorna ``None`` para multi-range ou formato não reconhecido (servimos inteiro).
+    Lança ValueError para range insatisfatível (416).
+    """
+    if not header or "," in header:
+        return None
+    spec = header.strip()
+    if not spec.lower().startswith("bytes="):
+        return None
+    try:
+        start_s, end_s = spec[6:].strip().split("-", 1)
+        if start_s == "":
+            suffix = int(end_s)
+            if suffix <= 0:
+                raise ValueError
+            start = max(0, total - suffix)
+            end = total - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else total - 1
+        if start < 0 or start >= total or end < start:
+            raise ValueError
+        end = min(end, total - 1)
+        return start, end
+    except ValueError:
+        raise
+
+
+@router.api_route("/documents/{document_id}/stream", methods=["GET", "HEAD"])
+async def stream_document(
+    document_id: str,
+    request: Request,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Reprodução autenticada em streaming com suporte a HTTP Range (mídia grande até 2000 MiB).
+
+    Usa permissão/Política de download (``for_download=True``) e só serve inline tipos de
+    mídia/imagem da allowlist; nunca executa HTML/SVG/PDF ativo inline.
+    """
+    try:
+        file_path, doc = rt.library.resolve_document_file(
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            for_download=True,
+            token_scopes=actor.token_scopes,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    fmt = (doc.format or "").lower()
+    media_type = _STREAM_MEDIA_TYPES.get(fmt)
+    if media_type is None:
+        raise HTTPException(
+            status_code=415,
+            detail="Formato não suportado para reprodução em streaming.",
+        )
+
+    total = file_path.stat().st_size
+    range_header = request.headers.get("range") or request.headers.get("Range") or ""
+    start, end = 0, total - 1
+    status_code = 200
+    if range_header:
+        try:
+            parsed = _parse_single_range(range_header, total)
+        except ValueError:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+            )
+        if parsed is not None:
+            start, end = parsed
+            status_code = 206
+    length = max(0, end - start + 1)
+
+    def _iter_range():
+        remaining = length
+        with open(file_path, "rb") as fh:
+            fh.seek(start)
+            while remaining > 0:
+                chunk = fh.read(min(UPLOAD_CHUNK_SIZE_BYTES, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(length),
+        "Content-Type": media_type,
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "sandbox; default-src 'none'; media-src 'self'; img-src 'self'",
+        "Cache-Control": "private, no-store",
+        "Referrer-Policy": "no-referrer",
+    }
+    if status_code == 206:
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+
+    from urllib.parse import quote as _quote
+
+    raw_name = "".join(ch for ch in (doc.original_filename or "documento") if ord(ch) >= 32 and ch != "\x7f")
+    raw_name = raw_name.replace("/", "_").replace("\\", "_").replace('"', "").strip() or "documento"
+    headers["Content-Disposition"] = f"inline; filename*=UTF-8''{_quote(raw_name, safe='')}"
+
+    if request.method == "HEAD":
+        return Response(status_code=status_code, headers=headers, media_type=media_type)
+    return StreamingResponse(_iter_range(), status_code=status_code, headers=headers, media_type=media_type)
+
+
 @router.get("/documents/{document_id}/preview")
 async def preview_document(
     document_id: str,
@@ -611,11 +745,93 @@ async def preview_document(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    fmt = (doc.format or "").lower()
+    if fmt in _STREAM_MEDIA_TYPES:
+        preview_kind = "video" if _STREAM_MEDIA_TYPES[fmt].startswith("video/") else (
+            "audio" if _STREAM_MEDIA_TYPES[fmt].startswith("audio/") else (
+                "image" if _STREAM_MEDIA_TYPES[fmt].startswith("image/") else "pdf"
+            )
+        )
+    elif fmt in {"txt", "md", "markdown", "csv", "json", "html", "htm", "rtf", "docx", "pdf"}:
+        preview_kind = "extracted"
+    else:
+        preview_kind = "extracted"
     return {
         "document_id": doc.id,
         "title": doc.title,
         "format": doc.format,
         "size_bytes": file_path.stat().st_size,
+        "preview_kind": preview_kind,
+        "stream_url": f"/api/v1/documents/{doc.id}/stream" if fmt in _STREAM_MEDIA_TYPES else None,
+        "content_url": f"/api/v1/documents/{doc.id}/content",
+        "classification": doc.effective_classification.value if hasattr(doc, "effective_classification") else None,
+    }
+
+
+@router.get("/documents/{document_id}/content")
+async def preview_document_content(
+    document_id: str,
+    limit: int = Query(default=200, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Conteúdo extraído do documento (chunks ativos da geração vigente) para pré-visualização segura.
+
+    Exige ``documents.preview`` OU ``documents.read`` no documento e nunca executa HTML/scripts.
+    """
+    if document_id not in rt.library.documents:
+        raise HTTPException(status_code=404, detail="Documento não encontrado.")
+    doc = rt.library.documents[document_id]
+    if doc.deleted_at is not None or doc.status.value == "quarantined":
+        raise HTTPException(status_code=409, detail="Documento indisponível (lixeira ou quarentena).")
+    node = rt.library.document_node(document_id)
+    decision_preview = rt.pdp.evaluate(
+        actor.actor_id, PermissionCatalog.DOCUMENTS_PREVIEW, node, token_scopes=actor.token_scopes
+    )
+    decision_read = rt.pdp.evaluate(
+        actor.actor_id, PermissionCatalog.DOCUMENTS_READ, node, token_scopes=actor.token_scopes
+    )
+    if not (decision_preview.allowed or decision_read.allowed):
+        rt.audit.record(
+            action="documents.preview_content",
+            resource_type="document",
+            resource_id=document_id,
+            outcome="denied",
+            actor_id=actor.actor_id,
+        )
+        raise HTTPException(status_code=403, detail="Permissão insuficiente para visualizar o conteúdo.")
+    chunks = rt.rag.document_chunks(document_id)
+    total = len(chunks)
+    page = chunks[offset : offset + limit]
+    rt.audit.record(
+        action="documents.preview_content",
+        resource_type="document",
+        resource_id=document_id,
+        outcome="success",
+        actor_id=actor.actor_id,
+    )
+    return {
+        "document_id": document_id,
+        "title": doc.title,
+        "format": doc.format,
+        "status": doc.status.value,
+        "total_chunks": total,
+        "offset": offset,
+        "limit": limit,
+        "chunks": [
+            {
+                "chunk_index": c.chunk_index,
+                "content": c.content,
+                "page_number": c.page_number,
+                "chapter": c.chapter,
+                "section": c.section,
+                "start_ms": c.start_ms,
+                "end_ms": c.end_ms,
+            }
+            for c in page
+        ],
+        "text": "\n\n".join(c.content for c in page),
     }
 
 

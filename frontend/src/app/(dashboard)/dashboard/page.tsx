@@ -60,7 +60,7 @@ export default function DashboardPage() {
       const [libsRes, docsRes, chatsRes] = await Promise.allSettled([
         apiClient.get<LibraryItem[]>('/v1/libraries'),
         apiClient.get<DocumentItem[]>('/v1/documents'),
-        permissions.includes('chats.read_own') || permissions.length > 0
+        permissions.includes('chats.read_own') || permissions.includes('chats.create')
           ? apiClient.get<ChatSummary[]>('/v1/chats')
           : Promise.resolve({ data: [] as ChatSummary[] }),
       ])
@@ -103,7 +103,7 @@ export default function DashboardPage() {
     [documents],
   )
 
-  const canSearch = permissions.length === 0 || permissions.includes('ai.search')
+  const canSearch = permissions.includes('ai.search')
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6 space-y-6" data-testid="dashboard-page">

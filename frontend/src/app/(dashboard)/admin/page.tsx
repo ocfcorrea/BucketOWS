@@ -45,6 +45,7 @@ const LINK_CARDS: Array<{
   { href: '/admin/audit', title: 'Auditoria', description: 'Trilha append-only com verificação de cadeia', icon: ScrollText, anyPermissions: ['audit.read'] },
   { href: '/admin/egress', title: 'Comunicação Externa', description: 'Política de egress, allowlist e DLP', icon: Activity, anyPermissions: ['system.security.read'] },
   { href: '/admin/credentials', title: 'Credenciais de Provedores', description: 'Credenciais criptografadas de provedores de IA', icon: KeyRound, anyPermissions: ['ai.providers.read'] },
+  { href: '/admin/service-accounts', title: 'Contas de Serviço', description: 'Tokens programáticos com escopos, validade e revogação', icon: KeyRound, anyPermissions: ['api.tokens.read'] },
   { href: '/admin/jobs', title: 'Fila de Processamento', description: 'Jobs persistidos no SurrealDB com leases/fencing', icon: ListChecks, anyPermissions: ['system.health.read'] },
   { href: '/admin/health', title: 'Saúde dos Serviços', description: 'Estado da API, banco, disco e jobs', icon: Activity, anyPermissions: ['system.health.read'] },
   { href: '/admin/backup', title: 'Backup e Restauração', description: 'Manifestos Restic, quiesce e última restauração', icon: Database, anyPermissions: ['backup.read'] },
@@ -101,7 +102,7 @@ export default function AdminOverviewPage() {
     }
   }, [canReadSecurity, canReadHealth])
 
-  if (!canReadSecurity && !canReadHealth && permissions.length > 0) {
+  if (!canReadSecurity && !canReadHealth) {
     return (
       <div className="h-full overflow-y-auto p-6">
         <Card className="max-w-xl">
@@ -115,7 +116,7 @@ export default function AdminOverviewPage() {
   }
 
   const visibleLinks = LINK_CARDS.filter(
-    (card) => permissions.length === 0 || card.anyPermissions.some((p) => permissions.includes(p)),
+    (card) => card.anyPermissions.some((p) => permissions.includes(p)),
   )
 
   return (

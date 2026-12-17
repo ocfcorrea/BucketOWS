@@ -1,7 +1,8 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import apiClient from '@/lib/api/client'
+import { getApiUrl } from '@/lib/config'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -28,7 +29,7 @@ interface DocumentItem {
 }
 
 interface Segment {
-  id: string
+  id?: string
   segment_index: number
   start_ms: number
   end_ms: number
@@ -36,6 +37,7 @@ interface Segment {
 }
 
 const MEDIA_FORMATS = new Set(['mp3', 'wav', 'ogg', 'flac', 'aac', 'm4a', 'mp4', 'mkv', 'webm', 'avi', 'mov'])
+const VIDEO_FORMATS = new Set(['mp4', 'webm', 'mov', 'mkv', 'avi'])
 
 function formatMs(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000))
@@ -61,14 +63,21 @@ export default function TranscriptsPage() {
   const [currentMs, setCurrentMs] = useState(0)
   const [mediaUrl, setMediaUrl] = useState<string | null>(null)
   const [mediaError, setMediaError] = useState<string | null>(null)
-  const [editing, setEditing] = useState(false)
+  const [editingDocId, setEditingDocId] = useState<string | null>(null)
   const [draftSegments, setDraftSegments] = useState<Segment[]>([])
   const [saving, setSaving] = useState(false)
+  const [extractedText, setExtractedText] = useState<{ documentId: string; text: string } | null>(null)
+  const [extractedLoading, setExtractedLoading] = useState(false)
+
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  // Controle de concorrência do visualizador (DEF-013/014)
+  const requestSeqRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
+  const streamingUrlRef = useRef<string | null>(null)
+  const selectedDocIdRef = useRef('')
 
-  const loadDocuments = async () => {
-    setLoading(true)
+  const loadDocuments = useCallback(async () => {
     setError(null)
     try {
       const [docsResp, libsResp] = await Promise.all([
@@ -82,19 +91,19 @@ export default function TranscriptsPage() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     void loadDocuments()
     const timer = setInterval(() => void loadDocuments(), 10_000)
     return () => clearInterval(timer)
-  }, [])
+  }, [loadDocuments])
 
   useEffect(() => {
     return () => {
-      if (mediaUrl) URL.revokeObjectURL(mediaUrl)
+      abortRef.current?.abort()
     }
-  }, [mediaUrl])
+  }, [])
 
   const mediaDocuments = useMemo(() => {
     const q = query.trim().toLowerCase()
@@ -110,38 +119,94 @@ export default function TranscriptsPage() {
   const selectedDoc = documents.find((d) => d.id === selectedDocId) || null
   const libraryName = (id: string) => libraries.find((l) => l.id === id)?.name || 'Biblioteca'
 
-  const loadTranscript = async (documentId: string) => {
+  const buildStreamUrl = useCallback(async (documentId: string): Promise<string> => {
+    const apiUrl = await getApiUrl()
+    const base = apiUrl.replace(/\/+$/, '')
+    return `${base}/api/v1/documents/${encodeURIComponent(documentId)}/stream`
+  }, [])
+
+  const loadTranscript = useCallback(async (documentId: string) => {
+    // Cancela qualquer requisição anterior em voo (troca rápida de documentos)
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    const seq = ++requestSeqRef.current
+    selectedDocIdRef.current = documentId
+
     setSelectedDocId(documentId)
     setSegments([])
     setTranscriptError(null)
-    setEditing(false)
+    setEditingDocId(null)
+    setDraftSegments([])
     setSegmentQuery('')
     setCurrentMs(0)
     setMediaError(null)
-    if (mediaUrl) {
-      URL.revokeObjectURL(mediaUrl)
-      setMediaUrl(null)
+    setMediaUrl(null)
+    streamingUrlRef.current = null
+    setExtractedText(null)
+
+    if (!documentId) {
+      setTranscriptLoading(false)
+      return
     }
-    if (!documentId) return
     setTranscriptLoading(true)
+    setExtractedLoading(true)
+
+    // 1) Transcrição (se houver)
     try {
-      const resp = await apiClient.get(`/v1/transcripts/${encodeURIComponent(documentId)}`)
+      const resp = await apiClient.get(`/v1/transcripts/${encodeURIComponent(documentId)}`, {
+        signal: controller.signal,
+      })
+      if (seq !== requestSeqRef.current || selectedDocIdRef.current !== documentId) return
       setSegments(resp.data?.transcript?.segments || [])
       setLanguage(resp.data?.transcript?.language || 'pt')
     } catch (err) {
-      setTranscriptError(getApiErrorMessage(err, (k) => k, 'Transcrição não encontrada ou acesso negado.'))
+      if (seq !== requestSeqRef.current) return
+      const status = (err as { response?: { status?: number } })?.response?.status
+      if (status !== 404) {
+        setTranscriptError(getApiErrorMessage(err, (k) => k, 'Transcrição não encontrada ou acesso negado.'))
+      }
     } finally {
-      setTranscriptLoading(false)
+      if (seq === requestSeqRef.current) setTranscriptLoading(false)
     }
+
+    // 2) Conteúdo extraído (fallback de pré-visualização segura)
     try {
-      const dl = await apiClient.get(`/v1/documents/${encodeURIComponent(documentId)}/download`, {
-        responseType: 'blob',
+      const contentResp = await apiClient.get(
+        `/v1/documents/${encodeURIComponent(documentId)}/content`,
+        { params: { limit: 200 }, signal: controller.signal },
+      )
+      if (seq !== requestSeqRef.current || selectedDocIdRef.current !== documentId) return
+      const chunks = contentResp.data?.chunks || []
+      setExtractedText({
+        documentId,
+        text: chunks.map((c: { content?: string }) => c?.content || '').filter(Boolean).join('\n\n'),
       })
-      setMediaUrl(URL.createObjectURL(dl.data))
-    } catch (err) {
-      setMediaError(getApiErrorMessage(err, (k) => k, 'Reprodução indisponível (sem permissão de download ou mídia temporária).'))
+    } catch {
+      if (seq === requestSeqRef.current) setExtractedText({ documentId, text: '' })
+    } finally {
+      if (seq === requestSeqRef.current) setExtractedLoading(false)
     }
-  }
+
+    // 3) Mídia por streaming HTTP Range (o player faz requisições Range diretamente;
+    // nada é baixado integralmente para Blob/memória no navegador).
+    try {
+      const url = await buildStreamUrl(documentId)
+      if (seq !== requestSeqRef.current || selectedDocIdRef.current !== documentId) return
+      streamingUrlRef.current = url
+      setMediaUrl(url)
+    } catch (err) {
+      if (seq === requestSeqRef.current) {
+        setMediaError(getApiErrorMessage(err, (k) => k, 'Reprodução indisponível para este documento.'))
+      }
+    }
+  }, [buildStreamUrl])
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort()
+    }
+  }, [])
 
   const exportFormat = async (fmt: 'txt' | 'md' | 'srt' | 'vtt') => {
     if (!selectedDocId) return
@@ -165,12 +230,14 @@ export default function TranscriptsPage() {
   }
 
   const startEditing = () => {
+    if (!selectedDocId) return
     setDraftSegments(segments.map((s) => ({ ...s })))
-    setEditing(true)
+    setEditingDocId(selectedDocId)
   }
 
   const saveEditing = async () => {
-    if (!selectedDocId || saving) return
+    // Só permite salvar se a edição pertencer ao documento atualmente selecionado.
+    if (!editingDocId || editingDocId !== selectedDocId || saving) return
     setSaving(true)
     setTranscriptError(null)
     try {
@@ -180,12 +247,13 @@ export default function TranscriptsPage() {
         end_ms: Math.max(Number(seg.start_ms), Number(seg.end_ms)),
         text: seg.text,
       }))
-      const resp = await apiClient.put(`/v1/transcripts/${encodeURIComponent(selectedDocId)}`, {
+      const resp = await apiClient.put(`/v1/transcripts/${encodeURIComponent(editingDocId)}`, {
         language: language || 'pt',
         segments: payload,
       })
+      if (editingDocId !== selectedDocIdRef.current) return
       setSegments(resp.data?.transcript?.segments || [])
-      setEditing(false)
+      setEditingDocId(null)
     } catch (err) {
       setTranscriptError(getApiErrorMessage(err, (k) => k, 'Falha ao salvar transcrição.'))
     } finally {
@@ -208,10 +276,12 @@ export default function TranscriptsPage() {
     return segments.filter((s) => s.text.toLowerCase().includes(q))
   }, [segments, segmentQuery])
 
-  const activeSegmentId = useMemo(() => {
-    const current = segments.find((s) => currentMs >= s.start_ms && currentMs <= s.end_ms)
-    return current?.id || ''
+  const activeSegmentIndex = useMemo(() => {
+    return segments.findIndex((s) => currentMs >= s.start_ms && currentMs <= s.end_ms)
   }, [segments, currentMs])
+
+  const isEditingSelected = editingDocId !== null && editingDocId === selectedDocId
+  const extractedForSelected = extractedText && extractedText.documentId === selectedDocId ? extractedText.text : ''
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6 space-y-6" data-testid="transcripts-page">
@@ -220,7 +290,7 @@ export default function TranscriptsPage() {
           <Captions className="h-6 w-6" /> Transcrições de Áudio e Vídeo
         </h1>
         <p className="text-sm text-muted-foreground">
-          Localize transcrições pela biblioteca, acompanhe o processamento, reproduza mídia e exporte SRT/VTT/MD/TXT.
+          Localize transcrições pela biblioteca, acompanhe o processamento, reproduza mídia em streaming (HTTP Range) e exporte SRT/VTT/MD/TXT.
         </p>
       </div>
 
@@ -277,7 +347,7 @@ export default function TranscriptsPage() {
                 </div>
               </div>
               <div className="text-xs text-muted-foreground mt-1">
-                {libraryName(doc.library_id)} · {doc.original_filename || doc.title} · {doc.id}
+                {libraryName(doc.library_id)} · {doc.original_filename || doc.title}
               </div>
             </button>
           ))}
@@ -306,19 +376,23 @@ export default function TranscriptsPage() {
             {transcriptError && <p className="text-sm text-destructive" role="alert">{transcriptError}</p>}
             {mediaError && <p className="text-xs text-muted-foreground">{mediaError}</p>}
 
-            {mediaUrl && (selectedDoc.format === 'mp4' || selectedDoc.format === 'webm' || selectedDoc.format === 'mov' || selectedDoc.format === 'mkv') ? (
+            {mediaUrl && VIDEO_FORMATS.has((selectedDoc.format || '').toLowerCase()) ? (
               <video
+                key={`video-${selectedDocId}`}
                 ref={videoRef}
                 src={mediaUrl}
                 controls
+                preload="metadata"
                 className="w-full max-h-80 rounded bg-black"
                 onTimeUpdate={(e) => setCurrentMs(Math.round(e.currentTarget.currentTime * 1000))}
               />
             ) : mediaUrl ? (
               <audio
+                key={`audio-${selectedDocId}`}
                 ref={audioRef}
                 src={mediaUrl}
                 controls
+                preload="metadata"
                 className="w-full"
                 onTimeUpdate={(e) => setCurrentMs(Math.round(e.currentTarget.currentTime * 1000))}
               />
@@ -335,33 +409,33 @@ export default function TranscriptsPage() {
                   aria-label="Pesquisar na transcrição"
                 />
               </div>
-              {!editing && segments.length > 0 && (
+              {!isEditingSelected && segments.length > 0 && (
                 <Button type="button" size="sm" variant="outline" onClick={startEditing}>
                   Editar segmentos
                 </Button>
               )}
-              {editing && (
+              {isEditingSelected && (
                 <div className="flex gap-2">
-                  <Button type="button" size="sm" onClick={() => void saveEditing()} disabled={saving}>
+                  <Button type="button" size="sm" onClick={() => void saveEditing()} disabled={saving || editingDocId !== selectedDocId}>
                     {saving ? 'Salvando...' : 'Salvar transcrição'}
                   </Button>
-                  <Button type="button" size="sm" variant="ghost" onClick={() => setEditing(false)}>
+                  <Button type="button" size="sm" variant="ghost" onClick={() => setEditingDocId(null)}>
                     Cancelar
                   </Button>
                 </div>
               )}
             </div>
 
-            {!editing && segments.length === 0 && !transcriptLoading && !transcriptError && (
+            {!isEditingSelected && segments.length === 0 && !transcriptLoading && !transcriptError && (
               <p className="text-sm text-muted-foreground">
                 Transcrição ainda não disponível (estado: {selectedDoc.status}).
               </p>
             )}
 
-            {editing ? (
+            {isEditingSelected ? (
               <div className="space-y-2">
                 {draftSegments.map((seg, idx) => (
-                  <div key={seg.id} className="rounded-md border p-2 space-y-1 text-sm">
+                  <div key={idx} className="rounded-md border p-2 space-y-1 text-sm">
                     <div className="flex gap-2 text-xs">
                       <Input
                         type="number"
@@ -400,11 +474,13 @@ export default function TranscriptsPage() {
               </div>
             ) : (
               <div className="space-y-2 max-h-[480px] overflow-y-auto">
-                {segmentMatches.map((seg) => (
+                {segmentMatches.map((seg, idx) => (
                   <div
-                    key={seg.id}
+                    key={seg.id || `${seg.segment_index}-${idx}`}
                     className={`rounded-md border p-3 text-sm space-y-1 ${
-                      activeSegmentId === seg.id ? 'border-primary bg-primary/5' : ''
+                      activeSegmentIndex >= 0 && segments[activeSegmentIndex]?.segment_index === seg.segment_index
+                        ? 'border-primary bg-primary/5'
+                        : ''
                     }`}
                   >
                     <button
@@ -417,6 +493,21 @@ export default function TranscriptsPage() {
                     <p>{seg.text}</p>
                   </div>
                 ))}
+              </div>
+            )}
+
+            {segments.length === 0 && (
+              <div className="space-y-2">
+                <div className="text-sm font-medium">Conteúdo extraído</div>
+                {extractedLoading ? (
+                  <p className="text-xs text-muted-foreground">Carregando conteúdo extraído...</p>
+                ) : extractedForSelected ? (
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap rounded-md border bg-muted/30 p-3 text-xs">
+                    {extractedForSelected}
+                  </pre>
+                ) : (
+                  <p className="text-xs text-muted-foreground">Conteúdo extraído indisponível.</p>
+                )}
               </div>
             )}
           </CardContent>

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import apiClient from '@/lib/api/client'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Button } from '@/components/ui/button'
@@ -32,11 +32,17 @@ export default function AdminGroupsPage() {
   const [error, setError] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
+  const [editingId, setEditingId] = useState<string | null>(null)
+  const [editForm, setEditForm] = useState<{ name: string; description: string; member_user_ids: string[] }>({
+    name: '',
+    description: '',
+    member_user_ids: [],
+  })
 
-  const canRead = permissions.length === 0 || permissions.includes('users.read')
-  const canCreate = permissions.length === 0 || permissions.includes('users.update')
+  const canRead = permissions.includes('users.read')
+  const canCreate = permissions.includes('users.update')
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
@@ -51,12 +57,24 @@ export default function AdminGroupsPage() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
     if (canRead) void load()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canRead])
+  }, [canRead, load])
+
+  if (!canRead) {
+    return (
+      <div className="h-full overflow-y-auto p-6">
+        <Card className="max-w-xl">
+          <CardHeader>
+            <CardTitle>Acesso restrito</CardTitle>
+            <CardDescription>Sua conta não possui permissão para gerenciar grupos.</CardDescription>
+          </CardHeader>
+        </Card>
+      </div>
+    )
+  }
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -78,17 +96,42 @@ export default function AdminGroupsPage() {
     }
   }
 
-  if (!canRead) {
-    return (
-      <div className="h-full overflow-y-auto p-6">
-        <Card className="max-w-xl">
-          <CardHeader>
-            <CardTitle>Acesso restrito</CardTitle>
-            <CardDescription>Sua conta não possui permissão para gerenciar grupos.</CardDescription>
-          </CardHeader>
-        </Card>
-      </div>
-    )
+  const startEdit = (group: GroupItem) => {
+    setEditingId(group.id)
+    setEditForm({
+      name: group.name,
+      description: group.description || '',
+      member_user_ids: [...(group.member_user_ids || [])],
+    })
+  }
+
+  const saveEdit = async (group: GroupItem) => {
+    setError(null)
+    setInfo(null)
+    try {
+      await apiClient.patch(`/v1/admin/groups/${encodeURIComponent(group.id)}`, {
+        name: editForm.name.trim(),
+        description: editForm.description.trim(),
+        member_user_ids: editForm.member_user_ids,
+      })
+      setEditingId(null)
+      setInfo('Grupo atualizado.')
+      await load()
+    } catch (err) {
+      setError(getApiErrorMessage(err, (k) => k, 'Falha ao atualizar grupo.'))
+    }
+  }
+
+  const removeGroup = async (group: GroupItem) => {
+    setError(null)
+    setInfo(null)
+    try {
+      const resp = await apiClient.delete(`/v1/admin/groups/${encodeURIComponent(group.id)}`)
+      setInfo(`Grupo removido (${resp.data?.removed_assignments ?? 0} atribuição(ões) vinculada(s) revogada(s)).`)
+      await load()
+    } catch (err) {
+      setError(getApiErrorMessage(err, (k) => k, 'Falha ao excluir grupo.'))
+    }
   }
 
   return (
@@ -170,12 +213,66 @@ export default function AdminGroupsPage() {
             <p className="text-sm text-muted-foreground">Nenhum grupo cadastrado.</p>
           )}
           {groups.map((group) => (
-            <div key={group.id} className="rounded-md border p-3 text-sm">
-              <div className="font-medium">{group.name}</div>
-              <div className="text-xs text-muted-foreground">
-                {group.id} · {group.member_user_ids?.length ?? 0} membro(s)
-              </div>
-              {group.description && <div className="text-xs mt-1">{group.description}</div>}
+            <div key={group.id} className="rounded-md border p-3 text-sm space-y-2">
+              {editingId === group.id ? (
+                <div className="space-y-2">
+                  <Input
+                    value={editForm.name}
+                    onChange={(e) => setEditForm({ ...editForm, name: e.target.value })}
+                    aria-label="Nome do grupo (edição)"
+                  />
+                  <Input
+                    value={editForm.description}
+                    onChange={(e) => setEditForm({ ...editForm, description: e.target.value })}
+                    aria-label="Descrição do grupo (edição)"
+                  />
+                  <div className="flex flex-wrap gap-3 text-xs">
+                    {users.map((u) => (
+                      <label key={u.id} className="inline-flex items-center gap-1.5">
+                        <input
+                          type="checkbox"
+                          checked={editForm.member_user_ids.includes(u.id)}
+                          onChange={(e) =>
+                            setEditForm((prev) => ({
+                              ...prev,
+                              member_user_ids: e.target.checked
+                                ? [...prev.member_user_ids, u.id]
+                                : prev.member_user_ids.filter((id) => id !== u.id),
+                            }))
+                          }
+                        />
+                        {u.username}
+                      </label>
+                    ))}
+                  </div>
+                  <div className="flex gap-2">
+                    <Button type="button" size="sm" onClick={() => void saveEdit(group)}>Salvar</Button>
+                    <Button type="button" size="sm" variant="ghost" onClick={() => setEditingId(null)}>Cancelar</Button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium">{group.name}</div>
+                      <div className="text-xs text-muted-foreground">
+                        {group.member_user_ids?.length ?? 0} membro(s)
+                      </div>
+                    </div>
+                    {canCreate && (
+                      <div className="flex gap-2">
+                        <Button type="button" size="sm" variant="outline" onClick={() => startEdit(group)}>
+                          Editar
+                        </Button>
+                        <Button type="button" size="sm" variant="outline" onClick={() => void removeGroup(group)}>
+                          Excluir
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                  {group.description && <div className="text-xs">{group.description}</div>}
+                </>
+              )}
             </div>
           ))}
         </CardContent>

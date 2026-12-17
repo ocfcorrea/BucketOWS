@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import apiClient from '@/lib/api/client'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Button } from '@/components/ui/button'
@@ -25,81 +25,119 @@ interface UserItem {
   full_name?: string
 }
 
-const KNOWN_PERMISSIONS = [
-  'libraries.read',
-  'libraries.create',
-  'libraries.update',
-  'libraries.manage_access',
-  'documents.read_metadata',
-  'documents.preview',
-  'documents.read',
-  'documents.upload',
-  'documents.download',
-  'documents.export',
-  'documents.move',
-  'documents.delete',
-  'documents.restore',
-  'documents.purge',
-  'documents.reprocess',
-  'ai.search',
-  'ai.chat.local',
-  'ai.chat.external',
-  'chats.create',
-  'chats.read_own',
-  'users.read',
-  'roles.read',
-  'audit.read',
-  'system.health.read',
-  'system.security.read',
-  'system.security.update',
-  'system.settings.read',
-  'system.settings.update',
-  'jobs.read',
-  'backup.read',
-]
+interface GroupItem {
+  id: string
+  name: string
+}
+
+interface LibraryItem {
+  id: string
+  name: string
+}
+
+interface CatalogPermission {
+  permission: string
+  category: string
+  category_label: string
+  description: string
+}
+
+interface CatalogCategory {
+  key: string
+  label: string
+  permissions: CatalogPermission[]
+}
+
+interface CatalogResponse {
+  total: number
+  permissions: CatalogPermission[]
+  categories: CatalogCategory[]
+}
+
+interface AssignmentItem {
+  id: string
+  subject_type: 'user' | 'group'
+  subject_id: string
+  role_id: string
+  scope_type: string
+  scope_id: string
+  granted_by?: string | null
+  created_at?: string
+}
 
 export default function AdminRolesPage() {
   const { permissions } = useAuth()
   const [roles, setRoles] = useState<RoleItem[]>([])
   const [users, setUsers] = useState<UserItem[]>([])
+  const [groups, setGroups] = useState<GroupItem[]>([])
+  const [libraries, setLibraries] = useState<LibraryItem[]>([])
+  const [catalog, setCatalog] = useState<CatalogResponse | null>(null)
+  const [assignments, setAssignments] = useState<AssignmentItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
   const [newRole, setNewRole] = useState({ name: '', description: '', permissions: [] as string[] })
-  const [assign, setAssign] = useState({ subject_id: '', role_id: '', scope_type: 'system', scope_id: 'system' })
+  const [assign, setAssign] = useState({
+    subject_type: 'user' as 'user' | 'group',
+    subject_id: '',
+    role_id: '',
+    scope_type: 'system',
+    scope_id: 'system',
+  })
 
-  const canReadRoles = permissions.length === 0 || permissions.includes('roles.read')
-  const canCreateRoles = permissions.length === 0 || permissions.includes('roles.create')
-  const canAssign = permissions.length === 0 || permissions.includes('roles.assign')
-  const canReadUsers = permissions.length === 0 || permissions.includes('users.read')
+  const canReadRoles = permissions.includes('roles.read')
+  const canCreateRoles = permissions.includes('roles.create')
+  const canAssign = permissions.includes('roles.assign')
+  const canReadUsers = permissions.includes('users.read')
+  const canReadLibraries = permissions.includes('libraries.read')
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const rolesResp = await apiClient.get<RoleItem[]>('/v1/admin/roles')
-      setRoles(rolesResp.data)
+      const requests: Array<Promise<unknown>> = [
+        apiClient.get<RoleItem[]>('/v1/admin/roles').then((r) => setRoles(r.data)),
+        apiClient.get<CatalogResponse>('/v1/admin/permissions/catalog').then((r) => setCatalog(r.data)),
+        apiClient.get<AssignmentItem[]>('/v1/admin/roles/assignments').then((r) => setAssignments(r.data)),
+      ]
       if (canReadUsers) {
-        try {
-          const usersResp = await apiClient.get<UserItem[]>('/v1/admin/users')
-          setUsers(usersResp.data)
-        } catch {
-          setUsers([])
-        }
+        requests.push(
+          apiClient
+            .get<UserItem[]>('/v1/admin/users')
+            .then((r) => setUsers(r.data))
+            .catch(() => setUsers([])),
+          apiClient
+            .get<GroupItem[]>('/v1/admin/groups')
+            .then((r) => setGroups(r.data))
+            .catch(() => setGroups([])),
+        )
       }
+      if (canReadLibraries) {
+        requests.push(
+          apiClient
+            .get<LibraryItem[]>('/v1/libraries')
+            .then((r) => setLibraries(r.data))
+            .catch(() => setLibraries([])),
+        )
+      }
+      await Promise.allSettled(requests)
     } catch (err) {
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar papéis.'))
     } finally {
       setLoading(false)
     }
-  }
+  }, [canReadUsers, canReadLibraries])
 
   useEffect(() => {
     if (canReadRoles) void load()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canReadRoles])
+  }, [canReadRoles, load])
 
   const assignableRoles = useMemo(() => roles, [roles])
+  const permissionDescription = useMemo(() => {
+    const map: Record<string, string> = {}
+    for (const p of catalog?.permissions || []) map[p.permission] = p.description
+    return map
+  }, [catalog])
 
   if (!canReadRoles) {
     return (
@@ -144,12 +182,57 @@ export default function AdminRolesPage() {
     e.preventDefault()
     setError(null)
     setInfo(null)
+    if (!assign.subject_id || !assign.role_id) {
+      setError('Selecione o sujeito, o papel e o escopo.')
+      return
+    }
+    if (assign.scope_type !== 'system' && !assign.scope_id) {
+      setError('Selecione o recurso do escopo.')
+      return
+    }
     try {
-      await apiClient.post('/v1/admin/roles/assign', assign)
+      await apiClient.post('/v1/admin/roles/assign', {
+        subject_type: assign.subject_type,
+        subject_id: assign.subject_id,
+        role_id: assign.role_id,
+        scope_type: assign.scope_type,
+        scope_id: assign.scope_type === 'system' ? 'system' : assign.scope_id,
+      })
       setInfo('Papel atribuído com sucesso.')
+      await load()
     } catch (err) {
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao atribuir papel.'))
     }
+  }
+
+  const handleRevoke = async (assignment: AssignmentItem) => {
+    setError(null)
+    setInfo(null)
+    try {
+      await apiClient.delete(`/v1/admin/roles/assignments/${encodeURIComponent(assignment.id)}`)
+      setInfo('Atribuição revogada.')
+      await load()
+    } catch (err) {
+      setError(getApiErrorMessage(err, (k) => k, 'Falha ao revogar atribuição.'))
+    }
+  }
+
+  const subjectLabel = (a: AssignmentItem) => {
+    if (a.subject_type === 'user') {
+      const u = users.find((x) => x.id === a.subject_id)
+      return u ? `${u.username} (${u.full_name || u.id})` : a.subject_id
+    }
+    const g = groups.find((x) => x.id === a.subject_id)
+    return g ? g.name : a.subject_id
+  }
+  const roleLabel = (roleId: string) => roles.find((r) => r.id === roleId)?.name || roleId
+  const scopeLabel = (a: AssignmentItem) => {
+    if (a.scope_type === 'system') return 'Sistema'
+    if (a.scope_type === 'library') {
+      const l = libraries.find((x) => x.id === a.scope_id)
+      return `Biblioteca: ${l?.name || a.scope_id}`
+    }
+    return `${a.scope_type}: ${a.scope_id}`
   }
 
   return (
@@ -157,7 +240,7 @@ export default function AdminRolesPage() {
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Papéis e Permissões</h1>
         <p className="text-sm text-muted-foreground">
-          Papéis nativos protegidos e papéis personalizados com permissões explícitas.
+          Catálogo oficial de permissões do backend, papéis nativos protegidos, papéis personalizados e atribuições.
         </p>
       </div>
 
@@ -176,7 +259,9 @@ export default function AdminRolesPage() {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">Novo papel personalizado</CardTitle>
-            <CardDescription>Selecione permissões dentro do seu próprio teto de privilégios.</CardDescription>
+            <CardDescription>
+              Selecione permissões do catálogo oficial ({catalog?.total ?? '—'} permissões) dentro do seu próprio teto de privilégios.
+            </CardDescription>
           </CardHeader>
           <CardContent>
             <form onSubmit={handleCreateRole} className="space-y-3">
@@ -193,16 +278,29 @@ export default function AdminRolesPage() {
                   onChange={(e) => setNewRole({ ...newRole, description: e.target.value })}
                 />
               </div>
-              <div className="grid gap-1.5 sm:grid-cols-2 lg:grid-cols-3 text-xs">
-                {KNOWN_PERMISSIONS.map((perm) => (
-                  <label key={perm} className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={newRole.permissions.includes(perm)}
-                      onChange={(e) => togglePerm(perm, e.target.checked)}
-                    />
-                    {perm}
-                  </label>
+              <div className="space-y-3 max-h-80 overflow-y-auto border rounded-md p-3">
+                {(catalog?.categories || []).map((cat) => (
+                  <div key={cat.key}>
+                    <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-1">
+                      {cat.label}
+                    </div>
+                    <div className="grid gap-1.5 sm:grid-cols-2">
+                      {cat.permissions.map((perm) => (
+                        <label key={perm.permission} className="flex items-start gap-2 text-xs" title={perm.description}>
+                          <input
+                            type="checkbox"
+                            className="mt-0.5"
+                            checked={newRole.permissions.includes(perm.permission)}
+                            onChange={(e) => togglePerm(perm.permission, e.target.checked)}
+                          />
+                          <span>
+                            <span className="font-mono">{perm.permission}</span>
+                            <span className="block text-muted-foreground">{perm.description}</span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
                 ))}
               </div>
               <Button type="submit" disabled={!newRole.name.trim() || newRole.permissions.length === 0}>
@@ -217,21 +315,34 @@ export default function AdminRolesPage() {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">Atribuir papel</CardTitle>
-            <CardDescription>Atribua um papel a um usuário em escopo de sistema.</CardDescription>
+            <CardDescription>Selecione o sujeito, o papel e o escopo (recurso autorizado).</CardDescription>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handleAssign} className="grid gap-3 md:grid-cols-4">
+            <form onSubmit={handleAssign} className="grid gap-3 md:grid-cols-5">
+              <select
+                className="rounded-md border bg-background px-2 py-2 text-sm"
+                value={assign.subject_type}
+                onChange={(e) => setAssign({ ...assign, subject_type: e.target.value as 'user' | 'group', subject_id: '' })}
+                aria-label="Tipo de sujeito"
+              >
+                <option value="user">Usuário</option>
+                <option value="group">Grupo</option>
+              </select>
               <select
                 className="rounded-md border bg-background px-2 py-2 text-sm"
                 value={assign.subject_id}
                 onChange={(e) => setAssign({ ...assign, subject_id: e.target.value })}
-                aria-label="Usuário"
+                aria-label="Sujeito"
                 required
               >
-                <option value="">Selecione usuário</option>
-                {users.map((u) => (
-                  <option key={u.id} value={u.id}>{u.username} ({u.id})</option>
-                ))}
+                <option value="">Selecione</option>
+                {assign.subject_type === 'user'
+                  ? users.map((u) => (
+                      <option key={u.id} value={u.id}>{u.username} — {u.full_name || u.id}</option>
+                    ))
+                  : groups.map((g) => (
+                      <option key={g.id} value={g.id}>{g.name}</option>
+                    ))}
               </select>
               <select
                 className="rounded-md border bg-background px-2 py-2 text-sm"
@@ -248,21 +359,43 @@ export default function AdminRolesPage() {
               <select
                 className="rounded-md border bg-background px-2 py-2 text-sm"
                 value={assign.scope_type}
-                onChange={(e) => setAssign({ ...assign, scope_type: e.target.value })}
+                onChange={(e) =>
+                  setAssign({
+                    ...assign,
+                    scope_type: e.target.value,
+                    scope_id: e.target.value === 'system' ? 'system' : '',
+                  })
+                }
                 aria-label="Tipo de escopo"
               >
-                <option value="system">system</option>
-                <option value="library">library</option>
-                <option value="folder">folder</option>
-                <option value="document">document</option>
+                <option value="system">Sistema</option>
+                <option value="library">Biblioteca</option>
+                <option value="folder">Pasta/avulso</option>
+                <option value="document">Documento/avulso</option>
               </select>
-              <Input
-                placeholder="scope_id (system, library:..., etc.)"
-                value={assign.scope_id}
-                onChange={(e) => setAssign({ ...assign, scope_id: e.target.value })}
-                aria-label="ID do escopo"
-              />
-              <div className="md:col-span-4">
+              {assign.scope_type === 'system' ? (
+                <Input value="Sistema" readOnly aria-label="Escopo" />
+              ) : assign.scope_type === 'library' ? (
+                <select
+                  className="rounded-md border bg-background px-2 py-2 text-sm"
+                  value={assign.scope_id}
+                  onChange={(e) => setAssign({ ...assign, scope_id: e.target.value })}
+                  aria-label="Biblioteca"
+                >
+                  <option value="">Selecione biblioteca</option>
+                  {libraries.map((l) => (
+                    <option key={l.id} value={l.id}>{l.name}</option>
+                  ))}
+                </select>
+              ) : (
+                <Input
+                  placeholder={assign.scope_type === 'folder' ? 'ID da pasta' : 'ID do documento'}
+                  value={assign.scope_id}
+                  onChange={(e) => setAssign({ ...assign, scope_id: e.target.value })}
+                  aria-label="Recurso do escopo"
+                />
+              )}
+              <div className="md:col-span-5">
                 <Button type="submit" disabled={!assign.subject_id || !assign.role_id}>
                   Atribuir
                 </Button>
@@ -271,6 +404,35 @@ export default function AdminRolesPage() {
           </CardContent>
         </Card>
       )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base">Atribuições vigentes</CardTitle>
+          <CardDescription>{loading ? 'Carregando...' : `${assignments.length} atribuição(ões)`}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-2">
+          {assignments.map((a) => (
+            <div key={a.id} className="rounded-md border p-2 flex flex-wrap items-center justify-between gap-2 text-sm">
+              <div className="min-w-0">
+                <div className="font-medium">
+                  {subjectLabel(a)} → {roleLabel(a.role_id)}
+                </div>
+                <div className="text-xs text-muted-foreground">
+                  {a.subject_type} · {scopeLabel(a)}
+                </div>
+              </div>
+              {canAssign && (
+                <Button type="button" size="sm" variant="outline" onClick={() => void handleRevoke(a)}>
+                  Revogar
+                </Button>
+              )}
+            </div>
+          ))}
+          {!loading && assignments.length === 0 && (
+            <p className="text-sm text-muted-foreground">Nenhuma atribuição registrada.</p>
+          )}
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>
@@ -293,7 +455,9 @@ export default function AdminRolesPage() {
               {role.description && <p className="text-xs">{role.description}</p>}
               <div className="flex flex-wrap gap-1">
                 {(role.permissions || []).slice(0, 12).map((perm) => (
-                  <Badge key={perm} variant="outline" className="text-[10px]">{perm}</Badge>
+                  <span key={perm} title={permissionDescription[perm] || perm}>
+                    <Badge variant="outline" className="text-[10px]">{perm}</Badge>
+                  </span>
                 ))}
                 {(role.permissions || []).length > 12 && (
                   <Badge variant="outline" className="text-[10px]">+{(role.permissions || []).length - 12}</Badge>

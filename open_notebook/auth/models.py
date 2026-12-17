@@ -137,6 +137,7 @@ class PermissionCatalog:
 
     INTEGRATIONS_READ = "integrations.read"
     INTEGRATIONS_MANAGE = "integrations.manage"
+    API_TOKENS_READ = "api.tokens.read"
     API_TOKENS_CREATE = "api.tokens.create"
     API_TOKENS_REVOKE = "api.tokens.revoke"
     MCP_ACCESS = "mcp.access"
