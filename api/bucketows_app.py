@@ -20,6 +20,7 @@ from api.v1.runtime import (
     get_runtime,
     set_runtime,
 )
+from api.validation_errors import install_safe_validation_handler
 from open_notebook.security.crypto import hash_token
 from open_notebook.security.headers import (
     CSRFProtectionMiddleware,
@@ -50,6 +51,7 @@ PUBLIC_V1_PATHS = frozenset(
         "/health",
         "/api/config",
         "/api/v1/auth/status",
+        "/api/v1/auth/policy",
         "/api/v1/auth/bootstrap",
         "/api/v1/auth/login",
         "/api/v1/auth/recovery/confirm",
@@ -148,6 +150,7 @@ def create_bucketows_app(
         SecurityHeadersMiddleware, enable_hsts=(app_env == "production")
     )
 
+    install_safe_validation_handler(application)
     application.include_router(v1_router)
 
     @application.get("/")
