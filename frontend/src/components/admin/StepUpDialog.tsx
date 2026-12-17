@@ -30,6 +30,8 @@ export function StepUpDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const dialogRef = useRef<HTMLFormElement | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
 
   const clearSecret = useCallback(() => {
     setPassword('')
@@ -44,14 +46,47 @@ export function StepUpDialog({
       clearSecret()
       return
     }
+    previousFocusRef.current =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null
+    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0)
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !busy) {
         clearSecret()
         onCancel()
+        return
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        // Contenção de foco dentro do diálogo modal
+        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
+          'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])',
+        )
+        if (focusables.length === 0) return
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        const active = document.activeElement
+        if (e.shiftKey) {
+          if (active === first || !dialogRef.current.contains(active)) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else if (active === last || !dialogRef.current.contains(active)) {
+          e.preventDefault()
+          first.focus()
+        }
       }
     }
     document.addEventListener('keydown', onKey)
-    return () => document.removeEventListener('keydown', onKey)
+    return () => {
+      window.clearTimeout(focusTimer)
+      document.removeEventListener('keydown', onKey)
+      // Restaura o foco ao elemento que abriu o diálogo
+      const prev = previousFocusRef.current
+      if (prev && typeof prev.focus === 'function') {
+        window.setTimeout(() => prev.focus(), 0)
+      }
+    }
   }, [open, busy, clearSecret, onCancel])
 
   if (!open) return null
@@ -89,7 +124,7 @@ export function StepUpDialog({
       aria-label={title}
       data-testid="step-up-dialog"
     >
-      <form onSubmit={handleSubmit} className="w-full max-w-md rounded-lg border bg-background p-4 shadow-lg space-y-3">
+      <form ref={dialogRef} onSubmit={handleSubmit} className="w-full max-w-md rounded-lg border bg-background p-4 shadow-lg space-y-3">
         <div>
           <h2 className="text-base font-semibold">{title}</h2>
           {description && <p className="text-xs text-muted-foreground mt-1">{description}</p>}

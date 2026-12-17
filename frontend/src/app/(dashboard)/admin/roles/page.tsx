@@ -95,32 +95,32 @@ export default function AdminRolesPage() {
     setLoading(true)
     setError(null)
     try {
-      const requests: Array<Promise<unknown>> = [
-        apiClient.get<RoleItem[]>('/v1/admin/roles').then((r) => setRoles(r.data)),
-        apiClient.get<CatalogResponse>('/v1/admin/permissions/catalog').then((r) => setCatalog(r.data)),
-        apiClient.get<AssignmentItem[]>('/v1/admin/roles/assignments').then((r) => setAssignments(r.data)),
-      ]
+      // Consultas obrigatórias: falhas devem propagar e ser exibidas (não parecer lista vazia)
+      const [rolesResp, catalogResp, assignmentsResp] = await Promise.all([
+        apiClient.get<RoleItem[]>('/v1/admin/roles'),
+        apiClient.get<CatalogResponse>('/v1/admin/permissions/catalog'),
+        apiClient.get<AssignmentItem[]>('/v1/admin/roles/assignments'),
+      ])
+      setRoles(rolesResp.data)
+      setCatalog(catalogResp.data)
+      setAssignments(assignmentsResp.data)
+      // Consultas auxiliares (seletores) — falha isolada não impede a tela
       if (canReadUsers) {
-        requests.push(
-          apiClient
-            .get<UserItem[]>('/v1/admin/users')
-            .then((r) => setUsers(r.data))
-            .catch(() => setUsers([])),
-          apiClient
-            .get<GroupItem[]>('/v1/admin/groups')
-            .then((r) => setGroups(r.data))
-            .catch(() => setGroups([])),
-        )
+        const [usersRes, groupsRes] = await Promise.allSettled([
+          apiClient.get<UserItem[]>('/v1/admin/users'),
+          apiClient.get<GroupItem[]>('/v1/admin/groups'),
+        ])
+        setUsers(usersRes.status === 'fulfilled' ? usersRes.value.data : [])
+        setGroups(groupsRes.status === 'fulfilled' ? groupsRes.value.data : [])
       }
       if (canReadLibraries) {
-        requests.push(
-          apiClient
-            .get<LibraryItem[]>('/v1/libraries')
-            .then((r) => setLibraries(r.data))
-            .catch(() => setLibraries([])),
-        )
+        try {
+          const libsRes = await apiClient.get<LibraryItem[]>('/v1/libraries')
+          setLibraries(libsRes.data)
+        } catch {
+          setLibraries([])
+        }
       }
-      await Promise.allSettled(requests)
     } catch (err) {
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar papéis.'))
     } finally {

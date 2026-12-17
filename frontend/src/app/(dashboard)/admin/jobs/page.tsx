@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import apiClient from '@/lib/api/client'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -59,41 +59,57 @@ export default function AdminJobsPage() {
   const [jobType, setJobType] = useState('')
   const [search, setSearch] = useState('')
   const [offset, setOffset] = useState(0)
-  const [selectedJob, setSelectedJob] = useState<ProcessingJobItem | null>(null)
+  const [selectedJobId, setSelectedJobId] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const requestGenRef = useRef(0)
 
   const canRead = permissions.includes('system.health.read')
 
   const load = useCallback(async () => {
+    const gen = ++requestGenRef.current
     setError(null)
     try {
-      const resp = await apiClient.get<JobsResponse>('/v1/admin/jobs', {
-        params: {
-          status: statusFilter || undefined,
-          job_type: jobType.trim() || undefined,
-          search: search.trim() || undefined,
-          limit: PAGE_SIZE,
-          offset,
-        },
-      })
-      const data = resp.data
+      const params = {
+        status: statusFilter || undefined,
+        job_type: jobType.trim() || undefined,
+        search: search.trim() || undefined,
+        limit: PAGE_SIZE,
+        offset,
+      }
+      let data: JobsResponse | ProcessingJobItem[] | null = null
+      try {
+        // Contrato novo: endpoint dedicado com totais/contadores
+        const resp = await apiClient.get<JobsResponse>('/v1/admin/jobs/page', { params })
+        data = resp.data
+      } catch (pageErr) {
+        const status = (pageErr as { response?: { status?: number } })?.response?.status
+        if (status !== 404) throw pageErr
+        // Backend anterior (sem /jobs/page): contrato histórico em array
+        const legacy = await apiClient.get<ProcessingJobItem[]>('/v1/admin/jobs', { params })
+        data = legacy.data
+      }
+      if (gen !== requestGenRef.current) return
       if (Array.isArray(data)) {
-        // compatibilidade defensiva com resposta antiga em array
         setJobs(data)
         setTotal(data.length)
-        setCounts({})
-      } else {
+        const derived: Record<string, number> = {}
+        for (const j of data) derived[j.status] = (derived[j.status] || 0) + 1
+        setCounts(derived)
+      } else if (data) {
         setJobs(data.items || [])
         setTotal(data.total || 0)
         setCounts(data.counts || {})
       }
     } catch (err) {
+      if (gen !== requestGenRef.current) return
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar fila de processamento.'))
     } finally {
-      setLoading(false)
+      if (gen === requestGenRef.current) setLoading(false)
     }
   }, [statusFilter, jobType, search, offset])
+
+  const selectedJob = selectedJobId ? jobs.find((j) => j.id === selectedJobId) || null : null
 
   useEffect(() => {
     if (!canRead) return
@@ -209,7 +225,7 @@ export default function AdminJobsPage() {
             <button
               key={job.id}
               type="button"
-              onClick={() => setSelectedJob(job)}
+              onClick={() => setSelectedJobId(job.id)}
               className="block w-full rounded-md border p-3 text-left text-sm space-y-1 hover:bg-muted"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -261,12 +277,23 @@ export default function AdminJobsPage() {
         <Card>
           <CardHeader className="flex flex-row items-center justify-between">
             <CardTitle className="text-base">Detalhes do job</CardTitle>
-            <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedJob(null)}>Fechar</Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedJobId(null)}>Fechar</Button>
           </CardHeader>
           <CardContent>
             <pre className="overflow-auto rounded bg-muted p-3 text-xs">
               {JSON.stringify(selectedJob, null, 2)}
             </pre>
+          </CardContent>
+        </Card>
+      )}
+      {selectedJobId && !selectedJob && !loading && (
+        <Card>
+          <CardHeader className="flex flex-row items-center justify-between">
+            <CardTitle className="text-base">Detalhes do job</CardTitle>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedJobId(null)}>Fechar</Button>
+          </CardHeader>
+          <CardContent className="text-sm text-muted-foreground">
+            O job selecionado não está na página atual (pode ter avançado de estado ou saído do filtro). Atualize a lista ou navegue pelas páginas para localizá-lo.
           </CardContent>
         </Card>
       )}

@@ -155,7 +155,15 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
   it('renderiza /admin/audit com cadeia válida e eventos', async () => {
     mockGets({
       '/v1/admin/audit': {
-        chain_valid: true,
+        chain_verification: {
+          valid: true,
+          checked_at: '2026-01-01T00:00:00Z',
+          events_checked: 1,
+          events_total: 1,
+        },
+        total: 1,
+        limit: 50,
+        offset: 0,
         events: [
           {
             id: 'audit:1',
@@ -204,8 +212,18 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
     await waitFor(() => expect(screen.getByText('Ollama Local')).toBeDefined())
   })
 
-  it('renderiza /admin/jobs e exibe fila', async () => {
+  it('renderiza /admin/jobs (contrato paginado /jobs/page) e exibe fila', async () => {
     mockGets({
+      '/v1/admin/jobs/page': {
+        items: [
+          { id: 'job:1', job_type: 'transcribe', document_id: 'document:1', actor_id: 'user:1', priority: 1, status: 'running', progress_pct: 40, attempts: 1, max_attempts: 3 },
+        ],
+        total: 1,
+        counts: { running: 1, pending: 0 },
+        limit: 25,
+        offset: 0,
+        order: 'created_desc',
+      },
       '/v1/admin/jobs': [
         { id: 'job:1', job_type: 'transcribe', document_id: 'document:1', actor_id: 'user:1', priority: 1, status: 'running', progress_pct: 40, attempts: 1, max_attempts: 3 },
       ],

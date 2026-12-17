@@ -80,7 +80,7 @@ async function proxyStream(request: NextRequest, method: 'GET' | 'HEAD'): Promis
     })
     responseHeaders.set('Cache-Control', 'private, no-store')
     if (lowerIsError(upstreamResponse.status)) {
-      // Para erros, devolve JSON seguro sem vazar stack
+      // Para erros, devolve JSON seguro sem vazar stack; preserva cabeçalhos de Range em 416.
       let detail = 'Falha ao obter mídia.'
       try {
         const body = await upstreamResponse.json()
@@ -88,7 +88,12 @@ async function proxyStream(request: NextRequest, method: 'GET' | 'HEAD'): Promis
       } catch {
         // mantém detalhe padrão
       }
-      return jsonError(upstreamResponse.status, detail)
+      const errorHeaders: Record<string, string> = { 'Cache-Control': 'no-store' }
+      for (const name of ['content-range', 'accept-ranges']) {
+        const value = upstreamResponse.headers.get(name)
+        if (value) errorHeaders[name] = value
+      }
+      return Response.json({ detail }, { status: upstreamResponse.status, headers: errorHeaders })
     }
     return new Response(method === 'HEAD' ? null : upstreamResponse.body, {
       status: upstreamResponse.status,

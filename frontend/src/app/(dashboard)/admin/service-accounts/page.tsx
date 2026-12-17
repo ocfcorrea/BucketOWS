@@ -19,14 +19,22 @@ interface ServiceAccount {
   created_at?: string | null
 }
 
-interface CatalogPermission {
+interface ScopeItem {
   permission: string
+  category: string
   category_label: string
   description: string
 }
 
-interface CatalogResponse {
-  categories: Array<{ key: string; label: string; permissions: CatalogPermission[] }>
+interface DelegableScopesResponse {
+  system_scopes: ScopeItem[]
+  document_scopes: ScopeItem[]
+  requires_library_for_document_scopes: boolean
+}
+
+interface LibraryItem {
+  id: string
+  name: string
 }
 
 interface TokenCreated {
@@ -41,36 +49,54 @@ const EXPIRY_OPTIONS = [1, 7, 30, 90, 180, 365]
 export default function AdminServiceAccountsPage() {
   const { permissions } = useAuth()
   const [accounts, setAccounts] = useState<ServiceAccount[]>([])
-  const [catalog, setCatalog] = useState<CatalogResponse | null>(null)
+  const [scopes, setScopes] = useState<DelegableScopesResponse | null>(null)
+  const [libraries, setLibraries] = useState<LibraryItem[]>([])
+  const [librariesError, setLibrariesError] = useState<string | null>(null)
+  const [catalogError, setCatalogError] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
-  const [createdToken, setCreatedToken] = useState<TokenCreated | null>(null)
-  const [form, setForm] = useState({ name: '', scopes: [] as string[], expires_days: 30 })
+  const [createdToken, setCreatedToken] = useState<(TokenCreated & { expiresDays: number }) | null>(null)
+  const [form, setForm] = useState({ name: '', scopes: [] as string[], library_ids: [] as string[], expires_days: 30 })
   const [creating, setCreating] = useState(false)
 
   const canRead = permissions.includes('api.tokens.read')
   const canCreate = permissions.includes('api.tokens.create')
   const canRevoke = permissions.includes('api.tokens.revoke')
+  const canReadLibraries = permissions.includes('libraries.read')
 
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const [listResp, catResp] = await Promise.all([
-        apiClient.get<ServiceAccount[]>('/v1/admin/tokens'),
-        apiClient
-          .get<CatalogResponse>('/v1/admin/permissions/catalog')
-          .catch(() => ({ data: null as unknown as CatalogResponse })),
-      ])
+      const listResp = await apiClient.get<ServiceAccount[]>('/v1/admin/tokens')
       setAccounts(listResp.data)
-      setCatalog(catResp.data)
     } catch (err) {
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar contas de serviço.'))
     } finally {
       setLoading(false)
     }
-  }, [])
+    if (canCreate) {
+      try {
+        const scopesResp = await apiClient.get<DelegableScopesResponse>('/v1/admin/tokens/delegable-scopes')
+        setScopes(scopesResp.data)
+        setCatalogError(null)
+      } catch (err) {
+        setScopes(null)
+        setCatalogError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar os escopos delegáveis.'))
+      }
+    }
+    if (canReadLibraries) {
+      try {
+        const libsResp = await apiClient.get<LibraryItem[]>('/v1/libraries')
+        setLibraries(libsResp.data)
+        setLibrariesError(null)
+      } catch (err) {
+        setLibraries([])
+        setLibrariesError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar bibliotecas autorizadas.'))
+      }
+    }
+  }, [canCreate, canReadLibraries])
 
   useEffect(() => {
     if (canRead) void load()
@@ -89,10 +115,26 @@ export default function AdminServiceAccountsPage() {
     )
   }
 
+  const allScopeItems: ScopeItem[] = [
+    ...(scopes?.system_scopes || []),
+    ...(scopes?.document_scopes || []),
+  ]
+  const documentScopeSet = new Set((scopes?.document_scopes || []).map((s) => s.permission))
+  const selectedDocumentScopes = form.scopes.filter((s) => documentScopeSet.has(s))
+  const hasDocumentScopes = selectedDocumentScopes.length > 0
+  const documentScopesWithoutLibrary = hasDocumentScopes && form.library_ids.length === 0
+
   const toggleScope = (perm: string, checked: boolean) => {
     setForm((prev) => ({
       ...prev,
       scopes: checked ? [...prev.scopes, perm] : prev.scopes.filter((p) => p !== perm),
+    }))
+  }
+
+  const toggleLibrary = (libId: string, checked: boolean) => {
+    setForm((prev) => ({
+      ...prev,
+      library_ids: checked ? [...prev.library_ids, libId] : prev.library_ids.filter((id) => id !== libId),
     }))
   }
 
@@ -101,16 +143,26 @@ export default function AdminServiceAccountsPage() {
     if (creating) return
     setError(null)
     setInfo(null)
+    if (form.scopes.length === 0) {
+      setError('Selecione ao menos um escopo delegável.')
+      return
+    }
+    if (hasDocumentScopes && form.library_ids.length === 0) {
+      setError('Escopos documentais exigem ao menos uma biblioteca autorizada selecionada.')
+      return
+    }
+    const expiresDays = form.expires_days
     setCreating(true)
     try {
       const resp = await apiClient.post<TokenCreated>('/v1/admin/tokens', {
         name: form.name.trim(),
         scopes: form.scopes,
-        library_ids: [],
-        expires_days: form.expires_days,
+        // Escopos exclusivamente de sistema podem ficar sem bibliotecas (conjunto vazio)
+        library_ids: hasDocumentScopes ? form.library_ids : [],
+        expires_days: expiresDays,
       })
-      setCreatedToken(resp.data)
-      setForm({ name: '', scopes: [], expires_days: 30 })
+      setCreatedToken({ ...resp.data, expiresDays })
+      setForm({ name: '', scopes: [], library_ids: [], expires_days: 30 })
       setInfo('Conta de serviço criada. O token é exibido apenas uma vez.')
       await load()
     } catch (err) {
@@ -151,7 +203,8 @@ export default function AdminServiceAccountsPage() {
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Contas de Serviço</h1>
         <p className="text-sm text-muted-foreground">
-          Tokens programáticos com escopos limitados, validade e revogação. O segredo só é exibido uma vez na criação.
+          Tokens programáticos com escopos delegáveis, bibliotecas autorizadas, validade e revogação.
+          O segredo só é exibido uma vez na criação.
         </p>
       </div>
 
@@ -171,7 +224,7 @@ export default function AdminServiceAccountsPage() {
           title="Token de conta de serviço (exibido uma vez)"
           description={`Prefixo ${createdToken.prefix} · conta ${createdToken.service_account_id}`}
           secret={createdToken.token_once}
-          expiresInfo={`Validade: ${form.expires_days} dias (ou conforme definido na criação) · uso programático.`}
+          expiresInfo={`Validade: ${createdToken.expiresDays} dias a partir da criação · uso programático.`}
           onClose={() => setCreatedToken(null)}
         />
       )}
@@ -180,9 +233,16 @@ export default function AdminServiceAccountsPage() {
         <Card>
           <CardHeader>
             <CardTitle className="text-base">Nova conta de serviço</CardTitle>
-            <CardDescription>Selecione apenas os escopos mínimos necessários.</CardDescription>
+            <CardDescription>
+              Apenas escopos efetivamente delegáveis pelo seu perfil são exibidos. Escopos documentais exigem bibliotecas autorizadas.
+            </CardDescription>
           </CardHeader>
           <CardContent>
+            {catalogError && (
+              <div className="mb-3 rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive" role="alert" data-testid="delegable-scopes-error">
+                {catalogError} A criação de contas de serviço está indisponível até o catálogo ser carregado.
+              </div>
+            )}
             <form onSubmit={handleCreate} className="space-y-3">
               <div className="grid gap-3 md:grid-cols-2">
                 <Input
@@ -203,12 +263,15 @@ export default function AdminServiceAccountsPage() {
                   ))}
                 </select>
               </div>
-              <div className="space-y-2 max-h-64 overflow-y-auto border rounded-md p-3 text-xs">
-                {(catalog?.categories || []).map((cat) => (
-                  <div key={cat.key}>
-                    <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{cat.label}</div>
+
+              {scopes && (
+                <div className="space-y-3 max-h-72 overflow-y-auto border rounded-md p-3 text-xs">
+                  <div>
+                    <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-1">
+                      Escopos de sistema (sem biblioteca)
+                    </div>
                     <div className="grid gap-1 sm:grid-cols-2">
-                      {cat.permissions.map((perm) => (
+                      {scopes.system_scopes.map((perm) => (
                         <label key={perm.permission} className="inline-flex items-start gap-1.5" title={perm.description}>
                           <input
                             type="checkbox"
@@ -216,16 +279,71 @@ export default function AdminServiceAccountsPage() {
                             checked={form.scopes.includes(perm.permission)}
                             onChange={(e) => toggleScope(perm.permission, e.target.checked)}
                           />
-                          <span className="font-mono">{perm.permission}</span>
+                          <span>
+                            <span className="font-mono">{perm.permission}</span>
+                            <span className="block text-muted-foreground">{perm.description}</span>
+                          </span>
                         </label>
                       ))}
                     </div>
                   </div>
-                ))}
-              </div>
-              <Button type="submit" disabled={creating || !form.name.trim() || form.scopes.length === 0}>
+                  <div>
+                    <div className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-1">
+                      Escopos documentais (exigem bibliotecas autorizadas)
+                    </div>
+                    <div className="grid gap-1 sm:grid-cols-2">
+                      {scopes.document_scopes.map((perm) => (
+                        <label key={perm.permission} className="inline-flex items-start gap-1.5" title={perm.description}>
+                          <input
+                            type="checkbox"
+                            className="mt-0.5"
+                            checked={form.scopes.includes(perm.permission)}
+                            onChange={(e) => toggleScope(perm.permission, e.target.checked)}
+                          />
+                          <span>
+                            <span className="font-mono">{perm.permission}</span>
+                            <span className="block text-muted-foreground">{perm.description}</span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {hasDocumentScopes && (
+                <div className="space-y-2 border rounded-md p-3">
+                  <div className="text-sm font-medium">Bibliotecas autorizadas para a conta</div>
+                  {librariesError ? (
+                    <p className="text-xs text-destructive" role="alert">{librariesError}</p>
+                  ) : libraries.length === 0 ? (
+                    <p className="text-xs text-muted-foreground">
+                      Nenhuma biblioteca autorizada disponível para o seu perfil. Sem bibliotecas, escopos documentais não podem ser delegados.
+                    </p>
+                  ) : (
+                    <div className="flex flex-wrap gap-3 text-xs">
+                      {libraries.map((lib) => (
+                        <label key={lib.id} className="inline-flex items-center gap-1.5">
+                          <input
+                            type="checkbox"
+                            checked={form.library_ids.includes(lib.id)}
+                            onChange={(e) => toggleLibrary(lib.id, e.target.checked)}
+                          />
+                          {lib.name}
+                        </label>
+                      ))}
+                    </div>
+                  )}
+                  {documentScopesWithoutLibrary && (
+                    <p className="text-xs text-destructive">Selecione ao menos uma biblioteca para os escopos documentais escolhidos.</p>
+                  )}
+                </div>
+              )}
+
+              <Button type="submit" disabled={creating || !scopes || !form.name.trim() || form.scopes.length === 0 || documentScopesWithoutLibrary}>
                 {creating ? 'Criando...' : 'Criar conta de serviço'}
               </Button>
+              {!scopes && !catalogError && <p className="text-xs text-muted-foreground">Carregando escopos delegáveis...</p>}
             </form>
           </CardContent>
         </Card>
@@ -262,6 +380,11 @@ export default function AdminServiceAccountsPage() {
                 {acc.scopes.map((s) => (
                   <Badge key={s} variant="outline" className="text-[10px]">{s}</Badge>
                 ))}
+                {acc.library_ids.length > 0 ? (
+                  <Badge variant="secondary" className="text-[10px]">{acc.library_ids.length} biblioteca(s)</Badge>
+                ) : (
+                  <Badge variant="outline" className="text-[10px]">somente sistema</Badge>
+                )}
               </div>
             </div>
           ))}

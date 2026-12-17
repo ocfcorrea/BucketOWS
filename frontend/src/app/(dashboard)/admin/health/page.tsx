@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import apiClient from '@/lib/api/client'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -89,23 +89,28 @@ export default function AdminHealthPage() {
   const canRead = permissions.includes('system.health.read')
   const canReadSecurity = permissions.includes('system.security.read')
 
+  const requestGenRef = useRef(0)
   const load = useCallback(async () => {
+    const gen = ++requestGenRef.current
     setError(null)
     try {
       const resp = await apiClient.get<HealthData>('/v1/admin/system/health')
+      if (gen !== requestGenRef.current) return
       setHealth(resp.data)
       if (canReadSecurity) {
         try {
           const sec = await apiClient.get<SecurityCenterData>('/v1/admin/security-center')
+          if (gen !== requestGenRef.current) return
           setSecurity(sec.data)
         } catch {
-          setSecurity(null)
+          if (gen === requestGenRef.current) setSecurity(null)
         }
       }
     } catch (err) {
+      if (gen !== requestGenRef.current) return
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao consultar saúde do sistema.'))
     } finally {
-      setLoading(false)
+      if (gen === requestGenRef.current) setLoading(false)
     }
   }, [canReadSecurity])
 
@@ -213,13 +218,17 @@ export default function AdminHealthPage() {
               Armazenamento {health?.disk_area ? `(${health.disk_area})` : ''}
             </CardDescription>
             <CardTitle className="text-xl">
-              {health?.disk_used_percent != null ? `${health.disk_used_percent}%` : '—'}
+              {health?.disk_available === false
+                ? 'Indisponível'
+                : health?.disk_used_percent != null
+                  ? `${health.disk_used_percent}%`
+                  : '—'}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-sm space-y-1">
-            <div>Nível: <strong>{health?.disk_level || '—'}</strong></div>
-            <div>Livre: <strong>{formatGiB(health?.disk_free_bytes)}</strong></div>
-            <div>Total: <strong>{formatGiB(health?.disk_total_bytes)}</strong></div>
+            <div>Nível: <strong>{health?.disk_available === false ? 'Indisponível' : health?.disk_level || '—'}</strong></div>
+            <div>Livre: <strong>{health?.disk_available === false ? 'Indisponível' : formatGiB(health?.disk_free_bytes)}</strong></div>
+            <div>Total: <strong>{health?.disk_available === false ? 'Indisponível' : formatGiB(health?.disk_total_bytes)}</strong></div>
             <div className="text-xs text-muted-foreground break-all">
               Caminho real: {health?.disk_path || '—'} · medido em {health?.disk_measured_at || '—'}
             </div>
