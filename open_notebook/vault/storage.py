@@ -26,6 +26,10 @@ class UploadLimitExceededError(ValueError):
     """Arquivo enviado excede o limite máximo configurado para streaming."""
 
 
+class UploadIncompleteError(ValueError):
+    """Upload interrompido ou truncado antes de completar o tamanho declarado."""
+
+
 @dataclass(frozen=True)
 class DiskStatus:
     total_bytes: int
@@ -135,16 +139,23 @@ class VaultStorage:
         digest = hashlib.sha256()
         try:
             with open(tmp_path, "wb") as fh:
+                self._restrict_file_mode(tmp_path)
                 fh.write(content)
                 fh.flush()
                 os.fsync(fh.fileno())
             digest.update(content)
             os.replace(tmp_path, final_path)
+            self._restrict_file_mode(final_path)
             return final_path, digest.hexdigest()
         except Exception:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             raise
+
+    @staticmethod
+    def _restrict_file_mode(path: Path) -> None:
+        if os.name == "posix":
+            os.chmod(path, 0o640)
 
     async def write_quarantine_from_stream(
         self,
@@ -152,9 +163,16 @@ class VaultStorage:
         *,
         max_bytes: int,
         chunk_size: int = 1024 * 1024,
+        expected_size: Optional[int] = None,
     ) -> tuple[Path, str, int]:
-        """Grava upload em blocos diretamente para quarentena temporária + SHA-256 incremental sem manter cópia integral em RAM."""
-        self.assert_writable(incoming_bytes=0)
+        """Grava upload em blocos diretamente para quarentena temporária + SHA-256 incremental."""
+        if max_bytes <= 0:
+            raise UploadLimitExceededError("Limite máximo de upload inválido.")
+        if expected_size is not None and expected_size > max_bytes:
+            raise UploadLimitExceededError(
+                f"Arquivo de {expected_size} bytes excede o limite máximo permitido de {max_bytes} bytes."
+            )
+        self.assert_writable(incoming_bytes=max(0, expected_size or 0))
         q_dir = self.subdir("quarantine")
         token = uuid4().hex
         tmp_path = q_dir / f".{token}.part"
@@ -164,6 +182,7 @@ class VaultStorage:
         total_bytes = 0
         try:
             with open(tmp_path, "wb") as fh:
+                self._restrict_file_mode(tmp_path)
                 while True:
                     chunk = await read_chunk_coro(chunk_size)
                     if not chunk:
@@ -176,9 +195,14 @@ class VaultStorage:
                     self.assert_writable(incoming_bytes=len(chunk))
                     fh.write(chunk)
                     digest.update(chunk)
+                if expected_size is not None and total_bytes != expected_size:
+                    raise UploadIncompleteError(
+                        f"Upload incompleto: recebidos {total_bytes} de {expected_size} bytes."
+                    )
                 fh.flush()
                 os.fsync(fh.fileno())
             os.replace(tmp_path, final_path)
+            self._restrict_file_mode(final_path)
             return final_path, digest.hexdigest(), total_bytes
         except BaseException:
             tmp_path.unlink(missing_ok=True)
@@ -205,11 +229,23 @@ class VaultStorage:
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp_dest = dest.parent / f".{dest.name}.part"
         try:
+            # Quarentena e originals compartilham o mesmo volume persistente:
+            # hardlink atômico evita duplicar 2 GiB em disco quando possível.
+            try:
+                os.link(resolved_q, tmp_dest)
+                os.replace(tmp_dest, dest)
+                self._restrict_file_mode(dest)
+                return storage_key, dest
+            except OSError:
+                tmp_dest.unlink(missing_ok=True)
+            self.assert_writable(incoming_bytes=resolved_q.stat().st_size)
             with open(resolved_q, "rb") as src, open(tmp_dest, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+                self._restrict_file_mode(tmp_dest)
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
                 dst.flush()
                 os.fsync(dst.fileno())
             os.replace(tmp_dest, dest)
+            self._restrict_file_mode(dest)
             return storage_key, dest
         except BaseException:
             tmp_dest.unlink(missing_ok=True)

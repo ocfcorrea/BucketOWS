@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
-import io
 import json
 import os
 import re
@@ -12,12 +12,17 @@ import subprocess
 import tempfile
 import zipfile
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
-from typing import List, Optional
+from typing import Iterator, List, Optional
 
 from bs4 import BeautifulSoup
 from defusedxml import ElementTree as ET
 from defusedxml.common import DefusedXmlException
+
+STREAM_READ_CHUNK_BYTES = 1024 * 1024
+STREAM_SEGMENT_MAX_CHARS = 256 * 1024
+MAX_JSON_EXTRACT_BYTES = 256 * 1024 * 1024
 
 
 class ExtractionError(RuntimeError):
@@ -153,20 +158,23 @@ def extract_epub(file_path: Path) -> List[ExtractedSegment]:
 
 
 def _check_mobi_drm(file_path: Path) -> None:
-    """Detecta indícios básicos de DRM em MOBI/PalmDOC sem tentar contornar DRM."""
-    raw = file_path.read_bytes()
-    if len(raw) < 96 or raw[60:68] != b"BOOKMOBI":
-        raise ExtractionError("Arquivo MOBI inválido ou cabeçalho ausente.")
-    # Encryption type nos bytes 12..14 do registro 0 (após cabeçalho PalmDB)
-    num_records = int.from_bytes(raw[76:78], "big")
-    if num_records > 0 and len(raw) >= 86:
-        rec0_offset = int.from_bytes(raw[78:82], "big")
-        if rec0_offset + 14 <= len(raw):
-            encryption_type = int.from_bytes(raw[rec0_offset + 12 : rec0_offset + 14], "big")
-            if encryption_type != 0:
-                raise DRMProtectedError(
-                    "Arquivo MOBI protegido por DRM; remoção ou quebra de DRM é proibida."
-                )
+    """Detecta indícios básicos de DRM em MOBI/PalmDOC sem carregar o arquivo inteiro."""
+    with open(file_path, "rb") as fh:
+        header = fh.read(96)
+        if len(header) < 96 or header[60:68] != b"BOOKMOBI":
+            raise ExtractionError("Arquivo MOBI inválido ou cabeçalho ausente.")
+        num_records = int.from_bytes(header[76:78], "big")
+        if num_records > 0 and len(header) >= 86:
+            rec0_offset = int.from_bytes(header[78:82], "big")
+            if rec0_offset >= 0:
+                fh.seek(rec0_offset)
+                rec0 = fh.read(16)
+                if len(rec0) >= 14:
+                    encryption_type = int.from_bytes(rec0[12:14], "big")
+                    if encryption_type != 0:
+                        raise DRMProtectedError(
+                            "Arquivo MOBI protegido por DRM; remoção ou quebra de DRM é proibida."
+                        )
 
 
 def extract_mobi(file_path: Path, *, timeout_seconds: int = 120) -> List[ExtractedSegment]:
@@ -191,15 +199,142 @@ def extract_mobi(file_path: Path, *, timeout_seconds: int = 120) -> List[Extract
         return extract_epub(out_epub)
 
 
+def _iter_text_chunks(
+    file_path: Path,
+    *,
+    encoding: str = "utf-8",
+    chunk_bytes: int = STREAM_READ_CHUNK_BYTES,
+) -> Iterator[str]:
+    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+    with open(file_path, "rb") as fh:
+        while True:
+            raw = fh.read(chunk_bytes)
+            if not raw:
+                break
+            text = decoder.decode(raw)
+            if text:
+                yield text
+        tail = decoder.decode(b"", final=True)
+        if tail:
+            yield tail
+
+
+def _segments_from_text_stream(
+    chunks: Iterator[str],
+    *,
+    section: Optional[str] = None,
+    max_chars: int = STREAM_SEGMENT_MAX_CHARS,
+) -> List[ExtractedSegment]:
+    segments: List[ExtractedSegment] = []
+    buffer: List[str] = []
+    buffered_chars = 0
+    for chunk in chunks:
+        buffer.append(chunk)
+        buffered_chars += len(chunk)
+        if buffered_chars >= max_chars:
+            text = _clean_text("".join(buffer))
+            if text:
+                segments.append(
+                    ExtractedSegment(
+                        order=len(segments),
+                        content=text,
+                        section=section,
+                    )
+                )
+            buffer = []
+            buffered_chars = 0
+    if buffer:
+        text = _clean_text("".join(buffer))
+        if text:
+            segments.append(
+                ExtractedSegment(
+                    order=len(segments),
+                    content=text,
+                    section=section,
+                )
+            )
+    return segments
+
+
+class _StreamingHTMLTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: List[str] = []
+        self.text_parts: List[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        tag_name = tag.lower()
+        if tag_name in ("script", "style", "noscript"):
+            self._skip_depth += 1
+        elif tag_name == "title" and self._skip_depth == 0:
+            self._in_title = True
+        elif tag_name in ("p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "section", "article"):
+            if self._skip_depth == 0:
+                self.text_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_name = tag.lower()
+        if tag_name in ("script", "style", "noscript") and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif tag_name == "title":
+            self._in_title = False
+        elif tag_name in ("p", "div", "li", "tr", "h1", "h2", "h3", "h4", "section", "article"):
+            if self._skip_depth == 0:
+                self.text_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_title:
+            self.title_parts.append(data)
+        self.text_parts.append(data)
+
+
 def extract_html(file_path: Path) -> List[ExtractedSegment]:
-    raw = file_path.read_text(encoding="utf-8", errors="replace")
-    soup = BeautifulSoup(raw, "html.parser")
-    for tag in soup(["script", "style", "noscript"]):
-        tag.decompose()
-    title_tag = soup.find("title")
-    section = title_tag.get_text(strip=True) if title_tag else None
-    text = _clean_text(soup.get_text("\n"))
-    return [ExtractedSegment(order=0, content=text, section=section)] if text else []
+    parser = _StreamingHTMLTextParser()
+    segments: List[ExtractedSegment] = []
+    buffer: List[str] = []
+    buffered_chars = 0
+    section: Optional[str] = None
+    for chunk in _iter_text_chunks(file_path):
+        parser.feed(chunk)
+        if not section and parser.title_parts:
+            section = _clean_text(" ".join(parser.title_parts)) or None
+        if parser.text_parts:
+            joined = "".join(parser.text_parts)
+            parser.text_parts = []
+            buffer.append(joined)
+            buffered_chars += len(joined)
+        if buffered_chars >= STREAM_SEGMENT_MAX_CHARS:
+            text = _clean_text("".join(buffer))
+            if text:
+                segments.append(
+                    ExtractedSegment(
+                        order=len(segments),
+                        content=text,
+                        section=section,
+                    )
+                )
+            buffer = []
+            buffered_chars = 0
+    parser.close()
+    if not section and parser.title_parts:
+        section = _clean_text(" ".join(parser.title_parts)) or None
+    if parser.text_parts:
+        buffer.append("".join(parser.text_parts))
+    if buffer:
+        text = _clean_text("".join(buffer))
+        if text:
+            segments.append(
+                ExtractedSegment(
+                    order=len(segments),
+                    content=text,
+                    section=section,
+                )
+            )
+    return segments
 
 
 def extract_xlsx(file_path: Path) -> List[ExtractedSegment]:
@@ -240,13 +375,26 @@ def extract_odt(file_path: Path) -> List[ExtractedSegment]:
 
 
 def extract_rtf(file_path: Path) -> List[ExtractedSegment]:
-    raw = file_path.read_text(encoding="latin-1", errors="replace")
-    # Remoção básica determinística de grupos e palavras de controle RTF
-    stripped = re.sub(r"\{\\[^{}]*\}", "", raw)
-    stripped = re.sub(r"\\[a-zA-Z]+\d* ?", "", stripped)
-    stripped = stripped.replace("{", "").replace("}", "")
-    text = _clean_text(stripped)
-    return [ExtractedSegment(order=0, content=text)] if text else []
+    segments: List[ExtractedSegment] = []
+    buffer: List[str] = []
+    buffered_chars = 0
+    for raw in _iter_text_chunks(file_path, encoding="latin-1"):
+        stripped = re.sub(r"\{\\[^{}]*\}", "", raw)
+        stripped = re.sub(r"\\[a-zA-Z]+\d* ?", "", stripped)
+        stripped = stripped.replace("{", "").replace("}", "")
+        buffer.append(stripped)
+        buffered_chars += len(stripped)
+        if buffered_chars >= STREAM_SEGMENT_MAX_CHARS:
+            text = _clean_text("".join(buffer))
+            if text:
+                segments.append(ExtractedSegment(order=len(segments), content=text))
+            buffer = []
+            buffered_chars = 0
+    if buffer:
+        text = _clean_text("".join(buffer))
+        if text:
+            segments.append(ExtractedSegment(order=len(segments), content=text))
+    return segments
 
 
 def extract_document(file_path: Path, fmt: str, *, allow_ocr: bool = True) -> List[ExtractedSegment]:
@@ -269,16 +417,38 @@ def extract_document(file_path: Path, fmt: str, *, allow_ocr: bool = True) -> Li
     if ext == "rtf":
         return extract_rtf(file_path)
     if ext in ("txt", "md", "markdown"):
-        text = _clean_text(file_path.read_text(encoding="utf-8", errors="replace"))
-        return [ExtractedSegment(order=0, content=text)] if text else []
+        return _segments_from_text_stream(_iter_text_chunks(file_path))
     if ext == "csv":
-        raw = file_path.read_text(encoding="utf-8", errors="replace")
-        reader = csv.reader(io.StringIO(raw))
-        lines = [" | ".join(row) for row in reader if any(c.strip() for c in row)]
-        text = _clean_text("\n".join(lines))
-        return [ExtractedSegment(order=0, content=text)] if text else []
+        segments: List[ExtractedSegment] = []
+        buffer: List[str] = []
+        buffered_chars = 0
+        with open(file_path, "r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.reader(fh)
+            for row in reader:
+                if not any(c.strip() for c in row):
+                    continue
+                line = " | ".join(row)
+                buffer.append(line)
+                buffered_chars += len(line) + 1
+                if buffered_chars >= STREAM_SEGMENT_MAX_CHARS:
+                    text = _clean_text("\n".join(buffer))
+                    if text:
+                        segments.append(ExtractedSegment(order=len(segments), content=text))
+                    buffer = []
+                    buffered_chars = 0
+        if buffer:
+            text = _clean_text("\n".join(buffer))
+            if text:
+                segments.append(ExtractedSegment(order=len(segments), content=text))
+        return segments
     if ext == "json":
-        obj = json.loads(file_path.read_text(encoding="utf-8"))
+        if file_path.stat().st_size > MAX_JSON_EXTRACT_BYTES:
+            raise ExtractionError(
+                "Arquivo JSON excede o limite de extração segura "
+                f"({MAX_JSON_EXTRACT_BYTES} bytes) para evitar consumo excessivo de RAM."
+            )
+        with open(file_path, "r", encoding="utf-8", errors="replace") as fh:
+            obj = json.load(fh)
         text = json.dumps(obj, indent=2, ensure_ascii=False)
         return [ExtractedSegment(order=0, content=text)]
     if ext == "xml":

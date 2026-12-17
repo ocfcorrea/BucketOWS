@@ -43,6 +43,9 @@ RUN mkdir -p /data/vault/originals /data/vault/quarantine /data/vault/derivative
 ENV PATH="/app/.venv/bin:$PATH" \
     VIRTUAL_ENV=/app/.venv \
     TIKTOKEN_CACHE_DIR=/app/tiktoken-cache \
+    TMPDIR=/data/vault/tmp \
+    TEMP=/data/vault/tmp \
+    TMP=/data/vault/tmp \
     API_HOST=0.0.0.0 \
     PORT=5055
 

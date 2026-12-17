@@ -26,6 +26,19 @@ services:
 
   bucketows-clamav:
     image: clamav/clamav:1.5.5-debian13-slim
+    environment:
+      - CLAMAV_NO_FRESHCLAMD=true
+      - CLAMAV_NO_CLAMD=false
+      - CLAMD_CONF_MaxFileSize=2097152000
+      - CLAMD_CONF_MaxScanSize=2097152000
+      - CLAMD_CONF_StreamMaxLength=2097152000
+      - CLAMD_CONF_AlertExceedsMax=yes
+      - CLAMD_CONF_MaxScanTime=600000
+      - CLAMD_CONF_ReadTimeout=600
+      - CLAMD_CONF_CommandReadTimeout=30
+      - CLAMD_CONF_TemporaryDirectory=/var/lib/clamav
+      - CLAMD_CONF_TCPSocket=3310
+      - CLAMD_CONF_TCPAddr=0.0.0.0
     volumes:
       - dev_clamav_data:/var/lib/clamav
     networks:
@@ -56,6 +69,11 @@ services:
       - SESSION_SECRET=dev-only-session-secret-not-for-prod-32bytes
       - OPEN_NOTEBOOK_ENCRYPTION_KEY=dev-only-encryption-key-not-for-production
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - OLLAMA_BASE_URL=http://bucketows-ollama:11434
       - OLLAMA_API_BASE=http://bucketows-ollama:11434
       - CLAMAV_HOST=bucketows-clamav
@@ -91,6 +109,11 @@ services:
       - SURREAL_USER=dev_root
       - SURREAL_PASSWORD=dev_root_password_change
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - OLLAMA_BASE_URL=http://bucketows-ollama:11434
       - CLAMAV_HOST=bucketows-clamav
       - CLAMAV_PORT=3310
@@ -119,6 +142,11 @@ services:
       - SURREAL_USER=dev_root
       - SURREAL_PASSWORD=dev_root_password_change
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - WHISPER_MODEL=${WHISPER_MODEL:-small}
       - WHISPER_DEVICE=cpu
       - WHISPER_COMPUTE_TYPE=int8

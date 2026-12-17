@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import os
 import socket
 import struct
@@ -11,6 +10,13 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Optional, Set, Tuple
+
+from open_notebook.upload_limits import (
+    get_clamav_connect_timeout_seconds,
+    get_clamav_max_stream_bytes,
+    get_clamav_timeout_seconds,
+    get_max_upload_size_bytes,
+)
 
 
 class QuarantineStatus(str, Enum):
@@ -27,6 +33,10 @@ class QuarantineStatus(str, Enum):
 
 class QuarantineSecurityError(ValueError):
     """Arquivo rejeitado por validação de formato, ZIP bomb ou malware."""
+
+
+class ClamAVScanError(OSError):
+    """Análise ClamAV incompleta, recusada, excedeu limites ou foi interrompida."""
 
 
 ALLOWED_EXTENSIONS: Set[str] = {
@@ -83,82 +93,127 @@ class ClamAVClient:
         self,
         host: Optional[str] = None,
         port: Optional[int] = None,
-        timeout_seconds: float = 30.0,
+        timeout_seconds: Optional[float] = None,
+        connect_timeout_seconds: Optional[float] = None,
     ) -> None:
         self.host = host or os.environ.get("CLAMAV_HOST", "bucketows-clamav")
         self.port = port or int(os.environ.get("CLAMAV_PORT", "3310"))
-        self.timeout_seconds = timeout_seconds
+        self.timeout_seconds = (
+            timeout_seconds if timeout_seconds is not None else get_clamav_timeout_seconds()
+        )
+        self.connect_timeout_seconds = (
+            connect_timeout_seconds
+            if connect_timeout_seconds is not None
+            else min(get_clamav_connect_timeout_seconds(), max(1.0, self.timeout_seconds))
+        )
+
+    def _connect(self) -> socket.socket:
+        try:
+            return socket.create_connection(
+                (self.host, self.port), timeout=self.connect_timeout_seconds
+            )
+        except OSError as exc:
+            raise OSError(
+                f"ClamAV indisponível em {self.host}:{self.port}: {type(exc).__name__}"
+            ) from exc
+
+    @staticmethod
+    def _interpret_response(response: str) -> Tuple[bool, str]:
+        upper = response.upper()
+        if "FOUND" in upper:
+            return False, response
+        if (
+            response.endswith("OK")
+            and "ERROR" not in upper
+            and "LIMIT EXCEEDED" not in upper
+            and "LIMITS.EXCEEDED" not in upper
+            and "SIZE LIMIT EXCEEDED" not in upper
+        ):
+            return True, response
+        # Resposta ambígua, erro interno, timeout ou limite excedido: nunca aprovar
+        raise ClamAVScanError(
+            f"Análise incompleta ou recusada pelo ClamAV: {response or 'sem resposta'}"
+        )
+
+    def _send_instream(self, sock: socket.socket, chunks) -> str:
+        try:
+            sock.settimeout(self.timeout_seconds)
+            sock.sendall(b"zINSTREAM\0")
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                sock.sendall(struct.pack("!I", len(chunk)) + chunk)
+            sock.sendall(struct.pack("!I", 0))
+            chunks_resp = []
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                chunks_resp.append(part)
+                if b"\0" in part or b"\n" in part:
+                    break
+        except (socket.timeout, TimeoutError) as exc:
+            raise ClamAVScanError(
+                "Tempo limite esgotado durante transmissão ou análise no ClamAV."
+            ) from exc
+        except OSError as exc:
+            if isinstance(exc, ClamAVScanError):
+                raise
+            raise ClamAVScanError(
+                f"Falha de comunicação durante análise ClamAV: {type(exc).__name__}"
+            ) from exc
+        return b"".join(chunks_resp).decode("utf-8", errors="replace").strip("\x00\r\n ")
 
     def scan_bytes(self, data: bytes) -> Tuple[bool, str]:
         """Retorna (is_clean, detalhe). Lança OSError se ClamAV estiver inacessível ou falhar."""
-        max_stream = int(os.environ.get("CLAMAV_MAX_STREAM_BYTES", str(500 * 1024 * 1024)))
+        max_stream = get_clamav_max_stream_bytes()
         if len(data) > max_stream:
-            raise OSError("Tamanho do arquivo excede stream máximo configurado para ClamAV.")
+            raise ClamAVScanError(
+                "Tamanho do arquivo excede o stream máximo configurado para o ClamAV."
+            )
+        sock = self._connect()
+        with sock:
+            chunk_size = 1024 * 1024
+            response = self._send_instream(
+                sock,
+                (data[offset : offset + chunk_size] for offset in range(0, len(data), chunk_size)),
+            )
+        return self._interpret_response(response)
 
-        with socket.create_connection((self.host, self.port), timeout=self.timeout_seconds) as sock:
-            sock.settimeout(self.timeout_seconds)
-            sock.sendall(b"zINSTREAM\0")
-            chunk_size = 8192
-            for offset in range(0, len(data), chunk_size):
-                chunk = data[offset : offset + chunk_size]
-                sock.sendall(struct.pack("!I", len(chunk)) + chunk)
-            sock.sendall(struct.pack("!I", 0))
-            chunks = []
-            while True:
-                part = sock.recv(4096)
-                if not part:
-                    break
-                chunks.append(part)
-                if b"\0" in part or b"\n" in part:
-                    break
-            response = b"".join(chunks).decode("utf-8", errors="replace").strip("\x00\r\n ")
-
-        if response.endswith("OK") and "ERROR" not in response and "LIMIT EXCEEDED" not in response.upper():
-            return True, response
-        if "FOUND" in response:
-            return False, response
-        # Resposta ambígua, erro interno ou limite excedido no clamd: nunca considerar aprovado
-        raise OSError(f"Análise incompleta ou recusada pelo ClamAV: {response or 'sem resposta'}")
-
-    def scan_file(self, file_path: Path, chunk_size: int = 65536) -> Tuple[bool, str]:
+    def scan_file(self, file_path: Path, chunk_size: int = 1024 * 1024) -> Tuple[bool, str]:
         """Transmite arquivo diretamente do disco para clamd via INSTREAM sem carregar inteiro na RAM."""
-        max_stream = int(os.environ.get("CLAMAV_MAX_STREAM_BYTES", str(512 * 1024 * 1024)))
+        max_stream = get_clamav_max_stream_bytes()
         size = file_path.stat().st_size
         if size > max_stream:
-            raise OSError("Tamanho do arquivo excede stream máximo configurado para ClamAV.")
+            raise ClamAVScanError(
+                f"Arquivo de {size} bytes excede o stream máximo configurado para o ClamAV ({max_stream} bytes)."
+            )
+        if chunk_size <= 0 or chunk_size > 16 * 1024 * 1024:
+            chunk_size = 1024 * 1024
 
-        with socket.create_connection((self.host, self.port), timeout=self.timeout_seconds) as sock:
-            sock.settimeout(self.timeout_seconds)
-            sock.sendall(b"zINSTREAM\0")
-            with open(file_path, "rb") as fh:
-                while True:
-                    chunk = fh.read(chunk_size)
-                    if not chunk:
-                        break
-                    sock.sendall(struct.pack("!I", len(chunk)) + chunk)
-            sock.sendall(struct.pack("!I", 0))
-            chunks = []
-            while True:
-                part = sock.recv(4096)
-                if not part:
-                    break
-                chunks.append(part)
-                if b"\0" in part or b"\n" in part:
-                    break
-            response = b"".join(chunks).decode("utf-8", errors="replace").strip("\x00\r\n ")
+        sock = self._connect()
+        with sock:
+            def _iter_chunks():
+                with open(file_path, "rb") as fh:
+                    while True:
+                        chunk = fh.read(chunk_size)
+                        if not chunk:
+                            break
+                        yield chunk
 
-        if response.endswith("OK") and "ERROR" not in response and "LIMIT EXCEEDED" not in response.upper():
-            return True, response
-        if "FOUND" in response:
-            return False, response
-        raise OSError(f"Análise incompleta ou recusada pelo ClamAV: {response or 'sem resposta'}")
+            response = self._send_instream(sock, _iter_chunks())
+        return self._interpret_response(response)
 
     def ping_and_version(self) -> Tuple[bool, str]:
         """Verifica disponibilidade do clamd e versão das assinaturas."""
-        with socket.create_connection((self.host, self.port), timeout=min(5.0, self.timeout_seconds)) as sock:
-            sock.settimeout(min(5.0, self.timeout_seconds))
-            sock.sendall(b"zVERSION\0")
-            raw = sock.recv(4096).decode("utf-8", errors="replace").strip("\x00\r\n ")
+        sock = self._connect()
+        with sock:
+            try:
+                sock.settimeout(min(5.0, self.timeout_seconds))
+                sock.sendall(b"zVERSION\0")
+                raw = sock.recv(4096).decode("utf-8", errors="replace").strip("\x00\r\n ")
+            except OSError as exc:
+                raise OSError(f"Falha ao consultar versão do ClamAV: {type(exc).__name__}") from exc
         return bool(raw), raw
 
 
@@ -294,17 +349,7 @@ class QuarantinePipeline:
         else:
             self.clamav_required = clamav_required
         if max_upload_bytes is None:
-            raw_mb = (
-                os.environ.get("MAX_UPLOAD_SIZE_MB", "").strip()
-                or os.environ.get("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "").strip()
-                or "500"
-            )
-            try:
-                parsed = float(raw_mb)
-                mb = parsed if (math.isfinite(parsed) and parsed > 0) else 500.0
-            except (ValueError, OverflowError):
-                mb = 500.0
-            self.max_upload_bytes = int(mb * 1024 * 1024)
+            self.max_upload_bytes = get_max_upload_size_bytes()
         else:
             self.max_upload_bytes = max_upload_bytes
 
@@ -332,6 +377,15 @@ class QuarantinePipeline:
         # Análise antivírus ClamAV obrigatória em streaming direto do disco (DEC-040)
         try:
             clean, detail = self.clamav.scan_file(file_path)
+        except ClamAVScanError as exc:
+            # Limite interno excedido, timeout, resposta ambígua ou análise interrompida:
+            # nunca aprovar, mesmo quando o ClamAV opcional estiver habilitado apenas em dev.
+            return ScanVerdict(
+                status=QuarantineStatus.AWAITING_ANALYSIS,
+                detected_mime=mime,
+                engine="clamav",
+                reason=f"Análise antivírus incompleta ou recusada; arquivo retido em quarentena ({exc}).",
+            )
         except OSError as exc:
             if self.clamav_required:
                 return ScanVerdict(

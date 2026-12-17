@@ -11,7 +11,7 @@
 | `COOKIE_SECURE` | `true` obrigatório em produção HTTPS (nunca desligar em produção real) |
 | `TRUSTED_PROXY_IPS` | CIDR/IP exato do proxy reverso externo (nunca usar `*` nem `0.0.0.0/0`) |
 | `TRUSTED_PROXY_HOSTS` | Nomes DNS internos confiáveis na `bucketows-edge-net` (padrão `bucketows-web`) |
-| `MAX_UPLOAD_SIZE_MB` | Limite de upload (padrão `500` MB — alinhar no proxy reverso) |
+| `MAX_UPLOAD_SIZE_MB` | Limite de upload por arquivo em MiB (`1`..`2000`, padrão `2000` MiB); o corpo HTTP máximo inclui `+4 MiB` de overhead, então alinhe o proxy reverso para `2004 MiB` |
 
 ## 2. Exemplos por Proxy Reverso Externo
 
@@ -35,17 +35,17 @@ bucket.example.com {
         flush_interval -1
     }
     request_body {
-        max_size 512MB
+        max_size 2004MB
     }
 }
 ```
 
-### Nginx (Streaming SSE + Upload 500 MB)
+### Nginx (Streaming SSE + Upload 2000 MiB)
 ```nginx
 server {
     listen 443 ssl http2;
     server_name bucket.example.com;
-    client_max_body_size 512m;
+    client_max_body_size 2004m;
 
     location / {
         proxy_pass http://127.0.0.1:3010;
@@ -56,13 +56,15 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-Host $host;
         proxy_buffering off;
+        proxy_request_buffering off;
         proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 }
 ```
 
 ### Traefik (Labels no Proxy ou Dynamic File Provider)
-Encaminhe requisições HTTPS do roteador público para `http://bucketows-web:3010` (ou `http://127.0.0.1:3010`) garantindo headers `X-Forwarded-For` e `X-Forwarded-Proto: https`, sem buffering nas rotas SSE `/api/v1/chats/execute/stream` e limite compatível com `500 MB`.
+Encaminhe requisições HTTPS do roteador público para `http://bucketows-web:3010` (ou `http://127.0.0.1:3010`) garantindo headers `X-Forwarded-For` e `X-Forwarded-Proto: https`, sem buffering nas rotas SSE `/api/v1/chats/execute/stream` e no upload em streaming `/api/v1/documents/upload`, com limite de corpo compatível com `2004 MiB` (`MAX_UPLOAD_SIZE_MB` padrão `2000` + `4 MiB` de overhead).
 
 ## 3. Coolify vs. Avaliação Local
 

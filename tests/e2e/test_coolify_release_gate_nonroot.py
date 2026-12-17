@@ -1235,6 +1235,8 @@ def test_production_compose_cpu_standalone_14_services_without_coolify(tmp_path:
             cfg = client.get("/api/config")
             assert cfg.status_code == 200
             assert cfg.json().get("dbStatus") == "online"
+            assert cfg.json().get("maxUploadMb") == 2000
+            assert cfg.json().get("maxUploadBytes") == 2000 * 1024 * 1024
 
             admin_user = "gateb_admin"
             admin_pass = "GateB-StrongPass!2026"

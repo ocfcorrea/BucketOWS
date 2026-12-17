@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1-alpha] — 2026-12-17 (`UPLOAD-LARGE-FILES-01` — Uploads Seguros de até 2000 MiB)
+
+### Added, Security & Fixed
+- **Configuração canônica de upload e ClamAV (`open_notebook/upload_limits.py`, schema, Compose, docs):**
+  - `MAX_UPLOAD_SIZE_MB` passa a ter padrão `2000` MiB e faixa validada `1..2000` em `open_notebook/upload_limits.py`, `api/middleware.py`, `open_notebook/vault/quarantine.py`, `deploy/variables.schema.json`, `deploy/defaults.env`, `.env.example`, `scripts/setup` (via schema), `deploy/compose.production.yml`, `deploy/compose.coolify.{yml,cpu.yml}`, `deploy/compose.development.yml`, `deploy/compose.e2e.yml` e documentação; API, worker, transcriber e frontend recebem a mesma variável (sem limites independentes conflitantes).
+  - Adicionada `CLAMAV_MAX_STREAM_BYTES` (padrão `2097152000`, teto interno ClamAV de 2 GiB) sincronizada entre cliente, API/worker/transcriber e diretivas `CLAMD_CONF_{MaxFileSize,MaxScanSize,StreamMaxLength}` do `clamav/clamav:1.5.5-debian13-slim`; configuração efetiva inclui `AlertExceedsMax=yes`, `MaxScanTime=600000`, `ReadTimeout=600`, `CommandReadTimeout=30`, `TemporaryDirectory=/var/lib/clamav` e permanece `CLAMAV_REQUIRED=true`.
+  - Upload de metadados temporários redirecionado para o volume persistente: `TMPDIR`/`TEMP`/`TMP=/data/vault/tmp` em API/worker/transcriber (com bind `/data/vault/tmp` também na API) e `TemporaryDirectory` do ClamAV em `/var/lib/clamav`.
+- **Streaming real no backend e no Next.js (`api/v1/library_router.py`, `frontend/src/app/api/v1/documents/upload/route.ts`):**
+  - Nova rota binária incremental `POST /api/v1/documents/upload/stream` e suporte a corpo binário bruto em `POST /api/v1/documents/upload` (rota multipart mantida para compatibilidade), gravando em quarentena via `write_quarantine_from_stream` com limite exato em bytes, SHA-256 incremental, verificação de `Content-Length`/upload incompleto, validação de espaço livre antes e durante a escrita, limpeza de `.part` em erro/cancelamento/desconexão, semáforo de concorrência (`MAX_CONCURRENT_UPLOADS`) e nenhum job/documento criado para uploads rejeitados ou incompletos.
+  - Frontend Next.js ganhou Route Handler dedicado em `/api/v1/documents/upload` que encaminha o corpo em streaming para a API interna fixa com `duplex: "half"`, sem buffering integral em memória, encaminhando cookies, CSRF, Authorization e somente query params permitidos; proteção contra uso como proxy aberto, limite de `Content-Length` e repasse seguro de status/headers.
+  - `GET /api/config` e `/config` expõem `maxUploadMb`/`maxUploadBytes` a partir da fonte canônica; `next.config.ts`, `docker/web.Dockerfile`, `upload-limits.ts`, `upload-proxy.ts`, `upload-client.ts` e `AddSourceDialog` foram alinhados ao limite `2000 MiB` (`+4 MiB` de overhead multipart no proxy).
+- **ClamAV fail-closed (`open_notebook/vault/quarantine.py`):**
+  - `ClamAVClient` usa streaming direto do disco, valida o teto interno de 2 GiB, separa indisponibilidade de conexão de erros de análise incompleta/limite excedido/timeouts e nunca aprova resposta ambígua, `ERROR`, `LIMIT EXCEEDED` ou `Heuristics.Limits.Exceeded`; `QuarantinePipeline` mantém `AWAITING_ANALYSIS` fail-closed mesmo com ClamAV opcional em dev para análise incompleta.
+- **Processamento e acesso a arquivos grandes (`open_notebook/processing/extractors.py`, `open_notebook/transcriber/service.py`, `open_notebook/vault/library.py`, `open_notebook/vault/storage.py`):**
+  - Extração de TXT/MD/HTML/CSV/RTF passou a ler em blocos incrementais; MOBI verifica DRM lendo apenas cabeçalho/registro 0 (sem `read_bytes()` do arquivo inteiro); JSON mantém limite de segurança explícito.
+  - Transcriber entrega o caminho WAV ao `faster-whisper` em vez de carregar toda a faixa PCM em `numpy` na RAM; FFmpeg recebe `-nostdin` e usa diretório temporário no vault.
+  - Promoção de arquivos da quarentena para `originals` tenta hardlink atômico no mesmo volume persistente antes do fallback de cópia, reduzindo duplicação de disco em arquivos de até 2 GiB; download e preview usam `StreamingResponse`/`stat()` sem carregar o arquivo integralmente em memória.
+- **Interface de upload da biblioteca (`frontend/src/app/(dashboard)/library/page.tsx`, `UploadProgressPanel.tsx`):**
+  - Exibe o limite máximo permitido, valida o tamanho antes do envio, mostra barra de progresso/percentual/bytes/velocidade/ETA, cancelamento e etapas distintas (Enviando, Verificando integridade, Em quarentena, Analisando pelo antivírus, Aprovado, Rejeitado, Aguardando processamento, Processando, Concluído, Falha) e mensagens específicas por causa em vez do aviso genérico de bloqueio.
+- **Testes e documentação:** adicionados `tests/security/test_large_file_upload.py`, `tests/e2e/test_large_file_upload_real.py`, testes Vitest de limites/proxy/rota de streaming/UI, schema/docs sincronizados e procedimento de atualização/redeploy seguro via Coolify em `docs/DEPLOYMENT-COOLIFY.md` e `docs/installation/coolify.md`.
+
 ## [0.1.1-alpha] — 2026-12-16 (`HOTFIX-COOLIFY-03.2` — Verificação de Storage em Container e Limpeza Isolada)
 
 ### Fixed & Security

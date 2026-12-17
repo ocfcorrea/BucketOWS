@@ -129,6 +129,13 @@ async function fetchConfig(): Promise<AppConfig> {
 
     if (response.ok) {
       const data: BackendConfigResponse = await response.json()
+      if (runtimeMaxUploadMb === undefined) {
+        const backendMaxMb = Number(data?.maxUploadMb)
+        if (Number.isFinite(backendMaxMb) && backendMaxMb > 0) {
+          runtimeMaxUploadMb = backendMaxMb
+          setRuntimeMaxUploadMb(backendMaxMb)
+        }
+      }
       config = {
         apiUrl: baseUrl, // Use baseUrl from runtime-config (Python no longer returns this)
         maxUploadMb: runtimeMaxUploadMb,

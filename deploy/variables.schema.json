@@ -1103,6 +1103,36 @@
       "coolify_managed": true,
       "compose_interpolation": "default"
     },
+    "CLAMAV_MAX_STREAM_BYTES": {
+      "description": "Limite de bytes por arquivo no INSTREAM do ClamAV e nas diretivas MaxFileSize/MaxScanSize/StreamMaxLength (teto interno ClamAV de 2 GiB).",
+      "category": "antivirus",
+      "type": "int",
+      "default": "2097152000",
+      "required": false,
+      "required_when": "optional",
+      "depends_on": [],
+      "secret": false,
+      "is_buildtime": false,
+      "is_runtime": true,
+      "is_literal": true,
+      "is_multiline": false,
+      "is_preview": false,
+      "is_shown_once": false,
+      "generate": "none",
+      "preserve_existing": false,
+      "validation": {
+        "min_int": 1,
+        "max_int": 2147483648
+      },
+      "consumers": [
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber",
+        "bucketows-clamav"
+      ],
+      "coolify_managed": true,
+      "compose_interpolation": "default"
+    },
     "AUTO_PREPARE_MODELS": {
       "description": "Habilita preparo automático de modelos Ollama e Whisper na inicialização.",
       "category": "ia_local",
@@ -1667,10 +1697,10 @@
       "compose_interpolation": "default"
     },
     "MAX_UPLOAD_SIZE_MB": {
-      "description": "Tamanho máximo permitido por upload de arquivo (MB).",
+      "description": "Tamanho máximo permitido por upload de arquivo em MiB (1..2000).",
       "category": "armazenamento",
       "type": "int",
-      "default": "500",
+      "default": "2000",
       "required": false,
       "required_when": "optional",
       "depends_on": [],
@@ -1685,10 +1715,13 @@
       "preserve_existing": false,
       "validation": {
         "min_int": 1,
-        "max_int": 4096
+        "max_int": 2000
       },
       "consumers": [
-        "bucketows-api"
+        "bucketows-api",
+        "bucketows-worker",
+        "bucketows-transcriber",
+        "bucketows-web"
       ],
       "coolify_managed": true,
       "compose_interpolation": "default"

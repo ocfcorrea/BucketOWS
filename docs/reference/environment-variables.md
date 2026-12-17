@@ -72,7 +72,12 @@
 | `FRESHCLAM_CHECKS` | int | Não | `4` | Operacional | Frequência diária de atualização de assinaturas pelo `bucketows-clamav-updater` |
 | `WORKER_CONCURRENCY` | int | Não | `1` | Operacional | Concorrência do worker de extração |
 | `GPU_CONCURRENCY` | int | Não | `1` | Operacional | Concorrência máxima em GPU (`DEC-025`) |
-| `MAX_UPLOAD_SIZE_MB` | int | Não | `500` | Operacional | Limite máximo de upload por arquivo |
+| `MAX_UPLOAD_SIZE_MB` | int | Não | `2000` | Operacional | Limite máximo de upload por arquivo, em MiB (`1`..`2000`); fonte canônica para API, worker, transcriber, frontend e configuração compatível do ClamAV |
+| `CLAMAV_MAX_STREAM_BYTES` | int | Não | `2097152000` | Operacional | Limite de transmissão ao `clamd` via `INSTREAM`; nunca excede o teto interno de 2 GiB do ClamAV |
+| `CLAMAV_TIMEOUT_SECONDS` | int | Não | `600` | Operacional | Timeout de leitura/transmissão/análise do cliente ClamAV; timeout também é fail-closed |
+| `CLAMAV_CONNECT_TIMEOUT_SECONDS` | int | Não | `10` | Operacional | Timeout de conexão TCP com o `clamd` |
+| `MAX_CONCURRENT_UPLOADS` | int | Não | `2` | Operacional | Limite por processo de uploads em streaming simultâneos (excedentes recebem `429`) |
+| `UPLOAD_QUEUE_TIMEOUT_SECONDS` | int | Não | `30` | Operacional | Tempo máximo de espera por vaga de upload antes de retornar `429` |
 
 ## IA Local e Transcrição
 

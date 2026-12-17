@@ -8,3 +8,5 @@
 - **Instâncias Coolify somente HTTP:** por segurança (`INC-04`), o cliente API **não** transmite `Authorization: Bearer` nem segredos em HTTP plano; nesses casos, utilize a geração local offline para **Developer View** (`scripts/setup/cli.py generate --adapter coolify --hardware cpu --output deploy/private/.coolify.local.env`).
 
 Consulte o guia específico da integração Coolify em [**docs/DEPLOYMENT-COOLIFY.md**](../DEPLOYMENT-COOLIFY.md) e [`deploy/coolify/README.md`](../../deploy/coolify/README.md).
+
+> **Uploads grandes (`UPLOAD-LARGE-FILES-01`):** `MAX_UPLOAD_SIZE_MB` aceita `1..2000` MiB (padrão `2000`) e é a fonte canônica para API, worker, transcriber, frontend e limites compatíveis do ClamAV (`CLAMAV_MAX_STREAM_BYTES=2097152000`). O upload da biblioteca usa rota de streaming no Next.js (`/api/v1/documents/upload`) sem buffer integral em memória; o proxy reverso deve aceitar corpo de até `2004 MiB` (`+4 MiB` de overhead multipart). A atualização é feita por redeploy idempotente, preservando `database/`, `vault/`, `clamav/`, `models/`, segredos e credenciais existentes.

@@ -93,12 +93,12 @@ class CollectingSend:
 
 
 class TestConfig:
-    def test_default_is_500mb(self, monkeypatch):
+    def test_default_is_2000mb(self, monkeypatch):
         monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
         monkeypatch.delenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", raising=False)
-        assert DEFAULT_MAX_UPLOAD_SIZE_MB == 500
-        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
-        assert get_max_request_body_size_bytes() == (500 * 1024 * 1024) + MULTIPART_OVERHEAD_BYTES
+        assert DEFAULT_MAX_UPLOAD_SIZE_MB == 2000
+        assert get_max_upload_size_bytes() == 2000 * 1024 * 1024
+        assert get_max_request_body_size_bytes() == (2000 * 1024 * 1024) + MULTIPART_OVERHEAD_BYTES
 
     def test_reads_env_override(self, monkeypatch):
         monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", "10")
@@ -110,14 +110,24 @@ class TestConfig:
     def test_malformed_env_falls_back_to_default(self, monkeypatch):
         monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
         monkeypatch.setenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "not-a-number")
-        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
+        assert get_max_upload_size_bytes() == 2000 * 1024 * 1024
 
     def test_non_positive_env_falls_back_to_default(self, monkeypatch):
         monkeypatch.delenv("MAX_UPLOAD_SIZE_MB", raising=False)
         monkeypatch.setenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "0")
-        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
+        assert get_max_upload_size_bytes() == 2000 * 1024 * 1024
         monkeypatch.setenv("OPEN_NOTEBOOK_MAX_UPLOAD_SIZE_MB", "-5")
-        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
+        assert get_max_upload_size_bytes() == 2000 * 1024 * 1024
+
+    @pytest.mark.parametrize("bad_mb", ["0.5", "2001", "2048", "2560", "4096", "nan", "inf"])
+    def test_out_of_range_env_falls_back_to_default(self, monkeypatch, bad_mb):
+        monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", bad_mb)
+        assert get_max_upload_size_bytes() == 2000 * 1024 * 1024
+
+    @pytest.mark.parametrize("valid_mb", ["1", "500", "1000", "1500", "1900", "1999", "2000"])
+    def test_canonical_range_is_accepted(self, monkeypatch, valid_mb):
+        monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", valid_mb)
+        assert get_max_upload_size_bytes() == int(valid_mb) * 1024 * 1024
 
 
 class TestMiddlewareAsgiLevel:

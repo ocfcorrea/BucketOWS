@@ -52,7 +52,7 @@ async function uploadAndSubmit(...files: File[]) {
 }
 
 describe('AddSourceDialog upload size check (#1477)', () => {
-  const lecture = fileOfSize('lecture.mp3', 550 * 1024 * 1024)
+  const lecture = fileOfSize('lecture.mp3', 2001 * 1024 * 1024)
 
   beforeEach(() => {
     vi.clearAllMocks()
@@ -71,7 +71,7 @@ describe('AddSourceDialog upload size check (#1477)', () => {
 
   it("batch upload through the rewrite: names every file over the limit and sends nothing", async () => {
     mockGetApiUrl.mockResolvedValue(window.location.origin)
-    const second = fileOfSize('seminar.m4a', 520 * 1024 * 1024)
+    const second = fileOfSize('seminar.m4a', 2048 * 1024 * 1024)
     await uploadAndSubmit(lecture, second, fileOfSize('notes.pdf', 2 * 1024 * 1024))
 
     await waitFor(() => expect(mockToastError).toHaveBeenCalled())

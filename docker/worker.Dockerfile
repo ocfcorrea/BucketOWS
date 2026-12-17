@@ -41,6 +41,9 @@ RUN mkdir -p /data/vault/originals /data/vault/quarantine /data/vault/derivative
 ENV PATH="/app/.venv/bin:$PATH" \
     VIRTUAL_ENV=/app/.venv \
     HF_HOME=/models/ocr \
+    TMPDIR=/data/vault/tmp \
+    TEMP=/data/vault/tmp \
+    TMP=/data/vault/tmp \
     WORKER_CONCURRENCY=1
 
 USER 10001:10001

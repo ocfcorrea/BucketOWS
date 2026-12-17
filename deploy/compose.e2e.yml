@@ -69,9 +69,14 @@ services:
     environment:
       - CLAMAV_NO_FRESHCLAMD=true
       - CLAMAV_NO_CLAMD=false
-      - CLAMD_CONF_MaxFileSize=524288000
-      - CLAMD_CONF_MaxScanSize=524288000
-      - CLAMD_CONF_StreamMaxLength=524288000
+      - CLAMD_CONF_MaxFileSize=2097152000
+      - CLAMD_CONF_MaxScanSize=2097152000
+      - CLAMD_CONF_StreamMaxLength=2097152000
+      - CLAMD_CONF_AlertExceedsMax=yes
+      - CLAMD_CONF_MaxScanTime=600000
+      - CLAMD_CONF_ReadTimeout=600
+      - CLAMD_CONF_CommandReadTimeout=30
+      - CLAMD_CONF_TemporaryDirectory=/var/lib/clamav
       - CLAMD_CONF_TCPSocket=3310
       - CLAMD_CONF_TCPAddr=0.0.0.0
     volumes:
@@ -111,6 +116,11 @@ services:
       - SESSION_SECRET=e2e-only-session-secret-0123456789ab
       - OPEN_NOTEBOOK_ENCRYPTION_KEY=e2e-only-enc-key-0123456789abcdef
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - CLAMAV_HOST=bucketows-e2e-clamav
       - CLAMAV_PORT=3310
       - CLAMAV_REQUIRED=${E2E_CLAMAV_REQUIRED:-true}
@@ -149,6 +159,11 @@ services:
       - SURREAL_PASSWORD=e2e_app_password_change
       - SURREAL_AUTH_SCOPE=database
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - CLAMAV_HOST=bucketows-e2e-clamav
       - CLAMAV_PORT=3310
       - CLAMAV_REQUIRED=${E2E_CLAMAV_REQUIRED:-true}
@@ -205,6 +220,11 @@ services:
       - SURREAL_PASSWORD=e2e_app_password_change
       - SURREAL_AUTH_SCOPE=database
       - STORAGE_ROOT=/data/vault
+      - TMPDIR=/data/vault/tmp
+      - TEMP=/data/vault/tmp
+      - TMP=/data/vault/tmp
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
+      - CLAMAV_MAX_STREAM_BYTES=${CLAMAV_MAX_STREAM_BYTES:-2097152000}
       - WHISPER_MODEL=tiny
       - WHISPER_DEVICE=cpu
       - WHISPER_COMPUTE_TYPE=int8
@@ -267,6 +287,7 @@ services:
       dockerfile: docker/web.Dockerfile
       args:
         - INTERNAL_API_URL=http://bucketows-e2e-api:5055
+        - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
     environment:
       - NODE_ENV=production
       - WEB_PORT=${WEB_PORT:-3010}
@@ -275,6 +296,7 @@ services:
       - INTERNAL_API_URL=http://bucketows-e2e-api:5055
       - APP_LOCALE=pt-BR
       - NEXT_TELEMETRY_DISABLED=1
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-2000}
     ports:
       - "127.0.0.1:${E2E_WEB_PORT:-23000}:${WEB_PORT:-3010}"
     networks:

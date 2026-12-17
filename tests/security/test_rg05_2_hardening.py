@@ -697,10 +697,10 @@ def test_rg05_2_auth_rbac_crypto_session_and_cli_hardening(tmp_path: Path, monke
         assert asyncio.run(cli_db._regenerate_bootstrap_token(24)) == 1
 
     # Limites de upload rejeitam valores negativos, zero, NaN e Infinity em middleware e quarentena
-    for bad_mb in ("0", "-10", "nan", "inf", "-inf", "abc"):
+    for bad_mb in ("0", "-10", "nan", "inf", "-inf", "abc", "2001", "2048", "2560"):
         monkeypatch.setenv("MAX_UPLOAD_SIZE_MB", bad_mb)
-        assert get_max_upload_size_bytes() == 500 * 1024 * 1024
-        assert QuarantinePipeline(clamav_required=False).max_upload_bytes == 500 * 1024 * 1024
+        assert get_max_upload_size_bytes() == 2000 * 1024 * 1024
+        assert QuarantinePipeline(clamav_required=False).max_upload_bytes == 2000 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------

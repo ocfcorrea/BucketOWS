@@ -8,6 +8,8 @@ export interface BackendConfigResponse {
   latestVersion?: string | null
   hasUpdate?: boolean
   dbStatus?: "online" | "offline"
+  maxUploadMb?: number
+  maxUploadBytes?: number
 }
 
 /**

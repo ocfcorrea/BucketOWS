@@ -1,14 +1,21 @@
-import { PROXY_MAX_UPLOAD_MB } from './upload-limits'
-
-// The proxy limit applies to the whole request body, so leave room for the
-// multipart boundaries and the other form fields sent along with the file.
-const MULTIPART_HEADROOM_BYTES = 1024 * 1024
+import {
+  DEFAULT_MAX_UPLOAD_SIZE_MB,
+  MAX_MAX_UPLOAD_SIZE_MB,
+  MIN_MAX_UPLOAD_SIZE_MB,
+  PROXY_MAX_UPLOAD_MB,
+} from './upload-limits'
 
 let runtimeMaxUploadMbOverride: number | null = null
 
 export function setRuntimeMaxUploadMb(mb: number | undefined): void {
+  // Aceita somente a faixa canônica 1..2000 MiB.
   runtimeMaxUploadMbOverride =
-    mb !== undefined && Number.isFinite(mb) && mb > 0 ? mb : null
+    mb !== undefined &&
+    Number.isFinite(mb) &&
+    mb >= MIN_MAX_UPLOAD_SIZE_MB &&
+    mb <= MAX_MAX_UPLOAD_SIZE_MB
+      ? mb
+      : null
 }
 
 export function getEffectiveMaxUploadMb(): number {
@@ -50,7 +57,11 @@ export async function probeFrontendProxy(
     try {
       const data = (await response.json()) as { maxUploadMb?: unknown }
       const parsed = Number(data?.maxUploadMb)
-      if (Number.isFinite(parsed) && parsed > 0) {
+      if (
+        Number.isFinite(parsed) &&
+        parsed >= MIN_MAX_UPLOAD_SIZE_MB &&
+        parsed <= MAX_MAX_UPLOAD_SIZE_MB
+      ) {
         maxUploadMb = parsed
       }
     } catch {
@@ -74,12 +85,21 @@ export async function uploadsUseFrontendProxy(
   return probed.viaProxy
 }
 
-/** Files the rewrite would cut off, if uploads go through it. */
+/**
+ * Files above the canonical per-file limit. The multipart/http overhead is
+ * covered separately by proxyClientMaxBodySize (limit + PROXY_REQUEST_OVERHEAD_MB),
+ * so a file of exactly MAX_UPLOAD_SIZE_MB is accepted.
+ */
 export function filesTooLargeForProxy(
   files: File[],
   maxUploadMb: number = PROXY_MAX_UPLOAD_MB,
 ): File[] {
-  const effectiveMb = Number.isFinite(maxUploadMb) && maxUploadMb > 0 ? maxUploadMb : PROXY_MAX_UPLOAD_MB
+  const effectiveMb =
+    Number.isFinite(maxUploadMb) &&
+    maxUploadMb >= MIN_MAX_UPLOAD_SIZE_MB &&
+    maxUploadMb <= MAX_MAX_UPLOAD_SIZE_MB
+      ? maxUploadMb
+      : DEFAULT_MAX_UPLOAD_SIZE_MB
   const limitBytes = effectiveMb * 1024 * 1024
-  return files.filter((file) => file.size > limitBytes - MULTIPART_HEADROOM_BYTES)
+  return files.filter((file) => file.size > limitBytes)
 }

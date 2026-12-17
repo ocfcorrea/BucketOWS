@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+import asyncio
+import os
+from typing import Any, Awaitable, Callable, List, Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.datastructures import UploadFile as StarletteUploadFile
+from starlette.requests import ClientDisconnect
 
 from api.v1.runtime import (
     AuthenticatedActor,
@@ -19,9 +23,17 @@ from api.v1.runtime import (
 from open_notebook.auth.models import PermissionCatalog
 from open_notebook.security.egress import DataClassification
 from open_notebook.transcriber.service import TranscriptSegment
+from open_notebook.upload_limits import (
+    UPLOAD_CHUNK_SIZE_BYTES,
+    get_max_upload_size_bytes,
+)
 from open_notebook.vault.library import LibraryKind
 from open_notebook.vault.quarantine import QuarantineSecurityError
-from open_notebook.vault.storage import StorageQuotaError, UploadLimitExceededError
+from open_notebook.vault.storage import (
+    StorageQuotaError,
+    UploadIncompleteError,
+    UploadLimitExceededError,
+)
 
 router = APIRouter(tags=["v1-library"])
 
@@ -188,18 +200,89 @@ async def list_documents(
     return docs
 
 
-@router.post("/documents/upload", status_code=201)
-async def upload_document(
-    library_id: str = Form(...),
-    folder_id: Optional[str] = Form(default=None),
-    title: Optional[str] = Form(default=None),
-    classification: Optional[DataClassification] = Form(default=None),
-    file: UploadFile = File(...),
-    actor: AuthenticatedActor = Depends(get_current_actor),
-    rt: BucketOWSRuntime = Depends(get_runtime),
-):
-    from api.middleware import get_max_upload_size_bytes
+_UPLOAD_SEMAPHORES: dict[tuple[int, int], asyncio.Semaphore] = {}
 
+
+def _upload_concurrency_limit() -> int:
+    raw = os.environ.get("MAX_CONCURRENT_UPLOADS", "2").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 2
+    return max(1, min(value, 16))
+
+
+def _upload_queue_timeout_seconds() -> float:
+    raw = os.environ.get("UPLOAD_QUEUE_TIMEOUT_SECONDS", "30").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 30.0
+    return max(0.1, min(value, 600.0))
+
+
+def _get_upload_semaphore() -> asyncio.Semaphore:
+    key = (id(asyncio.get_running_loop()), _upload_concurrency_limit())
+    semaphore = _UPLOAD_SEMAPHORES.get(key)
+    if semaphore is None:
+        semaphore = asyncio.Semaphore(key[1])
+        _UPLOAD_SEMAPHORES[key] = semaphore
+    return semaphore
+
+
+def _parse_expected_size(request: Request) -> Optional[int]:
+    raw = request.headers.get("content-length", "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    if value < 0:
+        return None
+    return value
+
+
+def _parse_classification(raw: Any) -> Optional[DataClassification]:
+    if raw is None:
+        return None
+    value = str(raw).strip()
+    if not value:
+        return None
+    try:
+        return DataClassification(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Classificação inválida: {value!r}.") from exc
+
+
+async def _raw_request_chunk_reader(
+    request: Request,
+) -> Callable[[int], Awaitable[bytes]]:
+    iterator = request.stream().__aiter__()
+
+    async def _read(_chunk_size: int) -> bytes:
+        try:
+            return await iterator.__anext__()
+        except StopAsyncIteration:
+            return b""
+
+    return _read
+
+
+async def _run_upload(
+    *,
+    request: Request,
+    rt: BucketOWSRuntime,
+    actor: AuthenticatedActor,
+    library_id: str,
+    folder_id: Optional[str],
+    title: Optional[str],
+    classification: Optional[DataClassification],
+    filename: str,
+    read_chunk: Callable[[int], Awaitable[bytes]],
+    expected_size: Optional[int],
+    close_coro: Optional[Callable[[], Awaitable[None]]] = None,
+) -> dict[str, Any]:
     _ensure_writable(rt)
     if rt.uploads_blocked:
         raise HTTPException(status_code=503, detail="Uploads temporariamente suspensos por emergência.")
@@ -217,26 +300,63 @@ async def upload_document(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    max_bytes = min(get_max_upload_size_bytes(), rt.quarantine.max_upload_bytes)
+    if expected_size is not None and expected_size > max_bytes:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Arquivo excede o limite máximo permitido de {max_bytes} bytes "
+                f"({max_bytes // (1024 * 1024)} MiB)."
+            ),
+        )
+
+    semaphore = _get_upload_semaphore()
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=_upload_queue_timeout_seconds())
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="Limite de uploads simultâneos atingido; tente novamente em instantes.",
+            headers={"Retry-After": "5"},
+        ) from exc
+
     q_file = None
     try:
-        max_bytes = min(get_max_upload_size_bytes(), rt.quarantine.max_upload_bytes)
         q_file = await rt.storage.write_quarantine_from_stream(
-            file.read,
+            read_chunk,
             max_bytes=max_bytes,
-            chunk_size=1024 * 1024,
+            chunk_size=UPLOAD_CHUNK_SIZE_BYTES,
+            expected_size=expected_size,
         )
-        doc, verdict = rt.library.upload_document(
+        doc, verdict = await asyncio.to_thread(
+            rt.library.upload_document,
             actor_id=actor.actor_id,
             library_id=library_id,
             folder_id=folder_id,
-            filename=file.filename or "documento",
+            filename=filename,
             quarantined_file=q_file,
             title=title,
             classification=classification,
             token_scopes=actor.token_scopes,
         )
+    except HTTPException:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
+        raise
     except UploadLimitExceededError as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
         raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except UploadIncompleteError as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ClientDisconnect as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
+        raise HTTPException(
+            status_code=400, detail="Upload interrompido antes da conclusão."
+        ) from exc
     except KeyError as exc:
         if q_file:
             q_file[0].unlink(missing_ok=True)
@@ -249,17 +369,28 @@ async def upload_document(
         if q_file:
             q_file[0].unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except ValueError as exc:
-        if q_file:
-            q_file[0].unlink(missing_ok=True)
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except StorageQuotaError as exc:
         if q_file:
             q_file[0].unlink(missing_ok=True)
         raise HTTPException(status_code=507, detail=str(exc)) from exc
+    except ValueError as exc:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except BaseException:
+        if q_file:
+            q_file[0].unlink(missing_ok=True)
+        raise
+    finally:
+        semaphore.release()
+        if close_coro is not None:
+            try:
+                await close_coro()
+            except Exception:
+                pass
 
     job = None
-    if doc.status.value == "queued":
+    if doc.status.value == "queued" and verdict.status.value == "approved":
         media_formats = {"mp3", "wav", "ogg", "flac", "aac", "m4a", "mp4", "mkv", "webm", "avi", "mov"}
         jtype = "transcribe_media" if doc.format.lower() in media_formats else "ingest_document"
         job = rt.queue.enqueue(
@@ -279,8 +410,146 @@ async def upload_document(
             "engine": verdict.engine,
             "reason": verdict.reason,
         },
+        "upload": {
+            "bytes": q_file[2],
+            "sha256": q_file[1],
+        },
         "job": job.model_dump(mode="json") if job else None,
     }
+
+
+async def _handle_upload_request(
+    *,
+    request: Request,
+    actor: AuthenticatedActor,
+    rt: BucketOWSRuntime,
+    library_id: Optional[str],
+    folder_id: Optional[str],
+    title: Optional[str],
+    classification: Optional[str],
+    filename: Optional[str],
+    force_raw: bool = False,
+) -> dict[str, Any]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    is_multipart = content_type.startswith("multipart/form-data")
+    if is_multipart and not force_raw:
+        try:
+            form = await request.form()
+        except ClientDisconnect as exc:
+            raise HTTPException(
+                status_code=400, detail="Upload interrompido antes da conclusão."
+            ) from exc
+        upload = form.get("file")
+        if not isinstance(upload, StarletteUploadFile):
+            for value in form.values():
+                if isinstance(value, StarletteUploadFile):
+                    try:
+                        await value.close()
+                    except Exception:
+                        pass
+            raise HTTPException(status_code=422, detail="Arquivo obrigatório no campo multipart 'file'.")
+        resolved_library_id = str(form.get("library_id") or library_id or "").strip()
+        if not resolved_library_id:
+            await upload.close()
+            raise HTTPException(status_code=422, detail="library_id é obrigatório.")
+        resolved_folder_id = (str(form.get("folder_id")) if form.get("folder_id") is not None else folder_id) or None
+        resolved_title = (str(form.get("title")) if form.get("title") is not None else title) or None
+        raw_classification = (
+            form.get("classification") if form.get("classification") is not None else classification
+        )
+        upload_name = upload.filename or "documento"
+        expected_size = upload.size if upload.size is not None and upload.size >= 0 else None
+        try:
+            return await _run_upload(
+                request=request,
+                rt=rt,
+                actor=actor,
+                library_id=resolved_library_id,
+                folder_id=resolved_folder_id,
+                title=resolved_title,
+                classification=_parse_classification(raw_classification),
+                filename=upload_name,
+                read_chunk=upload.read,
+                expected_size=expected_size,
+                close_coro=upload.close,
+            )
+        except BaseException:
+            try:
+                await upload.close()
+            except Exception:
+                pass
+            raise
+
+    if is_multipart and force_raw:
+        raise HTTPException(
+            status_code=415, detail="Esta rota aceita apenas corpo binário bruto (application/octet-stream)."
+        )
+    if not library_id or not filename:
+        raise HTTPException(
+            status_code=422,
+            detail="library_id e filename são obrigatórios para upload em streaming.",
+        )
+    return await _run_upload(
+        request=request,
+        rt=rt,
+        actor=actor,
+        library_id=library_id.strip(),
+        folder_id=folder_id,
+        title=title,
+        classification=_parse_classification(classification),
+        filename=filename,
+        read_chunk=await _raw_request_chunk_reader(request),
+        expected_size=_parse_expected_size(request),
+    )
+
+
+@router.post("/documents/upload", status_code=201)
+async def upload_document(
+    request: Request,
+    library_id: Optional[str] = Query(default=None),
+    folder_id: Optional[str] = Query(default=None),
+    title: Optional[str] = Query(default=None),
+    classification: Optional[str] = Query(default=None),
+    filename: Optional[str] = Query(default=None),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Upload multipart compatível e upload binário incremental em streaming."""
+    return await _handle_upload_request(
+        request=request,
+        actor=actor,
+        rt=rt,
+        library_id=library_id,
+        folder_id=folder_id,
+        title=title,
+        classification=classification,
+        filename=filename,
+    )
+
+
+@router.post("/documents/upload/stream", status_code=201)
+async def upload_document_stream(
+    request: Request,
+    library_id: str = Query(...),
+    folder_id: Optional[str] = Query(default=None),
+    title: Optional[str] = Query(default=None),
+    classification: Optional[str] = Query(default=None),
+    filename: str = Query(...),
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Upload binário bruto gravado incrementalmente em quarentena, sem buffering integral."""
+    return await _handle_upload_request(
+        request=request,
+        actor=actor,
+        rt=rt,
+        library_id=library_id,
+        folder_id=folder_id,
+        title=title,
+        classification=classification,
+        filename=filename,
+        force_raw=True,
+    )
 
 
 @router.get("/documents/{document_id}/download")
@@ -290,7 +559,7 @@ async def download_document(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     try:
-        data, doc = rt.library.read_document_bytes(
+        file_path, doc = rt.library.resolve_document_file(
             actor_id=actor.actor_id,
             document_id=document_id,
             for_download=True,
@@ -305,8 +574,17 @@ async def download_document(
     raw_name = raw_name.replace("/", "_").replace("\\", "_").replace('"', "").replace(";", "_").strip() or "documento"
     ascii_fallback = "".join(ch if 32 <= ord(ch) < 127 else "_" for ch in raw_name) or "documento"
     encoded_utf8 = quote(raw_name, safe="")
-    return Response(
-        content=data,
+
+    def _iter_file():
+        with open(file_path, "rb") as fh:
+            while True:
+                chunk = fh.read(UPLOAD_CHUNK_SIZE_BYTES)
+                if not chunk:
+                    break
+                yield chunk
+
+    return StreamingResponse(
+        _iter_file(),
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}",
@@ -322,7 +600,7 @@ async def preview_document(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     try:
-        data, doc = rt.library.read_document_bytes(
+        file_path, doc = rt.library.resolve_document_file(
             actor_id=actor.actor_id,
             document_id=document_id,
             for_download=False,
@@ -337,7 +615,7 @@ async def preview_document(
         "document_id": doc.id,
         "title": doc.title,
         "format": doc.format,
-        "size_bytes": len(data),
+        "size_bytes": file_path.stat().st_size,
     }
 
 

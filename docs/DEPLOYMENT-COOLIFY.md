@@ -78,6 +78,12 @@ Para evitar o cadastro manual repetitivo das dezenas de variáveis de ambiente, 
 - Cada redeploy reconstrói/reaproveita as imagens e executa novamente `bucketows-init`, `bucketows-model-init`, `bucketows-whisper-init` e `bucketows-db-migrate` de forma **idempotente**.
 - Antes de atualizar uma instalação existente via automação, execute sempre `configure.py plan --mode update` e `configure.py apply --mode update` para incorporar novas variáveis sem regenerar credenciais, chaves AES-256-GCM ou `RESTIC_PASSWORD`.
 - Dados em `database/`, `vault/`, `backups/`, `models/` e `clamav/` não são apagados nem sobrescritos; modelos já válidos são reutilizados sem novo download. Diretórios Whisper legados sem `SHA256SUMS` são revalidados e recuperados automaticamente em `.staging-*` preservando a cópia anterior até confirmação offline (`FIX-10`).
+- **Atualização para uploads de até 2000 MiB (`UPLOAD-LARGE-FILES-01`) via Coolify, sem reinstalação, exclusão do banco ou regeneração de credenciais:**
+  1. Atualize o código para o commit desta entrega mantendo `STORAGE_HOST_ROOT` e `.bucketows-storage-identity` inalterados e o disco dedicado montado no host.
+  2. Em **Environment Variables**, revise `MAX_UPLOAD_SIZE_MB=2000` (faixa permitida `1..2000`) e mantenha `CLAMAV_REQUIRED=true`, `CLAMAV_MAX_STREAM_BYTES=2097152000` e `STORAGE_HOST_ROOT`/`EXPECTED_STORAGE_ID` existentes; não regenere segredos (`APP_SECRET`, `SESSION_SECRET`, `OPEN_NOTEBOOK_ENCRYPTION_KEY`, `SURREAL_*`, `RESTIC_PASSWORD`).
+  3. Rode `configure.py plan --mode update --config-file <env>`, confira o relatório e aplique com `configure.py apply --mode update` (ou cole o bloco Developer View atualizado sem alterar segredos `is_shown_once`).
+  4. Execute **Redeploy** manual no Coolify. O `bucketows-init` reaplica a estrutura de diretórios e permissões (`10001:10001`/`1000:1000`, modo `750`, incluindo `vault/tmp` já existente) e recria os containers com os novos limites de ClamAV (`MaxFileSize`/`MaxScanSize`/`StreamMaxLength=2097152000`, `AlertExceedsMax=yes`, `TemporaryDirectory=/var/lib/clamav`), `TMPDIR=/data/vault/tmp` e `MAX_UPLOAD_SIZE_MB=2000`.
+  5. No proxy reverso do Coolify/Traefik, mantenha o limite de corpo em pelo menos `2004 MiB` e sem buffering para `/api/v1/documents/upload`; valide `/api/config` (`maxUploadMb: 2000`) e um upload de teste antes de liberar aos usuários.
 
 ## Recuperação de Deploy Interrompido
 
