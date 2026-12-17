@@ -128,7 +128,22 @@ class BucketOWSWorker:
         self.worker_id = f"worker:{socket.gethostname()}:{os.getpid()}"
         self.audit = AuditLogger(backend=self.backend)
         self.pdp = PolicyDecisionPoint(backend=self.backend)
-        self.storage = VaultStorage()
+        raw_writable = os.environ.get("BUCKETOWS_STORAGE_WRITABLE_AREAS", "").strip()
+        self.storage = VaultStorage(
+            writable_areas=(
+                tuple(a.strip() for a in raw_writable.split(",") if a.strip())
+                if raw_writable
+                else (
+                    "originals",
+                    "quarantine",
+                    "derivatives",
+                    "extracted",
+                    "previews",
+                    "exports",
+                    "tmp",
+                )
+            )
+        )
         self.quarantine = QuarantinePipeline()
         self.library = LibraryService(
             pdp=self.pdp,
@@ -169,6 +184,16 @@ class BucketOWSWorker:
         self.healthcheck_file = Path(
             os.environ.get("WORKER_HEARTBEAT_FILE", "/tmp/bucketows-worker.heartbeat")
         )
+        from open_notebook.database.maintenance import (
+            assert_schema_compatible_for_startup,
+        )
+
+        compat_info = assert_schema_compatible_for_startup(self.backend, environment=os.environ.get("APP_ENV"))
+        if not compat_info["compatibility"]["mutations_allowed"]:
+            raise RuntimeError(
+                "bucketows-worker bloqueado: sistema em manutenção/migração ou schema incompatível "
+                f"({compat_info['compatibility'].get('readiness_reason')})."
+            )
 
     def _touch_healthcheck(self) -> None:
         try:
@@ -213,8 +238,26 @@ class BucketOWSWorker:
             logger.warning("Erro ao consultar estado de backup_lock (falha segura/pausa): {}", exc)
             return True
 
+    def _mutations_blocked_by_maintenance(self) -> bool:
+        """Fail-closed: não reivindica/processa jobs se schema/manutenção bloquear mutações."""
+        if self.backend is None or not hasattr(self.backend, "query"):
+            return False
+        try:
+            from open_notebook.database.maintenance import (
+                evaluate_compatibility,
+                read_system_state,
+            )
+
+            return not bool(
+                evaluate_compatibility(read_system_state(self.backend)).get("mutations_allowed")
+            )
+        except Exception:
+            return True
+
     async def process_one_job(self) -> bool:
         if await asyncio.to_thread(self._is_backup_quiesce_active):
+            return False
+        if await asyncio.to_thread(self._mutations_blocked_by_maintenance):
             return False
         job = await asyncio.to_thread(
             self.queue.claim_next_job,

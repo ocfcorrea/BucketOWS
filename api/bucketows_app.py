@@ -28,8 +28,10 @@ from open_notebook.security.headers import (
 )
 
 
-def _resolve_session_csrf(raw_session_token: str) -> Optional[str]:
-    rt = get_runtime()
+def _resolve_session_csrf(
+    raw_session_token: str, runtime: Optional[BucketOWSRuntime] = None
+) -> Optional[str]:
+    rt = runtime or get_runtime()
     sess = rt.auth.sessions_by_hash.get(
         hash_token(raw_session_token, pepper=rt.auth.session_pepper)
     )
@@ -59,21 +61,32 @@ PUBLIC_V1_PATHS = frozenset(
 )
 
 
-class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
-    """Bloqueia qualquer rota não pública sem sessão válida ou token Bearer bkt_."""
+_MAINTENANCE_SAFE_PATHS = frozenset(
+    {
+        "/api/v1/auth/login",
+        "/api/v1/auth/logout",
+    }
+)
 
-    def __init__(self, app: ASGIApp) -> None:
+
+class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
+    """Bloqueia rotas não públicas sem sessão/token e mutações durante manutenção/migração."""
+
+    def __init__(
+        self, app: ASGIApp, runtime: Optional[BucketOWSRuntime] = None
+    ) -> None:
         super().__init__(app)
+        self._runtime = runtime
+
+    def _runtime_for(self, request: Request) -> BucketOWSRuntime:
+        bound = self._runtime or getattr(request.app.state, "runtime", None)
+        return bound if bound is not None else get_runtime()
 
     async def dispatch(
         self, request: Request, call_next: RequestResponseEndpoint
     ) -> Response:
         path = request.url.path
-        if request.method == "OPTIONS" or path in PUBLIC_V1_PATHS:
-            return await call_next(request)
-
-        # Rotas /api/v1/* validam sessão/token nas dependências + guard global
-        # Rotas legadas /api/* (quando montadas) também exigem sessão ou token válido
+        method = request.method.upper()
         if path in (
             "/api/v1/internal/backup/quiesce",
             "/api/v1/internal/backup/renew",
@@ -88,8 +101,42 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Token de coordenação de backup inválido ou ausente."},
             )
 
+        # Guard de manutenção/migração aplica-se inclusive a rotas públicas mutantes
+        # (bootstrap/recovery), exceto login/logout; GET/HEAD permanecem disponíveis para leitura.
+        if (
+            path.startswith("/api/")
+            and method not in ("GET", "HEAD", "OPTIONS")
+            and path not in _MAINTENANCE_SAFE_PATHS
+        ):
+            try:
+                rt_for_guard = self._runtime_for(request)
+                allowed_mutations = (
+                    rt_for_guard.mutations_allowed()
+                    if rt_for_guard.backend is not None
+                    else True
+                )
+            except Exception:
+                allowed_mutations = False
+            if not allowed_mutations:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": (
+                            "Sistema em manutenção/migração: mutações temporariamente bloqueadas. "
+                            "Consulte /health/ready."
+                        ),
+                        "code": "MAINTENANCE_MODE",
+                    },
+                    headers={"Retry-After": "5"},
+                )
+
+        if method == "OPTIONS" or path in PUBLIC_V1_PATHS:
+            return await call_next(request)
+
+        # Rotas /api/v1/* validam sessão/token nas dependências + guard global
+        # Rotas legadas /api/* (quando montadas) também exigem sessão ou token válido
         if path.startswith("/api/"):
-            rt = get_runtime()
+            rt = self._runtime_for(request)
             cookie = request.cookies.get(SESSION_COOKIE_NAME)
             auth_header = request.headers.get("Authorization", "")
             authenticated = False
@@ -120,9 +167,6 @@ def create_bucketows_app(
     runtime: Optional[BucketOWSRuntime] = None,
     lifespan=None,
 ) -> FastAPI:
-    if runtime is not None:
-        set_runtime(runtime)
-
     app_env = os.environ.get("APP_ENV", "production").strip().lower()
     is_dev = app_env == "development"
 
@@ -136,12 +180,23 @@ def create_bucketows_app(
         redoc_url="/redoc" if is_dev else None,
         openapi_url="/openapi.json" if is_dev else None,
     )
+    if runtime is not None:
+        # Vincula o runtime a ESTA instância FastAPI (middleware, dependências e CSRF),
+        # sem depender apenas do singleton global compartilhado entre apps.
+        application.state.runtime = runtime
+        application.dependency_overrides[get_runtime] = lambda: runtime
+        set_runtime(runtime)
 
-    application.add_middleware(EnforceSessionGuardMiddleware)
+    application.add_middleware(EnforceSessionGuardMiddleware, runtime=runtime)
+    csrf_resolver = (
+        (lambda raw: _resolve_session_csrf(raw, runtime))
+        if runtime is not None
+        else _resolve_session_csrf
+    )
     application.add_middleware(
         CSRFProtectionMiddleware,
         cookie_name=SESSION_COOKIE_NAME,
-        session_csrf_resolver=_resolve_session_csrf,
+        session_csrf_resolver=csrf_resolver,
     )
     application.add_middleware(
         MaxBodySizeMiddleware, max_body_size=get_max_request_body_size_bytes()
@@ -160,5 +215,28 @@ def create_bucketows_app(
     @application.get("/health")
     async def health():
         return {"status": "healthy"}
+
+    @application.get("/health/live")
+    async def health_live():
+        return {"status": "alive", "liveness": "alive"}
+
+    @application.get("/health/ready")
+    async def health_ready(request: Request):
+        bound = getattr(request.app.state, "runtime", None)
+        rt_bound = bound if bound is not None else runtime
+        try:
+            rt_ready = rt_bound if rt_bound is not None else get_runtime()
+            payload = rt_ready.readiness_status()
+        except Exception as exc:
+            payload = {
+                "status": "not_ready",
+                "ready": False,
+                "liveness": "alive",
+                "reason": f"Runtime indisponível: {type(exc).__name__}.",
+            }
+        return JSONResponse(
+            status_code=200 if payload.get("ready") else 503,
+            content=payload,
+        )
 
     return application

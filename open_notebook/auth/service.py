@@ -11,6 +11,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, MutableMapping, Optional, Tuple
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import pyotp
 
@@ -31,7 +32,11 @@ from open_notebook.auth.models import (
     UserSession,
     UserStatus,
 )
-from open_notebook.auth.rbac import PolicyDecisionPoint
+from open_notebook.auth.rbac import (
+    MaintenanceModeError,
+    PolicyDecisionPoint,
+    PolicyRevisionConflictError,
+)
 from open_notebook.database.state_store import PersistentIdentityMap, PersistentModelMap
 from open_notebook.security.audit import AuditLogger
 from open_notebook.security.crypto import SecretCipher, hash_token, verify_token_hash
@@ -1010,100 +1015,177 @@ class AuthService:
         *,
         actor_id: str,
         library_service: Optional[object] = None,
+        expected_policy_revision: Optional[int] = None,
+        required_permission: Optional[str] = None,
     ) -> User:
-        user = self.users.get(target_user_id)
-        if not user:
-            raise KeyError("Usuário não encontrado.")
+        uid_full = target_user_id if ":" in target_user_id else f"user:{target_user_id}"
+        user: Optional[User] = None
 
-        if actor_id != target_user_id:
-            allowed, reason = self.pdp.can_administer_target(
-                actor_id,
-                target_user_id,
-                action="status_change",
-                library_service=library_service,
-                target_is_emergency_admin=user.is_emergency_admin,
-            )
-            if not allowed:
-                self.audit.record(
-                    action="users.status.change",
-                    resource_type="user",
-                    resource_id=target_user_id,
-                    outcome="denied",
-                    actor_id=actor_id,
-                    reason=reason,
-                )
-                raise PermissionError(reason)
-
-        # Invariante unificada: impedir desativação/bloqueio do último superadmin ATIVO
-        target_is_super = self.pdp.is_superadmin(target_user_id)
-        if new_status != UserStatus.ACTIVE and target_is_super and self._backend is not None:
+        if self._backend is not None:
             from open_notebook.database.state_store import (
                 SurrealTransactionError,
                 to_record_id,
             )
 
-            uid_full = target_user_id if ":" in target_user_id else f"user:{target_user_id}"
             tx_sql = "\n".join(
                 [
                     "BEGIN TRANSACTION;",
+                    "LET $policy_state = (SELECT version FROM system_state:policy);",
+                    'IF (($policy_state[0].version ?? 0) != $expected_revision) '
+                    '{ THROW "POLICY_REVISION_CONFLICT"; };',
+                    "LET $maintenance_state = (SELECT state FROM system_state:maintenance);",
+                    'IF (($maintenance_state[0].state ?? "normal") != "normal") '
+                    '{ THROW "MAINTENANCE_MODE"; };',
+                    "UPSERT system_state:policy SET key = 'policy', state = 'normal', "
+                    "version = (version ?? 0) + 1, updated_at = time::now();",
+                    "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
+                    "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
                     "LET $before_super = fn::bucketows_active_superadmin_ids(NONE, NONE);",
                     "LET $after_super = fn::bucketows_active_superadmin_ids(NONE, $uid_text);",
-                    'IF array::len($before_super) > 0 AND array::len($after_super) == 0 '
-                    '{ THROW "LAST_SUPERADMIN"; };',
-                    "UPSERT system_setting:superadmin_guard SET key = 'superadmin_guard', "
-                    "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
-                    "UPDATE $uid SET status = $status;",
+                    'IF $status != "active" AND array::len($before_super) > 0 '
+                    'AND array::len($after_super) == 0 { THROW "LAST_SUPERADMIN"; };',
+                    'IF $status != "active" { UPSERT system_setting:superadmin_guard SET '
+                    "key = 'superadmin_guard', int_value = (int_value ?? 0) + 1, "
+                    "version = (version ?? 0) + 1, updated_at = time::now(); };",
+                    "LET $updated = (UPDATE $uid SET status = $status RETURN AFTER);",
+                    'IF array::len($updated) != 1 { THROW "USER_NOT_FOUND"; };',
                     "COMMIT TRANSACTION;",
-                    'RETURN {status: "updated"};',
+                    "RETURN {status: $updated[0].status, user: $updated[0]};",
                 ]
             )
-            applied = False
+            applied_user: Optional[User] = None
             for attempt in range(4):
+                # Revisão lida ANTES de qualquer leitura/autorização nesta tentativa.
+                revision = (
+                    int(expected_policy_revision)
+                    if attempt == 0 and expected_policy_revision is not None
+                    else self.pdp.current_policy_revision()
+                )
+                if required_permission and not self.pdp.evaluate(
+                    actor_id, required_permission
+                ).allowed:
+                    reason = (
+                        f"Operador não possui permissão '{required_permission}' para alterar status."
+                    )
+                    self.audit.record(
+                        action="users.status.change",
+                        resource_type="user",
+                        resource_id=uid_full,
+                        outcome="denied",
+                        actor_id=actor_id,
+                        reason=reason,
+                    )
+                    raise PermissionError(reason)
+                user = self.users.get(uid_full)
+                if not user:
+                    raise KeyError("Usuário não encontrado.")
+                if actor_id != uid_full:
+                    allowed, reason = self.pdp.can_administer_target(
+                        actor_id,
+                        uid_full,
+                        action="status_change",
+                        library_service=library_service,
+                        target_is_emergency_admin=user.is_emergency_admin,
+                    )
+                    if not allowed:
+                        self.audit.record(
+                            action="users.status.change",
+                            resource_type="user",
+                            resource_id=uid_full,
+                            outcome="denied",
+                            actor_id=actor_id,
+                            reason=reason,
+                        )
+                        raise PermissionError(reason)
                 try:
-                    self._backend.run_transaction(
+                    result = self._backend.run_transaction(
                         tx_sql,
                         {
                             "uid": to_record_id("user", uid_full),
                             "uid_text": uid_full,
                             "status": new_status.value,
+                            "expected_revision": revision,
                         },
                     )
-                    applied = True
+                    payload = result[0] if result and isinstance(result[0], dict) else {}
+                    row = payload.get("user") if isinstance(payload, dict) else None
+                    if isinstance(row, dict):
+                        try:
+                            applied_user = User.model_validate(row)
+                        except Exception:
+                            applied_user = None
+                    if applied_user is None:
+                        refreshed = self.users.get(uid_full)
+                        if refreshed is not None:
+                            applied_user = refreshed
                     break
                 except SurrealTransactionError as exc:
                     if exc.has_marker("LAST_SUPERADMIN"):
                         raise ValueError(
                             "Operação bloqueada: não é permitido desativar o último superadministrador."
                         ) from exc
+                    if exc.has_marker("MAINTENANCE_MODE"):
+                        raise MaintenanceModeError(
+                            "Sistema em manutenção/migração: mutações administrativas bloqueadas."
+                        ) from exc
+                    if exc.has_marker("POLICY_REVISION_CONFLICT"):
+                        if attempt < 3:
+                            continue
+                        raise PolicyRevisionConflictError(
+                            "Política alterada durante atualização de status; reavalie e tente novamente."
+                        ) from exc
+                    if exc.has_marker("USER_NOT_FOUND"):
+                        raise KeyError("Usuário não encontrado.") from exc
                     if exc.has_marker("read or write conflict") or exc.has_marker("can be retried"):
-                        if attempt + 1 < 4:
+                        if attempt < 3:
                             import time
 
                             time.sleep(0.01 * (attempt + 1))
                             continue
                         raise ValueError(
-                            "Operação bloqueada: conflito concorrente ao atualizar superadministrador. Tente novamente."
+                            "Operação bloqueada: conflito concorrente ao atualizar status. Tente novamente."
                         ) from exc
                     raise
-            if not applied:
+            if applied_user is None:
                 raise ValueError(
                     "Operação bloqueada: não foi possível confirmar a atualização de status com segurança."
                 )
-            refreshed = self.users.get(uid_full)
-            if refreshed is not None:
-                user = refreshed
-            else:
-                user.status = new_status
-                self.users[user.id] = user
+            user = applied_user
         else:
-            if new_status != UserStatus.ACTIVE and target_is_super:
+            if required_permission and not self.pdp.evaluate(
+                actor_id, required_permission
+            ).allowed:
+                raise PermissionError(
+                    f"Operador não possui permissão '{required_permission}' para alterar status."
+                )
+            user = self.users.get(uid_full)
+            if not user:
+                raise KeyError("Usuário não encontrado.")
+            if actor_id != uid_full:
+                allowed, reason = self.pdp.can_administer_target(
+                    actor_id,
+                    uid_full,
+                    action="status_change",
+                    library_service=library_service,
+                    target_is_emergency_admin=user.is_emergency_admin,
+                )
+                if not allowed:
+                    self.audit.record(
+                        action="users.status.change",
+                        resource_type="user",
+                        resource_id=uid_full,
+                        outcome="denied",
+                        actor_id=actor_id,
+                        reason=reason,
+                    )
+                    raise PermissionError(reason)
+            if new_status != UserStatus.ACTIVE and self.pdp.is_superadmin(uid_full):
                 active_supers = self.pdp.active_superadmin_user_ids()
-                if target_user_id in active_supers and len(active_supers) <= 1:
+                if uid_full in active_supers and len(active_supers) <= 1:
                     raise ValueError(
                         "Operação bloqueada: não é permitido desativar o último superadministrador."
                     )
-
-            updated_user = self.users.patch(target_user_id, {"status": new_status.value})
+            updated_user = self.users.patch(uid_full, {"status": new_status.value})
             if updated_user is not None:
                 user = updated_user
             else:
@@ -1111,12 +1193,12 @@ class AuthService:
                 self.users[user.id] = user
         if new_status != UserStatus.ACTIVE:
             self.revoke_all_user_sessions(
-                target_user_id, reason=f"status_{new_status.value}", actor_id=actor_id
+                uid_full, reason=f"status_{new_status.value}", actor_id=actor_id
             )
         self.audit.record(
             action="users.status.change",
             resource_type="user",
-            resource_id=target_user_id,
+            resource_id=uid_full,
             outcome="success",
             actor_id=actor_id,
             details={"new_status": new_status.value},
@@ -1476,6 +1558,32 @@ class AuthService:
         )
         return user, raw_token, session
 
+    @staticmethod
+    def _append_policy_outbox(
+        stmts: List[str],
+        params: Dict[str, Any],
+        *,
+        action: str,
+        resource_type: str,
+        resource_id: str,
+        actor_id: str,
+        details: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Anexa evento de auditoria na outbox à MESMA transação da mutação administrativa."""
+        from open_notebook.security.audit import AuditLogger
+
+        outbox_sql, extra = AuditLogger.build_outbox_upsert(
+            outbox_id=uuid4().hex,
+            action=action,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            outcome="success",
+            actor_id=actor_id,
+            details=details or {},
+        )
+        stmts.append(outbox_sql)
+        params.update(extra)
+
     def create_service_token(
         self,
         *,
@@ -1485,6 +1593,7 @@ class AuthService:
         created_by: str,
         expires_days: int = 90,
         library_service: Optional[object] = None,
+        expected_policy_revision: Optional[int] = None,
     ) -> Tuple[ServiceAccount, str, ApiToken]:
         creator = self.users.get(created_by)
         if not creator or creator.status != UserStatus.ACTIVE:
@@ -1541,7 +1650,6 @@ class AuthService:
             library_ids=clean_libs,
             created_by=created_by,
         )
-        self.service_accounts[svc.id] = svc
         raw = f"bkt_{secrets.token_urlsafe(36)}"
         t_hash = hash_token(raw, pepper=self.session_pepper)
         tok = ApiToken(
@@ -1552,15 +1660,45 @@ class AuthService:
             scopes=set(scopes),
             expires_at=datetime.now(timezone.utc) + timedelta(days=expires_days),
         )
-        self.api_tokens_by_hash[t_hash] = tok
-        self.audit.record(
-            action="integrations.api_token.create",
-            resource_type="service_account",
-            resource_id=svc.id,
-            outcome="success",
-            actor_id=created_by,
-            details={"scopes": sorted(scopes), "library_ids": sorted(clean_libs)},
-        )
+        details = {"scopes": sorted(scopes), "library_ids": sorted(clean_libs)}
+        if self._backend is not None:
+            from open_notebook.database.state_store import (
+                _prepare_payload,
+                to_record_id,
+            )
+
+            stmts = ["BEGIN TRANSACTION;"]
+            params: Dict[str, Any] = {
+                "srid": to_record_id("service_account", svc.id),
+                "sdata": _prepare_payload("service_account", svc.model_dump(mode="python")),
+                "trid": to_record_id("api_token", tok.id),
+                "tdata": _prepare_payload("api_token", tok.model_dump(mode="python")),
+            }
+            self.pdp._append_policy_guard(stmts, params, expected_policy_revision)
+            stmts.append("UPSERT $srid CONTENT $sdata;")
+            stmts.append("UPSERT $trid CONTENT $tdata;")
+            self._append_policy_outbox(
+                stmts,
+                params,
+                action="integrations.api_token.create",
+                resource_type="service_account",
+                resource_id=svc.id,
+                actor_id=created_by,
+                details=details,
+            )
+            stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+            self.pdp._execute_policy_transaction("\n".join(stmts), params)
+        else:
+            self.service_accounts[svc.id] = svc
+            self.api_tokens_by_hash[t_hash] = tok
+            self.audit.record(
+                action="integrations.api_token.create",
+                resource_type="service_account",
+                resource_id=svc.id,
+                outcome="success",
+                actor_id=created_by,
+                details=details,
+            )
         return svc, raw, tok
 
     def update_service_account(
@@ -1572,6 +1710,7 @@ class AuthService:
         scopes: Optional[set[str]] = None,
         active: Optional[bool] = None,
         library_service: Optional[object] = None,
+        expected_policy_revision: Optional[int] = None,
     ) -> ServiceAccount:
         svc = self.service_accounts.get(service_account_id)
         if not svc:
@@ -1676,37 +1815,57 @@ class AuthService:
             srid = to_record_id("service_account", updated_svc.id)
             sdata = _prepare_payload("service_account", updated_svc.model_dump(mode="python"))
             params: Dict[str, Any] = {"srid": srid, "sdata": sdata}
-            stmts = ["BEGIN TRANSACTION;", "UPSERT $srid CONTENT $sdata;"]
+            stmts = ["BEGIN TRANSACTION;"]
+            self.pdp._append_policy_guard(stmts, params, expected_policy_revision)
+            stmts.append("UPSERT $srid CONTENT $sdata;")
             for idx, utok in enumerate(updated_tokens):
                 trid_key = f"trid_{idx}"
                 tdata_key = f"tdata_{idx}"
                 params[trid_key] = to_record_id("api_token", utok.id)
                 params[tdata_key] = _prepare_payload("api_token", utok.model_dump(mode="python"))
                 stmts.append(f"UPSERT ${trid_key} CONTENT ${tdata_key};")
-            stmts.append("COMMIT TRANSACTION;")
-            self._backend.query_with_retry("\n".join(stmts), params)
+            if will_deactivate:
+                self._append_policy_outbox(
+                    stmts,
+                    params,
+                    action="integrations.service_account.revoke",
+                    resource_type="service_account",
+                    resource_id=service_account_id,
+                    actor_id=actor_id,
+                    details={"revoked_tokens": revoked_count},
+                )
+            self._append_policy_outbox(
+                stmts,
+                params,
+                action="integrations.service_account.update",
+                resource_type="service_account",
+                resource_id=updated_svc.id,
+                actor_id=actor_id,
+                details={"library_ids": sorted(updated_svc.library_ids), "active": updated_svc.active},
+            )
+            stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+            self.pdp._execute_policy_transaction("\n".join(stmts), params)
         else:
             for utok in updated_tokens:
                 self.api_tokens_by_hash[utok.token_hash] = utok
             self.service_accounts[updated_svc.id] = updated_svc
-
-        if will_deactivate:
+            if will_deactivate:
+                self.audit.record(
+                    action="integrations.service_account.revoke",
+                    resource_type="service_account",
+                    resource_id=service_account_id,
+                    outcome="success",
+                    actor_id=actor_id,
+                    details={"revoked_tokens": revoked_count},
+                )
             self.audit.record(
-                action="integrations.service_account.revoke",
+                action="integrations.service_account.update",
                 resource_type="service_account",
-                resource_id=service_account_id,
+                resource_id=updated_svc.id,
                 outcome="success",
                 actor_id=actor_id,
-                details={"revoked_tokens": revoked_count},
+                details={"library_ids": sorted(updated_svc.library_ids), "active": updated_svc.active},
             )
-        self.audit.record(
-            action="integrations.service_account.update",
-            resource_type="service_account",
-            resource_id=updated_svc.id,
-            outcome="success",
-            actor_id=actor_id,
-            details={"library_ids": sorted(updated_svc.library_ids), "active": updated_svc.active},
-        )
         return updated_svc
 
     def revoke_api_token(self, token_id: str, *, actor_id: str) -> ApiToken:
@@ -1729,7 +1888,13 @@ class AuthService:
                 return revoked_tok
         raise KeyError("Token de API não encontrado.")
 
-    def revoke_service_account(self, service_account_id: str, *, actor_id: str) -> int:
+    def revoke_service_account(
+        self,
+        service_account_id: str,
+        *,
+        actor_id: str,
+        expected_policy_revision: Optional[int] = None,
+    ) -> int:
         if not self.pdp.is_superadmin(actor_id) and not self.pdp.evaluate(
             actor_id, PermissionCatalog.API_TOKENS_REVOKE
         ).allowed:
@@ -1737,22 +1902,55 @@ class AuthService:
         svc = self.service_accounts.get(service_account_id)
         if not svc:
             raise KeyError("Conta de serviço não encontrada.")
-        svc.active = False
-        self.service_accounts[svc.id] = svc
+        updated_svc = svc.model_copy(update={"active": False})
         revoked_tokens = 0
-        for t_hash, tok in list(self.api_tokens_by_hash.items()):
+        updated_tokens: list[ApiToken] = []
+        for tok in list(self.api_tokens_by_hash.values()):
             if tok.service_account_id == service_account_id and not tok.revoked:
-                tok.revoked = True
-                self.api_tokens_by_hash[t_hash] = tok
+                updated_tokens.append(tok.model_copy(update={"revoked": True}))
                 revoked_tokens += 1
-        self.audit.record(
-            action="integrations.service_account.revoke",
-            resource_type="service_account",
-            resource_id=service_account_id,
-            outcome="success",
-            actor_id=actor_id,
-            details={"revoked_tokens": revoked_tokens},
-        )
+        if self._backend is not None:
+            from open_notebook.database.state_store import (
+                _prepare_payload,
+                to_record_id,
+            )
+
+            stmts = ["BEGIN TRANSACTION;"]
+            params: Dict[str, Any] = {
+                "srid": to_record_id("service_account", updated_svc.id),
+                "sdata": _prepare_payload("service_account", updated_svc.model_dump(mode="python")),
+            }
+            self.pdp._append_policy_guard(stmts, params, expected_policy_revision)
+            stmts.append("UPSERT $srid CONTENT $sdata;")
+            for idx, utok in enumerate(updated_tokens):
+                trid_key = f"trid_{idx}"
+                tdata_key = f"tdata_{idx}"
+                params[trid_key] = to_record_id("api_token", utok.id)
+                params[tdata_key] = _prepare_payload("api_token", utok.model_dump(mode="python"))
+                stmts.append(f"UPSERT ${trid_key} CONTENT ${tdata_key};")
+            self._append_policy_outbox(
+                stmts,
+                params,
+                action="integrations.service_account.revoke",
+                resource_type="service_account",
+                resource_id=service_account_id,
+                actor_id=actor_id,
+                details={"revoked_tokens": revoked_tokens},
+            )
+            stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+            self.pdp._execute_policy_transaction("\n".join(stmts), params)
+        else:
+            self.service_accounts[updated_svc.id] = updated_svc
+            for utok in updated_tokens:
+                self.api_tokens_by_hash[utok.token_hash] = utok
+            self.audit.record(
+                action="integrations.service_account.revoke",
+                resource_type="service_account",
+                resource_id=service_account_id,
+                outcome="success",
+                actor_id=actor_id,
+                details={"revoked_tokens": revoked_tokens},
+            )
         return revoked_tokens
 
     def authenticate_api_token(self, raw_token: str) -> Tuple[ServiceAccount, ApiToken]:

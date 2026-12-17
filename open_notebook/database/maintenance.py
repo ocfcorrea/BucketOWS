@@ -1,0 +1,461 @@
+"""Coordenação persistente de manutenção, compatibilidade de schema e downgrade seguro (P0.4).
+
+Todas as transições críticas usam linhas compartilhadas em ``system_state`` (política,
+manutenção e migração) para que mutações administrativas concorrentes sejam serializadas
+pelo próprio SurrealDB. Mutações administrativas verificam ``state == 'normal'`` e a
+revisão de política dentro da mesma transação; a transição de manutenção incrementa a
+mesma revisão, impedindo commits após o bloqueio.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+from open_notebook.database.async_migrate import (
+    MAX_SUPPORTED_SCHEMA_VERSION,
+    MIN_SUPPORTED_SCHEMA_VERSION,
+)
+from open_notebook.database.state_store import SurrealBackend, SurrealTransactionError
+
+
+class MaintenanceError(RuntimeError):
+    """Falha ou estado inválido em operações de manutenção/transição."""
+
+
+class MaintenanceStateConflict(MaintenanceError):
+    """Transição de manutenção conflicts com o estado operacional atual."""
+
+
+class DowngradeBlockedError(MaintenanceError):
+    """Downgrade recusado por pendências de outbox, cadeia ou estado inválido."""
+
+
+class SchemaIncompatibilityError(RuntimeError):
+    """Schema persistido incompatível com o runtime atual."""
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
+def _sql_str(value: Optional[str]) -> str:
+    return "'" + str(value or "").replace("\\", "\\\\").replace("'", "\\'")[:500] + "'"
+
+
+def _is_conflict(exc: Exception) -> bool:
+    low = str(exc).lower()
+    return any(
+        token in low
+        for token in ("read or write conflict", "can be retried", "transaction conflict")
+    )
+
+
+def _run_tx_with_conflict_retry(
+    backend: SurrealBackend,
+    sql: str,
+    params: Optional[Dict[str, Any]] = None,
+    *,
+    max_attempts: int = 5,
+) -> Any:
+    last_exc: Optional[Exception] = None
+    for attempt in range(max(1, max_attempts)):
+        try:
+            return backend.run_transaction(sql, params or {})
+        except SurrealTransactionError as exc:
+            last_exc = exc
+            if _is_conflict(exc) and attempt + 1 < max_attempts:
+                time.sleep(0.03 * (attempt + 1))
+                continue
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if _is_conflict(exc) and attempt + 1 < max_attempts:
+                time.sleep(0.03 * (attempt + 1))
+                continue
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
+def _latest_version(backend: SurrealBackend) -> int:
+    rows = backend.query("SELECT version FROM _sbl_migrations ORDER BY version DESC LIMIT 1;")
+    if not rows or not isinstance(rows[0], dict):
+        return 0
+    try:
+        return int(rows[0].get("version") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def read_system_state(backend: SurrealBackend) -> Dict[str, Any]:
+    """Lê versão de schema e estado operacional persistido (fail-closed em erro)."""
+    schema_version = _latest_version(backend)
+    state_rows = backend.query("SELECT * FROM system_state;")
+    by_key: Dict[str, Dict[str, Any]] = {}
+    for row in state_rows or []:
+        if isinstance(row, dict):
+            key = str(row.get("key") or str(row.get("id") or "").split(":", 1)[-1])
+            by_key[key] = row
+    maintenance = by_key.get("maintenance") or {
+        "key": "maintenance",
+        "state": "normal" if schema_version < MIN_SUPPORTED_SCHEMA_VERSION else "unknown",
+        "schema_version": schema_version,
+    }
+    migration = by_key.get("migration") or {
+        "key": "migration",
+        "state": "idle",
+        "schema_version": schema_version,
+    }
+    policy = by_key.get("policy") or {"key": "policy", "version": 0}
+    return {
+        "schema_version": schema_version,
+        "min_supported_schema": MIN_SUPPORTED_SCHEMA_VERSION,
+        "max_supported_schema": MAX_SUPPORTED_SCHEMA_VERSION,
+        "maintenance": maintenance,
+        "migration": migration,
+        "policy_revision": int(policy.get("version") or 0),
+        "maintenance_state": str(maintenance.get("state") or "unknown"),
+        "migration_state": str(migration.get("state") or "idle"),
+    }
+
+
+def evaluate_compatibility(
+    state: Dict[str, Any],
+    *,
+    min_supported: int = MIN_SUPPORTED_SCHEMA_VERSION,
+    max_supported: int = MAX_SUPPORTED_SCHEMA_VERSION,
+) -> Dict[str, Any]:
+    schema_version = int(state.get("schema_version") or 0)
+    maint_state = str(state.get("maintenance_state") or "unknown")
+    mig_state = str(state.get("migration_state") or "idle")
+    if schema_version < min_supported:
+        compatible = False
+        reason = (
+            f"Schema {schema_version} abaixo do mínimo suportado ({min_supported}). "
+            "Aplique as migrations com a imagem compatível antes de iniciar o runtime."
+        )
+    elif schema_version > max_supported:
+        compatible = False
+        reason = (
+            f"Schema {schema_version} acima do máximo suportado ({max_supported}). "
+            "Use a imagem compatível ou execute o procedimento de downgrade seguro."
+        )
+    else:
+        compatible = True
+        reason = None
+    mutations_allowed = (
+        compatible
+        and maint_state == "normal"
+        and mig_state not in ("migrating", "recovery_required")
+    )
+    read_available = compatible and maint_state != "recovery_required"
+    if not compatible:
+        readiness_reason = reason
+    elif maint_state == "recovery_required" or mig_state == "recovery_required":
+        readiness_reason = "Recuperação de migration/manutenção necessária (recovery_required)."
+    elif maint_state == "draining":
+        readiness_reason = "Drenagem de operações em andamento (draining)."
+    elif maint_state in ("maintenance", "migrating") or mig_state == "migrating":
+        readiness_reason = "Sistema em manutenção/migração; mutações bloqueadas."
+    else:
+        readiness_reason = None
+    return {
+        "schema_version": schema_version,
+        "min_supported_schema": min_supported,
+        "max_supported_schema": max_supported,
+        "schema_compatible": compatible,
+        "maintenance_state": maint_state,
+        "migration_state": mig_state,
+        "mutations_allowed": mutations_allowed,
+        "read_available": read_available,
+        "ready": compatible and mutations_allowed,
+        "readiness_reason": readiness_reason,
+    }
+
+
+def assert_schema_compatible_for_startup(
+    backend: SurrealBackend, *, environment: Optional[str] = None
+) -> Dict[str, Any]:
+    """Valida compatibilidade schema/runtime no startup (fail-closed)."""
+    state = read_system_state(backend)
+    compat = evaluate_compatibility(state)
+    if not compat["schema_compatible"]:
+        raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
+    # Em produção, schema 38 exige tabela de controle e estado conhecido; em ambiente de teste
+    # também falhamos fechado se o estado persistido estiver ausente/desconhecido.
+    if state.get("schema_version", 0) >= MIN_SUPPORTED_SCHEMA_VERSION:
+        if state.get("maintenance_state") not in (
+            "normal",
+            "draining",
+            "maintenance",
+            "migrating",
+            "recovery_required",
+        ):
+            raise SchemaIncompatibilityError(
+                "Estado operacional persistido ausente ou inválido em system_state:maintenance."
+            )
+    return {"state": state, "compatibility": compat}
+
+
+def _enter_transition(backend: SurrealBackend, target_state: str, reason: str) -> Dict[str, Any]:
+    sql = """
+BEGIN TRANSACTION;
+LET $m = (SELECT state FROM system_state:maintenance);
+LET $current_state = ($m[0].state ?? 'unknown');
+IF $current_state == 'recovery_required' { THROW "MAINTENANCE_RECOVERY_REQUIRED"; };
+UPSERT system_state:maintenance SET key = 'maintenance', state = $target_state, details = { reason: $reason }, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN { state: $target_state };
+"""
+    try:
+        _run_tx_with_conflict_retry(
+            backend,
+            sql,
+            {"target_state": target_state, "reason": reason},
+        )
+    except SurrealTransactionError as exc:
+        if exc.has_marker("MAINTENANCE_RECOVERY_REQUIRED"):
+            raise MaintenanceStateConflict(
+                "Sistema está em recovery_required; execute roll-forward/recovery antes de nova transição."
+            ) from exc
+        raise
+    return read_system_state(backend)
+
+
+def _mark_recovery(backend: SurrealBackend, reason: str) -> None:
+    sql = """
+BEGIN TRANSACTION;
+UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', schema_version = $schema_version, details = { reason: $reason }, updated_at = time::now(), last_error = $reason, version = (version ?? 0) + 1;
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'recovery_required', schema_version = $schema_version, details = { reason: $reason }, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN { status: 'recovery_required' };
+"""
+    try:
+        version = _latest_version(backend)
+        _run_tx_with_conflict_retry(
+            backend, sql, {"schema_version": version, "reason": reason[:500]}
+        )
+    except Exception:
+        # Se a transação principal falhou porque a própria tabela foi removida/rollback,
+        # preserva a exceção original para o chamador.
+        pass
+
+
+def enter_maintenance(backend: SurrealBackend, *, reason: str = "maintenance") -> Dict[str, Any]:
+    """Bloqueia novas mutações (draining) incrementando a revisão de política atomicamente."""
+    state = read_system_state(backend)
+    compat = evaluate_compatibility(state)
+    if not compat["schema_compatible"]:
+        raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
+    if state["maintenance_state"] in ("draining", "maintenance"):
+        return state
+    if state["maintenance_state"] in ("migrating", "recovery_required"):
+        raise MaintenanceStateConflict(
+            f"Estado operacional atual não permite entrar em manutenção: {state['maintenance_state']}."
+        )
+    return _enter_transition(backend, "draining", reason)
+
+
+def enter_full_maintenance(
+    backend: SurrealBackend,
+    *,
+    reason: str = "maintenance",
+    timeout_seconds: float = 60.0,
+) -> Dict[str, Any]:
+    """Transita normal -> draining -> maintenance drenando a outbox de forma verificável."""
+    enter_maintenance(backend, reason=reason)
+    drain_outbox_for_maintenance(backend, timeout_seconds=timeout_seconds)
+    return _enter_transition(backend, "maintenance", reason)
+
+
+def leave_maintenance(backend: SurrealBackend, *, reason: str = "normal") -> Dict[str, Any]:
+    """Retorna de draining/maintenance para normal; nunca ignora recovery_required."""
+    state = read_system_state(backend)
+    if state["maintenance_state"] == "recovery_required" or state["migration_state"] == "recovery_required":
+        raise MaintenanceStateConflict(
+            "Estado recovery_required exige roll-forward/recovery antes de sair da manutenção."
+        )
+    if state["maintenance_state"] == "migrating":
+        raise MaintenanceStateConflict(
+            "Sistema em migração; conclua a migração/roll-forward antes de sair da manutenção."
+        )
+    compat = evaluate_compatibility(state)
+    if not compat["schema_compatible"]:
+        raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
+    if state["maintenance_state"] == "normal":
+        return state
+    return _enter_transition(backend, "normal", reason)
+
+
+def drain_outbox_for_maintenance(
+    backend: SurrealBackend,
+    *,
+    batch_limit: int = 200,
+    timeout_seconds: float = 60.0,
+    owner: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Drena a outbox de forma síncrona durante manutenção; lança se restar pendência."""
+    from open_notebook.security.audit import AuditLogger
+
+    audit = AuditLogger(backend=backend)
+    owner = owner or f"maintenance:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+    deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+    while True:
+        status = audit.outbox_status()
+        if not status.get("available"):
+            raise DowngradeBlockedError(
+                f"Outbox indisponível durante manutenção: {status.get('error') or 'erro desconhecido'}"
+            )
+        pending = int(status.get("pending_count") or 0)
+        if pending == 0:
+            return status
+        if time.monotonic() > deadline:
+            raise DowngradeBlockedError(
+                f"ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX: timeout drenando {pending} pendência(s)."
+            )
+        processed = audit.drain_outbox(limit=batch_limit, owner=owner)
+        if processed == 0:
+            remaining = audit.outbox_status()
+            raise DowngradeBlockedError(
+                "ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX: "
+                f"{remaining.get('pending_count', pending)} pendência(s) não publicável(is) "
+                f"(falhas={remaining.get('failed_pending_count')})."
+            )
+
+
+def verify_chain_for_maintenance(backend: SurrealBackend) -> Dict[str, Any]:
+    from open_notebook.security.audit import AuditLogger
+
+    audit = AuditLogger(backend=backend)
+    result = audit.verify_chain_full(persist_manual=False)
+    if not result.get("valid"):
+        raise DowngradeBlockedError(
+            "Downgrade bloqueado: cadeia de auditoria violada/inconsistente durante verificação."
+        )
+    status = audit.outbox_status()
+    if not status.get("available") or int(status.get("pending_count") or 0) != 0:
+        raise DowngradeBlockedError(
+            "ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX: surgiram pendências durante a verificação."
+        )
+    return result
+
+
+def _atomic_downgrade(
+    backend: SurrealBackend,
+    *,
+    current_version: int,
+    target_version: int,
+    down_sql: str,
+) -> None:
+    body = down_sql.strip()
+    if not body.endswith(";"):
+        body += ";"
+    # O down SQL contém suas próprias guardas (outbox/manutenção) e remoção de estruturas
+    # exclusivas da versão alvo; o marcador de versão é removido na MESMA transação.
+    sql = f"""
+BEGIN TRANSACTION;
+LET $current_version = (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1);
+IF (($current_version[0] ?? 0) != {current_version}) {{ THROW "DOWNGRADE_VERSION_CONFLICT"; }};
+{body}
+DELETE _sbl_migrations:{current_version};
+COMMIT TRANSACTION;
+RETURN {{ status: 'downgraded', target_version: {target_version} }};
+"""
+    try:
+        _run_tx_with_conflict_retry(backend, sql)
+    except SurrealTransactionError as exc:
+        if exc.has_marker("ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX"):
+            raise DowngradeBlockedError(
+                "ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX: pendências surgiram na transação de downgrade."
+            ) from exc
+        if exc.has_marker("DOWNGRADE_VERSION_CONFLICT"):
+            raise DowngradeBlockedError(
+                "Versão de schema alterada concorrentemente durante downgrade."
+            ) from exc
+        raise DowngradeBlockedError(f"Falha na transação de downgrade: {exc}") from exc
+
+
+def perform_guarded_schema_downgrade(
+    backend: SurrealBackend,
+    *,
+    current_version: int,
+    target_version: int,
+    down_sql: str,
+    timeout_seconds: float = 60.0,
+) -> Dict[str, Any]:
+    """Realiza downgrade de schema suportado (38 -> 37) sob manutenção/outbox/chain guards."""
+    if current_version != 38 or target_version != 37:
+        raise DowngradeBlockedError(
+            "Downgrade suportado apenas 38 -> 37. Para versões anteriores use roll-forward ou "
+            "restauração explícita de backup compatível."
+        )
+    actual_version = _latest_version(backend)
+    if actual_version != current_version:
+        raise DowngradeBlockedError(
+            f"Versão real {actual_version} diverge da esperada {current_version}."
+        )
+    state = read_system_state(backend)
+    compat = evaluate_compatibility(state)
+    if not compat["schema_compatible"]:
+        raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
+    if state["maintenance_state"] not in ("normal", "draining", "maintenance"):
+        raise MaintenanceStateConflict(
+            f"Downgrade exige manutenção controlada; estado atual: {state['maintenance_state']}."
+        )
+    try:
+        enter_maintenance(backend, reason=f"downgrade_{current_version}_to_{target_version}")
+        drain_outbox_for_maintenance(backend, timeout_seconds=timeout_seconds)
+        verify_chain_for_maintenance(backend)
+        _run_tx_with_conflict_retry(
+            backend,
+            """
+BEGIN TRANSACTION;
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'migrating', details = { reason: 'downgrade' }, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN { state: 'migrating' };
+""",
+        )
+        _atomic_downgrade(
+            backend,
+            current_version=current_version,
+            target_version=target_version,
+            down_sql=down_sql,
+        )
+    except DowngradeBlockedError as exc:
+        _mark_recovery(backend, str(exc))
+        raise
+    except MaintenanceStateConflict:
+        raise
+    except Exception as exc:
+        _mark_recovery(backend, f"downgrade_failed: {exc}")
+        raise DowngradeBlockedError(f"Falha durante downgrade: {exc}") from exc
+
+    downgraded_version = _latest_version(backend)
+    if downgraded_version != target_version:
+        raise DowngradeBlockedError(
+            f"Downgrade confirmou versão inesperada {downgraded_version} (esperado {target_version})."
+        )
+    # Verificação pós-downgrade (v37): campos essenciais devem continuar existindo.
+    try:
+        user_group_fields = backend.query("INFO FOR TABLE user_group;")
+        audit_fields = backend.query("INFO FOR TABLE audit_outbox;")
+        if not user_group_fields or not audit_fields:
+            raise DowngradeBlockedError("Invariantes pós-downgrade ausentes.")
+    except DowngradeBlockedError:
+        raise
+    except Exception as exc:
+        raise DowngradeBlockedError(f"Falha na verificação pós-downgrade: {exc}") from exc
+    return {
+        "downgraded": True,
+        "from_version": current_version,
+        "to_version": target_version,
+        "completed_at": _now_iso(),
+        "outbox_drained": True,
+    }

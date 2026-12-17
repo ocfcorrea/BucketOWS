@@ -1,0 +1,13 @@
+-- Rollback Migration 38 -> 37 (executado pelo transicionador de manutenção com transação explícita).
+-- Nunca remove trilha de auditoria, outbox ou dados de usuários/grupos; exige manutenção ativa
+-- e ausência de pendências na outbox. Remove apenas a tabela de controle system_state.
+LET $pending = (SELECT id FROM audit_outbox WHERE processed_at = NONE LIMIT 1);
+IF array::len($pending) > 0 {
+    THROW "ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX";
+};
+LET $maint = (SELECT state FROM system_state:maintenance);
+LET $state = ($maint[0].state ?? 'normal');
+IF $state != 'draining' AND $state != 'maintenance' AND $state != 'migrating' {
+    THROW "ROLLBACK_38_REQUIRES_MAINTENANCE_GUARD";
+};
+REMOVE TABLE IF EXISTS system_state;

@@ -68,6 +68,14 @@ class GroupMembersConflictError(GroupConflictError):
     """Membros persistidos do grupo divergem do conjunto esperado."""
 
 
+class PolicyRevisionConflictError(RuntimeError):
+    """Revisão de política mudou entre a autorização e o commit (reautorização obrigatória)."""
+
+
+class MaintenanceModeError(RuntimeError):
+    """Mutações bloqueadas pelo estado operacional persistido (manutenção/migração)."""
+
+
 def _canonical_group_id(value: str) -> str:
     return value if ":" in value else f"user_group:{value}"
 
@@ -357,14 +365,18 @@ class PolicyDecisionPoint:
         )
 
     def _is_active_user(self, user_id: str) -> bool:
-        """True apenas quando o usuário é conhecido e está ACTIVE (fail-closed se lookup presente)."""
+        """True apenas quando o usuário é conhecido e está ACTIVE (fail-closed se lookup presente).
+
+        Compara pelo conjunto canônico de IDs ativos (normalizados como ``user:<id>``) para
+        cobrir também IDs numéricos escapados pelo SDK/SurrealDB sem depender do tipo do
+        identificador na consulta pontual.
+        """
         if self._users_lookup is None:
             return True
-        u = self._users_lookup.get(user_id)
-        if u is None:
-            return False
-        status = getattr(u, "status", None)
-        return getattr(status, "value", status) == "active"
+        active = self._active_user_ids()
+        if active is None:
+            return True
+        return user_id in active
 
     def _active_user_ids(self) -> Optional[Set[str]]:
         """Carrega uma única vez os IDs de usuários ativos (None quando não há lookup)."""
@@ -423,13 +435,68 @@ class PolicyDecisionPoint:
             return candidates
         return candidates & active_ids
 
+    def current_policy_revision(self) -> int:
+        """Lê a revisão persistente de política (incrementada em toda mutação de autorização)."""
+        if self._backend is None:
+            return 0
+        rows = self._backend.query("SELECT version FROM system_state:policy LIMIT 1;")
+        if rows and isinstance(rows[0], dict):
+            try:
+                return int(rows[0].get("version") or 0)
+            except (TypeError, ValueError):
+                return 0
+        return 0
+
+    def _append_policy_guard(
+        self,
+        stmts: List[str],
+        params: Dict[str, Any],
+        expected_policy_revision: Optional[int],
+    ) -> None:
+        """Inclui na transação a checagem de revisão de política e de manutenção + bump."""
+        if expected_policy_revision is not None:
+            stmts.append("LET $policy_state = (SELECT version FROM system_state:policy);")
+            stmts.append(
+                'IF (($policy_state[0].version ?? 0) != $expected_policy_revision) '
+                '{ THROW "POLICY_REVISION_CONFLICT"; };'
+            )
+            params["expected_policy_revision"] = int(expected_policy_revision)
+        stmts.append("LET $maintenance_state = (SELECT state FROM system_state:maintenance);")
+        stmts.append(
+            'IF (($maintenance_state[0].state ?? "normal") != "normal") '
+            '{ THROW "MAINTENANCE_MODE"; };'
+        )
+        stmts.append(
+            "UPSERT system_state:policy SET key = 'policy', state = 'normal', "
+            "version = (version ?? 0) + 1, updated_at = time::now();"
+        )
+
+    def _execute_policy_transaction(
+        self, sql: str, params: Dict[str, Any], *, max_attempts: int = 4
+    ) -> List[Any]:
+        from open_notebook.database.state_store import SurrealTransactionError
+
+        try:
+            return self._run_conditional_transaction(sql, params, max_attempts=max_attempts)
+        except SurrealTransactionError as exc:
+            if exc.has_marker("POLICY_REVISION_CONFLICT"):
+                raise PolicyRevisionConflictError(
+                    "A política de autorização mudou durante a operação; reavalie as permissões."
+                ) from exc
+            if exc.has_marker("MAINTENANCE_MODE"):
+                raise MaintenanceModeError(
+                    "Sistema em manutenção/migração: mutações administrativas bloqueadas."
+                ) from exc
+            raise
+
     def _run_conditional_transaction(
         self, sql: str, params: Dict[str, Any], *, max_attempts: int = 4
     ) -> List[Any]:
         """Executa transação condicional com retentativa apenas em conflito otimista do banco.
 
-        Todo o predicado (versão, membros, invariante de superadmin) é reavaliado pelo SurrealDB
-        dentro de cada tentativa; nenhuma decisão Python obsoleta é reaproveitada para gravar.
+        Todo o predicado (versão, membros, invariante de superadmin, revisão de política) é
+        reavaliado pelo SurrealDB dentro de cada tentativa; nenhuma decisão Python obsoleta é
+        reaproveitada para gravar.
         """
         from open_notebook.database.state_store import SurrealTransactionError
 
@@ -451,7 +518,14 @@ class PolicyDecisionPoint:
                 time.sleep(0.01 * (attempt + 1))
         raise GroupConflictError("Conflito concorrente ao gravar no banco de dados. Tente novamente.")
 
-    def add_role(self, role: Role, actor_permissions: Optional[Set[str]] = None) -> Role:
+    def add_role(
+        self,
+        role: Role,
+        actor_permissions: Optional[Set[str]] = None,
+        *,
+        expected_policy_revision: Optional[int] = None,
+        audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
+    ) -> Role:
         unknown = role.permissions - P.all_permissions()
         if unknown:
             raise ValueError(f"Permissões desconhecidas no papel: {sorted(unknown)}")
@@ -461,10 +535,45 @@ class PolicyDecisionPoint:
             raise PermissionError(
                 "Não é permitido criar papel com permissões superiores às do operador."
             )
-        self.roles[role.id] = role
+        if self._backend is None:
+            self.roles[role.id] = role
+            return role
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            _prepare_payload,
+            to_record_id,
+        )
+
+        stmts = ["BEGIN TRANSACTION;"]
+        params: Dict[str, Any] = {
+            "rid": to_record_id("role", role.id),
+            "data": _prepare_payload("role", role.model_dump(mode="python")),
+        }
+        self._append_policy_guard(stmts, params, expected_policy_revision)
+        stmts.append("UPSERT $rid CONTENT $data;")
+        if audit_outbox is not None:
+            from open_notebook.security.audit import AuditLogger
+
+            outbox_id, outbox_kwargs = audit_outbox
+            sql, extra = AuditLogger.build_outbox_upsert(outbox_id=outbox_id, **outbox_kwargs)
+            stmts.append(sql)
+            params.update(extra)
+        stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+        try:
+            self._execute_policy_transaction("\n".join(stmts), params)
+        except SurrealTransactionError:
+            raise
         return role
 
-    def duplicate_role(self, source_role_id: str, new_id: str, new_name: str, created_by: str) -> Role:
+    def duplicate_role(
+        self,
+        source_role_id: str,
+        new_id: str,
+        new_name: str,
+        created_by: str,
+        *,
+        expected_policy_revision: Optional[int] = None,
+    ) -> Role:
         src = self.roles.get(source_role_id)
         if not src:
             raise KeyError(f"Papel de origem '{source_role_id}' não encontrado.")
@@ -478,7 +587,19 @@ class PolicyDecisionPoint:
             applicable_scopes=set(src.applicable_scopes),
             created_by=created_by,
         )
-        self.roles[clone.id] = clone
+        if self._backend is None:
+            self.roles[clone.id] = clone
+            return clone
+        from open_notebook.database.state_store import _prepare_payload, to_record_id
+
+        stmts = ["BEGIN TRANSACTION;"]
+        params: Dict[str, Any] = {
+            "rid": to_record_id("role", clone.id),
+            "data": _prepare_payload("role", clone.model_dump(mode="python")),
+        }
+        self._append_policy_guard(stmts, params, expected_policy_revision)
+        stmts.extend(["UPSERT $rid CONTENT $data;", "COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+        self._execute_policy_transaction("\n".join(stmts), params)
         return clone
 
     def assign_role(
@@ -489,6 +610,8 @@ class PolicyDecisionPoint:
         actor_permissions: Optional[Set[str]] = None,
         actor_id: Optional[str] = None,
         target_is_privileged: bool = False,
+        expected_policy_revision: Optional[int] = None,
+        audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
     ) -> RoleAssignment:
         role = self.roles.get(assignment.role_id)
         if not role or not role.active:
@@ -521,17 +644,30 @@ class PolicyDecisionPoint:
                 raise PermissionError(
                     "Somente Superadministrador pode delegar leitura emergencial."
                 )
-            if actor_id and assignment.scope_type != ScopeType.SYSTEM and actor_permissions is not None:
-                # Para delegação em grupos ou recursos, verifica se operador não amplia além do catálogo próprio
-                pass
-        self.assignments.append(assignment)
-        if self._backend is not None and assignment.subject_type == "user":
-            from open_notebook.database.state_store import to_record_id
+        if self._backend is None:
+            self.assignments.append(assignment)
+            return assignment
+        from open_notebook.database.state_store import _prepare_payload, to_record_id
 
-            self._backend.query_with_retry(
-                "UPDATE $uid SET permission_epoch += 1;",
-                {"uid": to_record_id("user", assignment.subject_id)},
-            )
+        stmts = ["BEGIN TRANSACTION;"]
+        params: Dict[str, Any] = {
+            "rid": to_record_id("role_assignment", assignment.id),
+            "data": _prepare_payload("role_assignment", assignment.model_dump(mode="python")),
+        }
+        self._append_policy_guard(stmts, params, expected_policy_revision)
+        stmts.append("UPSERT $rid CONTENT $data;")
+        if assignment.subject_type == "user":
+            stmts.append("UPDATE $uid SET permission_epoch += 1;")
+            params["uid"] = to_record_id("user", assignment.subject_id)
+        if audit_outbox is not None:
+            from open_notebook.security.audit import AuditLogger
+
+            outbox_id, outbox_kwargs = audit_outbox
+            sql, extra = AuditLogger.build_outbox_upsert(outbox_id=outbox_id, **outbox_kwargs)
+            stmts.append(sql)
+            params.update(extra)
+        stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+        self._execute_policy_transaction("\n".join(stmts), params)
         return assignment
 
     def add_rule(
@@ -540,6 +676,8 @@ class PolicyDecisionPoint:
         *,
         actor_id: Optional[str] = None,
         resource: Optional[ResourceNode] = None,
+        expected_policy_revision: Optional[int] = None,
+        audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
     ) -> ResourcePermissionRule:
         if rule.permission not in P.all_permissions():
             raise ValueError(f"Permissão desconhecida na regra: {rule.permission}")
@@ -556,7 +694,27 @@ class PolicyDecisionPoint:
                 raise PermissionError(
                     "Não é permitido conceder permissão que o operador não possui no recurso."
                 )
-        self.rules.append(rule)
+        if self._backend is None:
+            self.rules.append(rule)
+            return rule
+        from open_notebook.database.state_store import _prepare_payload, to_record_id
+
+        stmts = ["BEGIN TRANSACTION;"]
+        params: Dict[str, Any] = {
+            "rid": to_record_id("permission_rule", rule.id),
+            "data": _prepare_payload("permission_rule", rule.model_dump(mode="python")),
+        }
+        self._append_policy_guard(stmts, params, expected_policy_revision)
+        stmts.append("UPSERT $rid CONTENT $data;")
+        if audit_outbox is not None:
+            from open_notebook.security.audit import AuditLogger
+
+            outbox_id, outbox_kwargs = audit_outbox
+            sql, extra = AuditLogger.build_outbox_upsert(outbox_id=outbox_id, **outbox_kwargs)
+            stmts.append(sql)
+            params.update(extra)
+        stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+        self._execute_policy_transaction("\n".join(stmts), params)
         return rule
 
     def revoke_assignment(
@@ -567,6 +725,7 @@ class PolicyDecisionPoint:
         actor_is_superadmin: bool = False,
         actor_permissions: Optional[Set[str]] = None,
         audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
+        expected_policy_revision: Optional[int] = None,
     ) -> RoleAssignment:
         """Revoga atribuição de papel, protegendo o último superadmin ativo e a hierarquia."""
         target = next(
@@ -620,6 +779,7 @@ class PolicyDecisionPoint:
             params: Dict[str, Any] = {
                 "rid": to_record_id("role_assignment", assignment_id),
             }
+            self._append_policy_guard(stmts, params, expected_policy_revision)
             is_super_assignment = (
                 target.role_id == "role:superadmin" and target.scope_type == ScopeType.SYSTEM
             )
@@ -661,7 +821,7 @@ class PolicyDecisionPoint:
             stmts.append("COMMIT TRANSACTION;")
             stmts.append('RETURN {status: "revoked"};')
             try:
-                self._run_conditional_transaction("\n".join(stmts), params)
+                self._execute_policy_transaction("\n".join(stmts), params)
             except SurrealTransactionError as exc:
                 if exc.has_marker("LAST_SUPERADMIN"):
                     raise PermissionError(
@@ -683,6 +843,7 @@ class PolicyDecisionPoint:
         actor_is_superadmin: bool = False,
         resource: Optional[ResourceNode] = None,
         audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
+        expected_policy_revision: Optional[int] = None,
     ) -> ResourcePermissionRule:
         target = next((r for r in self.rules if r.id == rule_id), None)
         if target is None:
@@ -711,14 +872,17 @@ class PolicyDecisionPoint:
                 to_record_id,
             )
 
-            stmts = [
-                "BEGIN TRANSACTION;",
-                "LET $removed = (DELETE $rid RETURN BEFORE);",
-                'IF array::len($removed) != 1 { THROW "RULE_NOT_FOUND"; };',
-                "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
-                "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
-            ]
+            stmts = ["BEGIN TRANSACTION;"]
             params: Dict[str, Any] = {"rid": to_record_id("permission_rule", rule_id)}
+            self._append_policy_guard(stmts, params, expected_policy_revision)
+            stmts.extend(
+                [
+                    "LET $removed = (DELETE $rid RETURN BEFORE);",
+                    'IF array::len($removed) != 1 { THROW "RULE_NOT_FOUND"; };',
+                    "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
+                    "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
+                ]
+            )
             if audit_outbox is not None:
                 from open_notebook.security.audit import AuditLogger
 
@@ -729,7 +893,7 @@ class PolicyDecisionPoint:
             stmts.append("COMMIT TRANSACTION;")
             stmts.append('RETURN {status: "rule_removed"};')
             try:
-                self._run_conditional_transaction("\n".join(stmts), params)
+                self._execute_policy_transaction("\n".join(stmts), params)
             except SurrealTransactionError as exc:
                 if exc.has_marker("RULE_NOT_FOUND"):
                     raise KeyError(f"Regra '{rule_id}' não encontrada.") from exc
@@ -882,12 +1046,10 @@ class PolicyDecisionPoint:
             )
             if has_group_super:
                 before_active = self.active_superadmin_user_ids()
-                after_set = (
-                    set()
-                    if is_delete
-                    else self._active_superadmins_after_group_change(
-                        effective_gid, after_members=after
-                    )
+                # PATCH simula o conjunto `after` completo; DELETE exclui apenas o grupo alvo,
+                # preservando superadmins diretos e de outros grupos.
+                after_set = self._active_superadmins_after_group_change(
+                    effective_gid, after_members=(set() if is_delete else after)
                 )
                 if before_active and not after_set:
                     raise PermissionError(
@@ -939,14 +1101,18 @@ class PolicyDecisionPoint:
         expected_version: Optional[int] = None,
         expected_member_user_ids: Optional[Set[str]] = None,
         epoch_user_ids: Optional[Sequence[str]] = None,
+        expected_policy_revision: Optional[int] = None,
     ) -> GroupChangeResult:
-        """Persiste alteração de grupo atomicamente com versão/membros/epochs/outbox.
+        """Persiste alteração de grupo atomicamente com política/versão/membros/epochs/outbox.
 
-        - PATCH/DELETE validam versão e membros DENTRO da transação (conflito -> 409), com
-          guarda transacional do último superadmin ativo e incremento de ``permission_epoch``
-          dos usuários afetados no mesmo commit.
-        - DELETE remove grupo, atribuições e regras vinculadas e retorna as contagens reais
-          do que foi removido, sem deixar referências órfãs.
+        - A autorização é vinculada à revisão persistida de política e ao estado de manutenção
+          dentro da mesma transação SQL; qualquer mutação concorrente de política invalida a
+          decisão e retorna ``POLICY_REVISION_CONFLICT`` (reautorização obrigatória).
+        - PATCH/DELETE validam versão e membros no snapshot transacional.
+        - ``has_links`` (papéis/regras do grupo) é consultado dentro da transação para decidir
+          se os epochs individuais dos candidatos afetados avançam no mesmo commit.
+        - DELETE remove grupo, atribuições e regras vinculadas e deriva as contagens e
+          ``assignment_ids`` da outbox diretamente das linhas removidas na transação.
         """
         canonical_gid = _canonical_group_id(remove_group_id if (remove_group and remove_group_id) else group.id)
         epoch_users: List[str] = []
@@ -1017,6 +1183,7 @@ class PolicyDecisionPoint:
             "gid": to_record_id("user_group", canonical_gid),
             "gid_text": canonical_gid,
         }
+        self._append_policy_guard(stmts, params, expected_policy_revision)
         if remove_group and remove_group_id:
             stmts.append("LET $current = (SELECT version, member_user_ids FROM $gid);")
             stmts.append('IF array::len($current) != 1 { THROW "GROUP_NOT_FOUND"; };')
@@ -1032,7 +1199,7 @@ class PolicyDecisionPoint:
                 )
                 stmts.append(
                     "IF array::sort(array::map($current[0].member_user_ids ?? [], "
-                    '|$v| type::string($v))) != $expected_members '
+                    '|$v| string::concat("user:", type::string(record::id($v))))) != $expected_members '
                     '{ THROW "GROUP_MEMBERS_CONFLICT"; };'
                 )
             stmts.append(
@@ -1068,9 +1235,14 @@ class PolicyDecisionPoint:
                 "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
                 "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();"
             )
+            stmts.append(
+                "LET $has_links = (array::len($removed_assignments) + array::len($removed_rules)) > 0;"
+            )
             for idx, uid in enumerate(epoch_users):
                 params[f"uid_{idx}"] = to_record_id("user", uid)
-                stmts.append(f"UPDATE $uid_{idx} SET permission_epoch += 1;")
+                stmts.append(
+                    f"IF $has_links == true {{ UPDATE $uid_{idx} SET permission_epoch += 1; }};"
+                )
             if audit_outbox is not None:
                 from open_notebook.security.audit import AuditLogger
 
@@ -1078,6 +1250,13 @@ class PolicyDecisionPoint:
                 sql, extra = AuditLogger.build_outbox_upsert(outbox_id=outbox_id, **outbox_kwargs)
                 stmts.append(sql)
                 params.update(extra)
+                stmts.append(
+                    "UPDATE $outbox_rid SET "
+                    "details.removed_assignments = array::len($removed_assignments), "
+                    "details.removed_rules = array::len($removed_rules), "
+                    "details.assignment_ids = array::map($removed_assignments, "
+                    "|$a| string::concat('role_assignment:', type::string(record::id($a.id))));"
+                )
             stmts.extend(
                 [
                     "COMMIT TRANSACTION;",
@@ -1086,7 +1265,7 @@ class PolicyDecisionPoint:
                 ]
             )
             try:
-                rows = self._run_conditional_transaction("\n".join(stmts), params)
+                rows = self._execute_policy_transaction("\n".join(stmts), params)
             except SurrealTransactionError as exc:
                 if exc.has_marker("GROUP_NOT_FOUND"):
                     raise KeyError("Grupo não encontrado.") from exc
@@ -1128,7 +1307,7 @@ class PolicyDecisionPoint:
                 )
                 stmts.append(
                     "IF array::sort(array::map($current[0].member_user_ids ?? [], "
-                    '|$v| type::string($v))) != $expected_members '
+                    '|$v| string::concat("user:", type::string(record::id($v))))) != $expected_members '
                     '{ THROW "GROUP_MEMBERS_CONFLICT"; };'
                 )
             stmts.append(
@@ -1150,6 +1329,14 @@ class PolicyDecisionPoint:
                 "key = 'superadmin_guard', int_value = (int_value ?? 0) + 1, "
                 "version = (version ?? 0) + 1, updated_at = time::now(); };"
             )
+        # Vínculos consultados no snapshot da transação: alterações concorrentes de política
+        # incrementam a revisão e forçam POLICY_REVISION_CONFLICT antes deste ponto.
+        stmts.append(
+            "LET $has_links = (array::len((SELECT id FROM role_assignment WHERE "
+            "subject_type = 'group' AND subject_id = $gid_text)) + "
+            "array::len((SELECT id FROM permission_rule WHERE "
+            "subject_type = 'group' AND subject_id = $gid_text))) > 0;"
+        )
         stmts.append("UPSERT $gid CONTENT $data;")
         stmts.append(
             "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
@@ -1157,7 +1344,9 @@ class PolicyDecisionPoint:
         )
         for idx, uid in enumerate(epoch_users):
             params[f"uid_{idx}"] = to_record_id("user", uid)
-            stmts.append(f"UPDATE $uid_{idx} SET permission_epoch += 1;")
+            stmts.append(
+                f"IF $has_links == true {{ UPDATE $uid_{idx} SET permission_epoch += 1; }};"
+            )
         if audit_outbox is not None:
             from open_notebook.security.audit import AuditLogger
 
@@ -1168,7 +1357,7 @@ class PolicyDecisionPoint:
         stmts.append("COMMIT TRANSACTION;")
         stmts.append('RETURN {status: "ok"};')
         try:
-            self._run_conditional_transaction("\n".join(stmts), params)
+            self._execute_policy_transaction("\n".join(stmts), params)
         except SurrealTransactionError as exc:
             if exc.has_marker("GROUP_NOT_FOUND"):
                 raise KeyError("Grupo não encontrado.") from exc
@@ -1376,13 +1565,22 @@ class PolicyDecisionPoint:
         return perms
 
     def is_superadmin(self, user_id: str) -> bool:
+        """Semântica canônica: superadmin ATIVO (direto ou herdado de grupo ativo).
+
+        Contas inativas/bloqueadas/pendentes/arquivadas ou inexistentes no lookup nunca são
+        tratadas como superadmin (paridade com ``fn::bucketows_active_superadmin_ids``).
+        Verifica primeiro a atribuição (rápido para não-superadmins) e só então o status.
+        """
         subjects = self._subject_ids_for_user(user_id)
-        return any(
+        has_superadmin_assignment = any(
             assn.role_id == "role:superadmin"
             and assn.scope_type == ScopeType.SYSTEM
             and (assn.subject_type, assn.subject_id) in subjects
             for assn in self.assignments
         )
+        if not has_superadmin_assignment:
+            return False
+        return self._is_active_user(user_id)
 
     def _check_scope_level(
         self,

@@ -1,0 +1,115 @@
+"""CLI de manutenção operacional (P0.4): estado, manutenção, downgrade guardado e roll-forward.
+
+Uso típico (runbook em docs/RUNBOOK-UPDATE.md):
+  uv run python -m open_notebook.cli.maintenance status
+  uv run python -m open_notebook.cli.maintenance enter --reason "atualizacao"
+  uv run python -m open_notebook.cli.maintenance leave
+  uv run python -m open_notebook.cli.maintenance downgrade --from 38 --to 37
+  uv run python -m open_notebook.cli.maintenance roll-forward
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import sys
+from typing import Optional, Sequence
+
+from open_notebook.database.async_migrate import AsyncMigration, AsyncMigrationManager
+from open_notebook.database.maintenance import (
+    DowngradeBlockedError,
+    MaintenanceError,
+    enter_full_maintenance,
+    leave_maintenance,
+    perform_guarded_schema_downgrade,
+    read_system_state,
+)
+from open_notebook.database.state_store import build_backend_from_env
+
+
+def _backend():
+    backend = build_backend_from_env(require_for_prod=True)
+    if backend is None:
+        raise RuntimeError("SURREAL_URL obrigatório para operações de manutenção.")
+    return backend
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="bucketows-maintenance",
+        description="Coordenação de manutenção, downgrade guardado e roll-forward do BucketOWS.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("status", help="Exibe versão do schema e estado operacional persistido.")
+
+    p_enter = sub.add_parser("enter", help="Entra em manutenção (draining + drenagem da outbox).")
+    p_enter.add_argument("--reason", default="maintenance")
+    p_enter.add_argument("--timeout", type=float, default=60.0)
+
+    sub.add_parser("leave", help="Sai da manutenção (volta ao estado normal).")
+
+    p_down = sub.add_parser("downgrade", help="Downgrade guardado 38 -> 37.")
+    p_down.add_argument("--from", dest="from_version", type=int, default=38)
+    p_down.add_argument("--to", dest="to_version", type=int, default=37)
+    p_down.add_argument("--timeout", type=float, default=60.0)
+
+    sub.add_parser(
+        "roll-forward",
+        help="Reaplica a migration pendente ou repara/reverifica o schema e limpa recovery_required.",
+    )
+
+    args = parser.parse_args(argv)
+    backend = _backend()
+    try:
+        if args.command == "status":
+            print(json.dumps(read_system_state(backend), indent=2, default=str, ensure_ascii=False))
+            return 0
+        if args.command == "enter":
+            state = enter_full_maintenance(
+                backend, reason=args.reason, timeout_seconds=args.timeout
+            )
+            print(json.dumps({"maintenance_state": state["maintenance_state"]}, ensure_ascii=False))
+            return 0
+        if args.command == "leave":
+            state = leave_maintenance(backend)
+            print(json.dumps({"maintenance_state": state["maintenance_state"]}, ensure_ascii=False))
+            return 0
+        if args.command == "downgrade":
+            down = AsyncMigration.from_file(
+                f"open_notebook/database/migrations/{args.from_version}_down.surrealql"
+            )
+            result = perform_guarded_schema_downgrade(
+                backend,
+                current_version=args.from_version,
+                target_version=args.to_version,
+                down_sql=down.sql,
+                timeout_seconds=args.timeout,
+            )
+            print(json.dumps(result, default=str, ensure_ascii=False))
+            return 0
+        if args.command == "roll-forward":
+            asyncio.run(AsyncMigrationManager().run_migration_up())
+            state = read_system_state(backend)
+            print(
+                json.dumps(
+                    {
+                        "schema_version": state["schema_version"],
+                        "maintenance_state": state["maintenance_state"],
+                        "migration_state": state["migration_state"],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 0
+    except (MaintenanceError, DowngradeBlockedError, RuntimeError) as exc:
+        print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    finally:
+        backend.reset_connection()
+    return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

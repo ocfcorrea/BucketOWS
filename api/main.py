@@ -264,18 +264,23 @@ async def lifespan(app: FastAPI):
     rt = BucketOWSRuntime(persist=True)
     rt.queue.recover_interrupted_on_startup(only_expired_leases=True)
     set_runtime(rt)
+    if app is not None:
+        app.state.runtime = rt
     start_reconciliation = getattr(rt, "start_audit_reconciliation", None)
     if start_reconciliation is not None:
         await start_reconciliation()
 
     try:
-        # Yield control to the application
+        # Yield control to the application (reconciliação inicial ocorre em background)
         yield
     finally:
-        # Shutdown: encerra reconciliação periódica da outbox de auditoria
+        # Shutdown: aguarda conclusão da drenagem em andamento antes de encerrar
         stop_reconciliation = getattr(rt, "stop_audit_reconciliation", None)
         if stop_reconciliation is not None:
-            await stop_reconciliation()
+            try:
+                await stop_reconciliation()
+            except Exception as exc:
+                logger.error(f"Falha ao encerrar reconciliação da outbox: {exc}")
         logger.info("API shutdown complete")
 
 
@@ -491,3 +496,29 @@ async def root():
 @app.get("/health")
 async def health():
     return {"status": "healthy"}
+
+
+@app.get("/health/live")
+async def health_live():
+    return {"status": "alive", "liveness": "alive"}
+
+
+@app.get("/health/ready")
+async def health_ready(request: Request):
+    bound = getattr(request.app.state, "runtime", None)
+    try:
+        from api.v1.runtime import get_runtime
+
+        rt_ready = bound if bound is not None else get_runtime()
+        payload = rt_ready.readiness_status()
+    except Exception as exc:
+        payload = {
+            "status": "not_ready",
+            "ready": False,
+            "liveness": "alive",
+            "reason": f"Runtime indisponível: {type(exc).__name__}.",
+        }
+    return JSONResponse(
+        status_code=200 if payload.get("ready") else 503,
+        content=payload,
+    )
