@@ -20,6 +20,7 @@ from api.v1.runtime import BucketOWSRuntime
 from open_notebook.auth.models import (
     Group,
     PermissionCatalog,
+    Role,
     RoleAssignment,
     ScopeType,
     UserStatus,
@@ -278,6 +279,64 @@ def test_rg_p04_06_export_snapshot_memory_boundary_filters_and_truncation():
     assert ranged["total_matched"] == 1 and ranged["events"][0].id == a.id
     assert ranged["outbox_snapshot"]["available"] is True
     assert ranged["outbox_snapshot"]["pending_count"] == 0
+
+
+def test_rg_p04_06_export_rbac_and_endpoint_contract(tmp_path: Path, monkeypatch):
+    rt = _runtime(tmp_path, monkeypatch)
+    sup = rt.auth.bootstrap_superadmin(
+        username="exp.sup", full_name="Export Sup", password="FraseExportSuperSegura2026!"
+    )
+    op = rt.auth.create_user(
+        username="exp.reader",
+        full_name="Export Reader",
+        password="FraseExportReaderSegura2026!",
+        actor_id=sup.id,
+    )
+    rt.pdp.add_role(
+        Role(
+            id="role:p04_audit_reader",
+            name="Leitor de Auditoria",
+            description="",
+            permissions={PermissionCatalog.AUDIT_READ},
+            applicable_scopes={ScopeType.SYSTEM},
+        )
+    )
+    rt.pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id=op.id,
+            role_id="role:p04_audit_reader",
+            scope_type=ScopeType.SYSTEM,
+            scope_id="system",
+            granted_by=sup.id,
+        ),
+        actor_is_superadmin=True,
+    )
+    op_client = TestClient(create_bucketows_app(runtime=rt))
+    op_headers = _login(op_client, "exp.reader", "FraseExportReaderSegura2026!")
+    assert op_client.get("/api/v1/admin/audit", headers=op_headers).status_code == 200
+    denied = op_client.get("/api/v1/admin/audit/export", headers=op_headers)
+    assert denied.status_code == 403
+
+    sup_client = TestClient(create_bucketows_app(runtime=rt))
+    sup_headers = _login(sup_client, "exp.sup", "FraseExportSuperSegura2026!")
+    # Gera evento real via mutação administrativa e aguarda reconciliação da outbox.
+    created = sup_client.post(
+        "/api/v1/admin/groups",
+        json={"name": "Export Group", "description": "", "member_user_ids": []},
+        headers=sup_headers,
+    )
+    assert created.status_code == 201, created.text
+    export = sup_client.get("/api/v1/admin/audit/export", headers=sup_headers)
+    assert export.status_code == 200, export.text
+    body = export.json()
+    assert body["chain_status_version"] == "p0.4"
+    assert "legacy_chain_status" in body and "integrity_state" in body
+    assert body["consistency"]["snapshot"] == "memory_lock"
+    assert body["complete"] is True
+    assert "boundary_seq" in body and "boundary_tail_hash" in body
+    assert "outbox_snapshot" in body and "reference_time" in body
+    assert body["exported"] == body["total_matched"] == len(body["events"])
 
 
 # ---------------------------------------------------------------------------
