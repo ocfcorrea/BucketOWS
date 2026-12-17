@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import secrets
+import os
 from typing import Any
 
 from open_notebook.security.secrets import (
@@ -66,7 +66,9 @@ def generate_independent_secret(existing_values: set[str] | None = None) -> str:
     """Gera segredo criptograficamente seguro (64 chars hex / 256 bits) único no conjunto."""
     seen = existing_values if existing_values is not None else set()
     for _ in range(32):
-        candidate = secrets.token_hex(32)
+        # os.urandom evita o conflito com o módulo stdlib `secrets` quando este arquivo
+        # (`scripts/setup/secrets.py`) tem seu diretório adicionado ao sys.path.
+        candidate = os.urandom(32).hex()
         if candidate not in seen and candidate.lower() not in INSECURE_PLACEHOLDERS:
             seen.add(candidate)
             return candidate
