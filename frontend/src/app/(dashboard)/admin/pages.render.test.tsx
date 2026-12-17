@@ -155,7 +155,15 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
   it('renderiza /admin/audit com cadeia válida e eventos', async () => {
     mockGets({
       '/v1/admin/audit': {
-        chain_valid: true,
+        chain_verification: {
+          valid: true,
+          checked_at: '2026-01-01T00:00:00Z',
+          events_checked: 1,
+          events_total: 1,
+        },
+        total: 1,
+        limit: 50,
+        offset: 0,
         events: [
           {
             id: 'audit:1',
@@ -204,8 +212,40 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
     await waitFor(() => expect(screen.getByText('Ollama Local')).toBeDefined())
   })
 
-  it('renderiza /admin/jobs e exibe fila', async () => {
+  it('mantém papéis e catálogo quando a consulta de atribuições falha (erro isolado na seção)', async () => {
+    ;(apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/v1/admin/roles') {
+        return Promise.resolve({
+          data: [
+            { id: 'role:r1', name: 'Papel Visivel', description: 'teste', is_system_role: false, is_protected: false, permissions: [], version: 1 },
+          ],
+        })
+      }
+      if (url === '/v1/admin/permissions/catalog') {
+        return Promise.resolve({ data: { permissions: [], total: 0 } })
+      }
+      if (url === '/v1/admin/roles/assignments') {
+        return Promise.reject(new Error('Falha ao carregar atribuições.'))
+      }
+      return Promise.resolve({ data: [] })
+    })
+    render(<AdminRolesPage />)
+    await waitFor(() => expect(screen.getByText('Papel Visivel')).toBeDefined())
+    expect(await screen.findByText(/Falha ao carregar atribui/i)).toBeDefined()
+  })
+
+  it('renderiza /admin/jobs (contrato paginado /jobs/page) e exibe fila', async () => {
     mockGets({
+      '/v1/admin/jobs/page': {
+        items: [
+          { id: 'job:1', job_type: 'transcribe', document_id: 'document:1', actor_id: 'user:1', priority: 1, status: 'running', progress_pct: 40, attempts: 1, max_attempts: 3 },
+        ],
+        total: 1,
+        counts: { running: 1, pending: 0 },
+        limit: 25,
+        offset: 0,
+        order: 'created_desc',
+      },
       '/v1/admin/jobs': [
         { id: 'job:1', job_type: 'transcribe', document_id: 'document:1', actor_id: 'user:1', priority: 1, status: 'running', progress_pct: 40, attempts: 1, max_attempts: 3 },
       ],
@@ -213,6 +253,31 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
     render(<AdminJobsPage />)
     expect(screen.getByTestId('admin-jobs-page')).toBeDefined()
     await waitFor(() => expect(screen.getByText('transcribe')).toBeDefined())
+    const calledUrls = (apiClient.get as any).mock.calls.map((call: any[]) => call[0])
+    expect(calledUrls).toContain('/v1/admin/jobs/page')
+    expect(calledUrls).not.toContain('/v1/admin/jobs')
+  })
+
+  it('usa o contrato legado /jobs quando /jobs/page responde 404', async () => {
+    ;(apiClient.get as any).mockImplementation((url: string) => {
+      if (url === '/v1/admin/jobs/page') {
+        return Promise.reject({ response: { status: 404 } })
+      }
+      if (url === '/v1/admin/jobs') {
+        return Promise.resolve({
+          data: [
+            { id: 'job:legacy', job_type: 'ingest', document_id: 'document:1', actor_id: 'user:1', priority: 1, status: 'running', progress_pct: 10, attempts: 1, max_attempts: 3 },
+          ],
+        })
+      }
+      return Promise.resolve({ data: [] })
+    })
+    render(<AdminJobsPage />)
+    expect(screen.getByTestId('admin-jobs-page')).toBeDefined()
+    await waitFor(() => expect(screen.getByText('ingest')).toBeDefined())
+    const calledUrls = (apiClient.get as any).mock.calls.map((call: any[]) => call[0])
+    expect(calledUrls).toContain('/v1/admin/jobs/page')
+    expect(calledUrls).toContain('/v1/admin/jobs')
   })
 
   it('renderiza /admin/health com indicadores reais', async () => {

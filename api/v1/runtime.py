@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import secrets
@@ -16,7 +17,13 @@ from uuid import uuid4
 from fastapi import Cookie, Depends, Header, HTTPException, Request
 
 from open_notebook.ai.isolated_client import IsolatedAIClientService
-from open_notebook.auth.models import ApiToken, ServiceAccount, User, UserSession
+from open_notebook.auth.models import (
+    ApiToken,
+    ScopeType,
+    ServiceAccount,
+    User,
+    UserSession,
+)
 from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
 from open_notebook.auth.service import AuthService
 from open_notebook.backup.service import BackupService
@@ -32,7 +39,7 @@ from open_notebook.database.state_store import (
 )
 from open_notebook.processing.queue import GPUConcurrencyController, ProcessingQueue
 from open_notebook.rag.engine import IsolatedRAGEngine
-from open_notebook.security.audit import AuditLogger
+from open_notebook.security.audit import AuditLogger, AuditOutboxReconciler
 from open_notebook.security.crypto import KeyRing, SecretCipher
 from open_notebook.security.egress import EgressPolicyGuard
 from open_notebook.security.secrets import get_secret_provider, validate_startup_secrets
@@ -244,6 +251,9 @@ class BucketOWSRuntime:
             audit=self.audit,
             backend=self.backend,
         )
+        # Resolve nós reais (biblioteca/diretório/documento) para validar concessões de grupo
+        # no recurso correspondente (FIX-006).
+        self.pdp.set_resource_resolver(self._resolve_resource_node)
         self.queue = ProcessingQueue(backend=self.backend)
         self.gpu = GPUConcurrencyController(
             max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1")),
@@ -280,6 +290,74 @@ class BucketOWSRuntime:
         self._backup_owner_token: Optional[str] = None
         self._backup_fencing_token: int = 0
         self._load_system_flags()
+        self.audit_reconciler = AuditOutboxReconciler(self.audit)
+        if self.backend is not None:
+            try:
+                self.recover_audit_outbox_on_startup()
+            except Exception:
+                # Reconciliador periódico tentará novamente; nunca derruba o startup por pendência.
+                pass
+
+    def _resolve_resource_node(
+        self, scope_type: ScopeType, scope_id: str
+    ) -> Optional[ResourceNode]:
+        """Resolve o nó de autorização correspondente ao escopo (None quando inexistente)."""
+        if scope_type == ScopeType.SYSTEM:
+            return ResourceNode(
+                scope_type=ScopeType.SYSTEM, scope_id="system", inherit_permissions=False
+            )
+        if scope_type == ScopeType.LIBRARY:
+            if scope_id in getattr(self.library, "libraries", {}):
+                return self.library.library_node(scope_id)
+            return None
+        if scope_type == ScopeType.FOLDER:
+            if scope_id in getattr(self.library, "folders", {}):
+                return self.library.folder_node(scope_id)
+            return None
+        if scope_type == ScopeType.DOCUMENT:
+            if scope_id in getattr(self.library, "documents", {}):
+                return self.library.document_node(scope_id)
+            return None
+        return None
+
+    def recover_audit_outbox_on_startup(self, limit: int = 200) -> int:
+        """Tenta publicar pendências da outbox no startup do runtime (idempotente)."""
+        if self.backend is None or not self.audit.is_persistent:
+            return 0
+        try:
+            published = self.audit.drain_outbox(
+                limit, owner=self.audit_reconciler.owner
+            )
+            self.audit_reconciler.last_run_at = datetime.now(timezone.utc).strftime(
+                "%Y-%m-%dT%H:%M:%S.%f+00:00"
+            )
+            self.audit_reconciler.last_published_count = published
+            self.audit_reconciler.last_error = self.audit._outbox_last_reconciliation_error
+            return published
+        except Exception as exc:
+            self.audit_reconciler.last_error = f"{type(exc).__name__}: {exc}"[:400]
+            return 0
+
+    async def start_audit_reconciliation(self) -> None:
+        """Executa drenagem inicial e inicia a reconciliação periódica em background."""
+        if self.backend is None:
+            return
+        await asyncio.to_thread(self.recover_audit_outbox_on_startup)
+        self.audit_reconciler.start()
+
+    async def stop_audit_reconciliation(self) -> None:
+        await self.audit_reconciler.stop()
+
+    def audit_reconciler_status(self) -> Dict[str, Any]:
+        reconciler = self.audit_reconciler
+        return {
+            "running": bool(reconciler._task is not None and not reconciler._task.done()),
+            "interval_seconds": reconciler.interval_seconds,
+            "owner": reconciler.owner,
+            "last_run_at": reconciler.last_run_at,
+            "last_error": reconciler.last_error,
+            "last_published_count": reconciler.last_published_count,
+        }
 
     def _backup_lock(self) -> DistributedLeaseLock:
         if self.backend is None:

@@ -1290,8 +1290,13 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             creds_list = r_client.get("/api/v1/admin/providers/credentials").json()
             assert any(c["name"] == "OpenAI Gate Criptografada" for c in creds_list)
             audit_payload = r_client.get("/api/v1/admin/audit").json()
-            assert audit_payload["chain_valid"] is True
             assert len(audit_payload["events"]) >= 3
+            chain_resp = r_client.get("/api/v1/admin/audit/chain-verify")
+            assert chain_resp.status_code == 200
+            chain_data = chain_resp.json()
+            assert chain_data["valid"] is True
+            assert chain_data["outbox"]["pending_count"] == 0
+            assert chain_data["chain_status"] == "intact"
 
             # Isolamento entre usuários e revogação preservados após restauração
             with httpx.Client(base_url=rest_url, timeout=30.0) as ru2:

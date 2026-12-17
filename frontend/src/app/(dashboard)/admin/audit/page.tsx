@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import apiClient from '@/lib/api/client'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { Button } from '@/components/ui/button'
@@ -24,8 +24,17 @@ interface AuditEvent {
   details?: Record<string, unknown>
 }
 
+interface ChainVerification {
+  valid: boolean
+  checked_at: string
+  events_checked: number
+  events_total: number
+  duration_ms?: number
+  scope?: string
+}
+
 interface AuditResponse {
-  chain_valid: boolean
+  chain_verification?: ChainVerification | null
   total: number
   limit: number
   offset: number
@@ -39,7 +48,8 @@ export default function AdminAuditPage() {
   const [events, setEvents] = useState<AuditEvent[]>([])
   const [total, setTotal] = useState(0)
   const [offset, setOffset] = useState(0)
-  const [chainValid, setChainValid] = useState<boolean | null>(null)
+  const [chainVerification, setChainVerification] = useState<ChainVerification | null>(null)
+  const [verifyingChain, setVerifyingChain] = useState(false)
   const [actionFilter, setActionFilter] = useState('')
   const [outcomeFilter, setOutcomeFilter] = useState('')
   const [userFilter, setUserFilter] = useState('')
@@ -73,20 +83,54 @@ export default function AdminAuditPage() {
     [actionFilter, userFilter, outcomeFilter, resourceType, resourceId, since, until, search, order, offset],
   )
 
+  const requestGenRef = useRef(0)
   const load = useCallback(async () => {
+    const gen = ++requestGenRef.current
     setLoading(true)
     setError(null)
     try {
       const resp = await apiClient.get<AuditResponse>('/v1/admin/audit', { params: buildParams(true) })
+      if (gen !== requestGenRef.current) return
       setEvents(resp.data.events || [])
       setTotal(resp.data.total || 0)
-      setChainValid(Boolean(resp.data.chain_valid))
+      // A consulta NÃO declara a cadeia íntegra; apenas exibe a última verificação efetiva.
+      // Não sobrescreve uma verificação manual mais recente com cache ausente/antigo.
+      setChainVerification((prev) => {
+        const incoming = resp.data.chain_verification ?? null
+        if (!incoming) return prev
+        if (!prev) return incoming
+        const incomingTime = Date.parse(incoming.checked_at)
+        const prevTime = Date.parse(prev.checked_at)
+        if (Number.isNaN(incomingTime)) return prev
+        if (!Number.isNaN(prevTime) && incomingTime < prevTime) return prev
+        return incoming
+      })
     } catch (err) {
+      if (gen !== requestGenRef.current) return
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar auditoria.'))
     } finally {
-      setLoading(false)
+      if (gen === requestGenRef.current) setLoading(false)
     }
   }, [buildParams])
+
+  const verifyChain = async () => {
+    setVerifyingChain(true)
+    setError(null)
+    setInfo(null)
+    try {
+      const resp = await apiClient.get<ChainVerification>('/v1/admin/audit/chain-verify')
+      setChainVerification(resp.data)
+      setInfo(
+        resp.data.valid
+          ? `Cadeia íntegra: ${resp.data.events_checked} de ${resp.data.events_total} evento(s) verificados em ${resp.data.checked_at}.`
+          : `Cadeia VIOLADA: falha detectada após ${resp.data.events_checked} evento(s) verificado(s) em ${resp.data.checked_at}.`,
+      )
+    } catch (err) {
+      setError(getApiErrorMessage(err, (k) => k, 'Falha ao verificar a cadeia de auditoria.'))
+    } finally {
+      setVerifyingChain(false)
+      }
+  }
 
   useEffect(() => {
     if (canRead) void load()
@@ -151,9 +195,34 @@ export default function AdminAuditPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Badge variant={chainValid === true ? 'default' : chainValid === false ? 'destructive' : 'secondary'}>
-            {chainValid === null ? 'Cadeia —' : chainValid ? 'Cadeia íntegra' : 'Cadeia VIOLADA'}
+          <Badge
+            variant={
+              chainVerification === null
+                ? 'secondary'
+                : chainVerification.valid
+                  ? 'default'
+                  : 'destructive'
+            }
+            title={
+              chainVerification
+                ? `Última verificação efetiva: ${chainVerification.checked_at}`
+                : 'Nenhuma verificação integral da cadeia foi executada ainda'
+            }
+          >
+            {chainVerification === null
+              ? 'Cadeia não verificada'
+              : chainVerification.valid
+                ? 'Cadeia íntegra'
+                : 'Cadeia VIOLADA'}
           </Badge>
+          {chainVerification && (
+            <span className="text-xs text-muted-foreground">
+              Verificada em {chainVerification.checked_at} ({chainVerification.events_checked}/{chainVerification.events_total})
+            </span>
+          )}
+          <Button type="button" size="sm" variant="outline" onClick={() => void verifyChain()} disabled={verifyingChain}>
+            {verifyingChain ? 'Verificando cadeia...' : 'Verificar cadeia'}
+          </Button>
           <Button type="button" size="sm" variant="outline" onClick={exportPage}>
             Exportar página
           </Button>

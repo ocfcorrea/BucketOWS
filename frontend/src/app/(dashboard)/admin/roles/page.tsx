@@ -75,6 +75,8 @@ export default function AdminRolesPage() {
   const [assignments, setAssignments] = useState<AssignmentItem[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [assignmentsError, setAssignmentsError] = useState<string | null>(null)
+  const [catalogError, setCatalogError] = useState<string | null>(null)
   const [info, setInfo] = useState<string | null>(null)
   const [newRole, setNewRole] = useState({ name: '', description: '', permissions: [] as string[] })
   const [assign, setAssign] = useState({
@@ -94,35 +96,50 @@ export default function AdminRolesPage() {
   const load = useCallback(async () => {
     setLoading(true)
     setError(null)
+    setAssignmentsError(null)
+    setCatalogError(null)
     try {
-      const requests: Array<Promise<unknown>> = [
-        apiClient.get<RoleItem[]>('/v1/admin/roles').then((r) => setRoles(r.data)),
-        apiClient.get<CatalogResponse>('/v1/admin/permissions/catalog').then((r) => setCatalog(r.data)),
-        apiClient.get<AssignmentItem[]>('/v1/admin/roles/assignments').then((r) => setAssignments(r.data)),
-      ]
-      if (canReadUsers) {
-        requests.push(
-          apiClient
-            .get<UserItem[]>('/v1/admin/users')
-            .then((r) => setUsers(r.data))
-            .catch(() => setUsers([])),
-          apiClient
-            .get<GroupItem[]>('/v1/admin/groups')
-            .then((r) => setGroups(r.data))
-            .catch(() => setGroups([])),
+      // Cada consulta é aplicada independentemente: falha de atribuições não descarta
+      // papéis/catálogo já recebidos (e vice-versa), e o erro aparece na seção afetada.
+      const [rolesRes, catalogRes, assignmentsRes] = await Promise.allSettled([
+        apiClient.get<RoleItem[]>('/v1/admin/roles'),
+        apiClient.get<CatalogResponse>('/v1/admin/permissions/catalog'),
+        apiClient.get<AssignmentItem[]>('/v1/admin/roles/assignments'),
+      ])
+      if (rolesRes.status === 'fulfilled') {
+        setRoles(rolesRes.value.data)
+      } else {
+        setError(getApiErrorMessage(rolesRes.reason, (k) => k, 'Falha ao carregar papéis.'))
+      }
+      if (catalogRes.status === 'fulfilled') {
+        setCatalog(catalogRes.value.data)
+      } else {
+        setCatalogError(getApiErrorMessage(catalogRes.reason, (k) => k, 'Falha ao carregar o catálogo de permissões.'))
+      }
+      if (assignmentsRes.status === 'fulfilled') {
+        setAssignments(assignmentsRes.value.data)
+      } else {
+        setAssignmentsError(
+          getApiErrorMessage(assignmentsRes.reason, (k) => k, 'Falha ao carregar atribuições.'),
         )
+      }
+      // Consultas auxiliares (seletores) — falha isolada não impede a tela
+      if (canReadUsers) {
+        const [usersRes, groupsRes] = await Promise.allSettled([
+          apiClient.get<UserItem[]>('/v1/admin/users'),
+          apiClient.get<GroupItem[]>('/v1/admin/groups'),
+        ])
+        setUsers(usersRes.status === 'fulfilled' ? usersRes.value.data : [])
+        setGroups(groupsRes.status === 'fulfilled' ? groupsRes.value.data : [])
       }
       if (canReadLibraries) {
-        requests.push(
-          apiClient
-            .get<LibraryItem[]>('/v1/libraries')
-            .then((r) => setLibraries(r.data))
-            .catch(() => setLibraries([])),
-        )
+        try {
+          const libsRes = await apiClient.get<LibraryItem[]>('/v1/libraries')
+          setLibraries(libsRes.data)
+        } catch {
+          setLibraries([])
+        }
       }
-      await Promise.allSettled(requests)
-    } catch (err) {
-      setError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar papéis.'))
     } finally {
       setLoading(false)
     }
@@ -264,6 +281,11 @@ export default function AdminRolesPage() {
             </CardDescription>
           </CardHeader>
           <CardContent>
+            {catalogError && (
+              <div className="mb-3 rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive" role="alert">
+                {catalogError}
+              </div>
+            )}
             <form onSubmit={handleCreateRole} className="space-y-3">
               <div className="grid gap-3 md:grid-cols-2">
                 <Input
@@ -411,6 +433,11 @@ export default function AdminRolesPage() {
           <CardDescription>{loading ? 'Carregando...' : `${assignments.length} atribuição(ões)`}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-2">
+          {assignmentsError && (
+            <div className="rounded-md border border-destructive/50 bg-destructive/5 p-3 text-sm text-destructive" role="alert">
+              {assignmentsError}
+            </div>
+          )}
           {assignments.map((a) => (
             <div key={a.id} className="rounded-md border p-2 flex flex-wrap items-center justify-between gap-2 text-sm">
               <div className="min-w-0">

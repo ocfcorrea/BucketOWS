@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import (
     TYPE_CHECKING,
+    Any,
+    Callable,
     Dict,
     List,
     Literal,
@@ -52,6 +54,35 @@ PRIVILEGED_PERMISSIONS: Set[str] = {
     P.AI_CREDENTIALS_MANAGE,
     P.BACKUP_RESTORE,
 }
+
+
+class GroupConflictError(RuntimeError):
+    """Conflito de concorrência otimista em grupo (mapeado para HTTP 409)."""
+
+
+class GroupVersionConflictError(GroupConflictError):
+    """Versão persistida do grupo diverge da versão esperada."""
+
+
+class GroupMembersConflictError(GroupConflictError):
+    """Membros persistidos do grupo divergem do conjunto esperado."""
+
+
+def _canonical_group_id(value: str) -> str:
+    return value if ":" in value else f"user_group:{value}"
+
+
+def _canonical_user_id(value: str) -> str:
+    return value if ":" in value else f"user:{value}"
+
+
+@dataclass
+class GroupChangeResult:
+    """Resultado efetivo de persist_group_change (usuários afetados e contagens reais)."""
+
+    affected_user_ids: List[str]
+    removed_assignments: int = 0
+    removed_rules: int = 0
 
 
 def build_default_roles() -> Dict[str, Role]:
@@ -254,8 +285,14 @@ class PolicyDecisionPoint:
         )
         defaults = build_default_roles()
         for r_id, role in defaults.items():
-            if r_id not in self.roles:
+            existing = self.roles.get(r_id)
+            if existing is None:
                 self.roles[r_id] = role
+                continue
+            # Migração idempotente e versionada dos papéis nativos já persistidos:
+            # garante que recebam permissões previstas no catálogo oficial (ex.: api.tokens.read)
+            # sem tocar em papéis personalizados.
+            self._migrate_native_role(existing, role)
         self.assignments = PersistentModelList(
             table="role_assignment", model_cls=RoleAssignment, backend=backend
         )
@@ -266,12 +303,153 @@ class PolicyDecisionPoint:
             table="user_group", model_cls=Group, backend=backend
         )
         self._service_accounts: Optional[MutableMapping[str, ServiceAccount]] = None
+        self._users_lookup: Optional[MutableMapping[str, Any]] = None
+        self._resource_resolver: Optional[Callable[[ScopeType, str], Optional[ResourceNode]]] = None
         self.system_restrictions: Set[str] = set()
+
+    def _migrate_native_role(self, existing: Role, canonical: Role) -> None:
+        """Adiciona permissões canônicas ausentes em papel nativo persistido (versionado)."""
+        if not existing.is_system_role:
+            return
+        missing = set(canonical.permissions) - set(existing.permissions)
+        if not missing:
+            return
+        existing.permissions = set(existing.permissions) | missing
+        existing.version = int(existing.version) + 1
+        self.roles[existing.id] = existing
 
     def set_service_account_lookup(
         self, accounts: MutableMapping[str, ServiceAccount]
     ) -> None:
         self._service_accounts = accounts
+
+    def set_user_lookup(self, users: MutableMapping[str, Any]) -> None:
+        """Permite ao PDP avaliar status real dos usuários (invariante do último superadmin)."""
+        self._users_lookup = users
+
+    def set_resource_resolver(
+        self, resolver: Callable[[ScopeType, str], Optional[ResourceNode]]
+    ) -> None:
+        """Injeta resolução de nós reais (bibliotecas/diretórios/documentos) para autorização por escopo."""
+        self._resource_resolver = resolver
+
+    def _resource_for_scope(self, scope_type: ScopeType, scope_id: str) -> ResourceNode:
+        if scope_type == ScopeType.SYSTEM:
+            return ResourceNode(scope_type=ScopeType.SYSTEM, scope_id="system", inherit_permissions=False)
+        if self._resource_resolver is not None:
+            try:
+                node = self._resource_resolver(scope_type, scope_id)
+            except Exception:
+                node = None
+            if node is not None:
+                return node
+            # Recurso inexistente/não resolvido: fail-closed (somente concessão explícita no escopo).
+            return ResourceNode(
+                scope_type=scope_type,
+                scope_id=scope_id,
+                inherit_permissions=False,
+                is_private_library=True,
+            )
+        return ResourceNode(
+            scope_type=scope_type,
+            scope_id=scope_id,
+            inherit_permissions=False if scope_type == ScopeType.SYSTEM else True,
+        )
+
+    def _is_active_user(self, user_id: str) -> bool:
+        """True apenas quando o usuário é conhecido e está ACTIVE (fail-closed se lookup presente)."""
+        if self._users_lookup is None:
+            return True
+        u = self._users_lookup.get(user_id)
+        if u is None:
+            return False
+        status = getattr(u, "status", None)
+        return getattr(status, "value", status) == "active"
+
+    def _active_user_ids(self) -> Optional[Set[str]]:
+        """Carrega uma única vez os IDs de usuários ativos (None quando não há lookup)."""
+        if self._users_lookup is None:
+            return None
+        try:
+            users = self._users_lookup.values()
+        except Exception:
+            return None
+        active: Set[str] = set()
+        for user in users:
+            status = getattr(user, "status", None)
+            if getattr(status, "value", status) == "active":
+                active.add(str(getattr(user, "id", "")))
+        return active
+
+    def active_superadmin_user_ids(
+        self,
+        *,
+        exclude_assignment_id: Optional[str] = None,
+        exclude_user_id: Optional[str] = None,
+        exclude_group_id: Optional[str] = None,
+    ) -> Set[str]:
+        """Usuários superadmin ativos e efetivamente capazes de autenticar.
+
+        Considera papéis diretos e herdados via grupo (expandindo os grupos uma única vez) e
+        ignora contas inativas, bloqueadas, pendentes ou arquivadas.
+        """
+        candidates: Set[str] = set()
+        group_ids: Set[str] = set()
+        for assn in list(self.assignments):
+            if exclude_assignment_id and assn.id == exclude_assignment_id:
+                continue
+            if assn.role_id != "role:superadmin" or assn.scope_type != ScopeType.SYSTEM:
+                continue
+            if assn.subject_type == "user":
+                candidates.add(assn.subject_id)
+            elif assn.subject_type == "group":
+                gid = _canonical_group_id(str(assn.subject_id))
+                if exclude_group_id and gid == _canonical_group_id(exclude_group_id):
+                    continue
+                group_ids.add(gid)
+        if group_ids:
+            groups_by_id = {
+                _canonical_group_id(str(g.id)): g for g in self.groups.values()
+            }
+            for gid in group_ids:
+                grp = groups_by_id.get(gid)
+                if grp:
+                    candidates.update(grp.member_user_ids or set())
+        if exclude_user_id is not None:
+            candidates.discard(exclude_user_id)
+        active_ids = self._active_user_ids()
+        if active_ids is None:
+            # Sem lookup de status (testes isolados), assume contas existentes como ativas.
+            return candidates
+        return candidates & active_ids
+
+    def _run_conditional_transaction(
+        self, sql: str, params: Dict[str, Any], *, max_attempts: int = 4
+    ) -> List[Any]:
+        """Executa transação condicional com retentativa apenas em conflito otimista do banco.
+
+        Todo o predicado (versão, membros, invariante de superadmin) é reavaliado pelo SurrealDB
+        dentro de cada tentativa; nenhuma decisão Python obsoleta é reaproveitada para gravar.
+        """
+        from open_notebook.database.state_store import SurrealTransactionError
+
+        if self._backend is None:
+            raise RuntimeError("Backend ausente para transação condicional.")
+        for attempt in range(max(1, int(max_attempts))):
+            try:
+                return self._backend.run_transaction(sql, params)
+            except SurrealTransactionError as exc:
+                conflict = exc.has_marker("read or write conflict") or exc.has_marker("can be retried")
+                if not conflict:
+                    raise
+                if attempt + 1 >= max_attempts:
+                    raise GroupConflictError(
+                        "Conflito concorrente ao gravar no banco de dados. Tente novamente."
+                    ) from exc
+                import time
+
+                time.sleep(0.01 * (attempt + 1))
+        raise GroupConflictError("Conflito concorrente ao gravar no banco de dados. Tente novamente.")
 
     def add_role(self, role: Role, actor_permissions: Optional[Set[str]] = None) -> Role:
         unknown = role.permissions - P.all_permissions()
@@ -388,6 +566,7 @@ class PolicyDecisionPoint:
         actor_id: str,
         actor_is_superadmin: bool = False,
         actor_permissions: Optional[Set[str]] = None,
+        audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
     ) -> RoleAssignment:
         """Revoga atribuição de papel, protegendo o último superadmin ativo e a hierarquia."""
         target = next(
@@ -407,30 +586,93 @@ class PolicyDecisionPoint:
                 raise PermissionError("Elevação de privilégios bloqueada: papel excede permissões do operador.")
             if target.subject_type == "user" and self.is_privileged_account(target.subject_id):
                 raise PermissionError("Somente Superadministrador pode alterar papéis de conta privilegiada.")
-        # Proteção do último superadministrador ativo no sistema
-        if target.role_id == "role:superadmin" and target.scope_type == ScopeType.SYSTEM and target.subject_type == "user":
-            remaining_superadmins = {
-                a.subject_id
-                for a in self.assignments
-                if a.id != target.id
-                and a.role_id == "role:superadmin"
-                and a.scope_type == ScopeType.SYSTEM
-                and a.subject_type == "user"
-            }
-            if not remaining_superadmins:
-                # Não há backend/auth aqui para ver status; fail-closed: impede remover o único superadmin.
-                raise PermissionError(
-                    "Não é permitido remover o último superadministrador do sistema."
-                )
-        if not self.assignments.remove_by_id(assignment_id):
-            raise KeyError(f"Atribuição '{assignment_id}' não encontrada.")
-        if self._backend is not None and target.subject_type == "user":
-            from open_notebook.database.state_store import to_record_id
+        # Proteção unificada do último superadministrador ATIVO (direto ou herdado de grupo)
+        if target.role_id == "role:superadmin" and target.scope_type == ScopeType.SYSTEM:
+            if target.subject_type == "user":
+                remaining = self.active_superadmin_user_ids(exclude_assignment_id=target.id)
+                if target.subject_id in self.active_superadmin_user_ids() and not remaining:
+                    raise PermissionError(
+                        "Não é permitido remover o último superadministrador ativo do sistema."
+                    )
+            elif target.subject_type == "group":
+                grp = self.groups.get(target.subject_id)
+                members = set(grp.member_user_ids) if grp else set()
+                active_members = {
+                    uid for uid in members
+                    if self._users_lookup is None or self._is_active_user(uid)
+                }
+                remaining_after = self.active_superadmin_user_ids(exclude_assignment_id=target.id)
+                current = self.active_superadmin_user_ids()
+                # Bloqueia se esta remoção zeraria todos os superadmins ativos
+                if active_members & current and not remaining_after:
+                    raise PermissionError(
+                        "Não é permitido remover o último superadministrador ativo do sistema."
+                    )
 
-            self._backend.query_with_retry(
-                "UPDATE $uid SET permission_epoch += 1;",
-                {"uid": to_record_id("user", target.subject_id)},
+        # Remoção atômica: atribuição + permission_epoch + guarda de superadmin + outbox
+        if self._backend is not None:
+            from open_notebook.database.state_store import (
+                SurrealTransactionError,
+                to_record_id,
             )
+
+            stmts = ["BEGIN TRANSACTION;"]
+            params: Dict[str, Any] = {
+                "rid": to_record_id("role_assignment", assignment_id),
+            }
+            is_super_assignment = (
+                target.role_id == "role:superadmin" and target.scope_type == ScopeType.SYSTEM
+            )
+            if is_super_assignment:
+                # Mesma definição do PDP (usuários ativos, diretos ou herdados de grupo),
+                # avaliada dentro da transação com IDs normalizados e RecordID excluído.
+                stmts.append(
+                    "LET $before_super = fn::bucketows_active_superadmin_ids(NONE, NONE);"
+                )
+                stmts.append(
+                    "LET $after_super = fn::bucketows_active_superadmin_ids($rid, NONE);"
+                )
+                stmts.append(
+                    'IF array::len($before_super) > 0 AND array::len($after_super) == 0 '
+                    '{ THROW "LAST_SUPERADMIN"; };'
+                )
+                stmts.append(
+                    "UPSERT system_setting:superadmin_guard SET key = 'superadmin_guard', "
+                    "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();"
+                )
+            stmts.extend(
+                [
+                    "LET $removed = (DELETE $rid RETURN BEFORE);",
+                    'IF array::len($removed) != 1 { THROW "ASSIGNMENT_NOT_FOUND"; };',
+                    "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
+                    "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
+                ]
+            )
+            if target.subject_type == "user":
+                stmts.append("UPDATE $uid SET permission_epoch += 1;")
+                params["uid"] = to_record_id("user", target.subject_id)
+            if audit_outbox is not None:
+                from open_notebook.security.audit import AuditLogger
+
+                outbox_id, outbox_kwargs = audit_outbox
+                sql, extra = AuditLogger.build_outbox_upsert(outbox_id=outbox_id, **outbox_kwargs)
+                stmts.append(sql)
+                params.update(extra)
+            stmts.append("COMMIT TRANSACTION;")
+            stmts.append('RETURN {status: "revoked"};')
+            try:
+                self._run_conditional_transaction("\n".join(stmts), params)
+            except SurrealTransactionError as exc:
+                if exc.has_marker("LAST_SUPERADMIN"):
+                    raise PermissionError(
+                        "Não é permitido remover o último superadministrador ativo do sistema."
+                    ) from exc
+                if exc.has_marker("ASSIGNMENT_NOT_FOUND"):
+                    raise KeyError(f"Atribuição '{assignment_id}' não encontrada.") from exc
+                raise
+        else:
+            if not self.assignments.remove_by_id(assignment_id):
+                raise KeyError(f"Atribuição '{assignment_id}' não encontrada.")
         return target
 
     def remove_rule(
@@ -439,15 +681,528 @@ class PolicyDecisionPoint:
         *,
         actor_id: str,
         actor_is_superadmin: bool = False,
+        resource: Optional[ResourceNode] = None,
+        audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
     ) -> ResourcePermissionRule:
         target = next((r for r in self.rules if r.id == rule_id), None)
         if target is None:
             raise KeyError(f"Regra '{rule_id}' não encontrada.")
-        if not actor_is_superadmin and target.scope_type == ScopeType.SYSTEM:
-            raise PermissionError("Somente Superadministrador pode remover regras de nível de sistema.")
-        if not self.rules.remove_by_id(rule_id):
-            raise KeyError(f"Regra '{rule_id}' não encontrada.")
+        if not actor_is_superadmin:
+            if target.scope_type == ScopeType.SYSTEM:
+                raise PermissionError("Somente Superadministrador pode remover regras de nível de sistema.")
+            if target.effect == "deny":
+                # Remover negativa é potencialmente concessivo: aplicar o mesmo controle do add_rule.
+                if target.permission in PRIVILEGED_PERMISSIONS:
+                    raise PermissionError(
+                        "Não é permitido restaurar permissão administrativa removendo regra customizada."
+                    )
+                if resource is not None and resource.scope_type != target.scope_type:
+                    raise PermissionError("Recurso informado é incompatível com o escopo da regra.")
+                # Mesmo predicado do add_rule (avaliação atual, com a negativa ainda vigente):
+                # se o operador não pode conceder essa permissão no recurso, também não pode remover a negativa.
+                decision_now = self.evaluate(actor_id, target.permission, resource)
+                if not decision_now.allowed:
+                    raise PermissionError(
+                        "Não é permitido remover negativa que restauraria permissão que o operador não possui no recurso."
+                    )
+        if self._backend is not None:
+            from open_notebook.database.state_store import (
+                SurrealTransactionError,
+                to_record_id,
+            )
+
+            stmts = [
+                "BEGIN TRANSACTION;",
+                "LET $removed = (DELETE $rid RETURN BEFORE);",
+                'IF array::len($removed) != 1 { THROW "RULE_NOT_FOUND"; };',
+                "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
+                "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
+            ]
+            params: Dict[str, Any] = {"rid": to_record_id("permission_rule", rule_id)}
+            if audit_outbox is not None:
+                from open_notebook.security.audit import AuditLogger
+
+                outbox_id, outbox_kwargs = audit_outbox
+                sql, extra = AuditLogger.build_outbox_upsert(outbox_id=outbox_id, **outbox_kwargs)
+                stmts.append(sql)
+                params.update(extra)
+            stmts.append("COMMIT TRANSACTION;")
+            stmts.append('RETURN {status: "rule_removed"};')
+            try:
+                self._run_conditional_transaction("\n".join(stmts), params)
+            except SurrealTransactionError as exc:
+                if exc.has_marker("RULE_NOT_FOUND"):
+                    raise KeyError(f"Regra '{rule_id}' não encontrada.") from exc
+                raise
+        else:
+            if not self.rules.remove_by_id(rule_id):
+                raise KeyError(f"Regra '{rule_id}' não encontrada.")
         return target
+
+    # ------------------------------------------------------------------
+    # Administração de grupos (regras centralizadas no domínio)
+    # ------------------------------------------------------------------
+    def group_assignments(self, group_id: str) -> List[RoleAssignment]:
+        canonical = _canonical_group_id(group_id)
+        return [
+            a
+            for a in self.assignments
+            if a.subject_type == "group"
+            and _canonical_group_id(str(a.subject_id)) == canonical
+        ]
+
+    def group_rules(self, group_id: str) -> List[ResourcePermissionRule]:
+        canonical = _canonical_group_id(group_id)
+        return [
+            r
+            for r in self.rules
+            if r.subject_type == "group"
+            and _canonical_group_id(str(r.subject_id)) == canonical
+        ]
+
+    def group_permission_grants(self, group_id: str) -> List[Tuple[str, ScopeType, str]]:
+        """Concessões efetivas do grupo: papéis (no escopo da atribuição) e regras allow explícitas."""
+        grants: List[Tuple[str, ScopeType, str]] = []
+        seen: Set[Tuple[str, ScopeType, str]] = set()
+        for assn in self.group_assignments(group_id):
+            role = self.roles.get(assn.role_id)
+            if not role or not role.active:
+                continue
+            scope_id = "system" if assn.scope_type == ScopeType.SYSTEM else str(assn.scope_id)
+            for perm in role.permissions:
+                key = (perm, assn.scope_type, scope_id)
+                if key not in seen:
+                    seen.add(key)
+                    grants.append(key)
+        for rule in self.group_rules(group_id):
+            if rule.effect != "allow":
+                continue
+            scope_id = "system" if rule.scope_type == ScopeType.SYSTEM else str(rule.scope_id)
+            key = (rule.permission, rule.scope_type, scope_id)
+            if key not in seen:
+                seen.add(key)
+                grants.append(key)
+        return grants
+
+    def group_granted_permissions(self, group_id: str) -> Set[str]:
+        """União das permissões concedidas ao grupo (papéis e regras explícitas allow)."""
+        return {perm for perm, _, _ in self.group_permission_grants(group_id)}
+
+    def group_is_privileged(self, group_id: str) -> bool:
+        if any(a.role_id in PROTECTED_ADMIN_ROLES for a in self.group_assignments(group_id)):
+            return True
+        if any(perm in PRIVILEGED_PERMISSIONS for perm in self.group_granted_permissions(group_id)):
+            return True
+        # Regras (allow ou deny) que tocam permissões privilegiadas também exigem Superadmin.
+        return any(
+            rule.permission in PRIVILEGED_PERMISSIONS for rule in self.group_rules(group_id)
+        )
+
+    def authorize_group_change(
+        self,
+        actor_id: str,
+        *,
+        group_id: Optional[str],
+        before_members: Optional[Set[str]],
+        after_members: Optional[Set[str]],
+        is_create: bool = False,
+        is_delete: bool = False,
+    ) -> None:
+        """Valida hierarquia administrativa para criar/editar/excluir grupos.
+
+        - Grupo privilegiado (papel protegido ou permissão privilegiada em papel/regra): só Superadmin.
+        - Para grupo comum, cada concessão (papel no escopo da atribuição e regra allow explícita
+          no escopo da regra) é validada contra a autorização real do operador no recurso.
+        - Remover membro/excluir grupo com regra deny exige autoridade do operador para conceder
+          a permissão que a negativa restaurava no recurso correspondente.
+        - Operador delegado não pode incluir/remover conta privilegiada.
+        - Invariante do último superadmin ativo é preservada ao remover membros/excluir grupo.
+        """
+        is_super = self.is_superadmin(actor_id)
+        before = {_canonical_user_id(u) for u in (before_members or set())}
+        after = {_canonical_user_id(u) for u in (after_members or set())}
+        added = after - before
+        removed = before - after
+        existing_group_id = None if is_create else group_id
+        effective_gid = _canonical_group_id(existing_group_id) if existing_group_id else None
+        if effective_gid is not None:
+            if self.group_is_privileged(effective_gid):
+                if not is_super:
+                    raise PermissionError(
+                        "Somente Superadministrador pode alterar ou excluir grupo com privilégios administrativos."
+                    )
+            if not is_super:
+                for perm, scope_type, scope_id in self.group_permission_grants(effective_gid):
+                    if perm in PRIVILEGED_PERMISSIONS:
+                        raise PermissionError(
+                            "Somente Superadministrador pode gerenciar grupo com privilégios administrativos."
+                        )
+                    node = self._resource_for_scope(scope_type, scope_id)
+                    if not self.evaluate(actor_id, perm, node).allowed:
+                        raise PermissionError(
+                            "Operador não pode gerenciar grupo que concede permissão que não possui "
+                            f"no recurso ({perm} em {scope_type.value}:{scope_id})."
+                        )
+                if is_delete or removed:
+                    for rule in self.group_rules(effective_gid):
+                        if rule.effect != "deny":
+                            continue
+                        if rule.permission in PRIVILEGED_PERMISSIONS:
+                            raise PermissionError(
+                                "Somente Superadministrador pode alterar grupo com negativa sobre privilégio administrativo."
+                            )
+                        node = self._resource_for_scope(rule.scope_type, rule.scope_id)
+                        if not self.evaluate(actor_id, rule.permission, node).allowed:
+                            raise PermissionError(
+                                "Operador não pode restaurar permissão negada pelo grupo que não possui "
+                                f"no recurso ({rule.permission} em {rule.scope_type.value}:{rule.scope_id})."
+                            )
+        if not is_super:
+            for uid in added:
+                if self._users_lookup is not None:
+                    u = self._users_lookup.get(uid)
+                    if u is not None and getattr(u, "is_emergency_admin", False):
+                        raise PermissionError(
+                            "Somente Superadministrador pode incluir conta privilegiada em grupo."
+                        )
+                if self.is_privileged_account(uid):
+                    raise PermissionError(
+                        "Somente Superadministrador pode incluir conta privilegiada em grupo."
+                    )
+            for uid in removed:
+                if self.is_privileged_account(uid):
+                    raise PermissionError(
+                        "Somente Superadministrador pode remover conta privilegiada de grupo."
+                    )
+        # Invariante unificada: bloqueia apenas quando havia superadmin ativo e a mudança zera o conjunto.
+        if effective_gid is not None and (is_delete or removed):
+            has_group_super = any(
+                a.role_id == "role:superadmin" and a.scope_type == ScopeType.SYSTEM
+                for a in self.group_assignments(effective_gid)
+            )
+            if has_group_super:
+                before_active = self.active_superadmin_user_ids()
+                after_set = (
+                    set()
+                    if is_delete
+                    else self._active_superadmins_after_group_change(
+                        effective_gid, after_members=after
+                    )
+                )
+                if before_active and not after_set:
+                    raise PermissionError(
+                        "Não é permitido remover o último superadministrador ativo do sistema."
+                    )
+
+    def _active_superadmins_after_group_change(
+        self, group_id: str, *, after_members: Set[str]
+    ) -> Set[str]:
+        """Superadmins ativos restantes simulando a mudança de membros/exclusão do grupo.
+
+        Expande os grupos superadmin uma única vez (sem recarregar tabelas por usuário).
+        """
+        canonical_gid = _canonical_group_id(group_id)
+        has_group_super = any(
+            a.role_id == "role:superadmin"
+            and a.scope_type == ScopeType.SYSTEM
+            and a.subject_type == "group"
+            and _canonical_group_id(str(a.subject_id)) == canonical_gid
+            for a in list(self.assignments)
+        )
+        survivors = self.active_superadmin_user_ids(exclude_group_id=canonical_gid)
+        if has_group_super and after_members:
+            active_ids = self._active_user_ids()
+            if active_ids is None:
+                survivors |= set(after_members)
+            else:
+                survivors |= set(after_members) & active_ids
+        return survivors
+
+    def bump_user_permission_epochs(self, user_ids: Sequence[str]) -> None:
+        """Incrementa permission_epoch dos usuários afetados (revoga caches/sessões de authz)."""
+        if self._backend is None:
+            return
+        from open_notebook.database.state_store import to_record_id
+
+        for uid in sorted(set(user_ids)):
+            self._backend.query_with_retry(
+                "UPDATE $uid SET permission_epoch += 1;", {"uid": to_record_id("user", uid)}
+            )
+
+    def persist_group_change(
+        self,
+        group: Group,
+        *,
+        audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
+        remove_group: bool = False,
+        remove_group_id: Optional[str] = None,
+        expected_version: Optional[int] = None,
+        expected_member_user_ids: Optional[Set[str]] = None,
+        epoch_user_ids: Optional[Sequence[str]] = None,
+    ) -> GroupChangeResult:
+        """Persiste alteração de grupo atomicamente com versão/membros/epochs/outbox.
+
+        - PATCH/DELETE validam versão e membros DENTRO da transação (conflito -> 409), com
+          guarda transacional do último superadmin ativo e incremento de ``permission_epoch``
+          dos usuários afetados no mesmo commit.
+        - DELETE remove grupo, atribuições e regras vinculadas e retorna as contagens reais
+          do que foi removido, sem deixar referências órfãs.
+        """
+        canonical_gid = _canonical_group_id(remove_group_id if (remove_group and remove_group_id) else group.id)
+        epoch_users: List[str] = []
+        existing_user_ids: Optional[Set[str]] = None
+        if self._users_lookup is not None:
+            try:
+                existing_user_ids = {
+                    _canonical_user_id(str(k)) for k in self._users_lookup.keys()
+                }
+            except Exception:
+                existing_user_ids = None
+        for raw_uid in sorted({_canonical_user_id(str(u)) for u in (epoch_user_ids or []) if u}):
+            if existing_user_ids is not None and raw_uid not in existing_user_ids:
+                continue
+            epoch_users.append(raw_uid)
+
+        if self._backend is None:
+            if remove_group and remove_group_id:
+                existing = self.groups.get(canonical_gid)
+                if existing is None:
+                    raise KeyError("Grupo não encontrado.")
+                if expected_version is not None:
+                    if int(getattr(existing, "version", 1) or 1) != int(expected_version):
+                        raise GroupVersionConflictError(
+                            "Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista."
+                        )
+                    if expected_member_user_ids is not None and {
+                        _canonical_user_id(u) for u in existing.member_user_ids
+                    } != {_canonical_user_id(u) for u in expected_member_user_ids}:
+                        raise GroupMembersConflictError(
+                            "Os membros do grupo foram alterados por outro administrador. Recarregue a lista."
+                        )
+                assignments = self.group_assignments(canonical_gid)
+                rules = self.group_rules(canonical_gid)
+                for assn in assignments:
+                    self.assignments.remove_by_id(assn.id)
+                for rule in rules:
+                    self.rules.remove_by_id(rule.id)
+                self.groups.pop(canonical_gid, None)
+                return GroupChangeResult(
+                    affected_user_ids=epoch_users,
+                    removed_assignments=len(assignments),
+                    removed_rules=len(rules),
+                )
+            existing = self.groups.get(canonical_gid)
+            if existing is not None and expected_version is not None:
+                if int(getattr(existing, "version", 1) or 1) != int(expected_version):
+                    raise GroupVersionConflictError(
+                        "Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista."
+                    )
+                if expected_member_user_ids is not None and {
+                    _canonical_user_id(u) for u in existing.member_user_ids
+                } != {_canonical_user_id(u) for u in expected_member_user_ids}:
+                    raise GroupMembersConflictError(
+                        "Os membros do grupo foram alterados por outro administrador. Recarregue a lista."
+                    )
+            self.groups[canonical_gid] = group
+            return GroupChangeResult(affected_user_ids=epoch_users)
+
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            _prepare_payload,
+            to_record_id,
+        )
+
+        stmts: List[str] = ["BEGIN TRANSACTION;"]
+        params: Dict[str, Any] = {
+            "gid": to_record_id("user_group", canonical_gid),
+            "gid_text": canonical_gid,
+        }
+        if remove_group and remove_group_id:
+            stmts.append("LET $current = (SELECT version, member_user_ids FROM $gid);")
+            stmts.append('IF array::len($current) != 1 { THROW "GROUP_NOT_FOUND"; };')
+            if expected_version is not None:
+                stmts.append(
+                    'IF ($current[0].version ?? 1) != $expected_version '
+                    '{ THROW "GROUP_VERSION_CONFLICT"; };'
+                )
+                params["expected_version"] = int(expected_version)
+            if expected_member_user_ids is not None:
+                params["expected_members"] = sorted(
+                    {_canonical_user_id(u) for u in expected_member_user_ids}
+                )
+                stmts.append(
+                    "IF array::sort(array::map($current[0].member_user_ids ?? [], "
+                    '|$v| type::string($v))) != $expected_members '
+                    '{ THROW "GROUP_MEMBERS_CONFLICT"; };'
+                )
+            stmts.append(
+                "LET $has_super = array::len((SELECT id FROM role_assignment WHERE "
+                "role_id = 'role:superadmin' AND scope_type = 'system' AND "
+                "subject_type = 'group' AND subject_id = $gid_text)) > 0;"
+            )
+            stmts.append("LET $before_super = fn::bucketows_active_superadmin_ids(NONE, NONE);")
+            stmts.append(
+                "LET $after_super = fn::bucketows_active_superadmin_ids_after_group("
+                "$gid_text, [], true);"
+            )
+            stmts.append(
+                'IF $has_super == true AND array::len($before_super) > 0 '
+                'AND array::len($after_super) == 0 { THROW "LAST_SUPERADMIN"; };'
+            )
+            stmts.append(
+                "IF $has_super == true { UPSERT system_setting:superadmin_guard SET "
+                "key = 'superadmin_guard', int_value = (int_value ?? 0) + 1, "
+                "version = (version ?? 0) + 1, updated_at = time::now(); };"
+            )
+            stmts.append(
+                "LET $removed_assignments = (DELETE FROM role_assignment WHERE "
+                "subject_type = 'group' AND subject_id = $gid_text RETURN BEFORE);"
+            )
+            stmts.append(
+                "LET $removed_rules = (DELETE FROM permission_rule WHERE "
+                "subject_type = 'group' AND subject_id = $gid_text RETURN BEFORE);"
+            )
+            stmts.append("LET $removed_group = (DELETE $gid RETURN BEFORE);")
+            stmts.append('IF array::len($removed_group) != 1 { THROW "GROUP_NOT_FOUND"; };')
+            stmts.append(
+                "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
+                "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();"
+            )
+            for idx, uid in enumerate(epoch_users):
+                params[f"uid_{idx}"] = to_record_id("user", uid)
+                stmts.append(f"UPDATE $uid_{idx} SET permission_epoch += 1;")
+            if audit_outbox is not None:
+                from open_notebook.security.audit import AuditLogger
+
+                outbox_id, outbox_kwargs = audit_outbox
+                sql, extra = AuditLogger.build_outbox_upsert(outbox_id=outbox_id, **outbox_kwargs)
+                stmts.append(sql)
+                params.update(extra)
+            stmts.extend(
+                [
+                    "COMMIT TRANSACTION;",
+                    "RETURN {removed_assignments: array::len($removed_assignments), "
+                    "removed_rules: array::len($removed_rules)};",
+                ]
+            )
+            try:
+                rows = self._run_conditional_transaction("\n".join(stmts), params)
+            except SurrealTransactionError as exc:
+                if exc.has_marker("GROUP_NOT_FOUND"):
+                    raise KeyError("Grupo não encontrado.") from exc
+                if exc.has_marker("GROUP_VERSION_CONFLICT"):
+                    raise GroupVersionConflictError(
+                        "Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista."
+                    ) from exc
+                if exc.has_marker("GROUP_MEMBERS_CONFLICT"):
+                    raise GroupMembersConflictError(
+                        "Os membros do grupo foram alterados por outro administrador. Recarregue a lista."
+                    ) from exc
+                if exc.has_marker("LAST_SUPERADMIN"):
+                    raise PermissionError(
+                        "Não é permitido remover o último superadministrador ativo do sistema."
+                    ) from exc
+                raise
+            summary = rows[0] if rows and isinstance(rows[0], dict) else {}
+            return GroupChangeResult(
+                affected_user_ids=epoch_users,
+                removed_assignments=int(summary.get("removed_assignments") or 0),
+                removed_rules=int(summary.get("removed_rules") or 0),
+            )
+
+        data = _prepare_payload("user_group", group.model_dump(mode="python"))
+        params["data"] = data
+        normalized_members = sorted({_canonical_user_id(u) for u in group.member_user_ids})
+        params["after_member_rids"] = [to_record_id("user", u) for u in normalized_members]
+        if expected_version is not None:
+            params["expected_version"] = int(expected_version)
+            stmts.append("LET $current = (SELECT version, member_user_ids FROM $gid);")
+            stmts.append('IF array::len($current) != 1 { THROW "GROUP_NOT_FOUND"; };')
+            stmts.append(
+                'IF ($current[0].version ?? 1) != $expected_version '
+                '{ THROW "GROUP_VERSION_CONFLICT"; };'
+            )
+            if expected_member_user_ids is not None:
+                params["expected_members"] = sorted(
+                    {_canonical_user_id(u) for u in expected_member_user_ids}
+                )
+                stmts.append(
+                    "IF array::sort(array::map($current[0].member_user_ids ?? [], "
+                    '|$v| type::string($v))) != $expected_members '
+                    '{ THROW "GROUP_MEMBERS_CONFLICT"; };'
+                )
+            stmts.append(
+                "LET $has_super = array::len((SELECT id FROM role_assignment WHERE "
+                "role_id = 'role:superadmin' AND scope_type = 'system' AND "
+                "subject_type = 'group' AND subject_id = $gid_text)) > 0;"
+            )
+            stmts.append("LET $before_super = fn::bucketows_active_superadmin_ids(NONE, NONE);")
+            stmts.append(
+                "LET $after_super = fn::bucketows_active_superadmin_ids_after_group("
+                "$gid_text, $after_member_rids, false);"
+            )
+            stmts.append(
+                'IF $has_super == true AND array::len($before_super) > 0 '
+                'AND array::len($after_super) == 0 { THROW "LAST_SUPERADMIN"; };'
+            )
+            stmts.append(
+                "IF $has_super == true { UPSERT system_setting:superadmin_guard SET "
+                "key = 'superadmin_guard', int_value = (int_value ?? 0) + 1, "
+                "version = (version ?? 0) + 1, updated_at = time::now(); };"
+            )
+        stmts.append("UPSERT $gid CONTENT $data;")
+        stmts.append(
+            "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
+            "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();"
+        )
+        for idx, uid in enumerate(epoch_users):
+            params[f"uid_{idx}"] = to_record_id("user", uid)
+            stmts.append(f"UPDATE $uid_{idx} SET permission_epoch += 1;")
+        if audit_outbox is not None:
+            from open_notebook.security.audit import AuditLogger
+
+            outbox_id, outbox_kwargs = audit_outbox
+            sql, extra = AuditLogger.build_outbox_upsert(outbox_id=outbox_id, **outbox_kwargs)
+            stmts.append(sql)
+            params.update(extra)
+        stmts.append("COMMIT TRANSACTION;")
+        stmts.append('RETURN {status: "ok"};')
+        try:
+            self._run_conditional_transaction("\n".join(stmts), params)
+        except SurrealTransactionError as exc:
+            if exc.has_marker("GROUP_NOT_FOUND"):
+                raise KeyError("Grupo não encontrado.") from exc
+            if exc.has_marker("GROUP_VERSION_CONFLICT"):
+                raise GroupVersionConflictError(
+                    "Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista."
+                ) from exc
+            if exc.has_marker("GROUP_MEMBERS_CONFLICT"):
+                raise GroupMembersConflictError(
+                    "Os membros do grupo foram alterados por outro administrador. Recarregue a lista."
+                ) from exc
+            if exc.has_marker("LAST_SUPERADMIN"):
+                raise PermissionError(
+                    "Não é permitido remover o último superadministrador ativo do sistema."
+                ) from exc
+            raise
+        return GroupChangeResult(affected_user_ids=epoch_users)
+
+    def _is_superadmin_excluding_group(self, user_id: str, group_id: str) -> bool:
+        """True se o usuário ainda é superadmin sem contar a atribuição superadmin deste grupo."""
+        subjects = self._subject_ids_for_user(user_id)
+        canonical_gid = _canonical_group_id(group_id)
+        for assn in self.assignments:
+            if assn.role_id != "role:superadmin" or assn.scope_type != ScopeType.SYSTEM:
+                continue
+            if (assn.subject_type, assn.subject_id) not in subjects:
+                continue
+            if (
+                assn.subject_type == "group"
+                and _canonical_group_id(str(assn.subject_id)) == canonical_gid
+            ):
+                continue
+            return True
+        return False
 
     def is_privileged_account(self, user_id: str, *, is_emergency_admin: bool = False) -> bool:
         if is_emergency_admin or self.is_superadmin(user_id):

@@ -264,12 +264,19 @@ async def lifespan(app: FastAPI):
     rt = BucketOWSRuntime(persist=True)
     rt.queue.recover_interrupted_on_startup(only_expired_leases=True)
     set_runtime(rt)
+    start_reconciliation = getattr(rt, "start_audit_reconciliation", None)
+    if start_reconciliation is not None:
+        await start_reconciliation()
 
-    # Yield control to the application
-    yield
-
-    # Shutdown: cleanup if needed
-    logger.info("API shutdown complete")
+    try:
+        # Yield control to the application
+        yield
+    finally:
+        # Shutdown: encerra reconciliação periódica da outbox de auditoria
+        stop_reconciliation = getattr(rt, "stop_audit_reconciliation", None)
+        if stop_reconciliation is not None:
+            await stop_reconciliation()
+        logger.info("API shutdown complete")
 
 
 _app_env = os.environ.get("APP_ENV", "production").strip().lower()

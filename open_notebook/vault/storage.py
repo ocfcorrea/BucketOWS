@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -114,6 +116,17 @@ class VaultStorage:
         self.alert_pct = alert_pct
         self.critical_pct = critical_pct
         self.min_free_reserve_bytes = min_free_reserve_bytes
+        # Cache de integridade por assinatura de arquivo (tamanho/mtime/inode/device):
+        # evita reler o SHA-256 integral a cada requisição Range/HEAD do mesmo original imutável,
+        # detectando alteração por mudança de assinatura e invalidando por TTL.
+        self._integrity_lock = threading.RLock()
+        self._integrity_cache: Dict[str, tuple[tuple[int, int, int, int], str, float]] = {}
+        try:
+            max_conc = max(1, int(os.environ.get("INTEGRITY_MAX_CONCURRENT", "2") or "2"))
+        except ValueError:
+            max_conc = 2
+        self._integrity_sem = threading.BoundedSemaphore(max_conc)
+        self.rehash_count = 0
         self.ensure_layout()
 
     def ensure_layout(self) -> None:
@@ -165,13 +178,54 @@ class VaultStorage:
         *,
         reserve_bytes: Optional[int] = None,
         area: Optional[str] = None,
+        require_exists: bool = False,
+        writable: Optional[bool] = None,
     ) -> DiskStatus:
-        """Mede o filesystem REAL do caminho informado, sem presumir que ``self.root`` o representa."""
+        """Mede o filesystem REAL do caminho informado, sem presumir que ``self.root`` o representa.
+
+        Para áreas configuradas do vault (``require_exists=True``/``area`` informado), exige que o
+        diretório exista e seja diretório acessível — nunca sobe para o diretório pai como
+        substituto (evita declarar disponível uma área que desapareceu do mount).
+        """
         measured_at = _measure_clock()
         probe = Path(path)
-        # Sobe até o primeiro ancestral existente (área ainda não criada em mount ausente).
-        while not probe.exists() and probe != probe.parent:
-            probe = probe.parent
+        must_exist = require_exists or area is not None
+        if must_exist:
+            if not probe.exists() or not probe.is_dir():
+                return DiskStatus(
+                    total_bytes=0, used_bytes=0, free_bytes=0, used_percent=100.0,
+                    level="critical", path=str(path), device=None, available=False,
+                    error=f"Área de armazenamento ausente ou inválida: {path}",
+                    measured_at=measured_at,
+                )
+            must_write = (
+                bool(writable)
+                if writable is not None
+                else (area in self.WRITABLE_AREAS if area is not None else False)
+            )
+            required_mode = os.R_OK | os.X_OK | (os.W_OK if must_write else 0)
+            try:
+                accessible = os.access(probe, required_mode)
+            except OSError as exc:
+                accessible = False
+                access_error = str(exc)
+            else:
+                access_error = (
+                    "sem permissão de leitura/execução"
+                    if not must_write
+                    else "sem permissão de leitura/execução/escrita"
+                )
+            if not accessible:
+                return DiskStatus(
+                    total_bytes=0, used_bytes=0, free_bytes=0, used_percent=100.0,
+                    level="critical", path=str(path), device=None, available=False,
+                    error=f"Área de armazenamento inacessível ({access_error}): {path}",
+                    measured_at=measured_at,
+                )
+        else:
+            # Consultas de capacidade para caminhos ainda não criados: sobe até o ancestral existente.
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
         try:
             usage = shutil.disk_usage(probe)
         except OSError as exc:
@@ -242,13 +296,13 @@ class VaultStorage:
         order = {"ok": 0, "warning": 1, "alert": 2, "critical": 3}
         for area in self.SUBDIRS:
             path = self.subdir(area)
-            probe = path
-            while not probe.exists() and probe != probe.parent:
-                probe = probe.parent
-            device, _ = self._device_of(probe)
-            key = device or f"path:{probe}"
+            if not path.is_dir():
+                # Área configurada ausente: não usar o filesystem do pai como substituto
+                continue
+            device, _ = self._device_of(path)
+            key = device or f"path:{path}"
             try:
-                usage = shutil.disk_usage(probe)
+                usage = shutil.disk_usage(path)
                 used_pct = (usage.used / usage.total) * 100.0 if usage.total else 100.0
                 level = self._classify_with_thresholds(used_pct, int(usage.free), 0)
                 entry = FilesystemEntry(
@@ -259,7 +313,7 @@ class VaultStorage:
                     used_percent=round(used_pct, 2),
                     level=level,
                     areas=[area],
-                    sample_path=str(probe),
+                    sample_path=str(path),
                 )
             except OSError:
                 continue
@@ -268,26 +322,40 @@ class VaultStorage:
                 by_device[key] = entry
             else:
                 # Mesmo dispositivo: não soma de novo a capacidade total.
-                if area not in existing.areas:
-                    existing.areas.append(area)
+                merged_areas = list(existing.areas)
+                if area not in merged_areas:
+                    merged_areas.append(area)
                 if order.get(level, 3) > order.get(existing.level, 3):
+                    # Use as métricas da amostra que determinou o nível mais grave
+                    by_device[key] = FilesystemEntry(
+                        device=entry.device,
+                        total_bytes=entry.total_bytes,
+                        used_bytes=entry.used_bytes,
+                        free_bytes=entry.free_bytes,
+                        used_percent=entry.used_percent,
+                        level=level,
+                        areas=merged_areas,
+                        sample_path=entry.sample_path,
+                    )
+                else:
                     by_device[key] = FilesystemEntry(
                         device=existing.device,
                         total_bytes=existing.total_bytes,
                         used_bytes=existing.used_bytes,
                         free_bytes=existing.free_bytes,
                         used_percent=existing.used_percent,
-                        level=level,
-                        areas=existing.areas,
+                        level=existing.level,
+                        areas=merged_areas,
                         sample_path=existing.sample_path,
                     )
         return list(by_device.values())
 
-    def storage_report(self, incoming_bytes: int = 0) -> Dict[str, Any]:
-        """Relatório completo: filesystems físicos deduplicados + áreas + uso lógico.
+    def storage_report(self, incoming_bytes: int = 0, *, include_logical: bool = True) -> Dict[str, Any]:
+        """Relatório completo: filesystems físicos deduplicados + áreas + uso lógico opcional.
 
         Não monta Docker socket nem acessa o host: mede apenas os caminhos montados na API
         (com o Compose montando cada subdiretório do vault no disco documental real).
+        ``include_logical=False`` evita percorrer o vault (uso emHealth/centro de segurança).
         """
         measured_at = _measure_clock()
         areas: List[Dict[str, Any]] = []
@@ -295,7 +363,10 @@ class VaultStorage:
             path = self.subdir(area)
             writable = area in self.WRITABLE_AREAS
             status = self.check_path_disk_status(
-                path, incoming_bytes=incoming_bytes if writable and area in ("quarantine", "tmp", "originals") else 0
+                path,
+                incoming_bytes=incoming_bytes if writable and area in ("quarantine", "tmp", "originals") else 0,
+                area=area,
+                writable=writable,
             )
             areas.append(
                 {
@@ -326,7 +397,7 @@ class VaultStorage:
             }
             for fs in self.filesystem_report()
         ]
-        logical = self.logical_usage()
+        logical = self.logical_usage_cached() if include_logical else None
         return {
             "measured_at": measured_at,
             "source": "os.stat/shutil.disk_usage por subdiretório do vault",
@@ -342,6 +413,21 @@ class VaultStorage:
                 "min_free_reserve_bytes": self.min_free_reserve_bytes,
             },
         }
+
+    def logical_usage_cached(self, ttl_seconds: Optional[float] = None) -> List[Dict[str, Any]]:
+        """Cache curto (TTL) para a varredura custosa de uso lógico por área."""
+        ttl = (
+            float(ttl_seconds)
+            if ttl_seconds is not None
+            else float(os.environ.get("STORAGE_LOGICAL_USAGE_TTL_SECONDS", "60") or "60")
+        )
+        now = time.monotonic()
+        cached = getattr(self, "_logical_cache", None)
+        if cached is not None and ttl > 0 and (now - cached[0]) < ttl:
+            return cached[1]
+        result = self.logical_usage()
+        self._logical_cache = (now, result)
+        return result
 
     def logical_usage(self) -> List[Dict[str, Any]]:
         """Consumo lógico exclusivo do BucketOWS por área (soma real de arquivos)."""
@@ -442,10 +528,13 @@ class VaultStorage:
                         raise UploadLimitExceededError(
                             f"Arquivo excede o limite máximo permitido de {max_bytes} bytes."
                         )
-                    remaining = (
-                        max(0, expected_size - total_bytes) if expected_size is not None else len(chunk)
-                    )
-                    self.assert_writable(incoming_bytes=max(len(chunk), remaining), area="quarantine")
+                    if expected_size is not None:
+                        # Inclui o bloco atual (ainda não gravado) no espaço pendente:
+                        # (expected_size - total_bytes) é o que falta após este bloco.
+                        pending = max(0, expected_size - total_bytes) + len(chunk)
+                    else:
+                        pending = len(chunk)
+                    self.assert_writable(incoming_bytes=pending, area="quarantine")
                     fh.write(chunk)
                     digest.update(chunk)
                 if expected_size is not None and total_bytes != expected_size:
@@ -530,15 +619,40 @@ class VaultStorage:
                 digest.update(chunk)
         return digest.hexdigest()
 
+    def _integrity_ttl_seconds(self) -> float:
+        try:
+            return max(0.0, float(os.environ.get("INTEGRITY_CACHE_TTL_SECONDS", "300") or "300"))
+        except ValueError:
+            return 300.0
+
     def verify_original_integrity(self, storage_key: str, expected_sha256: str) -> bool:
         target = self.resolve_safe_path("originals", storage_key)
-        if not target.exists():
-            raise IntegrityMismatchError(f"Arquivo original ausente: {storage_key}")
-        actual = self.compute_sha256(target)
+        try:
+            st = os.stat(target)
+        except OSError as exc:
+            raise IntegrityMismatchError(f"Arquivo original ausente: {storage_key}") from exc
+        signature = (int(st.st_size), int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(getattr(st, "st_ino", 0)), int(getattr(st, "st_dev", 0)))
+        cache_key = str(target)
+        ttl = self._integrity_ttl_seconds()
+        with self._integrity_lock:
+            cached = self._integrity_cache.get(cache_key)
+            if cached is not None:
+                c_sig, c_expected, c_time = cached
+                if c_sig == signature and c_expected == expected_sha256 and (time.monotonic() - c_time) <= ttl:
+                    return True
+        with self._integrity_sem:
+            actual = self.compute_sha256(target)
+        self.rehash_count += 1
         if actual != expected_sha256:
+            with self._integrity_lock:
+                self._integrity_cache.pop(cache_key, None)
             raise IntegrityMismatchError(
                 f"Corrupção detectada em {storage_key}: esperado {expected_sha256}, obtido {actual}."
             )
+        with self._integrity_lock:
+            if len(self._integrity_cache) > 4096:
+                self._integrity_cache.clear()
+            self._integrity_cache[cache_key] = (signature, expected_sha256, time.monotonic())
         return True
 
     def delete_original_if_unreferenced(self, storage_key: str, ref_count: int) -> bool:

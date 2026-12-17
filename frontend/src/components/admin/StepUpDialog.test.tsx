@@ -35,6 +35,82 @@ describe('StepUpDialog (DEF-011)', () => {
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(onCancel).toHaveBeenCalled()
   })
+
+  it('captura o acionador antes do foco e restaura ao fechar (mesmo com novas referências de callbacks)', () => {
+    const trigger = document.createElement('button')
+    trigger.textContent = 'Acionador'
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const { rerender } = render(
+      <StepUpDialog
+        open
+        title="Confirme"
+        onCancel={() => {}}
+        onConfirm={async () => {}}
+      />,
+    )
+    expect(document.activeElement).toBe(screen.getByTestId('step-up-password'))
+    // Re-render com callbacks inline não deve reiniciar ciclo de foco nem focar o modal de novo
+    rerender(
+      <StepUpDialog
+        open
+        title="Confirme"
+        onCancel={() => {}}
+        onConfirm={async () => {}}
+      />,
+    )
+    expect(document.activeElement).toBe(screen.getByTestId('step-up-password'))
+    rerender(
+      <StepUpDialog
+        open={false}
+        title="Confirme"
+        onCancel={() => {}}
+        onConfirm={async () => {}}
+      />,
+    )
+    expect(document.activeElement).toBe(trigger)
+    trigger.remove()
+  })
+
+  it('transfere o foco para o diálogo de revelação e restaura o acionador original ao fechar o segundo modal', () => {
+    const trigger = document.createElement('button')
+    trigger.textContent = 'Acionador Sequencial'
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const { rerender } = render(
+      <StepUpDialog
+        open
+        title="Confirme"
+        onCancel={() => {}}
+        onConfirm={async () => {}}
+      />,
+    )
+    expect(document.activeElement).toBe(screen.getByTestId('step-up-password'))
+    // Simula o fluxo step-up -> revelação de segredo (mesmo commit)
+    rerender(
+      <>
+        <SecretRevealDialog title="Token" secret="bkt_segredo" onClose={() => {}} />
+        <StepUpDialog
+          open={false}
+          title="Confirme"
+          onCancel={() => {}}
+          onConfirm={async () => {}}
+        />
+      </>,
+    )
+    expect(document.activeElement).toBe(screen.getByTestId('secret-reveal-close'))
+    // Fechar o segundo modal devolve o foco ao acionador original
+    rerender(
+      <StepUpDialog
+        open={false}
+        title="Confirme"
+        onCancel={() => {}}
+        onConfirm={async () => {}}
+      />,
+    )
+    expect(document.activeElement).toBe(trigger)
+    trigger.remove()
+  })
 })
 
 describe('SecretRevealDialog (DEF-012)', () => {
@@ -52,5 +128,24 @@ describe('SecretRevealDialog (DEF-012)', () => {
     expect(screen.getByTestId('secret-value').textContent).not.toContain('bkt_segredo_unico')
     fireEvent.click(screen.getByTestId('secret-reveal-close'))
     expect(onClose).toHaveBeenCalled()
+  })
+
+  it('não reinicia o foco quando onClose muda durante a abertura e restaura ao desmontar', () => {
+    const trigger = document.createElement('button')
+    document.body.appendChild(trigger)
+    trigger.focus()
+    const { rerender, unmount } = render(
+      <SecretRevealDialog title="Token" secret="bkt_segredo" onClose={() => {}} />,
+    )
+    expect(document.activeElement).toBe(screen.getByTestId('secret-reveal-close'))
+    const copyButton = screen.getByRole('button', { name: /Copiar/ })
+    copyButton.focus()
+    expect(document.activeElement).toBe(copyButton)
+    // Nova referência de onClose (página re-renderizou) não rouba o foco do botão Copiar
+    rerender(<SecretRevealDialog title="Token" secret="bkt_segredo" onClose={() => {}} />)
+    expect(document.activeElement).toBe(copyButton)
+    unmount()
+    expect(document.activeElement).toBe(trigger)
+    trigger.remove()
   })
 })

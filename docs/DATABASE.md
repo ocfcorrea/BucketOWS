@@ -15,7 +15,9 @@
 - **Identidade & Acesso:** `user`, `user_identity`, `user_credential`, `user_session`, `recovery_token`, `role`, `permission`, `role_assignment`, `group`, `group_membership`, `service_account`, `api_token`.
 - **Biblioteca & Dados:** `library`, `folder`, `access_policy`, `document`, `document_version`, `file_object`, `extracted_content`, `extracted_chunk`, `transcript`, `transcript_segment`.
 - **IA & Conversação:** `chat`, `chat_message`, `chat_citation`, `ai_provider`, `ai_model`, `provider_credential`, `egress_policy`, `ai_usage_log`.
-- **Operação & Segurança:** `processing_job`, `job_execution`, `audit_event`, `security_event`, `backup_record`, `restore_execution`, `deletion_tombstone`, `application_setting`.
+- **Operação & Segurança:** `processing_job`, `job_execution`, `audit_event`, `audit_outbox`, `security_event`, `backup_record`, `restore_execution`, `deletion_tombstone`, `application_setting`.
+- **Migration 37 (`37.surrealql`):** `user_group.version`/`updated_at` com backfill de linhas v36; `audit_outbox` `SCHEMAFULL` (campos tipados, `event_id record<audit_event>`, `payload` legado opcional, índices de pendência e `correlation_id` único); `audit_event.published_at` e índice de `timestamp_utc`; funções SQL `fn::bucketows_active_superadmin_ids` e `fn::bucketows_active_superadmin_ids_after_group`. Rollback `37_down.surrealql` bloqueia com outbox pendente e não remove trilha de auditoria.
+- **Concorrência:** mutações condicionais de grupos usam `SurrealBackend.run_transaction` (`query_raw`, sem retry automático no state store) e validam versão/membros/guarda de superadmin dentro da transação; retentativas apenas em conflito otimista do banco reavaliam o SQL.
 
 ## Critério de Reavaliação (DEC-005 / DEC-039)
 

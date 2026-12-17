@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -12,39 +12,52 @@ from fastapi.testclient import TestClient
 from open_notebook.processing.queue import JobStatus, ProcessingQueue
 from open_notebook.vault.storage import StorageQuotaError, VaultStorage
 
+_REAL_DISK_USAGE = shutil.disk_usage
+
 
 def _make_storage(tmp_path: Path) -> VaultStorage:
     return VaultStorage(root=tmp_path / "vault")
+
+
+def _patch_disk_usage(monkeypatch: pytest.MonkeyPatch, overrides: dict[Path, SimpleNamespace], fallback=None) -> None:
+    """Restringe o patch de ``shutil.disk_usage`` aos caminhos do vault; o resto usa o real."""
+    root = next(iter(overrides)).parent if overrides else None
+
+    def _fake(path):
+        p = Path(path)
+        if p in overrides:
+            return overrides[p]
+        if fallback is not None and root is not None and (p == root or root in p.parents):
+            return fallback
+        return _REAL_DISK_USAGE(path)
+
+    monkeypatch.setattr("shutil.disk_usage", _fake)
+
+
+def _patch_devices(monkeypatch: pytest.MonkeyPatch, mapping: dict[Path, str]) -> None:
+    """Injeta apenas a identidade de dispositivo (ponto de injeção ``VaultStorage._device_of``)."""
+    def _fake_device_of(path):
+        p = Path(path)
+        key = mapping.get(p)
+        return key, None
+
+    monkeypatch.setattr(VaultStorage, "_device_of", staticmethod(_fake_device_of))
 
 
 def test_storage_measures_real_subdir_filesystem_not_root_overlay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """DEF-001/002: /data/vault no overlay (70G) e originals/quarantine/tmp em /dev/sdc (466G)."""
     storage = _make_storage(tmp_path)
     root = storage.root
-    orig_paths = {root, root / "originals", root / "quarantine", root / "tmp"}
-
-    def fake_disk_usage(path):
-        p = Path(path)
-        # overlay do container está 57% ocupado (70G/40G) e o disco documental 4% (466G/16G)
-        if p == root or (str(p).startswith(str(root)) and p in (root / "originals", root / "quarantine", root / "tmp")):
-            if p in orig_paths and p != root:
-                return SimpleNamespace(total=466 * 1024**3, used=16 * 1024**3, free=450 * 1024**3)
-            return SimpleNamespace(total=70 * 1024**3, used=40 * 1024**3, free=31 * 1024**3)
-        return SimpleNamespace(total=466 * 1024**3, used=16 * 1024**3, free=450 * 1024**3)
-
-    real_stat = os.stat
-
-    def fake_stat(path, *args, **kwargs):
-        p = Path(str(path))
-        st = real_stat(path, *args, **kwargs)
-        if p in (root / "originals", root / "quarantine", root / "tmp"):
-            return SimpleNamespace(st_dev=777001)
-        if p == root:
-            return SimpleNamespace(st_dev=777000)
-        return st
-
-    monkeypatch.setattr("shutil.disk_usage", fake_disk_usage)
-    monkeypatch.setattr("os.stat", fake_stat)
+    overlay = SimpleNamespace(total=70 * 1024**3, used=40 * 1024**3, free=31 * 1024**3)
+    data_disk = SimpleNamespace(total=466 * 1024**3, used=16 * 1024**3, free=450 * 1024**3)
+    overrides = {root: overlay}
+    for area in ("originals", "quarantine", "tmp"):
+        overrides[root / area] = data_disk
+    _patch_disk_usage(monkeypatch, overrides, fallback=data_disk)
+    _patch_devices(
+        monkeypatch,
+        {root: "dev:overlay", root / "originals": "dev:sdc", root / "quarantine": "dev:sdc", root / "tmp": "dev:sdc"},
+    )
 
     # mede o área real, não o overlay do root
     q_status = storage.check_disk_status(area="quarantine")
@@ -103,15 +116,11 @@ def test_storage_unavailable_area_fails_closed(tmp_path: Path, monkeypatch: pyte
 def test_storage_dedup_filesystems_capacity_not_summed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Mesmo dispositivo em várias áreas não pode somar capacidade total repetidamente."""
     storage = _make_storage(tmp_path)
-
-    def fake_stat(path, *args, **kwargs):
-        return SimpleNamespace(st_dev=123456)  # tudo no mesmo device
-
-    def fake_disk_usage(path):
-        return SimpleNamespace(total=466 * 1024**3, used=16 * 1024**3, free=450 * 1024**3)
-
-    monkeypatch.setattr("os.stat", fake_stat)
-    monkeypatch.setattr("shutil.disk_usage", fake_disk_usage)
+    disk = SimpleNamespace(total=466 * 1024**3, used=16 * 1024**3, free=450 * 1024**3)
+    overrides = {storage.root / a: disk for a in storage.SUBDIRS}
+    overrides[storage.root] = disk
+    _patch_disk_usage(monkeypatch, overrides, fallback=disk)
+    _patch_devices(monkeypatch, {storage.root / a: "dev:same" for a in storage.SUBDIRS})
     filesystems = storage.filesystem_report()
     assert len(filesystems) == 1
     assert filesystems[0].total_bytes == 466 * 1024**3
@@ -120,64 +129,92 @@ def test_storage_dedup_filesystems_capacity_not_summed(tmp_path: Path, monkeypat
     assert sum(f["total_bytes"] for f in report["filesystems"]) == 466 * 1024**3
 
 
-def test_storage_report_distinct_filesystems_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def test_storage_report_distinct_filesystems_across_areas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Duas áreas em dispositivos diferentes geram duas entradas deduplicadas e distintas."""
     storage = _make_storage(tmp_path)
-
-    def fake_stat(path, *args, **kwargs):
-        p = Path(str(path))
-        if p == storage.root:
-            return SimpleNamespace(st_dev=1)
-        return SimpleNamespace(st_dev=2)
-
-    def fake_disk_usage(path):
-        p = Path(path)
-        if p == storage.root:
-            return SimpleNamespace(total=70 * 1024**3, used=40 * 1024**3, free=31 * 1024**3)
-        return SimpleNamespace(total=466 * 1024**3, used=16 * 1024**3, free=450 * 1024**3)
-
-    monkeypatch.setattr("os.stat", fake_stat)
-    monkeypatch.setattr("shutil.disk_usage", fake_disk_usage)
+    root = storage.root
+    overlay = SimpleNamespace(total=70 * 1024**3, used=40 * 1024**3, free=31 * 1024**3)
+    sdc = SimpleNamespace(total=466 * 1024**3, used=16 * 1024**3, free=450 * 1024**3)
+    sdd = SimpleNamespace(total=932 * 1024**3, used=19 * 1024**3, free=913 * 1024**3)
+    overrides = {root: overlay, root / "quarantine": sdc}
+    for a in storage.SUBDIRS:
+        overrides.setdefault(root / a, sdd)
+    _patch_disk_usage(monkeypatch, overrides, fallback=sdd)
+    _patch_devices(
+        monkeypatch,
+        {root / "quarantine": "dev:sdc", **{root / a: "dev:sdd" for a in storage.SUBDIRS if a != "quarantine"}},
+    )
     report = storage.storage_report()
-    devices = {f["device"] for f in report["filesystems"]}
-    assert "st_dev:2" in devices
-    # root não é área do vault no relatório físico do storage
-    assert all("root" not in f["sample_path"].replace(str(storage.root) + os.sep, "") for f in report["filesystems"])
+    devices = {f["device"]: f for f in report["filesystems"]}
+    assert set(devices) == {"dev:sdc", "dev:sdd"}
+    assert devices["dev:sdc"]["areas"] == ["quarantine"]
+    assert devices["dev:sdd"]["total_bytes"] == 932 * 1024**3
+    assert "quarantine" not in devices["dev:sdd"]["areas"]
+    # root (overlay) nunca está entre os filesystems das áreas do vault
+    assert all(f["device"] != "dev:overlay" for f in report["filesystems"])
+    # maior gravidade usa a amostra correspondente (quando um disco cruza o limite crítico)
+    critical_sdc = SimpleNamespace(total=466 * 1024**3, used=460 * 1024**3, free=6 * 1024**3)
+    _patch_disk_usage(monkeypatch, {root / "quarantine": critical_sdc, **{root / a: sdd for a in storage.SUBDIRS if a != "quarantine"}}, fallback=sdd)
+    report2 = storage.storage_report()
+    q_fs = {f["device"]: f for f in report2["filesystems"]}["dev:sdc"]
+    assert q_fs["level"] == "critical"
+    assert q_fs["sample_path"].endswith("quarantine")
+    assert q_fs["free_bytes"] == 6 * 1024**3
 
 
 def test_upload_stream_checks_area_quota_and_reserves_remaining(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Preflight passa e o espaço cai antes do primeiro bloco: a reserva por bloco precisa bloquear."""
     import asyncio
 
     storage = _make_storage(tmp_path)
+    storage.min_free_reserve_bytes = 0
+    q_dir = storage.root / "quarantine"
+    overlay = SimpleNamespace(total=70 * 1024**3, used=60 * 1024**3, free=10 * 1024**3)
+    free_holder = {"free": 2000}
+    total_disk = 466 * 1024**3
 
-    def fake_disk_usage(path):
+    def _quarantine_disk() -> SimpleNamespace:
+        # used_percent ~3.4% (ok); apenas o espaço livre cai entre o preflight e o 1º bloco
+        return SimpleNamespace(total=total_disk, used=16 * 1024**3, free=free_holder["free"])
+
+    calls = {"disk": 0}
+
+    def _fake_disk_usage(path: Path) -> SimpleNamespace:
         p = Path(path)
         if p == storage.root:
-            return SimpleNamespace(total=70 * 1024**3, used=60 * 1024**3, free=10 * 1024**3)  # overlay ruim
-        # disco documental com 500 bytes livres
-        return SimpleNamespace(total=466 * 1024**3, used=466 * 1024**3 - 500, free=500)
+            return overlay
+        calls["disk"] += 1
+        # 1ª chamada: preflight também faz assert_writable(incoming_bytes=800) → passa com 2000 livres
+        if calls["disk"] == 1:
+            return _quarantine_disk()
+        # A partir da 1ª verificação por bloco, o espaço caiu para 500 bytes
+        free_holder["free"] = 500
+        return _quarantine_disk()
 
-    monkeypatch.setattr("shutil.disk_usage", fake_disk_usage)
-    storage.min_free_reserve_bytes = 0
+    monkeypatch.setattr("shutil.disk_usage", _fake_disk_usage)
 
     payloads = [b"a" * 400, b"b" * 400]
     idx = {"i": 0}
+    read_calls = {"n": 0}
 
     async def read_chunk(_size: int) -> bytes:
+        read_calls["n"] += 1
         if idx["i"] >= len(payloads):
             return b""
         chunk = payloads[idx["i"]]
         idx["i"] += 1
         return chunk
 
-    # 800 bytes declarados, mas apenas 500 livres no disco documental → StorageQuotaError
-    # (o overlay do root está com 10G livres, mas NÃO é consultado)
+    # 800 bytes declarados, preflight ok (2000 livres); após ler o 1º bloco o espaço cai a 500
+    # e o pendente real é 400(bloco) + 400(restante) = 800 > 500 → StorageQuotaError antes de gravar.
     with pytest.raises(StorageQuotaError):
         asyncio.run(
             storage.write_quarantine_from_stream(
                 read_chunk, max_bytes=10_000, expected_size=800
             )
         )
-    assert list(storage.subdir("quarantine").iterdir()) == []
+    assert read_calls["n"] >= 1, "o callback de leitura deve ter sido chamado antes da reserva falhar"
+    assert list(q_dir.iterdir()) == []
 
 
 def test_queue_counts_beyond_200_and_pagination(tmp_path: Path):
@@ -297,7 +334,13 @@ def test_admin_health_and_storage_endpoints_real(tmp_path: Path, monkeypatch: py
     assert "filesystems" in rep and "logical_usage" in rep and "measured_at" in rep
     assert any(a["area"] == "originals" for a in rep["areas"])
 
-    jobs = client.get("/api/v1/admin/jobs", headers=headers)
+    # Contrato histórico preservado: /jobs continua retornando array
+    legacy_jobs = client.get("/api/v1/admin/jobs", headers=headers)
+    assert legacy_jobs.status_code == 200
+    assert isinstance(legacy_jobs.json(), list)
+
+    # Contrato novo paginado em endpoint próprio
+    jobs = client.get("/api/v1/admin/jobs/page", headers=headers)
     assert jobs.status_code == 200
     payload = jobs.json()
     assert payload["total"] == 0 and payload["items"] == []
@@ -306,7 +349,7 @@ def test_admin_health_and_storage_endpoints_real(tmp_path: Path, monkeypatch: py
     # validação de parâmetros
     bad = client.get("/api/v1/admin/jobs?status=nao-existe", headers=headers)
     assert bad.status_code == 400
-    bad_order = client.get("/api/v1/admin/jobs?order=drop", headers=headers)
+    bad_order = client.get("/api/v1/admin/jobs/page?order=drop", headers=headers)
     assert bad_order.status_code == 400
 
 

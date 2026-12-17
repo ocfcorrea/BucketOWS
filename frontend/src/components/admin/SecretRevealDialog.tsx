@@ -1,8 +1,9 @@
 'use client'
 
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Check, Copy, Eye, EyeOff } from 'lucide-react'
+import { focusableElements, registerModalFocus } from './dialog-focus'
 
 interface SecretRevealDialogProps {
   title: string
@@ -26,6 +27,53 @@ export function SecretRevealDialog({
 }: SecretRevealDialogProps) {
   const [visible, setVisible] = useState(true)
   const [copied, setCopied] = useState(false)
+  const dialogRef = useRef<HTMLDivElement | null>(null)
+  const closeRef = useRef<HTMLButtonElement | null>(null)
+  const onCloseRef = useRef(onClose)
+
+  useEffect(() => {
+    onCloseRef.current = onClose
+  }, [onClose])
+
+  useEffect(() => {
+    // O ciclo de foco é capturado uma única vez na abertura; `onClose` inline não o reinicia.
+    const registration = registerModalFocus()
+    closeRef.current?.focus()
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onCloseRef.current()
+        return
+      }
+      if (e.key === 'Tab' && dialogRef.current) {
+        const focusables = focusableElements(dialogRef.current)
+        if (focusables.length === 0) {
+          e.preventDefault()
+          dialogRef.current.focus()
+          return
+        }
+        const first = focusables[0]
+        const last = focusables[focusables.length - 1]
+        const active = document.activeElement
+        if (e.shiftKey) {
+          if (active === first || !dialogRef.current.contains(active)) {
+            e.preventDefault()
+            last.focus()
+          }
+        } else if (active === last || !dialogRef.current.contains(active)) {
+          e.preventDefault()
+          first.focus()
+        }
+      }
+    }
+    document.addEventListener('keydown', onKey)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      const target = registration.unregister()
+      if (target && typeof target.focus === 'function') {
+        target.focus()
+      }
+    }
+  }, [])
 
   const copy = async () => {
     try {
@@ -38,7 +86,9 @@ export function SecretRevealDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 outline-none"
       role="dialog"
       aria-modal="true"
       aria-label={title}
@@ -69,7 +119,7 @@ export function SecretRevealDialog({
           Este segredo é exibido apenas uma vez e não é armazenado pela aplicação. Copie-o agora.
         </p>
         <div className="flex justify-end">
-          <Button type="button" onClick={onClose} data-testid="secret-reveal-close">
+          <Button ref={closeRef} type="button" onClick={onClose} data-testid="secret-reveal-close">
             Fechar
           </Button>
         </div>

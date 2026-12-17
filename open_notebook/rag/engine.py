@@ -10,7 +10,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 import httpx
@@ -259,6 +259,69 @@ class IsolatedRAGEngine:
             self.chunks_by_doc.pop(document_id, None)
         self.invalidate_cache()
 
+    _PREVIEW_FIELDS = (
+        "id, document_id, document_version_id, library_id, document_title, chunk_index, content, "
+        "page_number, chapter, section, start_ms, end_ms, generation_id, fencing_token"
+    )
+
+    @staticmethod
+    def _active_chunk_where() -> str:
+        return (
+            "document_id = $did AND ((document_id.active_generation_id == NONE AND generation_id == NONE) "
+            "OR generation_id == document_id.active_generation_id)"
+        )
+
+    def document_chunks_page(
+        self, document_id: str, *, limit: int, offset: int
+    ) -> tuple[List[IndexedChunk], int]:
+        """Página de chunks ativos (sem carregar embeddings) + contagem no mesmo snapshot."""
+        if self.backend is not None:
+            did = to_record_id("document", document_id)
+            lim = max(1, int(limit))
+            off = max(0, int(offset))
+            active_where = self._active_chunk_where()
+            count_rows: Any = []
+            rows: Any = []
+            if hasattr(self.backend, "run_transaction"):
+                tx_sql = (
+                    "BEGIN TRANSACTION;\n"
+                    f"LET $count_rows = (SELECT count() AS total FROM extracted_chunk WHERE {active_where} GROUP ALL);\n"
+                    f"LET $rows = (SELECT {self._PREVIEW_FIELDS} FROM extracted_chunk WHERE {active_where} "
+                    "ORDER BY chunk_index ASC LIMIT $lim START $off);\n"
+                    "COMMIT TRANSACTION;\n"
+                    "RETURN {count_rows: $count_rows, rows: $rows};\n"
+                )
+                tx_result = self.backend.run_transaction(
+                    tx_sql, {"did": did, "lim": lim, "off": off}
+                )
+                payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+                count_rows = payload.get("count_rows") or []
+                rows = payload.get("rows") or []
+            else:
+                count_rows = self.backend.query(
+                    f"SELECT count() AS total FROM extracted_chunk WHERE {active_where} GROUP ALL;",
+                    {"did": did},
+                )
+                rows = self.backend.query(
+                    f"SELECT {self._PREVIEW_FIELDS} FROM extracted_chunk WHERE {active_where} "
+                    "ORDER BY chunk_index ASC LIMIT $lim START $off;",
+                    {"did": did, "lim": lim, "off": off},
+                )
+            total = int(count_rows[0].get("total") or 0) if count_rows and isinstance(count_rows[0], dict) else 0
+            chunks: List[IndexedChunk] = []
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    chunks.append(IndexedChunk.model_validate(row))
+                except Exception:
+                    continue
+            chunks.sort(key=lambda c: c.chunk_index)
+            return chunks, total
+        all_chunks = sorted(self.chunks_by_doc.get(document_id, []), key=lambda c: c.chunk_index)
+        start = max(0, int(offset))
+        return all_chunks[start : start + max(1, int(limit))], len(all_chunks)
+
     def document_chunks(self, document_id: str) -> List[IndexedChunk]:
         """Retorna os chunks ativos do documento (geração ativa) ordenados por chunk_index.
 
@@ -266,13 +329,8 @@ class IsolatedRAGEngine:
         """
         if self.backend is not None:
             rows = self.backend.query(
-                """
-                SELECT * FROM extracted_chunk
-                WHERE document_id = $did
-                  AND ((document_id.active_generation_id == NONE AND generation_id == NONE)
-                       OR generation_id == document_id.active_generation_id)
-                ORDER BY chunk_index ASC;
-                """,
+                f"SELECT {self._PREVIEW_FIELDS} FROM extracted_chunk WHERE {self._active_chunk_where()} "
+                "ORDER BY chunk_index ASC;",
                 {"did": to_record_id("document", document_id)},
             )
             chunks: List[IndexedChunk] = []
