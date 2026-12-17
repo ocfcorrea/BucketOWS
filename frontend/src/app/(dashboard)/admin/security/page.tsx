@@ -75,9 +75,10 @@ export default function AdminSecurityCenterPage() {
   const [emergencyReason, setEmergencyReason] = useState('')
   const [emergencyConfirm, setEmergencyConfirm] = useState(false)
 
-  const canRead = permissions.length === 0 || ['system.security.read', 'users.read', 'roles.read', 'audit.read'].some((p) => permissions.includes(p))
-  const canSimulate = permissions.length === 0 || permissions.includes('users.read')
-  const canEmergency = permissions.length === 0 || permissions.includes('system.maintenance.execute')
+  const canRead = ['system.security.read', 'users.read', 'roles.read', 'audit.read'].some((p) => permissions.includes(p))
+  const canSimulate = permissions.includes('users.read')
+  const canEmergency = permissions.includes('system.maintenance.execute')
+  const canReadSecurityCenter = permissions.includes('system.security.read')
 
   const loadData = useCallback(async () => {
     try {

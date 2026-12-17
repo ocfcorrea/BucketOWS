@@ -40,7 +40,7 @@ export default function AdminAuditPage() {
   const [error, setError] = useState<string | null>(null)
   const [selected, setSelected] = useState<AuditEvent | null>(null)
 
-  const canRead = permissions.length === 0 || permissions.includes('audit.read')
+  const canRead = permissions.includes('audit.read')
 
   const load = async () => {
     setLoading(true)

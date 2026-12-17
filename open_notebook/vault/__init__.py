@@ -21,7 +21,9 @@ from open_notebook.vault.quarantine import (
     ScanVerdict,
 )
 from open_notebook.vault.storage import (
+    AreaStorageStatus,
     DiskStatus,
+    FilesystemEntry,
     IntegrityMismatchError,
     StorageQuotaError,
     StoredFileMetadata,
@@ -32,6 +34,7 @@ from open_notebook.vault.storage import (
 
 __all__ = [
     "ALLOWED_EXTENSIONS",
+    "AreaStorageStatus",
     "ClamAVClient",
     "ClamAVScanError",
     "DeletionTombstone",
@@ -39,6 +42,7 @@ __all__ = [
     "Document",
     "DocumentStatus",
     "DocumentVersion",
+    "FilesystemEntry",
     "Folder",
     "IntegrityMismatchError",
     "Library",

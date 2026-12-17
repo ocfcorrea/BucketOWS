@@ -33,8 +33,8 @@ export default function AdminGroupsPage() {
   const [info, setInfo] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
 
-  const canRead = permissions.length === 0 || permissions.includes('users.read')
-  const canCreate = permissions.length === 0 || permissions.includes('users.update')
+  const canRead = permissions.includes('users.read')
+  const canCreate = permissions.includes('users.update')
 
   const load = async () => {
     setLoading(true)

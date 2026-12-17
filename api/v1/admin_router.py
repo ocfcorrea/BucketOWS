@@ -577,7 +577,22 @@ async def security_center(
 ):
     """Central de Segurança (Seção 69) — sem expor credenciais ou conteúdo privado."""
     require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
-    disk = rt.storage.check_disk_status()
+    storage_rep = rt.storage.storage_report()
+    primary_area = next(
+        (a for a in storage_rep.get("areas", []) if a.get("area") == "originals"),
+        next((a for a in storage_rep.get("areas", []) if a.get("area") == "quarantine"), None),
+    )
+    disk = {
+        "used_percent": primary_area.get("used_percent") if primary_area else None,
+        "level": primary_area.get("level") if primary_area else None,
+        "free_bytes": primary_area.get("free_bytes") if primary_area else None,
+        "total_bytes": primary_area.get("total_bytes") if primary_area else None,
+        "used_bytes": primary_area.get("used_bytes") if primary_area else None,
+        "area": primary_area.get("area") if primary_area else None,
+        "path": primary_area.get("path") if primary_area else None,
+        "available": primary_area.get("available") if primary_area else None,
+        "measured_at": storage_rep.get("measured_at"),
+    }
     quarantined = sum(
         1 for d in rt.library.documents.values() if d.status.value == "quarantined"
     )
@@ -596,11 +611,9 @@ async def security_center(
         "uploads_blocked": rt.uploads_blocked,
         "maintenance_mode": rt.maintenance_mode,
         "audit_chain_valid": rt.audit.verify_chain(),
-        "disk": {
-            "used_percent": disk.used_percent,
-            "level": disk.level,
-            "free_bytes": disk.free_bytes,
-        },
+        "disk": disk,
+        "filesystems": storage_rep.get("filesystems", []),
+        "storage_measured_at": storage_rep.get("measured_at"),
         "last_tested_restore_at": (
             rt.backup.last_tested_restore_at.isoformat()
             if rt.backup.last_tested_restore_at
@@ -744,30 +757,101 @@ async def system_health(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
+    """Sondas reais (timeout curto) de API, DB, Ollama, ClamAV, worker, transcriber,
+    armazenamento, egress, backup e frontend — nunca ``healthy`` fixo."""
     require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
-    disk = rt.storage.check_disk_status()
+    from open_notebook.admin_health import build_health_report
+
+    report = await build_health_report(rt)
+    components = report["components"]
+    counts = rt.queue.count_jobs_by_status()
+    storage_comp = components.get("storage", {})
+    storage_report = (storage_comp.get("extra") or {}).get("report") or {}
+    # Métricas derivadas do relatório real de armazenamento (áreas graváveis em disco documental)
+    primary_area = next(
+        (a for a in storage_report.get("areas", []) if a.get("area") == "originals"),
+        next((a for a in storage_report.get("areas", []) if a.get("area") == "quarantine"), None),
+    )
     return {
-        "status": "healthy",
+        "status": report["status"],
+        "checked_at": report["checked_at"],
+        "components": components,
         "libraries_count": len(rt.library.libraries),
         "documents_count": len(rt.library.documents),
-        "jobs_pending": len(rt.queue.list_jobs()),
+        "jobs_pending": counts.get("pending", 0),
+        "jobs_running": counts.get("running", 0),
+        "jobs_by_status": counts,
         "gpu_active_task": rt.gpu.active_task_label,
-        "disk_used_percent": disk.used_percent,
-        "disk_level": disk.level,
+        "gpu_coordinator_note": (
+            "Tarefa conhecida apenas pelo coordenador de GPU deste processo; "
+            "não comprova uso físico da GPU por outros containers."
+        ),
+        "disk_used_percent": primary_area.get("used_percent") if primary_area else None,
+        "disk_level": primary_area.get("level") if primary_area else None,
+        "disk_area": primary_area.get("area") if primary_area else None,
+        "disk_path": primary_area.get("path") if primary_area else None,
+        "disk_free_bytes": primary_area.get("free_bytes") if primary_area else None,
+        "disk_total_bytes": primary_area.get("total_bytes") if primary_area else None,
+        "disk_used_bytes": primary_area.get("used_bytes") if primary_area else None,
+        "disk_measured_at": primary_area.get("measured_at") if primary_area else None,
+        "disk_available": primary_area.get("available") if primary_area else None,
     }
+
+
+@router.get("/storage")
+async def storage_report(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Relatório de armazenamento físico deduplicado por filesystem + consumo lógico por área."""
+    require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
+    import asyncio
+
+    return await asyncio.to_thread(rt.storage.storage_report)
 
 
 @router.get("/jobs")
 async def list_processing_jobs(
     status: Optional[str] = Query(default=None),
+    job_type: Optional[str] = Query(default=None),
+    document_id: Optional[str] = Query(default=None),
+    search: Optional[str] = Query(default=None, max_length=120),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    order: str = Query(default="created_desc"),
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.SYSTEM_HEALTH_READ)
     from open_notebook.processing.queue import JobStatus
 
-    st_enum = JobStatus(status) if status else None
-    return [j.model_dump(mode="json") for j in rt.queue.list_jobs(status=st_enum)]
+    try:
+        st_enum = JobStatus(status) if status else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Status de job inválido.") from exc
+    allowed_orders = {"created_asc", "created_desc", "priority_asc", "updated_desc"}
+    if order not in allowed_orders:
+        raise HTTPException(status_code=400, detail="Ordenação de jobs inválida.")
+    items = rt.queue.list_jobs(
+        status=st_enum,
+        limit=limit,
+        offset=offset,
+        job_type=job_type,
+        document_id=document_id,
+        search=search,
+        order=order,
+    )
+    total = rt.queue.count_jobs(
+        status=st_enum, job_type=job_type, document_id=document_id, search=search
+    )
+    return {
+        "items": [j.model_dump(mode="json") for j in items],
+        "total": total,
+        "counts": rt.queue.count_jobs_by_status(),
+        "limit": limit,
+        "offset": offset,
+        "order": order,
+    }
 
 
 @router.get("/security/routes-inventory")

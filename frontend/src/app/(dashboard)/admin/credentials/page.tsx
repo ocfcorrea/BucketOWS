@@ -35,8 +35,8 @@ export default function AdminCredentialsPage() {
     enabled: true,
   })
 
-  const canRead = permissions.length === 0 || permissions.includes('ai.providers.read')
-  const canManage = permissions.length === 0 || permissions.includes('ai.credentials.manage')
+  const canRead = permissions.includes('ai.providers.read')
+  const canManage = permissions.includes('ai.credentials.manage')
 
   const load = async () => {
     setLoading(true)

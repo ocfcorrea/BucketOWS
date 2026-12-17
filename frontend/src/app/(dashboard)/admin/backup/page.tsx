@@ -31,7 +31,7 @@ export default function AdminBackupPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  const canRead = permissions.length === 0 || permissions.includes('backup.read')
+  const canRead = permissions.includes('backup.read')
 
   useEffect(() => {
     if (!canRead) return

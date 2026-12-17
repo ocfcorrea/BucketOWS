@@ -47,12 +47,13 @@ export default function AdminUsersPage() {
   const [creating, setCreating] = useState(false)
   const [revealedRecovery, setRevealedRecovery] = useState<string | null>(null)
 
-  const canRead = permissions.length === 0 || permissions.includes('users.read')
-  const canCreate = permissions.length === 0 || permissions.includes('users.create')
-  const canDisable = permissions.length === 0 || permissions.includes('users.disable')
-  const canRevoke = permissions.length === 0 || permissions.includes('users.revoke_sessions')
-  const canRecovery = permissions.length === 0 || permissions.includes('users.reset_password')
-  const canRoles = permissions.length === 0 || permissions.includes('roles.read')
+  // Fail-closed (DEF-007): ausência de permissões nunca autoriza.
+  const canRead = permissions.includes('users.read')
+  const canCreate = permissions.includes('users.create')
+  const canDisable = permissions.includes('users.disable')
+  const canRevoke = permissions.includes('users.revoke_sessions')
+  const canRecovery = permissions.includes('users.reset_password')
+  const canRoles = permissions.includes('roles.read')
 
   const load = async () => {
     setLoading(true)

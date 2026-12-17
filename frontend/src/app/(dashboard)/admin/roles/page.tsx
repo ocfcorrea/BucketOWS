@@ -68,10 +68,10 @@ export default function AdminRolesPage() {
   const [newRole, setNewRole] = useState({ name: '', description: '', permissions: [] as string[] })
   const [assign, setAssign] = useState({ subject_id: '', role_id: '', scope_type: 'system', scope_id: 'system' })
 
-  const canReadRoles = permissions.length === 0 || permissions.includes('roles.read')
-  const canCreateRoles = permissions.length === 0 || permissions.includes('roles.create')
-  const canAssign = permissions.length === 0 || permissions.includes('roles.assign')
-  const canReadUsers = permissions.length === 0 || permissions.includes('users.read')
+  const canReadRoles = permissions.includes('roles.read')
+  const canCreateRoles = permissions.includes('roles.create')
+  const canAssign = permissions.includes('roles.assign')
+  const canReadUsers = permissions.includes('users.read')
 
   const load = async () => {
     setLoading(true)

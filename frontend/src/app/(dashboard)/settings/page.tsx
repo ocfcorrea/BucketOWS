@@ -52,8 +52,8 @@ export default function SettingsPage() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
-  const canReadHealth = permissions.length === 0 || permissions.includes('system.health.read')
-  const canReadSecurity = permissions.length === 0 || permissions.includes('system.settings.read') || permissions.includes('system.security.read')
+  const canReadHealth = permissions.includes('system.health.read')
+  const canReadSecurity = permissions.includes('system.settings.read') || permissions.includes('system.security.read')
 
   const load = async () => {
     setLoading(true)

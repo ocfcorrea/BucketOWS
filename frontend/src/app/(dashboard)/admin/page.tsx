@@ -101,7 +101,7 @@ export default function AdminOverviewPage() {
     }
   }, [canReadSecurity, canReadHealth])
 
-  if (!canReadSecurity && !canReadHealth && permissions.length > 0) {
+  if (!canReadSecurity && !canReadHealth) {
     return (
       <div className="h-full overflow-y-auto p-6">
         <Card className="max-w-xl">
@@ -115,7 +115,7 @@ export default function AdminOverviewPage() {
   }
 
   const visibleLinks = LINK_CARDS.filter(
-    (card) => permissions.length === 0 || card.anyPermissions.some((p) => permissions.includes(p)),
+    (card) => card.anyPermissions.some((p) => permissions.includes(p)),
   )
 
   return (
