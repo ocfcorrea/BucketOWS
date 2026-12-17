@@ -10,7 +10,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
 from uuid import uuid4
 
 import httpx
@@ -274,19 +274,40 @@ class IsolatedRAGEngine:
     def document_chunks_page(
         self, document_id: str, *, limit: int, offset: int
     ) -> tuple[List[IndexedChunk], int]:
-        """Página de chunks ativos (sem carregar embeddings) + contagem total separada."""
+        """Página de chunks ativos (sem carregar embeddings) + contagem no mesmo snapshot."""
         if self.backend is not None:
             did = to_record_id("document", document_id)
-            count_rows = self.backend.query(
-                f"SELECT count() AS total FROM extracted_chunk WHERE {self._active_chunk_where()} GROUP ALL;",
-                {"did": did},
-            )
+            lim = max(1, int(limit))
+            off = max(0, int(offset))
+            active_where = self._active_chunk_where()
+            count_rows: Any = []
+            rows: Any = []
+            if hasattr(self.backend, "run_transaction"):
+                tx_sql = (
+                    "BEGIN TRANSACTION;\n"
+                    f"LET $count_rows = (SELECT count() AS total FROM extracted_chunk WHERE {active_where} GROUP ALL);\n"
+                    f"LET $rows = (SELECT {self._PREVIEW_FIELDS} FROM extracted_chunk WHERE {active_where} "
+                    "ORDER BY chunk_index ASC LIMIT $lim START $off);\n"
+                    "COMMIT TRANSACTION;\n"
+                    "RETURN {count_rows: $count_rows, rows: $rows};\n"
+                )
+                tx_result = self.backend.run_transaction(
+                    tx_sql, {"did": did, "lim": lim, "off": off}
+                )
+                payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+                count_rows = payload.get("count_rows") or []
+                rows = payload.get("rows") or []
+            else:
+                count_rows = self.backend.query(
+                    f"SELECT count() AS total FROM extracted_chunk WHERE {active_where} GROUP ALL;",
+                    {"did": did},
+                )
+                rows = self.backend.query(
+                    f"SELECT {self._PREVIEW_FIELDS} FROM extracted_chunk WHERE {active_where} "
+                    "ORDER BY chunk_index ASC LIMIT $lim START $off;",
+                    {"did": did, "lim": lim, "off": off},
+                )
             total = int(count_rows[0].get("total") or 0) if count_rows and isinstance(count_rows[0], dict) else 0
-            rows = self.backend.query(
-                f"SELECT {self._PREVIEW_FIELDS} FROM extracted_chunk WHERE {self._active_chunk_where()} "
-                "ORDER BY chunk_index ASC LIMIT $lim START $off;",
-                {"did": did, "lim": max(1, int(limit)), "off": max(0, int(offset))},
-            )
             chunks: List[IndexedChunk] = []
             for row in rows or []:
                 if not isinstance(row, dict):

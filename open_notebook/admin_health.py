@@ -96,9 +96,9 @@ async def probe_ollama(
     # Resposta 200 só é considerada disponível se o corpo for JSON válido no formato /api/tags
     try:
         payload = resp.json()
-        if not isinstance(payload, dict) or not isinstance(payload.get("models", []), list):
+        if not isinstance(payload, dict) or not isinstance(payload.get("models"), list):
             raise ValueError("formato inválido")
-        models = [str(m.get("name")) for m in payload.get("models", []) if isinstance(m, dict) and m.get("name")]
+        models = [str(m.get("name")) for m in payload.get("models") or [] if isinstance(m, dict) and m.get("name")]
     except Exception:
         return _result(
             "degraded",

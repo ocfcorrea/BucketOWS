@@ -179,6 +179,7 @@ class VaultStorage:
         reserve_bytes: Optional[int] = None,
         area: Optional[str] = None,
         require_exists: bool = False,
+        writable: Optional[bool] = None,
     ) -> DiskStatus:
         """Mede o filesystem REAL do caminho informado, sem presumir que ``self.root`` o representa.
 
@@ -197,13 +198,28 @@ class VaultStorage:
                     error=f"Área de armazenamento ausente ou inválida: {path}",
                     measured_at=measured_at,
                 )
+            must_write = (
+                bool(writable)
+                if writable is not None
+                else (area in self.WRITABLE_AREAS if area is not None else False)
+            )
+            required_mode = os.R_OK | os.X_OK | (os.W_OK if must_write else 0)
             try:
-                os.access(probe, os.R_OK | os.X_OK)
+                accessible = os.access(probe, required_mode)
             except OSError as exc:
+                accessible = False
+                access_error = str(exc)
+            else:
+                access_error = (
+                    "sem permissão de leitura/execução"
+                    if not must_write
+                    else "sem permissão de leitura/execução/escrita"
+                )
+            if not accessible:
                 return DiskStatus(
                     total_bytes=0, used_bytes=0, free_bytes=0, used_percent=100.0,
                     level="critical", path=str(path), device=None, available=False,
-                    error=f"Área de armazenamento inacessível: {exc}",
+                    error=f"Área de armazenamento inacessível ({access_error}): {path}",
                     measured_at=measured_at,
                 )
         else:
@@ -350,6 +366,7 @@ class VaultStorage:
                 path,
                 incoming_bytes=incoming_bytes if writable and area in ("quarantine", "tmp", "originals") else 0,
                 area=area,
+                writable=writable,
             )
             areas.append(
                 {

@@ -94,7 +94,17 @@ export default function AdminAuditPage() {
       setEvents(resp.data.events || [])
       setTotal(resp.data.total || 0)
       // A consulta NÃO declara a cadeia íntegra; apenas exibe a última verificação efetiva.
-      setChainVerification(resp.data.chain_verification ?? null)
+      // Não sobrescreve uma verificação manual mais recente com cache ausente/antigo.
+      setChainVerification((prev) => {
+        const incoming = resp.data.chain_verification ?? null
+        if (!incoming) return prev
+        if (!prev) return incoming
+        const incomingTime = Date.parse(incoming.checked_at)
+        const prevTime = Date.parse(prev.checked_at)
+        if (Number.isNaN(incomingTime)) return prev
+        if (!Number.isNaN(prevTime) && incomingTime < prevTime) return prev
+        return incoming
+      })
     } catch (err) {
       if (gen !== requestGenRef.current) return
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar auditoria.'))

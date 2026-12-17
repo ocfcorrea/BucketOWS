@@ -69,13 +69,26 @@ def _get_database_password() -> str:
     return "root"
 
 
+def _record_id_to_text(record_id: Any) -> str:
+    """Representação textual canônica ``tabela:id`` sem escape ``⟨...⟩`` do SurrealDB.
+
+    O ``str(RecordID)`` do SDK escapa IDs com hífens (``tabela:⟨a-b⟩``), o que quebra o
+    round-trip por ``RecordID.parse``/``to_record_id``. O atributo ``id`` preserva o valor bruto.
+    """
+    table = getattr(record_id, "table_name", None)
+    ident = getattr(record_id, "id", None)
+    if table is not None and ident is not None:
+        return f"{table}:{ident}"
+    return str(record_id)
+
+
 def _parse_record_ids(obj: Any) -> Any:
     if isinstance(obj, dict):
         return {k: _parse_record_ids(v) for k, v in obj.items()}
     if isinstance(obj, list):
         return [_parse_record_ids(item) for item in obj]
     if isinstance(obj, RecordID):
-        return str(obj)
+        return _record_id_to_text(obj)
     return obj
 
 # Campos tipados como record<tabela> em 30.surrealql / 31.surrealql -> tabela destino
@@ -127,6 +140,11 @@ DATETIME_FIELDS: FrozenSet[str] = frozenset(
         "executed_at",
         "backup_quiesce_until",
         "delete_claim_expires_at",
+        "occurred_at",
+        "published_at",
+        "next_attempt_at",
+        "locked_until",
+        "processed_at",
     }
 )
 
@@ -272,7 +290,7 @@ def _coerce_datetime(value: Any) -> Any:
 
 def _normalize_from_surreal(obj: Any) -> Any:
     if isinstance(obj, RecordID):
-        return str(obj)
+        return _record_id_to_text(obj)
     if isinstance(obj, SurrealDatetime):
         dt = getattr(obj, "dt", None)
         if isinstance(dt, datetime):
@@ -350,6 +368,18 @@ def _validate_surreal_order_by(clause: str) -> str:
     if not _SURREAL_ORDER_RE.fullmatch(clean):
         raise ValueError(f"Cláusula ORDER BY inválida: '{clause}'.")
     return clean
+
+
+class SurrealTransactionError(RuntimeError):
+    """Erro de transação SurrealDB preservando os marcadores ``THROW`` retornados pelo banco."""
+
+    def __init__(self, messages: List[str]) -> None:
+        self.messages = [str(m) for m in (messages or []) if str(m).strip()]
+        super().__init__("; ".join(self.messages) or "Falha na transação SurrealDB.")
+
+    def has_marker(self, marker: str) -> bool:
+        upper = marker.upper()
+        return any(upper in m.upper() for m in self.messages) or upper in str(self).upper()
 
 
 class DistributedLockConflictError(RuntimeError):
@@ -531,6 +561,70 @@ class SurrealBackend:
                             continue
                     raise
             return []
+
+    def run_transaction(
+        self,
+        sql: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> List[Any]:
+        """Executa um script transacional SEM retentativas automáticas.
+
+        Usa ``query_raw`` para inspecionar todas as entradas de resposta e preservar os
+        marcadores ``THROW`` (ex.: ``GROUP_VERSION_CONFLICT``). Transações condicionais
+        nunca são repetidas com autorização/versão obsoletas (FIX-002).
+        """
+        with self._lock:
+            try:
+                conn = self._get_conn()
+                raw = conn.query_raw(sql, params or {})
+            except Exception as exc:
+                msg = str(exc).lower()
+                if any(tok in msg for tok in ("closed", "broken pipe", "connection", "eof")):
+                    self.reset_connection()
+                raise
+            if isinstance(raw, str):
+                raise SurrealTransactionError([raw])
+            if isinstance(raw, dict):
+                if "error" in raw and "result" not in raw:
+                    err_obj = raw.get("error")
+                    err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                    raise SurrealTransactionError([str(err_msg or err_obj)])
+                entries = raw.get("result")
+            elif isinstance(raw, list):
+                entries = raw
+            else:
+                entries = None
+            if not isinstance(entries, list):
+                raise SurrealTransactionError(
+                    [f"Resposta inesperada do SurrealDB: {type(raw).__name__}"]
+                )
+            errors = [
+                str(e.get("result"))
+                for e in entries
+                if isinstance(e, dict) and str(e.get("status") or "").upper() != "OK"
+            ]
+            if errors:
+                raise SurrealTransactionError(errors)
+            result_values = [
+                e.get("result") for e in entries if isinstance(e, dict)
+            ]
+            if not result_values:
+                return []
+            value = (
+                result_values[0]
+                if len(result_values) == 1
+                else next((v for v in reversed(result_values) if v is not None), None)
+            )
+            normalized = _normalize_from_surreal(_parse_record_ids(value))
+            if normalized is None:
+                return []
+            if isinstance(normalized, dict):
+                if normalized.get("status") == "ERR":
+                    raise SurrealTransactionError([str(normalized.get("result") or normalized)])
+                return [normalized]
+            if isinstance(normalized, list):
+                return normalized
+            return [normalized]
 
     def query_with_retry(
         self,

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import os
 import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from uuid import uuid4
 
@@ -77,6 +79,8 @@ class AuditEvent(BaseModel):
     timestamp_utc: str = Field(
         default_factory=lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
     )
+    # Horário efetivo da publicação na trilha (distingue ocorrência de reconciliação).
+    published_at: Optional[str] = None
     actor_id: Optional[str] = None
     actor_username: Optional[str] = None
     action: str
@@ -152,16 +156,20 @@ def parse_utc_datetime(value: Any, *, end_of_minute: bool = False) -> Optional[d
             dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
         except ValueError:
             return None
-    has_explicit_tz = dt.tzinfo is not None
-    if not has_explicit_tz:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    if end_of_minute and isinstance(value, str):
-        raw = value.strip()
-        # Minuto sem segundos (YYYY-MM-DDTHH:MM) → inclui o minuto inteiro
-        if len(raw) == 16 and raw[10] == "T":
-            dt = dt.replace(second=59, microsecond=999999)
+    try:
+        has_explicit_tz = dt.tzinfo is not None
+        if not has_explicit_tz:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        if end_of_minute and isinstance(value, str):
+            raw = value.strip()
+            # Minuto sem segundos (YYYY-MM-DDTHH:MM) → inclui o minuto inteiro
+            if len(raw) == 16 and raw[10] == "T":
+                dt = dt.replace(second=59, microsecond=999999)
+    except (OverflowError, OSError, ValueError):
+        # Ex.: 0001-01-01T00:00:00+01:00 não cabe em UTC → tratado como inválido
+        return None
     return dt
 
 
@@ -181,6 +189,9 @@ class AuditLogger:
         self._events: List[AuditEvent] = []
         self._security_events: List[SecurityEvent] = []
         self._chain_verification: Optional[Dict[str, Any]] = None
+        self._outbox_last_reconciliation_at: Optional[str] = None
+        self._outbox_last_reconciliation_error: Optional[str] = None
+        self._outbox_last_published_at: Optional[str] = None
 
     def get_chain_verification(self, *, max_age_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Resultado efetivo da última verificação integral da cadeia (com horário)."""
@@ -249,10 +260,26 @@ class AuditLogger:
         correlation_id: Optional[str] = None,
         reason: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
+        timestamp_utc: Optional[str] = None,
+        published_at: Optional[str] = None,
+        occurred_at: Optional[Any] = None,
     ) -> AuditEvent:
         safe_details = redact_sensitive(details or {})
         clean_details = safe_details if isinstance(safe_details, dict) else {"value": safe_details}
         corr_id = correlation_id or uuid4().hex
+        ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+        if timestamp_utc:
+            occurred_ts = timestamp_utc
+        elif occurred_at is not None:
+            parsed_occ = parse_utc_datetime(occurred_at)
+            occurred_ts = (
+                parsed_occ.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+                if parsed_occ is not None
+                else ts_now
+            )
+        else:
+            occurred_ts = ts_now
+        published_ts = published_at or ts_now
 
         if self._backend is not None:
             from surrealdb import RecordID  # type: ignore
@@ -268,6 +295,8 @@ class AuditLogger:
                 next_seq = int(tail[0]["seq"]) + 1 if tail else 1
                 event = AuditEvent(
                     seq=next_seq,
+                    timestamp_utc=occurred_ts,
+                    published_at=published_ts,
                     actor_id=actor_id,
                     actor_username=actor_username,
                     action=action,
@@ -308,6 +337,8 @@ class AuditLogger:
             next_seq = len(self._events) + 1
             event = AuditEvent(
                 seq=next_seq,
+                timestamp_utc=occurred_ts,
+                published_at=published_ts,
                 actor_id=actor_id,
                 actor_username=actor_username,
                 action=action,
@@ -337,13 +368,21 @@ class AuditLogger:
         source_ip: Optional[str] = None,
         reason: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
+        occurred_at: Optional[Any] = None,
     ) -> tuple[str, Dict[str, Any]]:
-        """Statement SQL + params para gravar evento de auditoria numa outbox durável (mesma transação)."""
-        import json as _json
+        """Statement SQL + params para gravar evento tipado numa outbox durável (mesma transação).
+
+        Usa ``RecordID`` tipado para o alvo (``audit_outbox:<mutation_id>``) e campos explícitos
+        do schema 37; ``occurred_at`` preserva o momento original da operação (FIX-003/005/010).
+        """
+        from open_notebook.database.state_store import _coerce_datetime, to_record_id
 
         safe_details = redact_sensitive(details or {})
         clean_details = safe_details if isinstance(safe_details, dict) else {"value": safe_details}
-        payload = {
+        occurred = _coerce_datetime(occurred_at) if occurred_at is not None else datetime.now(timezone.utc)
+        if not isinstance(occurred, datetime):
+            occurred = datetime.now(timezone.utc)
+        row = {
             "correlation_id": outbox_id,
             "action": action,
             "resource_type": resource_type,
@@ -354,85 +393,306 @@ class AuditLogger:
             "source_ip": source_ip,
             "reason": reason,
             "details": clean_details,
+            "occurred_at": occurred,
+            "created_at": datetime.now(timezone.utc),
+            "attempts": 0,
+            "last_error": None,
+            "next_attempt_at": None,
+            "lock_owner": None,
+            "locked_until": None,
+            "processed_at": None,
+            "published_at": None,
+            "event_id": None,
+            "payload": None,
         }
         return (
-            "UPSERT $outbox_rid SET payload = $payload, created_at = time::now(), processed_at = NONE;",
-            {
-                "outbox_rid": f"audit_outbox:{outbox_id}",
-                "payload": _json.dumps(payload, ensure_ascii=False),
-            },
+            "UPSERT $outbox_rid CONTENT $outbox_data;",
+            {"outbox_rid": to_record_id("audit_outbox", outbox_id), "outbox_data": row},
         )
 
-    def drain_outbox(self, limit: int = 200) -> int:
-        """Reconcilia eventos pendentes da outbox para ``audit_event`` de forma idempotente.
+    @staticmethod
+    def _outbox_row_to_event_fields(row: Dict[str, Any]) -> Dict[str, Any]:
+        """Normaliza os campos tipados da linha da outbox (com fallback ao legado ``payload``)."""
+        legacy: Dict[str, Any] = {}
+        raw_payload = row.get("payload")
+        if isinstance(raw_payload, str) and raw_payload.strip():
+            try:
+                parsed = json.loads(raw_payload)
+                if isinstance(parsed, dict):
+                    legacy = parsed
+            except Exception:
+                raise ValueError("Payload legado da outbox é JSON inválido.")
+        elif isinstance(raw_payload, dict):
+            legacy = raw_payload
+        corr_id = row.get("correlation_id") or legacy.get("correlation_id") or str(row.get("id") or "").split(":", 1)[-1]
+        action = row.get("action") or legacy.get("action")
+        resource_type = row.get("resource_type") or legacy.get("resource_type")
+        raw_outcome = row.get("outcome") or legacy.get("outcome") or "success"
+        if raw_outcome not in ("success", "denied", "failure"):
+            raw_outcome = "success"
+        if not corr_id or not action or not resource_type:
+            raise ValueError("Evento de outbox inválido: campos obrigatórios ausentes (correlation_id/action/resource_type).")
+        occurred_dt = (
+            parse_utc_datetime(row.get("occurred_at"))
+            or parse_utc_datetime(row.get("created_at"))
+            or datetime.now(timezone.utc)
+        )
+        if occurred_dt.tzinfo is None:
+            occurred_dt = occurred_dt.replace(tzinfo=timezone.utc)
+        details_val = row.get("details")
+        if not isinstance(details_val, dict):
+            details_val = legacy.get("details") if isinstance(legacy.get("details"), dict) else {}
+        return {
+            "correlation_id": str(corr_id),
+            "timestamp_utc": occurred_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
+            "action": str(action),
+            "resource_type": str(resource_type),
+            "resource_id": row.get("resource_id") if row.get("resource_id") is not None else legacy.get("resource_id"),
+            "outcome": raw_outcome,
+            "actor_id": row.get("actor_id") if row.get("actor_id") is not None else legacy.get("actor_id"),
+            "actor_username": row.get("actor_username") if row.get("actor_username") is not None else legacy.get("actor_username"),
+            "source_ip": row.get("source_ip") if row.get("source_ip") is not None else legacy.get("source_ip"),
+            "reason": row.get("reason") if row.get("reason") is not None else legacy.get("reason"),
+            "details": details_val,
+        }
 
-        Idempotência garantida por ``correlation_id``: se o evento já foi registrado apesar de a
-        outbox não ter sido marcada como processada, não há duplicação.
-        """
-        import json as _json
+    def _mark_outbox_failure(self, outbox_rid: Any, row: Dict[str, Any], error: str) -> None:
+        if self._backend is None:
+            return
+        attempts = int(row.get("attempts") or 0) + 1
+        try:
+            base = float(os.environ.get("AUDIT_OUTBOX_RETRY_BASE_SECONDS", "2") or "2")
+            cap = float(os.environ.get("AUDIT_OUTBOX_RETRY_MAX_SECONDS", "300") or "300")
+        except ValueError:
+            base, cap = 2.0, 300.0
+        delay = min(cap, base * (2 ** min(attempts - 1, 10)))
+        next_at = datetime.now(timezone.utc) + timedelta(seconds=delay)
+        try:
+            self._backend.query(
+                "UPDATE $obrid SET lock_owner = NONE, locked_until = NONE, attempts = $attempts, "
+                "last_error = $err, next_attempt_at = $next WHERE processed_at = NONE;",
+                {"obrid": outbox_rid, "attempts": attempts, "err": str(error)[:500], "next": next_at},
+            )
+            self._outbox_last_reconciliation_error = str(error)[:400]
+        except Exception:
+            pass
+
+    def _publish_outbox_row(self, row: Dict[str, Any], owner: str) -> bool:
+        """Publica UMA linha da outbox em transação atômica (claim + dedup + cauda + evento + marcação)."""
+        from surrealdb import RecordID  # type: ignore
+
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            _coerce_datetime,
+            _prepare_payload,
+            to_record_id,
+        )
 
         if self._backend is None:
+            return False
+        oid = str(row.get("id") or "")
+        if not oid:
+            return False
+        outbox_rid = RecordID.parse(oid) if ":" in oid else to_record_id("audit_outbox", oid)
+        try:
+            fields = self._outbox_row_to_event_fields(row)
+        except ValueError as exc:
+            self._mark_outbox_failure(outbox_rid, row, str(exc))
+            return False
+        corr_id = fields["correlation_id"]
+        for _attempt in range(4):
+            tail = self._backend.query(
+                "SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1;"
+            )
+            expected_seq = int(tail[0]["seq"]) if tail else 0
+            expected_prev = str(tail[0]["event_hash"]) if tail else "GENESIS"
+            now = datetime.now(timezone.utc)
+            published_at = now.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+            event = AuditEvent(
+                seq=expected_seq + 1,
+                timestamp_utc=fields["timestamp_utc"],
+                published_at=published_at,
+                actor_id=fields["actor_id"],
+                actor_username=fields["actor_username"],
+                action=fields["action"],
+                resource_type=fields["resource_type"],
+                resource_id=fields["resource_id"],
+                outcome=fields["outcome"],
+                source_ip=fields["source_ip"],
+                correlation_id=corr_id,
+                reason=fields["reason"],
+                details=fields["details"],
+                previous_hash=expected_prev,
+            )
+            event.event_hash = event.compute_hash()
+            event_data = _prepare_payload("audit_event", event.model_dump(mode="python"))
+            event_rid = to_record_id("audit_event", event.id)
+            lease_until = now + timedelta(seconds=60)
+            sql = """
+BEGIN TRANSACTION;
+LET $claim = (UPDATE $obrid SET lock_owner = $owner, locked_until = $until WHERE processed_at = NONE AND (locked_until = NONE OR locked_until <= time::now()) RETURN AFTER);
+LET $claim_len = array::len($claim);
+IF $claim_len != 1 { THROW "OUTBOX_NOT_CLAIMED"; };
+LET $existing = (SELECT id FROM audit_event WHERE correlation_id = $cid LIMIT 1);
+LET $dedup = array::len($existing) > 0;
+LET $tail = (SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1);
+LET $chain_ok = (($tail[0].seq ?? 0) == $expected_seq) AND (($tail[0].event_hash ?? 'GENESIS') == $expected_prev);
+IF $dedup == false AND $chain_ok == false { THROW "OUTBOX_CHAIN_CONFLICT"; };
+IF $dedup == true {
+    UPDATE $obrid SET correlation_id = $cid, processed_at = time::now(), published_at = time::now(), event_id = $existing[0].id, lock_owner = NONE, locked_until = NONE, last_error = NONE, next_attempt_at = NONE;
+} ELSE {
+    CREATE $event_rid CONTENT $event_data;
+    UPDATE $obrid SET correlation_id = $cid, processed_at = time::now(), published_at = $published_at, event_id = $event_rid, lock_owner = NONE, locked_until = NONE, last_error = NONE, next_attempt_at = NONE;
+};
+COMMIT TRANSACTION;
+RETURN {status: "published"};
+"""
+            try:
+                self._backend.run_transaction(
+                    sql,
+                    {
+                        "obrid": outbox_rid,
+                        "owner": owner,
+                        "until": lease_until,
+                        "cid": corr_id,
+                        "expected_seq": expected_seq,
+                        "expected_prev": expected_prev,
+                        "event_rid": event_rid,
+                        "event_data": event_data,
+                        "published_at": _coerce_datetime(published_at),
+                    },
+                )
+                return True
+            except SurrealTransactionError as exc:
+                if exc.has_marker("OUTBOX_NOT_CLAIMED"):
+                    return False
+                if exc.has_marker("OUTBOX_CHAIN_CONFLICT"):
+                    continue
+                self._mark_outbox_failure(outbox_rid, row, str(exc))
+                return False
+            except Exception as exc:
+                self._mark_outbox_failure(outbox_rid, row, f"{type(exc).__name__}: {exc}")
+                return False
+        self._mark_outbox_failure(
+            outbox_rid, row, "OUTBOX_CHAIN_CONFLICT: limite de tentativas de cadeia excedido"
+        )
+        return False
+
+    def drain_outbox(self, limit: int = 200, *, owner: Optional[str] = None) -> int:
+        """Reconcilia eventos pendentes da outbox para ``audit_event`` de forma atômica e idempotente.
+
+        Claim por lease, deduplicação por ``correlation_id``, verificação da cauda da cadeia e
+        criação do evento + marcação da outbox ocorrem na MESMA transação; conflitos de cadeia
+        são recalculados em nova tentativa sem duplicar evidência.
+        """
+        if self._backend is None:
             return 0
+        owner = owner or f"{os.getpid()}:{uuid4().hex[:8]}"
+        self._outbox_last_reconciliation_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
         try:
             rows = self._backend.query(
-                "SELECT * FROM audit_outbox WHERE processed_at = NONE ORDER BY created_at ASC LIMIT $lim;",
+                "SELECT * FROM audit_outbox WHERE processed_at = NONE "
+                "AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) "
+                "AND (locked_until = NONE OR locked_until <= time::now()) "
+                "ORDER BY created_at ASC LIMIT $lim;",
                 {"lim": max(1, int(limit))},
             )
-        except Exception:
+        except Exception as exc:
+            self._outbox_last_reconciliation_error = f"leitura outbox: {type(exc).__name__}: {exc}"[:400]
             return 0
-        drained = 0
+        published = 0
+        failed = False
         for row in rows or []:
             if not isinstance(row, dict):
                 continue
-            rid = str(row.get("id") or "")
-            if not rid:
-                continue
-            raw_payload = row.get("payload")
-            if isinstance(raw_payload, str):
-                try:
-                    payload = _json.loads(raw_payload)
-                except Exception:
-                    payload = None
-            elif isinstance(raw_payload, dict):
-                payload = raw_payload
-            else:
-                payload = None
-            if not isinstance(payload, dict):
-                continue
-            corr_id = str(payload.get("correlation_id") or rid.split(":", 1)[-1])
             try:
-                existing = self._backend.query(
-                    "SELECT id FROM audit_event WHERE correlation_id = $cid LIMIT 1;",
-                    {"cid": corr_id},
-                )
-                if not existing:
-                    raw_outcome = payload.get("outcome")
-                    outcome_val: Literal["success", "denied", "failure"] = (
-                        raw_outcome if raw_outcome in ("success", "denied", "failure") else "success"
-                    )
-                    self.record(
-                        action=str(payload.get("action") or "audit.outbox"),
-                        resource_type=str(payload.get("resource_type") or "system"),
-                        outcome=outcome_val,
-                        actor_id=payload.get("actor_id"),
-                        actor_username=payload.get("actor_username"),
-                        resource_id=payload.get("resource_id"),
-                        source_ip=payload.get("source_ip"),
-                        correlation_id=corr_id,
-                        reason=payload.get("reason"),
-                        details=payload.get("details") if isinstance(payload.get("details"), dict) else {},
-                    )
-                from open_notebook.database.state_store import to_record_id
+                if self._publish_outbox_row(row, owner):
+                    published += 1
+                else:
+                    failed = True
+            except Exception as exc:
+                failed = True
+                self._outbox_last_reconciliation_error = f"{type(exc).__name__}: {exc}"[:400]
+        if published:
+            self._outbox_last_published_at = self._outbox_last_reconciliation_at
+        if not failed and self._outbox_last_reconciliation_error and published:
+            self._outbox_last_reconciliation_error = None
+        return published
 
-                self._backend.query(
-                    "UPDATE $rid SET processed_at = time::now();",
-                    {"rid": to_record_id("audit_outbox", rid)},
-                )
-                drained += 1
-            except Exception:
-                # Permanece na outbox para nova tentativa
-                continue
-        return drained
+    def outbox_status(self) -> Dict[str, Any]:
+        """Indicadores de publicação da outbox (pendentes, falhas, última reconciliação)."""
+        status: Dict[str, Any] = {
+            "persistent": self._backend is not None,
+            "available": True,
+            "pending_count": 0,
+            "oldest_pending_at": None,
+            "oldest_pending_occurred_at": None,
+            "failed_pending_count": 0,
+            "last_failure": None,
+            "last_failure_at": None,
+            "last_published_at": self._outbox_last_published_at,
+            "last_reconciliation_at": self._outbox_last_reconciliation_at,
+            "last_reconciliation_error": self._outbox_last_reconciliation_error,
+            "publication_state": "idle",
+        }
+        if self._backend is None:
+            return status
+        try:
+            pending_rows = self._backend.query(
+                "SELECT count() AS c FROM audit_outbox WHERE processed_at = NONE GROUP ALL;"
+            )
+            pending = int(pending_rows[0].get("c") or 0) if pending_rows and isinstance(pending_rows[0], dict) else 0
+            failed_rows = self._backend.query(
+                "SELECT count() AS c FROM audit_outbox WHERE processed_at = NONE AND last_error != NONE GROUP ALL;"
+            )
+            failed_count = int(failed_rows[0].get("c") or 0) if failed_rows and isinstance(failed_rows[0], dict) else 0
+            oldest = self._backend.query(
+                "SELECT created_at, occurred_at, action FROM audit_outbox WHERE processed_at = NONE ORDER BY created_at ASC LIMIT 1;"
+            )
+            last_fail = self._backend.query(
+                "SELECT created_at, occurred_at, last_error, attempts, next_attempt_at, action FROM audit_outbox "
+                "WHERE processed_at = NONE AND last_error != NONE ORDER BY created_at DESC LIMIT 1;"
+            )
+            last_pub = self._backend.query(
+                "SELECT processed_at FROM audit_outbox WHERE processed_at != NONE ORDER BY processed_at DESC LIMIT 1;"
+            )
+            status["pending_count"] = pending
+            status["failed_pending_count"] = failed_count
+            if oldest and isinstance(oldest[0], dict):
+                status["oldest_pending_at"] = oldest[0].get("created_at")
+                status["oldest_pending_occurred_at"] = oldest[0].get("occurred_at")
+            if last_fail and isinstance(last_fail[0], dict):
+                status["last_failure"] = last_fail[0].get("last_error")
+                status["last_failure_at"] = last_fail[0].get("occurred_at") or last_fail[0].get("created_at")
+            if last_pub and isinstance(last_pub[0], dict):
+                status["last_published_at"] = last_pub[0].get("processed_at") or status["last_published_at"]
+            status["publication_state"] = (
+                "idle" if pending == 0 else ("degraded" if failed_count > 0 else "pending")
+            )
+        except Exception as exc:
+            status["available"] = False
+            status["publication_state"] = "unknown"
+            status["error"] = f"{type(exc).__name__}: {exc}"[:300]
+        return status
+
+    @staticmethod
+    def chain_integrity_status(
+        verification: Optional[Dict[str, Any]], outbox: Optional[Dict[str, Any]]
+    ) -> str:
+        """Estado combinado: intact | intact_with_pending | violated | unknown."""
+        if not isinstance(verification, dict) or "valid" not in verification:
+            return "unknown"
+        if verification.get("valid") is False:
+            return "violated"
+        if not isinstance(outbox, dict) or not outbox.get("available"):
+            return "unknown"
+        try:
+            pending = int(outbox.get("pending_count") or 0)
+        except (TypeError, ValueError):
+            return "unknown"
+        if pending > 0:
+            return "intact_with_pending"
+        return "intact"
 
     def record_security(
         self,
@@ -527,6 +787,7 @@ class AuditLogger:
                 or q in (e.resource_type or "").lower()
                 or q in (e.resource_id or "").lower()
                 or q in (e.actor_username or "").lower()
+                or q in (e.actor_id or "").lower()
             ]
         if order == "asc":
             return list(filtered)
@@ -700,3 +961,73 @@ class AuditLogger:
                 search=search,
             )
         )
+
+class AuditOutboxReconciler:
+    """Reconciliação periódica da outbox de auditoria, independente de novas mutações (FIX-004)."""
+
+    def __init__(
+        self,
+        audit: AuditLogger,
+        *,
+        interval_seconds: Optional[float] = None,
+        owner: Optional[str] = None,
+        batch_limit: int = 200,
+    ) -> None:
+        if interval_seconds is None:
+            try:
+                interval_seconds = float(
+                    os.environ.get("AUDIT_OUTBOX_RECONCILE_INTERVAL_SECONDS", "30") or "30"
+                )
+            except ValueError:
+                interval_seconds = 30.0
+        self.audit = audit
+        self.interval_seconds = max(1.0, float(interval_seconds))
+        self.owner = owner or f"api:{os.getpid()}:{uuid4().hex[:8]}"
+        self.batch_limit = max(1, int(batch_limit))
+        self._task: Optional["asyncio.Task[Any]"] = None
+        self._stop_event: Optional[asyncio.Event] = None
+        self.last_run_at: Optional[str] = None
+        self.last_error: Optional[str] = None
+        self.last_published_count: int = 0
+
+    async def run_once(self) -> int:
+        try:
+            published = await asyncio.to_thread(
+                self.audit.drain_outbox, self.batch_limit, owner=self.owner
+            )
+            self.last_run_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+            self.last_published_count = published
+            self.last_error = self.audit._outbox_last_reconciliation_error
+            return published
+        except Exception as exc:  # pragma: no cover - falha defensiva
+            self.last_error = f"{type(exc).__name__}: {exc}"[:400]
+            return 0
+
+    def start(self) -> None:
+        if self.audit._backend is None:
+            return
+        if self._task is not None and not self._task.done():
+            return
+        self._stop_event = asyncio.Event()
+        self._task = asyncio.get_running_loop().create_task(self._run_forever())
+
+    async def _run_forever(self) -> None:
+        assert self._stop_event is not None
+        while not self._stop_event.is_set():
+            await self.run_once()
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.interval_seconds)
+            except asyncio.TimeoutError:
+                continue
+
+    async def stop(self) -> None:
+        if self._stop_event is not None:
+            self._stop_event.set()
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass

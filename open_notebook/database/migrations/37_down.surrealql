@@ -1,0 +1,11 @@
+-- Rollback Migration 37 -> 36 (aditivo e preservador de dados de auditoria).
+-- Não remove audit_outbox nem audit_event: a trilha de auditoria é imutável e nunca
+-- deve ser excluída para permitir downgrade (FIX-001). Bloqueia caso existam eventos
+-- pendentes de publicação que exigiriam o consumidor da versão 37.
+-- Campos adicionados a user_group (version/updated_at) permanecem (inofensivos no runtime 36).
+BEGIN TRANSACTION;
+LET $pending = (SELECT id FROM audit_outbox WHERE processed_at = NONE LIMIT 1);
+IF array::len($pending) > 0 {
+    THROW "ROLLBACK_37_BLOCKED_PENDING_AUDIT_OUTBOX";
+};
+COMMIT TRANSACTION;

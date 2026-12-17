@@ -63,7 +63,6 @@ export default function AdminServiceAccountsPage() {
   const canRead = permissions.includes('api.tokens.read')
   const canCreate = permissions.includes('api.tokens.create')
   const canRevoke = permissions.includes('api.tokens.revoke')
-  const canReadLibraries = permissions.includes('libraries.read')
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -86,7 +85,10 @@ export default function AdminServiceAccountsPage() {
         setCatalogError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar os escopos delegáveis.'))
       }
     }
-    if (canReadLibraries) {
+    if (canCreate) {
+      // O endpoint /v1/libraries já filtra cada biblioteca pela autorização no próprio
+      // recurso; não exigir `libraries.read` global permite delegar em bibliotecas
+      // onde o operador tem permissão local (ex.: documents.read na biblioteca A).
       try {
         const libsResp = await apiClient.get<LibraryItem[]>('/v1/libraries')
         setLibraries(libsResp.data)
@@ -96,7 +98,7 @@ export default function AdminServiceAccountsPage() {
         setLibrariesError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar bibliotecas autorizadas.'))
       }
     }
-  }, [canCreate, canReadLibraries])
+  }, [canCreate])
 
   useEffect(() => {
     if (canRead) void load()

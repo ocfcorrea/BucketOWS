@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import os
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Set
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -20,6 +22,7 @@ from api.v1.runtime import (
     require_permission,
 )
 from open_notebook.auth.models import (
+    SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES,
     Group,
     PermissionCatalog,
     ResourcePermissionRule,
@@ -28,10 +31,21 @@ from open_notebook.auth.models import (
     ScopeType,
     UserStatus,
 )
+from open_notebook.auth.rbac import GroupConflictError
 from open_notebook.security.egress import DataClassification
 from open_notebook.security.passwords import PasswordPolicyError
 
 router = APIRouter(prefix="/admin", tags=["v1-admin"])
+
+
+def _new_mutation_id() -> str:
+    """Identidade única por mutação (nunca derivada de versão/estado do recurso)."""
+    return uuid4().hex
+
+
+def _mutation_occurred_at() -> datetime:
+    """Instante original da operação (preservado na outbox até a publicação)."""
+    return datetime.now(timezone.utc)
 
 
 class AdminCreateUserRequest(BaseModel):
@@ -432,13 +446,14 @@ async def revoke_role_assignment(
 ):
     require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
     target_preview = next((a for a in rt.pdp.assignments if a.id == assignment_id), None)
-    outbox_id = f"roles-assignment-revoke-{assignment_id}"
+    outbox_id = _new_mutation_id()
     outbox_kwargs: Dict[str, Any] = {
         "action": "roles.assignment.revoke",
         "resource_type": target_preview.scope_type.value if target_preview else "system",
         "resource_id": target_preview.scope_id if target_preview else None,
         "outcome": "success",
         "actor_id": actor.actor_id,
+        "occurred_at": _mutation_occurred_at(),
         "details": {
             "assignment_id": assignment_id,
             "role_id": target_preview.role_id if target_preview else None,
@@ -454,6 +469,8 @@ async def revoke_role_assignment(
             audit_outbox=(outbox_id, outbox_kwargs),
         )
         rt.rag.invalidate_cache(bump_epoch=True)
+    except GroupConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -492,13 +509,14 @@ async def delete_permission_rule(
             resource_node = rt.library.folder_node(target_preview.scope_id)
         elif target_preview.scope_type == ScopeType.DOCUMENT and target_preview.scope_id in rt.library.documents:
             resource_node = rt.library.document_node(target_preview.scope_id)
-    outbox_id = f"permission-rule-remove-{rule_id}"
+    outbox_id = _new_mutation_id()
     outbox_kwargs: Dict[str, Any] = {
         "action": "permissions.rule.remove",
         "resource_type": target_preview.scope_type.value if target_preview else "system",
         "resource_id": target_preview.scope_id if target_preview else None,
         "outcome": "success",
         "actor_id": actor.actor_id,
+        "occurred_at": _mutation_occurred_at(),
         "details": {
             "rule_id": rule_id,
             "permission": target_preview.permission if target_preview else None,
@@ -514,6 +532,8 @@ async def delete_permission_rule(
             audit_outbox=(outbox_id, outbox_kwargs),
         )
         rt.rag.invalidate_cache(bump_epoch=True)
+    except GroupConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -664,13 +684,14 @@ async def create_group(
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    outbox_id = f"groups-create-{grp.id}"
+    outbox_id = _new_mutation_id()
     outbox_kwargs: Dict[str, Any] = {
         "action": "groups.create",
         "resource_type": "group",
         "resource_id": grp.id,
         "outcome": "success",
         "actor_id": actor.actor_id,
+        "occurred_at": _mutation_occurred_at(),
         "details": {"name": grp.name, "members": len(grp.member_user_ids)},
     }
     rt.pdp.persist_group_change(grp, audit_outbox=(outbox_id, outbox_kwargs))
@@ -739,13 +760,18 @@ async def update_group(
     updated.updated_at = datetime.now(timezone.utc)
     added = new_members - before_members
     removed = before_members - new_members
-    outbox_id = f"groups-update-{group_id}-v{updated.version}"
+    has_authz_effect = bool(
+        rt.pdp.group_assignments(group_id) or rt.pdp.group_rules(group_id)
+    )
+    epoch_users = sorted(added | removed) if has_authz_effect else []
+    outbox_id = _new_mutation_id()
     outbox_kwargs: Dict[str, Any] = {
         "action": "groups.update",
         "resource_type": "group",
         "resource_id": group_id,
         "outcome": "success",
         "actor_id": actor.actor_id,
+        "occurred_at": _mutation_occurred_at(),
         "details": {
             "name": updated.name,
             "members": len(updated.member_user_ids),
@@ -754,11 +780,23 @@ async def update_group(
             "version": updated.version,
         },
     }
-    rt.pdp.persist_group_change(updated, audit_outbox=(outbox_id, outbox_kwargs))
-    # Epoch dos usuários afetados (entraram/saíram) se o grupo concede permissões
-    if rt.pdp.group_granted_permissions(group_id):
+    try:
+        # Versão, membros e epochs individuais são confirmados juntos na mesma transação.
+        rt.pdp.persist_group_change(
+            updated,
+            audit_outbox=(outbox_id, outbox_kwargs),
+            expected_version=current_version,
+            expected_member_user_ids=before_members,
+            epoch_user_ids=epoch_users,
+        )
+    except GroupConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if has_authz_effect and (added or removed):
         rt.rag.invalidate_cache(bump_epoch=True)
-        rt.pdp.bump_user_permission_epochs(sorted(added | removed))
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         rt.audit.record(**outbox_kwargs)
@@ -792,38 +830,55 @@ async def delete_group(
         )
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    removed_assignments = rt.pdp.group_assignments(group_id)
-    outbox_id = f"groups-delete-{group_id}"
+    current_version = int(getattr(grp, "version", 1) or 1)
+    current_assignments = rt.pdp.group_assignments(group_id)
+    current_rules = rt.pdp.group_rules(group_id)
+    has_authz_effect = bool(current_assignments or current_rules)
+    epoch_users = sorted(before_members) if has_authz_effect else []
+    outbox_id = _new_mutation_id()
     outbox_kwargs: Dict[str, Any] = {
         "action": "groups.delete",
         "resource_type": "group",
         "resource_id": group_id,
         "outcome": "success",
         "actor_id": actor.actor_id,
+        "occurred_at": _mutation_occurred_at(),
         "details": {
             "name": grp.name,
             "members": sorted(before_members),
-            "removed_assignments": len(removed_assignments),
-            "assignment_ids": [a.id for a in removed_assignments],
-            "version": int(getattr(grp, "version", 1) or 1),
+            "removed_assignments": len(current_assignments),
+            "removed_rules": len(current_rules),
+            "assignment_ids": [a.id for a in current_assignments],
+            "version": current_version,
         },
     }
     try:
-        affected = rt.pdp.persist_group_change(
+        result = rt.pdp.persist_group_change(
             grp,
             audit_outbox=(outbox_id, outbox_kwargs),
             remove_group=True,
             remove_group_id=group_id,
+            expected_version=current_version,
+            expected_member_user_ids=before_members,
+            epoch_user_ids=epoch_users,
         )
+    except GroupConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
-    if affected:
-        rt.pdp.bump_user_permission_epochs(affected)
-    rt.rag.invalidate_cache(bump_epoch=True)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if has_authz_effect:
+        rt.rag.invalidate_cache(bump_epoch=True)
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         rt.audit.record(**outbox_kwargs)
-    return {"id": group_id, "deleted": True, "removed_assignments": len(removed_assignments)}
+    return {
+        "id": group_id,
+        "deleted": True,
+        "removed_assignments": result.removed_assignments,
+        "removed_rules": result.removed_rules,
+    }
 
 
 @router.get("/egress")
@@ -992,14 +1047,35 @@ async def list_audit_events(
     total = await asyncio.to_thread(rt.audit.count, **filters)
     events = await asyncio.to_thread(rt.audit.query, **filters, order=order, limit=limit, offset=offset)
     cached_verification = rt.audit.get_chain_verification()
+    outbox = await asyncio.to_thread(rt.audit.outbox_status)
     return {
         "chain_verification": cached_verification,
+        "chain_status": rt.audit.chain_integrity_status(cached_verification, outbox),
+        "outbox": outbox,
         "total": total,
         "limit": limit,
         "offset": offset,
         "order": order,
         "events": [e.model_dump(mode="json") for e in events],
         "filters": {k: v for k, v in {**filters, "since": since, "until": until}.items() if v},
+    }
+
+
+@router.get("/audit/outbox")
+async def get_audit_outbox_status(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Indicadores independentes da outbox durável de auditoria e da reconciliação."""
+    require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
+    outbox = await asyncio.to_thread(rt.audit.outbox_status)
+    cached_verification = rt.audit.get_chain_verification()
+    reconciler = rt.audit_reconciler_status()
+    return {
+        **outbox,
+        "chain_status": rt.audit.chain_integrity_status(cached_verification, outbox),
+        "last_chain_verification": cached_verification,
+        "reconciler": reconciler,
     }
 
 
@@ -1018,7 +1094,12 @@ async def verify_audit_chain(
         actor_id=actor.actor_id,
         details={"valid": result["valid"], "events_checked": result["events_checked"]},
     )
-    return result
+    outbox = await asyncio.to_thread(rt.audit.outbox_status)
+    return {
+        **result,
+        "outbox": outbox,
+        "chain_status": rt.audit.chain_integrity_status(result, outbox),
+    }
 
 
 @router.get("/audit/export")
@@ -1063,8 +1144,12 @@ async def export_audit_events(
         actor_id=actor.actor_id,
         details={"total_matched": total, "exported": len(events), "filters": {k: v for k, v in filters.items() if v}},
     )
+    export_verification = rt.audit.get_chain_verification()
+    export_outbox = await asyncio.to_thread(rt.audit.outbox_status)
     return {
-        "chain_verification": rt.audit.get_chain_verification(),
+        "chain_verification": export_verification,
+        "chain_status": rt.audit.chain_integrity_status(export_verification, export_outbox),
+        "outbox": export_outbox,
         "total_matched": total,
         "exported": len(events),
         "truncated": total > len(events),
@@ -1102,9 +1187,21 @@ async def security_center(
     quarantined = sum(
         1 for d in rt.library.documents.values() if d.status.value == "quarantined"
     )
-    chain_verification = rt.audit.get_chain_verification(max_age_seconds=300)
-    if chain_verification is None:
-        chain_verification = await asyncio.to_thread(rt.audit.verify_chain_full)
+    # O painel afirma integridade ATUAL: executa verificação efetiva; o cache permanece
+    # disponível como "última verificação" (com horário), nunca como afirmação atual.
+    last_chain_verification = rt.audit.get_chain_verification()
+    chain_verification = await asyncio.to_thread(rt.audit.verify_chain_full)
+    try:
+        audit_outbox = await asyncio.to_thread(rt.audit.outbox_status)
+    except Exception as exc:
+        audit_outbox = {
+            "persistent": rt.audit.is_persistent,
+            "available": False,
+            "pending_count": None,
+            "publication_state": "unknown",
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+    chain_integrity = rt.audit.chain_integrity_status(chain_verification, audit_outbox)
     return {
         "auth_mode": rt.auth.google_settings.mode.value,
         "public_registration": False,
@@ -1120,7 +1217,10 @@ async def security_center(
         "uploads_blocked": rt.uploads_blocked,
         "maintenance_mode": rt.maintenance_mode,
         "audit_chain_valid": bool(chain_verification.get("valid")),
+        "audit_chain_status": chain_integrity,
         "chain_verification": chain_verification,
+        "last_chain_verification": last_chain_verification,
+        "audit_outbox": audit_outbox,
         "disk": disk,
         "filesystems": storage_rep.get("filesystems", []),
         "storage_measured_at": storage_rep.get("measured_at"),
@@ -1197,23 +1297,21 @@ async def list_delegable_service_scopes(
     require_permission(rt, actor, PermissionCatalog.API_TOKENS_READ)
     payload = catalog_payload()
     is_super = rt.pdp.is_superadmin(actor.actor_id)
-    system_scope_exempt = {
-        PermissionCatalog.MCP_ACCESS,
-        PermissionCatalog.SYSTEM_HEALTH_READ,
-        PermissionCatalog.JOBS_READ,
-    }
     allowed_system: List[Dict[str, Any]] = []
     scoped_documental: List[Dict[str, Any]] = []
     for item in payload["permissions"]:
         perm = item["permission"]
         if perm in SERVICE_ACCOUNT_FORBIDDEN_SCOPES:
             continue
-        category = item["category"]
-        if perm in system_scope_exempt or category in ("system", "jobs", "integrations"):
-            if is_super or rt.pdp.evaluate(actor.actor_id, perm, token_scopes=actor.token_scopes).allowed:
+        # Política efetiva do token: apenas SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES funcionam
+        # sem biblioteca; a categoria do catálogo não determina isso (FIX-011).
+        if perm in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
+            if is_super or rt.pdp.evaluate(
+                actor.actor_id, perm, token_scopes=actor.token_scopes
+            ).allowed:
                 allowed_system.append(item)
             continue
-        # Escopos documentais exigem biblioteca(s) e autorização do operador nelas
+        # Demais escopos (inclusive jobs.retry) exigem biblioteca(s) e autorização nelas
         scoped_documental.append(item)
     return {
         "system_scopes": allowed_system,
@@ -1349,6 +1447,21 @@ async def system_health(
     except Exception:
         libraries_count = None
         documents_count = None
+    audit_outbox: Optional[Dict[str, Any]] = None
+    audit_outbox_error: Optional[str] = None
+    try:
+        audit_outbox = await asyncio.wait_for(
+            asyncio.to_thread(rt.audit.outbox_status), timeout=3.0
+        )
+    except asyncio.TimeoutError:
+        audit_outbox_error = "Timeout ao consultar indicadores da outbox de auditoria."
+    except Exception as exc:
+        audit_outbox_error = f"Indisponível ({type(exc).__name__})."
+    audit_chain_status = (
+        rt.audit.chain_integrity_status(rt.audit.get_chain_verification(), audit_outbox)
+        if audit_outbox is not None
+        else "unknown"
+    )
     return {
         "status": report["status"],
         "checked_at": report["checked_at"],
@@ -1378,6 +1491,13 @@ async def system_health(
         "disk_used_bytes": primary_area.get("used_bytes") if primary_area else None,
         "disk_measured_at": primary_area.get("measured_at") if primary_area else None,
         "disk_available": primary_area.get("available") if primary_area else None,
+        "audit_outbox": audit_outbox,
+        "audit_outbox_available": audit_outbox is not None and bool(audit_outbox.get("available")),
+        "audit_outbox_pending": (
+            audit_outbox.get("pending_count") if audit_outbox is not None else None
+        ),
+        "audit_outbox_error": audit_outbox_error,
+        "audit_chain_status": audit_chain_status,
     }
 
 

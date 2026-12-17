@@ -51,14 +51,14 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrations_reach_version_36_and_runtime_user_connects(
+async def test_migrations_reach_version_37_and_runtime_user_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = AsyncMigrationManager()
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 36
+    assert version == 37
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
@@ -729,9 +729,9 @@ async def test_rg05_2_migration_34_to_35_backfills_legacy_jobs_and_recovers(
         pre_jobs = await repo_query("SELECT id FROM processing_job;")
         assert len(pre_jobs) == 3
 
-        # 3. Aplica migrations pendentes (35 + 36) e confirma backfill fencing_token=0 + preservação de dados
+        # 3. Aplica migrations pendentes (35 + 36 + 37) e confirma backfill fencing_token=0 + preservação de dados
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 36
+        assert await mgr.get_current_version() == 37
 
         rows = await repo_query("SELECT * FROM processing_job;")
         by_id = {str(r["id"]): r for r in rows}
@@ -1417,8 +1417,11 @@ async def test_rg05_3_fix07_real_surrealdb_migration_34_to_36_and_rollback_safet
             "CREATE extracted_chunk:gen_orphan SET document_id = document:gen, document_version_id = 'v1', library_id = library:leg, chunk_index = 0, content = 'TermoOrfaoInterrompido', embedding = [0.1, 0.9, 0.0, 0.0], generation_id = 'gen-interrompida', fencing_token = 1;"
         )
 
-        # 4. Aplica migration corretiva 36
-        await mgr.run_migration_up()
+        # 4. Aplica migration corretiva 36 (isoladamente; a 37 é coberta pela suíte P0.3)
+        await AsyncMigrationRunner(
+            up_migrations=mgr.up_migrations[:36],
+            down_migrations=mgr.down_migrations[:36],
+        ).run_all()
         assert await mgr.get_current_version() == 36
 
         # Chunks legados e geração ativa preservados; órfão de geração interrompida limpo!

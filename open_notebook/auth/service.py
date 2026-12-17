@@ -16,6 +16,7 @@ import pyotp
 
 from open_notebook.auth.models import (
     SERVICE_ACCOUNT_FORBIDDEN_SCOPES,
+    SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES,
     ApiToken,
     AuthProviderType,
     GoogleAuthSettings,
@@ -1034,19 +1035,80 @@ class AuthService:
                 raise PermissionError(reason)
 
         # Invariante unificada: impedir desativação/bloqueio do último superadmin ATIVO
-        if new_status != UserStatus.ACTIVE and self.pdp.is_superadmin(target_user_id):
-            active_supers = self.pdp.active_superadmin_user_ids()
-            if target_user_id in active_supers and len(active_supers) <= 1:
-                raise ValueError(
-                    "Operação bloqueada: não é permitido desativar o último superadministrador."
-                )
+        target_is_super = self.pdp.is_superadmin(target_user_id)
+        if new_status != UserStatus.ACTIVE and target_is_super and self._backend is not None:
+            from open_notebook.database.state_store import (
+                SurrealTransactionError,
+                to_record_id,
+            )
 
-        updated_user = self.users.patch(target_user_id, {"status": new_status.value})
-        if updated_user is not None:
-            user = updated_user
+            uid_full = target_user_id if ":" in target_user_id else f"user:{target_user_id}"
+            tx_sql = "\n".join(
+                [
+                    "BEGIN TRANSACTION;",
+                    "LET $before_super = fn::bucketows_active_superadmin_ids(NONE, NONE);",
+                    "LET $after_super = fn::bucketows_active_superadmin_ids(NONE, $uid_text);",
+                    'IF array::len($before_super) > 0 AND array::len($after_super) == 0 '
+                    '{ THROW "LAST_SUPERADMIN"; };',
+                    "UPSERT system_setting:superadmin_guard SET key = 'superadmin_guard', "
+                    "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
+                    "UPDATE $uid SET status = $status;",
+                    "COMMIT TRANSACTION;",
+                    'RETURN {status: "updated"};',
+                ]
+            )
+            applied = False
+            for attempt in range(4):
+                try:
+                    self._backend.run_transaction(
+                        tx_sql,
+                        {
+                            "uid": to_record_id("user", uid_full),
+                            "uid_text": uid_full,
+                            "status": new_status.value,
+                        },
+                    )
+                    applied = True
+                    break
+                except SurrealTransactionError as exc:
+                    if exc.has_marker("LAST_SUPERADMIN"):
+                        raise ValueError(
+                            "Operação bloqueada: não é permitido desativar o último superadministrador."
+                        ) from exc
+                    if exc.has_marker("read or write conflict") or exc.has_marker("can be retried"):
+                        if attempt + 1 < 4:
+                            import time
+
+                            time.sleep(0.01 * (attempt + 1))
+                            continue
+                        raise ValueError(
+                            "Operação bloqueada: conflito concorrente ao atualizar superadministrador. Tente novamente."
+                        ) from exc
+                    raise
+            if not applied:
+                raise ValueError(
+                    "Operação bloqueada: não foi possível confirmar a atualização de status com segurança."
+                )
+            refreshed = self.users.get(uid_full)
+            if refreshed is not None:
+                user = refreshed
+            else:
+                user.status = new_status
+                self.users[user.id] = user
         else:
-            user.status = new_status
-            self.users[user.id] = user
+            if new_status != UserStatus.ACTIVE and target_is_super:
+                active_supers = self.pdp.active_superadmin_user_ids()
+                if target_user_id in active_supers and len(active_supers) <= 1:
+                    raise ValueError(
+                        "Operação bloqueada: não é permitido desativar o último superadministrador."
+                    )
+
+            updated_user = self.users.patch(target_user_id, {"status": new_status.value})
+            if updated_user is not None:
+                user = updated_user
+            else:
+                user.status = new_status
+                self.users[user.id] = user
         if new_status != UserStatus.ACTIVE:
             self.revoke_all_user_sessions(
                 target_user_id, reason=f"status_{new_status.value}", actor_id=actor_id
@@ -1453,11 +1515,7 @@ class AuthService:
         creator_is_super = self.pdp.is_superadmin(created_by)
         if not creator_is_super:
             for sc in scopes:
-                if sc in (
-                    PermissionCatalog.MCP_ACCESS,
-                    PermissionCatalog.SYSTEM_HEALTH_READ,
-                    PermissionCatalog.JOBS_READ,
-                ):
+                if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                     if not self.pdp.evaluate(created_by, sc).allowed:
                         raise PermissionError(
                             f"Operador não possui permissão delegável '{sc}' no sistema."
@@ -1470,11 +1528,7 @@ class AuthService:
                             f"Operador não possui autorização sobre a biblioteca '{lid}'."
                         )
                     for sc in scopes:
-                        if sc in (
-                            PermissionCatalog.MCP_ACCESS,
-                            PermissionCatalog.SYSTEM_HEALTH_READ,
-                            PermissionCatalog.JOBS_READ,
-                        ):
+                        if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                             continue
                         if not self.pdp.evaluate(created_by, sc, node).allowed:
                             raise PermissionError(
@@ -1568,11 +1622,7 @@ class AuthService:
             check_libs = next_libs if (scopes is not None or added_libs) else set()
             if has_config_changes:
                 for sc in next_scopes:
-                    if sc in (
-                        PermissionCatalog.MCP_ACCESS,
-                        PermissionCatalog.SYSTEM_HEALTH_READ,
-                        PermissionCatalog.JOBS_READ,
-                    ):
+                    if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                         if not self.pdp.evaluate(actor_id, sc).allowed:
                             raise PermissionError(
                                 f"Operador não possui permissão delegável '{sc}' no sistema."
@@ -1585,11 +1635,7 @@ class AuthService:
                                 f"Operador não possui autorização sobre a biblioteca '{lid}'."
                             )
                         for sc in next_scopes:
-                            if sc in (
-                                PermissionCatalog.MCP_ACCESS,
-                                PermissionCatalog.SYSTEM_HEALTH_READ,
-                                PermissionCatalog.JOBS_READ,
-                            ):
+                            if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                                 continue
                             if not self.pdp.evaluate(actor_id, sc, node).allowed:
                                 raise PermissionError(

@@ -162,7 +162,7 @@ jobs:
           APP_ENV=test \
           SURREAL_STORAGE_ENGINE=${{ matrix.engine }} \
           BUCKETOWS_REQUIRE_INTEGRATION=1 \
-            uv run pytest tests/integration/test_surrealdb_migrations_and_rag.py -v
+            uv run pytest tests/integration/test_surrealdb_migrations_and_rag.py tests/integration/test_surrealdb_admin_persistence.py -v -s
 
       - name: Limpar container e volume temporário SurrealDB
         if: always()

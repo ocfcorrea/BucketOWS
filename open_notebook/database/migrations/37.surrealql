@@ -1,0 +1,98 @@
+-- Migration 37: controle otimista persistente em user_group (version/updated_at),
+-- outbox durável de auditoria (audit_outbox), data de publicação em audit_event e
+-- funções SQL compartilhadas da invariante do último superadministrador ativo.
+-- FULL-SYSTEM-AUDIT-01-P0.3 (FIX-001/003/005/007/008/009/010)
+-- Compatível com atualização a partir da versão 36: linhas legadas de user_group e
+-- de audit_outbox (tabela antes criada dinamicamente sem schema, com payload JSON)
+-- são inicializadas antes de os campos passarem a ser obrigatórios.
+
+-- 1. user_group: versão otimista + timestamp de atualização (schema explícito)
+DEFINE FIELD IF NOT EXISTS version ON TABLE user_group TYPE option<int> DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE user_group TYPE option<datetime> DEFAULT time::now();
+UPDATE user_group SET version = 1 WHERE version IS NONE;
+UPDATE user_group SET updated_at = (created_at ?? time::now()) WHERE updated_at IS NONE;
+DEFINE FIELD OVERWRITE version ON TABLE user_group TYPE int DEFAULT 1;
+DEFINE FIELD OVERWRITE updated_at ON TABLE user_group TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_group_version ON TABLE user_group FIELDS version;
+
+-- 2. audit_outbox: fila durável e tipada para publicação idempotente de eventos de auditoria
+DEFINE TABLE OVERWRITE audit_outbox SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS correlation_id ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS action ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS resource_type ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS resource_id ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS outcome ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS actor_id ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS actor_username ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS source_ip ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS reason ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS details ON TABLE audit_outbox FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS payload ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS occurred_at ON TABLE audit_outbox TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE audit_outbox TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS processed_at ON TABLE audit_outbox TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS published_at ON TABLE audit_outbox TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS attempts ON TABLE audit_outbox TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS last_error ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS next_attempt_at ON TABLE audit_outbox TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS lock_owner ON TABLE audit_outbox TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS locked_until ON TABLE audit_outbox TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS event_id ON TABLE audit_outbox TYPE option<record<audit_event>>;
+
+-- Backfill de linhas legadas (v36) antes de tornar obrigatórios os campos tipados.
+-- Linhas legadas mantêm correlation_id NONE (o consumidor extrai do payload JSON) e
+-- campos textuais vazios (o consumidor faz fallback ao payload legado).
+UPDATE audit_outbox SET action = '' WHERE action IS NONE;
+UPDATE audit_outbox SET resource_type = '' WHERE resource_type IS NONE;
+UPDATE audit_outbox SET outcome = 'success' WHERE outcome IS NONE;
+UPDATE audit_outbox SET attempts = 0 WHERE attempts IS NONE;
+UPDATE audit_outbox SET occurred_at = (created_at ?? time::now()) WHERE occurred_at IS NONE;
+UPDATE audit_outbox SET created_at = time::now() WHERE created_at IS NONE;
+
+DEFINE FIELD OVERWRITE action ON TABLE audit_outbox TYPE string;
+DEFINE FIELD OVERWRITE resource_type ON TABLE audit_outbox TYPE string;
+DEFINE FIELD OVERWRITE outcome ON TABLE audit_outbox TYPE string DEFAULT 'success';
+DEFINE FIELD OVERWRITE attempts ON TABLE audit_outbox TYPE int DEFAULT 0;
+DEFINE FIELD OVERWRITE occurred_at ON TABLE audit_outbox TYPE datetime DEFAULT time::now();
+DEFINE FIELD OVERWRITE created_at ON TABLE audit_outbox TYPE datetime DEFAULT time::now();
+
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_correlation ON TABLE audit_outbox FIELDS correlation_id UNIQUE;
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_processed ON TABLE audit_outbox FIELDS processed_at;
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_next_attempt ON TABLE audit_outbox FIELDS next_attempt_at;
+
+-- 3. audit_event: horário efetivo de publicação separado do timestamp original (ocorrência)
+DEFINE FIELD IF NOT EXISTS published_at ON TABLE audit_event TYPE option<datetime>;
+DEFINE INDEX IF NOT EXISTS idx_audit_event_timestamp ON TABLE audit_event FIELDS timestamp_utc;
+
+-- 4. Invariante compartilhada do último superadministrador ATIVO (PDP + transações)
+-- Retorna os IDs textuais ("user:...") de superadmins ativos, considerando atribuições
+-- diretas e herdadas de grupos, excluindo opcionalmente uma atribuição e/ou um usuário.
+DEFINE FUNCTION OVERWRITE fn::bucketows_active_superadmin_ids(
+    $exclude_assignment: option<record<role_assignment>>,
+    $exclude_user: option<string>
+) {
+    LET $super_assignments = (SELECT id, subject_type, subject_id FROM role_assignment WHERE role_id = 'role:superadmin' AND scope_type = 'system');
+    LET $direct = (SELECT VALUE subject_id FROM $super_assignments WHERE subject_type = 'user' AND ($exclude_assignment == NONE OR id != $exclude_assignment));
+    LET $group_ids = (SELECT VALUE subject_id FROM $super_assignments WHERE subject_type = 'group' AND ($exclude_assignment == NONE OR id != $exclude_assignment));
+    LET $group_members = array::flatten((SELECT VALUE member_user_ids FROM user_group WHERE type::string(id) IN $group_ids));
+    LET $candidates = array::concat($direct, $group_members);
+    LET $active = (SELECT VALUE type::string(id) FROM user WHERE status = 'active');
+    LET $active_supers = array::intersect(array::map($candidates, |$v| type::string($v)), $active);
+    RETURN IF $exclude_user == NONE THEN $active_supers ELSE array::difference($active_supers, [$exclude_user]) END;
+};
+
+-- Simula o conjunto de superadmins ativos após alteração de membros (update) ou exclusão de grupo.
+DEFINE FUNCTION OVERWRITE fn::bucketows_active_superadmin_ids_after_group(
+    $group_id: string,
+    $after_members: array<record<user>>,
+    $delete_group: bool
+) {
+    LET $direct = (SELECT VALUE subject_id FROM role_assignment WHERE role_id = 'role:superadmin' AND scope_type = 'system' AND subject_type = 'user');
+    LET $other_groups = (SELECT VALUE subject_id FROM role_assignment WHERE role_id = 'role:superadmin' AND scope_type = 'system' AND subject_type = 'group' AND subject_id != $group_id);
+    LET $other_members = array::flatten((SELECT VALUE member_user_ids FROM user_group WHERE type::string(id) IN $other_groups));
+    LET $target_has = array::len((SELECT id FROM role_assignment WHERE role_id = 'role:superadmin' AND scope_type = 'system' AND subject_type = 'group' AND subject_id = $group_id)) > 0;
+    LET $target_members = IF $delete_group == false AND $target_has THEN $after_members ELSE [] END;
+    LET $candidates = array::concat($direct, $other_members, $target_members);
+    LET $active = (SELECT VALUE type::string(id) FROM user WHERE status = 'active');
+    RETURN array::intersect(array::map($candidates, |$v| type::string($v)), $active);
+};

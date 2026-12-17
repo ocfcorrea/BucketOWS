@@ -304,31 +304,37 @@ def test_clamav_scan_file_streams_over_socket_and_rejects_infected(tmp_path: Pat
         server.bind(("127.0.0.1", 0))
         server.listen(1)
         port = server.getsockname()[1]
-        received = {"bytes": 0}
+        received = {"bytes": 0, "body_bytes": 0}
+
+        def recv_exact(sock: socket.socket, expected: int) -> bytes:
+            # Lê exatamente N bytes: nunca consome bytes do enquadramento seguinte
+            # (evita deadlock quando header + chunks chegam coalescidos em um único TCP segment).
+            buf = b""
+            while len(buf) < expected:
+                part = sock.recv(expected - len(buf))
+                if not part:
+                    break
+                buf += part
+            return buf
 
         def serve():
             conn, _ = server.accept()
             with conn:
-                data = b""
-                while len(data) < 10:
-                    part = conn.recv(1024)
-                    if not part:
-                        break
-                    data += part
+                data = recv_exact(conn, 10)
                 received["bytes"] = len(data)
+                if data != b"zINSTREAM\x00":
+                    return
                 while True:
-                    header = conn.recv(4)
+                    header = recv_exact(conn, 4)
                     if len(header) < 4:
                         break
                     size = int.from_bytes(header, "big")
                     if size == 0:
                         break
-                    body = b""
-                    while len(body) < size:
-                        part = conn.recv(size - len(body))
-                        if not part:
-                            break
-                        body += part
+                    body = recv_exact(conn, size)
+                    received["body_bytes"] += len(body)
+                    if len(body) < size:
+                        break
                 conn.sendall(response)
 
         thread = threading.Thread(target=serve, daemon=True)
@@ -339,7 +345,8 @@ def test_clamav_scan_file_streams_over_socket_and_rejects_infected(tmp_path: Pat
         finally:
             server.close()
             thread.join(timeout=2.0)
-        assert received["bytes"] > 0
+        assert received["bytes"] == len(b"zINSTREAM\x00")
+        assert received["body_bytes"] == len(b"EICAR-like")
 
 
 def test_incomplete_clamav_scan_is_not_approved_even_when_clamav_optional(tmp_path: Path):

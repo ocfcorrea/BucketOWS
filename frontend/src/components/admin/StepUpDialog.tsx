@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { focusableElements, registerModalFocus } from './dialog-focus'
 
 interface StepUpDialogProps {
   open: boolean
@@ -31,7 +32,8 @@ export function StepUpDialog({
   const [error, setError] = useState<string | null>(null)
   const inputRef = useRef<HTMLInputElement | null>(null)
   const dialogRef = useRef<HTMLFormElement | null>(null)
-  const previousFocusRef = useRef<HTMLElement | null>(null)
+  const busyRef = useRef(busy)
+  const onCancelRef = useRef(onCancel)
 
   const clearSecret = useCallback(() => {
     setPassword('')
@@ -41,28 +43,37 @@ export function StepUpDialog({
     }
   }, [])
 
+  // Callbacks e estado operacional atualizados sem reiniciar o ciclo de foco do modal.
+  useEffect(() => {
+    busyRef.current = busy
+  }, [busy])
+
+  useEffect(() => {
+    onCancelRef.current = onCancel
+  }, [onCancel])
+
   useEffect(() => {
     if (!open) {
       clearSecret()
       return
     }
-    previousFocusRef.current =
-      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null
-    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 0)
+    const registration = registerModalFocus()
+    // O acionador já foi capturado antes de mover o foco para o campo de senha.
+    inputRef.current?.focus()
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !busy) {
+      if (e.key === 'Escape' && !busyRef.current) {
         clearSecret()
-        onCancel()
+        onCancelRef.current()
         return
       }
       if (e.key === 'Tab' && dialogRef.current) {
-        // Contenção de foco dentro do diálogo modal
-        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
-          'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])',
-        )
-        if (focusables.length === 0) return
+        // Contenção de foco dentro do diálogo modal, ignorando controles desabilitados.
+        const focusables = focusableElements(dialogRef.current)
+        if (focusables.length === 0) {
+          e.preventDefault()
+          dialogRef.current.focus()
+          return
+        }
         const first = focusables[0]
         const last = focusables[focusables.length - 1]
         const active = document.activeElement
@@ -79,15 +90,14 @@ export function StepUpDialog({
     }
     document.addEventListener('keydown', onKey)
     return () => {
-      window.clearTimeout(focusTimer)
       document.removeEventListener('keydown', onKey)
-      // Restaura o foco ao elemento que abriu o diálogo
-      const prev = previousFocusRef.current
-      if (prev && typeof prev.focus === 'function') {
-        window.setTimeout(() => prev.focus(), 0)
+      // Só restaura o foco quando não há outro modal relevante aberto (ver dialog-focus).
+      const target = registration.unregister()
+      if (target && typeof target.focus === 'function') {
+        target.focus()
       }
     }
-  }, [open, busy, clearSecret, onCancel])
+  }, [open, clearSecret])
 
   if (!open) return null
 
@@ -124,7 +134,12 @@ export function StepUpDialog({
       aria-label={title}
       data-testid="step-up-dialog"
     >
-      <form ref={dialogRef} onSubmit={handleSubmit} className="w-full max-w-md rounded-lg border bg-background p-4 shadow-lg space-y-3">
+      <form
+        ref={dialogRef}
+        onSubmit={handleSubmit}
+        tabIndex={-1}
+        className="w-full max-w-md rounded-lg border bg-background p-4 shadow-lg space-y-3 outline-none"
+      >
         <div>
           <h2 className="text-base font-semibold">{title}</h2>
           {description && <p className="text-xs text-muted-foreground mt-1">{description}</p>}
@@ -139,7 +154,6 @@ export function StepUpDialog({
           disabled={busy}
           aria-label="Senha atual (step-up)"
           data-testid="step-up-password"
-          autoFocus
         />
         {error && (
           <p className="text-xs text-destructive" role="alert" data-testid="step-up-error">{error}</p>

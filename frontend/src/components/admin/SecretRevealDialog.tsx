@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { Check, Copy, Eye, EyeOff } from 'lucide-react'
+import { focusableElements, registerModalFocus } from './dialog-focus'
 
 interface SecretRevealDialogProps {
   title: string
@@ -28,24 +29,28 @@ export function SecretRevealDialog({
   const [copied, setCopied] = useState(false)
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const closeRef = useRef<HTMLButtonElement | null>(null)
-  const previousFocusRef = useRef<HTMLElement | null>(null)
+  const onCloseRef = useRef(onClose)
 
   useEffect(() => {
-    previousFocusRef.current =
-      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null
-    const focusTimer = window.setTimeout(() => closeRef.current?.focus(), 0)
+    onCloseRef.current = onClose
+  }, [onClose])
+
+  useEffect(() => {
+    // O ciclo de foco é capturado uma única vez na abertura; `onClose` inline não o reinicia.
+    const registration = registerModalFocus()
+    closeRef.current?.focus()
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        onClose()
+        onCloseRef.current()
         return
       }
       if (e.key === 'Tab' && dialogRef.current) {
-        const focusables = dialogRef.current.querySelectorAll<HTMLElement>(
-          'button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])',
-        )
-        if (focusables.length === 0) return
+        const focusables = focusableElements(dialogRef.current)
+        if (focusables.length === 0) {
+          e.preventDefault()
+          dialogRef.current.focus()
+          return
+        }
         const first = focusables[0]
         const last = focusables[focusables.length - 1]
         const active = document.activeElement
@@ -62,14 +67,13 @@ export function SecretRevealDialog({
     }
     document.addEventListener('keydown', onKey)
     return () => {
-      window.clearTimeout(focusTimer)
       document.removeEventListener('keydown', onKey)
-      const prev = previousFocusRef.current
-      if (prev && typeof prev.focus === 'function') {
-        window.setTimeout(() => prev.focus(), 0)
+      const target = registration.unregister()
+      if (target && typeof target.focus === 'function') {
+        target.focus()
       }
     }
-  }, [onClose])
+  }, [])
 
   const copy = async () => {
     try {
@@ -82,13 +86,15 @@ export function SecretRevealDialog({
 
   return (
     <div
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4"
+      ref={dialogRef}
+      tabIndex={-1}
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4 outline-none"
       role="dialog"
       aria-modal="true"
       aria-label={title}
       data-testid="secret-reveal-dialog"
     >
-      <div ref={dialogRef} className="w-full max-w-lg rounded-lg border bg-background p-4 shadow-lg space-y-3">
+      <div className="w-full max-w-lg rounded-lg border bg-background p-4 shadow-lg space-y-3">
         <div>
           <h2 className="text-base font-semibold">{title}</h2>
           {description && <p className="text-xs text-muted-foreground mt-1">{description}</p>}

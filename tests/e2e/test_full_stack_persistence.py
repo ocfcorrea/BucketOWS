@@ -241,9 +241,14 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
         chat_id = chat_resp.json()["id"]
 
         audit_before = admin.get("/api/v1/admin/audit").json()
-        assert audit_before["chain_valid"] is True
         events_before = len(audit_before["events"])
         assert events_before >= 3
+        chain_before = admin.get("/api/v1/admin/audit/chain-verify")
+        assert chain_before.status_code == 200
+        chain_before_data = chain_before.json()
+        assert chain_before_data["valid"] is True
+        assert chain_before_data["outbox"]["pending_count"] == 0
+        assert chain_before_data["chain_status"] == "intact"
 
     # 15-16. Recria os containers de aplicação preservando volumes (simula redeploy/reinício total)
     subprocess.run(
@@ -308,10 +313,15 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
         assert any(c["id"] == chat_id for c in chats_after)
         assert admin_after.get(f"/api/v1/transcripts/{wav_doc_id}").status_code == 200
 
-        # 22-24. Cadeia de auditoria sobrevive íntegra
+        # 22-24. Cadeia de auditoria sobrevive íntegra (verificação explícita + outbox drenada)
         audit_after = admin_after.get("/api/v1/admin/audit").json()
-        assert audit_after["chain_valid"] is True
         assert len(audit_after["events"]) >= events_before
+        chain_after = admin_after.get("/api/v1/admin/audit/chain-verify")
+        assert chain_after.status_code == 200
+        chain_after_data = chain_after.json()
+        assert chain_after_data["valid"] is True
+        assert chain_after_data["outbox"]["pending_count"] == 0
+        assert chain_after_data["chain_status"] == "intact"
 
     # 21. Segundo usuário sem acesso à biblioteca privada continua bloqueado pós-reinício
     with httpx.Client(base_url=BASE_URL, timeout=15.0) as reader:

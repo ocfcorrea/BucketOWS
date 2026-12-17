@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -28,8 +28,8 @@ from open_notebook.auth.models import (
 )
 from open_notebook.auth.rbac import PolicyDecisionPoint, build_default_roles
 from open_notebook.security.audit import AuditLogger, parse_utc_datetime
-from open_notebook.vault.library import LibraryKind
-from open_notebook.vault.quarantine import QuarantinePipeline
+from open_notebook.vault.library import Document, DocumentStatus, LibraryKind
+from open_notebook.vault.quarantine import QuarantinePipeline, QuarantineStatus
 from open_notebook.vault.storage import IntegrityMismatchError, StorageQuotaError
 
 
@@ -393,7 +393,7 @@ def test_probe_workers_uses_running_only_and_reference_after_query():
                 SimpleNamespace(
                     job_type="ingest_document",
                     status=SimpleNamespace(value="running"),
-                    lease_until=now.replace(year=now.year + 1),
+                    lease_until=now + timedelta(minutes=5),
                     updated_at=now,
                 )
             ]
@@ -461,6 +461,20 @@ def test_probe_ollama_invalid_json_is_degraded(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("httpx.AsyncClient", ValidClient)
     ok = asyncio.run(probe_ollama(base_url="http://ollama.test"))
     assert ok["status"] == "available" and ok["models_count"] == 0
+
+    class EmptyObjectResp:
+        status_code = 200
+
+        def json(self):
+            return {}
+
+    class EmptyObjectClient(FakeClient):
+        async def get(self, url):
+            return EmptyObjectResp()
+
+    monkeypatch.setattr("httpx.AsyncClient", EmptyObjectClient)
+    empty = asyncio.run(probe_ollama(base_url="http://ollama.test"))
+    assert empty["status"] == "degraded"
 
 
 def test_health_endpoint_returns_probes_even_when_counts_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -536,7 +550,12 @@ def test_audit_temporal_filter_handles_datetime_and_minute_precision():
     assert audit.count(since="2026-06-01T10:00", until="2026-06-01T10:00") == 1
     # actor_username casa com actor_id também
     assert audit.count(actor_username="user:1") == 2
-    assert parse_utc_datetime("2026-06-01T10:00", end_of_minute=True).second == 59  # type: ignore[union-attr]
+    # busca textual em memória inclui actor_id (consistente com SurrealDB)
+    assert len(audit.query(search="user:1")) == 2
+    # limites extremos de data: conversão que transborda UTC vira inválido; instante 0001-01-01T00Z é aceito
+    assert parse_utc_datetime("0001-01-01T00:00:00+01:00") is None
+    assert parse_utc_datetime("0001-01-01T01:00:00+01:00") == datetime(1, 1, 1, 0, 0, tzinfo=timezone.utc)
+    assert parse_utc_datetime("0001-01-01T10:00", end_of_minute=True).second == 59  # type: ignore[union-attr]
     assert parse_utc_datetime("nao-e-data") is None
 
 
@@ -568,6 +587,12 @@ def test_audit_endpoint_validates_time_range_and_export_limit(tmp_path: Path, mo
     h = _login(c, "sup_aud2", "FraseAuditoria2SuperSegura2026!")
     assert c.get("/api/v1/admin/audit?since=invalido", headers=h).status_code == 400
     assert c.get("/api/v1/admin/audit?until=invalido", headers=h).status_code == 400
+    overflow_limit = c.get(
+        "/api/v1/admin/audit",
+        params={"since": "0001-01-01T00:00:00+01:00"},
+        headers=h,
+    )
+    assert overflow_limit.status_code == 400
     inverted = c.get("/api/v1/admin/audit?since=2026-06-02T00:00:00Z&until=2026-06-01T00:00:00Z", headers=h)
     assert inverted.status_code == 400
     # lista não declara chain_valid; retorna chain_verification (última verificação)
@@ -596,12 +621,36 @@ def test_audit_endpoint_validates_time_range_and_export_limit(tmp_path: Path, mo
 # P1 — Contas de serviço: escopos delegáveis, bibliotecas, isolamento
 # --------------------------------------------------------------------------
 def test_delegable_scopes_and_service_account_library_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from open_notebook.auth.models import SERVICE_ACCOUNT_FORBIDDEN_SCOPES
+    from open_notebook.auth.models import (
+        SERVICE_ACCOUNT_FORBIDDEN_SCOPES,
+        SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES,
+    )
 
     rt = _runtime(tmp_path, monkeypatch)
     sup = rt.auth.bootstrap_superadmin(username="sup_svc", full_name="Sup Svc", password="FraseServicoSuperSegura2026!")
     lib_a = rt.library.create_library(actor_id=sup.id, name="Lib A", kind=LibraryKind.PRIVATE)
     lib_b = rt.library.create_library(actor_id=sup.id, name="Lib B", kind=LibraryKind.PRIVATE)
+    # Documentos reais nas duas bibliotecas para provar o isolamento da listagem global
+    doc_a = Document(
+        library_id=lib_a.id,
+        title="Documento A",
+        original_filename="a.txt",
+        format="txt",
+        owner_id=sup.id,
+        status=DocumentStatus.READY,
+        quarantine_status=QuarantineStatus.APPROVED,
+    )
+    doc_b = Document(
+        library_id=lib_b.id,
+        title="Documento B",
+        original_filename="b.txt",
+        format="txt",
+        owner_id=sup.id,
+        status=DocumentStatus.READY,
+        quarantine_status=QuarantineStatus.APPROVED,
+    )
+    rt.library.documents[doc_a.id] = doc_a
+    rt.library.documents[doc_b.id] = doc_b
     op = rt.auth.create_user(username="op_svc", full_name="Operador Svc", password="FraseDeServicoSuperSegura2026!", actor_id=sup.id)
     _custom_role(
         rt,
@@ -611,6 +660,7 @@ def test_delegable_scopes_and_service_account_library_isolation(tmp_path: Path, 
             PermissionCatalog.API_TOKENS_CREATE,
             PermissionCatalog.LIBRARIES_READ,
             PermissionCatalog.DOCUMENTS_READ,
+            PermissionCatalog.DOCUMENTS_READ_METADATA,
         },
     )
     _assign(rt, op.id, "role:custom_token_op")
@@ -627,12 +677,23 @@ def test_delegable_scopes_and_service_account_library_isolation(tmp_path: Path, 
     assert listed_perms
     assert not (listed_perms & SERVICE_ACCOUNT_FORBIDDEN_SCOPES)
     assert PermissionCatalog.DOCUMENTS_READ in listed_perms
+    # Classificação efetiva: só SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES ficam em system_scopes
+    assert {s["permission"] for s in sj["system_scopes"]} <= SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES
+    assert all(
+        s["permission"] not in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES for s in sj["document_scopes"]
+    )
+    assert all(s["permission"] != "jobs.retry" for s in sj["system_scopes"])
 
     # Escopo documental sem biblioteca: contrato RG05-002 preservado — conta criada mas
     # fail-closed (não acessa nenhuma biblioteca). A UI exige biblioteca para escopos documentais.
     no_lib = c.post(
         "/api/v1/admin/tokens",
-        json={"name": "svc-sem-lib", "scopes": [PermissionCatalog.DOCUMENTS_READ], "library_ids": [], "expires_days": 7},
+        json={
+            "name": "svc-sem-lib",
+            "scopes": [PermissionCatalog.DOCUMENTS_READ, PermissionCatalog.DOCUMENTS_READ_METADATA],
+            "library_ids": [],
+            "expires_days": 7,
+        },
         headers=h,
     )
     assert no_lib.status_code == 201, no_lib.text
@@ -647,7 +708,7 @@ def test_delegable_scopes_and_service_account_library_isolation(tmp_path: Path, 
         "/api/v1/admin/tokens",
         json={
             "name": "svc-lib-a",
-            "scopes": [PermissionCatalog.DOCUMENTS_READ],
+            "scopes": [PermissionCatalog.DOCUMENTS_READ, PermissionCatalog.DOCUMENTS_READ_METADATA],
             "library_ids": [lib_a.id],
             "expires_days": 7,
         },
@@ -659,11 +720,13 @@ def test_delegable_scopes_and_service_account_library_isolation(tmp_path: Path, 
     # Cliente anônimo (sem cookies de sessão do operador) para exercitar o token Bearer real
     tok_client = TestClient(create_bucketows_app(runtime=rt))
 
-    # Token isolado: documentos visíveis apenas da biblioteca A
+    # Token isolado: listagem global devolve exatamente o documento da biblioteca A,
+    # nunca o documento da biblioteca B
     docs = tok_client.get("/api/v1/documents", headers=tok_h)
     assert docs.status_code == 200, docs.text
     doc_list = docs.json()
-    assert all(d.get("library_id") == lib_a.id for d in doc_list)
+    assert [d["id"] for d in doc_list] == [doc_a.id]
+    assert doc_b.id not in {d["id"] for d in doc_list}
     # Token não pode criar/listar administração fora dos escopos
     assert tok_client.get("/api/v1/admin/users", headers=tok_h).status_code == 403
     # biblioteca B não é acessível pelo token (fora de library_ids)
