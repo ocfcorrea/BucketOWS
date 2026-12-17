@@ -4,7 +4,6 @@ import { usePathname, useRouter } from 'next/navigation'
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import { AppSidebar } from './AppSidebar'
-import { SetupBanner } from './SetupBanner'
 import { useAuth } from '@/lib/hooks/use-auth'
 import { useSidebarStore } from '@/lib/stores/sidebar-store'
 import { Button } from '@/components/ui/button'
@@ -117,7 +116,7 @@ export function AppShell({ children }: AppShellProps) {
         </header>
 
         <main className="min-h-0 flex-1 overflow-hidden">
-          <SetupBanner />
+          {/* O banner legado de credenciais consultava /api/credentials/* (routers legados desabilitados). */}
           <div className={`h-full overflow-hidden ${isCollapsed ? '' : ''}`}>{children}</div>
         </main>
       </div>
