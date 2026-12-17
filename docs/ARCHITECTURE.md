@@ -35,3 +35,9 @@ flowchart TB
 1. **Borda (`web` → `api`):** Todo cookie de sessão é validado server-side na API; headers de proxy só são aceitos de proxies confiáveis.
 2. **Ingestão de Arquivos:** Upload entra em `vault/quarantine` → validação binária + anti-ZIP bomb → `bucketows-clamav` → movimentação atômica para `vault/originals` com nome UUID/SHA-256.
 3. **RAG e IA:** `api` resolve IDs autorizados antes da consulta → recupera trechos → verifica classificação (`Restrita` bloqueia saída externa) → aplica DLP antes de qualquer saída autorizada → valida citações na resposta.
+
+## Controles Operacionais P0.4
+
+- **Estado operacional persistente:** `system_state` no SurrealDB coordena `policy` (revisão de autorização), `maintenance`/`migration` (`normal`, `draining`, `maintenance`, `migrating`, `recovery_required`), `audit_verification` (evidência manual de integridade) e schema 38; migrations atômicas/recuperáveis e downgrade guardado `38 -> 37` (ver `docs/DATABASE.md` e `docs/RUNBOOK-UPDATE.md`).
+- **Auditoria e outbox:** mutações administrativas gravam outbox durável na mesma transação; reconciliação em background (`AuditOutboxReconciler`) publica com claim/lease/backoff/dedup; `/api/v1/admin/audit/chain-verify` persiste evidência manual e o estado de integridade é derivado de evidência + cauda atual + outbox (ver `docs/SECURITY.md`).
+- **Readiness e contenção:** API/workers validam compatibilidade de schema/manutenção no startup e bloqueiam mutações durante manutenção; `/health/live` e `/health/ready` são separados; `VaultStorage` restringe áreas graváveis por processo (API sem escrita em `derivatives`/`extracted`/`transcripts`/`previews`).

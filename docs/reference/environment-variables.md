@@ -63,6 +63,7 @@
 |---|---|---|---|---|---|
 | `STORAGE_ROOT` | caminho | Sim | `/data/vault` | Interna | Caminho montado dentro dos containers |
 | `STORAGE_HOST_ROOT` | caminho | Produção | *(vazio)* | Operacional | Raiz persistente dedicada no servidor host (ex.: `/srv/bucketows/storage`) |
+| `BUCKETOWS_STORAGE_WRITABLE_AREAS` | lista separada por vírgula | Opcional (P0.4) | *(padrão por processo)* | Operacional | Sobrescreve as áreas do vault com exigência de `W_OK`; a API usa `originals,quarantine,tmp,exports` por padrão, workers preservam `derivatives/extracted/transcripts/previews` conforme função |
 | `REQUIRE_DEDICATED_MOUNT` | bool | Produção | `true` | Segurança | Falha `bucketows-init` se o diretório raiz não for montagem dedicada |
 | `EXPECTED_STORAGE_ID` | string | Produção | *(vazio)* | Segurança | ID obrigatório que deve coincidir com `BUCKETOWS_STORAGE_ID` em `.bucketows-storage-identity` |
 | `MIN_FREE_SPACE_MB` | int | Não | `2048` | Segurança | Espaço livre mínimo exigido no volume persistente durante `bucketows-init` |
