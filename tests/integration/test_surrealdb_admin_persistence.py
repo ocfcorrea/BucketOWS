@@ -164,17 +164,17 @@ async def _drop_database(database: str, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 # ---------------------------------------------------------------------------
-# Cenário 01 — Instalação limpa: migrations até v37, schema e funções reais
+# Cenário 01 — Instalação limpa: migrations até v38, schema e funções reais
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_admin_persistence_clean_install_migrations_schema_and_bootstrap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    db = f"bucketows_p03_clean_{uuid.uuid4().hex[:8]}"
+    db = f"bucketows_p04_clean_{uuid.uuid4().hex[:8]}"
     try:
         mgr = await _run_migrations(db, monkeypatch)
         version = await mgr.get_current_version()
-        assert version == 37
+        assert version == 38
         _scenario("01", f"instalação limpa aplicou migrations até v{version}")
 
         # Schema user_group: version/updated_at existem e são gravados por padrão.
@@ -202,6 +202,12 @@ async def test_admin_persistence_clean_install_migrations_schema_and_bootstrap(
         info_event = await repo_query("INFO FOR TABLE audit_event;")
         assert "published_at" in str(info_event)
 
+        # Estado operacional persistente (migration 38) criado com chaves canônicas.
+        states = await repo_query("SELECT key, state FROM system_state;")
+        by_key = {row["key"]: row for row in states}
+        assert {"policy", "maintenance", "migration"} <= set(by_key)
+        assert by_key["maintenance"]["state"] == "normal"
+
         # Runtime real conecta, bootstrap cria o primeiro superadmin e persiste via schema novo.
         rt = _runtime(tmp_path, db, tag="clean")
         sup = rt.auth.bootstrap_superadmin(
@@ -212,7 +218,7 @@ async def test_admin_persistence_clean_install_migrations_schema_and_bootstrap(
         assert rt.pdp.is_superadmin(sup.id)
         grp = rt.pdp.groups.get("user_group:clean_g")
         assert grp is not None and grp.version == 1
-        _scenario("01", "runtime persistente + bootstrap + leitura de grupo pelo schema v37 OK")
+        _scenario("01", "runtime persistente + bootstrap + leitura de grupo pelo schema v38 OK")
     finally:
         await _drop_database(db, monkeypatch)
 
@@ -224,7 +230,7 @@ async def test_admin_persistence_clean_install_migrations_schema_and_bootstrap(
 async def test_admin_persistence_upgrade_v36_to_v37_preserves_data_and_drains_legacy_outbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    db = f"bucketows_p03_upg_{uuid.uuid4().hex[:8]}"
+    db = f"bucketows_p04_upg_{uuid.uuid4().hex[:8]}"
     try:
         mgr = await _run_migrations(db, monkeypatch, up_to=36)
         assert await mgr.get_current_version() == 36
@@ -240,8 +246,8 @@ async def test_admin_persistence_upgrade_v36_to_v37_preserves_data_and_drains_le
             """
         )
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 37
-        _scenario("02", "upgrade legado v36 -> v37 aplicado")
+        assert await mgr.get_current_version() == 38
+        _scenario("02", "upgrade legado v36 -> v38 aplicado atomicamente")
 
         # Dados e segredos preservados exatamente.
         token_rows = await repo_query("SELECT token_hash, prefix FROM api_token:leg_tok;")
@@ -256,14 +262,30 @@ async def test_admin_persistence_upgrade_v36_to_v37_preserves_data_and_drains_le
         # Backfill permitiu atualizar grupo legado em vez de rejeitar por campo ausente.
         await repo_query("UPDATE user_group:leg_g SET description = 'atualizado pos 37';")
 
-        # Rollback 37->36 bloqueado enquanto houver pendência na outbox.
-        with pytest.raises(Exception):
+        # Downgrade 38->37 bloqueado enquanto houver pendência não publicável na outbox.
+        with pytest.raises(Exception) as down_exc:
             await mgr.runner.run_one_down()
-        assert await mgr.get_current_version() == 37
+        assert "ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX" in str(down_exc.value)
+        assert await mgr.get_current_version() == 38
+        states_down = await repo_query("SELECT key, state FROM system_state;")
+        down_by_key = {row["key"]: row for row in states_down}
+        assert down_by_key["maintenance"]["state"] == "recovery_required"
+        # Roll-forward: reexecutar a migração reparar/limpa o estado recovery_required.
+        await mgr.run_migration_up()
+        states_ready = await repo_query("SELECT key, state FROM system_state;")
+        ready_by_key = {row["key"]: row for row in states_ready}
+        assert ready_by_key["maintenance"]["state"] == "normal"
 
-        # Novo runtime drena linha legada válida preservando timestamp original e
-        # mantém a linha inválida pendente com erro (nunca descarta evidência).
+        # Novo runtime publica em background a linha legada válida preservando timestamp
+        # original e mantém a linha inválida pendente com erro (nunca descarta evidência).
         rt = _runtime(tmp_path, db, tag="upg")
+        await rt.start_audit_reconciliation()
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if rt.audit.events:
+                break
+            await asyncio.sleep(0.1)
+        await rt.stop_audit_reconciliation()
         events = rt.audit.events
         assert len(events) == 1
         ev = events[0]
@@ -986,12 +1008,19 @@ async def test_admin_persistence_outbox_recovery_dedup_original_date_indicators_
         assert pending["oldest_pending_occurred_at"] == "2026-06-02T10:00:00.000000+00:00"
         _scenario("17", "duas mutações distintas geraram duas linhas pendentes com correlation_id únicos e data original preservada")
 
-        # Indicadores antes da publicação: cadeia verificada vazia + pendências => intact_with_pending
+        # Indicadores antes da publicação: evidência manual válida cobre a cauda atual (vazia)
+        # + pendências => intact_with_pending
         verification = rt.audit.verify_chain_full()
         assert verification["valid"] is True
         assert (
-            rt.audit.chain_integrity_status(verification, pending) == "intact_with_pending"
+            rt.audit.chain_integrity_status(
+                verification, pending, current_tail=rt.audit.current_chain_tail()
+            )
+            == "intact_with_pending"
         )
+        report_pending = rt.audit.integrity_report()
+        assert report_pending["state"] == "intact_with_pending"
+        assert report_pending["legacy_chain_status"] == "intact_with_pending"
         listed = client.get("/api/v1/admin/audit", headers=headers)
         assert listed.status_code == 200, listed.text
         listed_body = listed.json()
@@ -1005,8 +1034,20 @@ async def test_admin_persistence_outbox_recovery_dedup_original_date_indicators_
         assert "reconciler" in outbox_body
         _scenario("18", "indicadores em /admin/audit e /admin/audit/outbox mostraram 2 pendentes e chain_status=intact_with_pending")
 
-        # "Restart": nova instância/conexão executa startup e publica as duas pendências
+        # "Restart": nova instância/conexão inicia reconciliação em background (sem bloquear
+        # o startup) e publica as duas pendências no primeiro ciclo.
         rt_restarted = _runtime(tmp_path, db, tag="obx_restart")
+        # O __init__ NÃO drenou sincronamente: as pendências continuam visíveis antes do start.
+        assert rt_restarted.audit.outbox_status()["pending_count"] == 2
+        started_at = time.monotonic()
+        await rt_restarted.start_audit_reconciliation()
+        assert (time.monotonic() - started_at) < 1.0
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            if rt_restarted.audit.outbox_status()["pending_count"] == 0:
+                break
+            await asyncio.sleep(0.1)
+        await rt_restarted.stop_audit_reconciliation()
         status_after = rt_restarted.audit.outbox_status()
         assert status_after["pending_count"] == 0, rt_restarted.audit_reconciler_status()
         assert status_after["publication_state"] == "idle"
@@ -1029,14 +1070,10 @@ async def test_admin_persistence_outbox_recovery_dedup_original_date_indicators_
         assert rt_restarted.audit.drain_outbox() == 0
         assert len(rt_restarted.audit.events) == events_count_after_startup
         assert rt_restarted.audit.verify_chain_full()["valid"] is True
-        assert (
-            rt_restarted.audit.chain_integrity_status(
-                rt_restarted.audit.get_chain_verification(),
-                rt_restarted.audit.outbox_status(),
-            )
-            == "intact"
-        )
-        _scenario("19", "nova instância drenou a outbox no startup preservando timestamp original e published_at; drenagem repetida idempotente")
+        intact_report = rt_restarted.audit.integrity_report()
+        assert intact_report["state"] == "intact"
+        assert intact_report["last_manual_verification"] is not None
+        _scenario("19", "nova instância drenou a outbox em background preservando timestamp original e published_at; drenagem repetida idempotente")
 
         # Deduplicação: evento já gravado com mesmo correlation_id (falha entre inserir e marcar)
         dedup_corr = f"dedup-{uuid.uuid4().hex}"
@@ -1101,7 +1138,9 @@ async def test_admin_persistence_outbox_recovery_dedup_original_date_indicators_
         assert bad_status["last_failure"]
         assert (
             rt_restarted.audit.chain_integrity_status(
-                rt_restarted.audit.verify_chain_full(), bad_status
+                rt_restarted.audit.verify_chain_full(),
+                bad_status,
+                current_tail=rt_restarted.audit.current_chain_tail(),
             )
             == "intact_with_pending"
         )
@@ -1127,6 +1166,14 @@ async def test_admin_persistence_outbox_recovery_dedup_original_date_indicators_
         )
         await rt_bg.start_audit_reconciliation()
         try:
+            # Espera o primeiro ciclo (fila vazia) antes de inserir a nova pendência,
+            # garantindo que a publicação observada venha do ciclo periódico seguinte.
+            first_cycle_deadline = time.monotonic() + 8.0
+            while time.monotonic() < first_cycle_deadline:
+                if rt_bg.audit_reconciler.last_run_at is not None:
+                    break
+                await asyncio.sleep(0.05)
+            assert rt_bg.audit_reconciler.last_run_at is not None
             bg_corr = f"bg-{uuid.uuid4().hex}"
             rt_bg.backend.query(
                 "CREATE $rid CONTENT $data;",
@@ -1170,15 +1217,19 @@ async def test_admin_persistence_outbox_recovery_dedup_original_date_indicators_
         assert tampered["valid"] is False
         violated_outbox = rt_bg.audit.outbox_status()
         assert (
-            rt_bg.audit.chain_integrity_status(tampered, violated_outbox) == "violated"
+            rt_bg.audit.chain_integrity_status(
+                tampered, violated_outbox, current_tail=rt_bg.audit.current_chain_tail()
+            )
+            == "compromised"
         )
+        assert rt_bg.audit.legacy_chain_status("compromised") == "violated"
         # Restaura o hash original para não contaminar a cadeia do banco de integração
         rt_bg.backend.query(
             "UPDATE $rid SET event_hash = $orig;",
             {"rid": to_record_id("audit_event", target_event.id), "orig": original_hash},
         )
         assert rt_bg.audit.verify_chain_full()["valid"] is True
-        _scenario("22", "adulteração detectada (valid=false, chain_status=violated); hash restaurado ao final")
+        _scenario("22", "adulteração detectada (valid=false, chain_status=compromised); hash restaurado ao final")
         rt.audit.drain_outbox()
         rt_restarted.backend.reset_connection()
         rt_bg.backend.reset_connection()

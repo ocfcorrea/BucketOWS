@@ -381,32 +381,53 @@ def test_storage_area_removed_after_layout_is_reported_unavailable(tmp_path: Pat
 # P1 — Saúde operacional
 # --------------------------------------------------------------------------
 def test_probe_workers_uses_running_only_and_reference_after_query():
-    now = datetime.now(timezone.utc)
+    base = datetime(2028, 2, 29, 12, 0, 0, tzinfo=timezone.utc)
+
+    class ControlledClock:
+        def __init__(self, start: datetime) -> None:
+            self.current = start
+
+        def now(self) -> datetime:
+            return self.current
 
     class FakeQueue:
-        def __init__(self):
+        def __init__(self, *, clock: ControlledClock, lease_delta, advance):
             self.calls = []
+            self.clock = clock
+            self.lease_delta = lease_delta
+            self.advance = advance
 
         def list_running_jobs(self):
             self.calls.append("list_running_jobs")
+            # O relógio avança DENTRO da consulta: o probe deve usar o instante posterior.
+            self.clock.current = self.clock.current + self.advance
             return [
                 SimpleNamespace(
                     job_type="ingest_document",
                     status=SimpleNamespace(value="running"),
-                    lease_until=now + timedelta(minutes=5),
-                    updated_at=now,
+                    lease_until=base + self.lease_delta,
+                    updated_at=base,
                 )
             ]
 
         def list_jobs(self, **kwargs):
             raise AssertionError("probe não deve carregar todo o histórico da fila")
 
-    q = FakeQueue()
-    res = probe_workers(SimpleNamespace(queue=q))
-    assert q.calls == ["list_running_jobs"]
-    assert res["worker"]["status"] == "available"
-    assert res["transcriber"]["status"] == "unknown"
-    assert "checked_at" in res["worker"] and "checked_at" in res["transcriber"]
+    # Controle: lease ainda vigente após o avanço do relógio -> available
+    clock_ok = ControlledClock(base)
+    q_ok = FakeQueue(clock=clock_ok, lease_delta=timedelta(hours=1), advance=timedelta(minutes=1))
+    res_ok = probe_workers(SimpleNamespace(queue=q_ok), now_fn=clock_ok.now)
+    assert q_ok.calls == ["list_running_jobs"]
+    assert res_ok["worker"]["status"] == "available"
+    assert res_ok["transcriber"]["status"] == "unknown"
+    assert "checked_at" in res_ok["worker"] and "checked_at" in res_ok["transcriber"]
+
+    # Expiração durante a consulta: lease vence após o avanço -> degraded
+    clock_exp = ControlledClock(base)
+    q_exp = FakeQueue(clock=clock_exp, lease_delta=timedelta(seconds=30), advance=timedelta(minutes=1))
+    res_exp = probe_workers(SimpleNamespace(queue=q_exp), now_fn=clock_exp.now)
+    assert res_exp["worker"]["status"] == "degraded"
+    assert res_exp["worker"]["running_with_fresh_heartbeat"] == 0
 
 
 def test_probe_backup_reports_repo_unavailable_even_with_recent_snapshot():
@@ -519,8 +540,14 @@ def test_integrity_verification_cache_detects_file_change(tmp_path: Path):
     assert storage.verify_original_integrity(key, sha) is True
     assert storage.verify_original_integrity(key, sha) is True  # cache: sem novo hash
     assert storage.rehash_count == before + 1
-    # Alteração do arquivo (mesmo tamanho, conteúdo diferente) deve ser detectada
+    # Alteração do arquivo (mesmo tamanho, conteúdo diferente) deve ser detectada.
+    # Em filesystems com resolução grossa de mtime (Windows/NTFS), alteramos explicitamente
+    # o mtime para que a assinatura de cache mude de forma determinística.
     target.write_bytes(b"conteudo-alterado"[: len(b"conteudo-original")].ljust(len(b"conteudo-original"), b"x"))
+    import os
+
+    stat_now = target.stat()
+    os.utime(target, ns=(stat_now.st_atime_ns, stat_now.st_mtime_ns + 2_000_000_000))
     with pytest.raises(IntegrityMismatchError):
         storage.verify_original_integrity(key, sha)
     assert storage.rehash_count == before + 2
