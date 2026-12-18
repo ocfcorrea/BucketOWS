@@ -65,7 +65,8 @@ def _login(client: TestClient, username: str, password: str) -> dict[str, str]:
 # RG-P04-01/02/03/04 — Schema 38, migrations atômicas, manutenção e downgrade
 # ---------------------------------------------------------------------------
 def test_rg_p04_01_38_schema_constants_and_published_37_intact():
-    assert MIN_SUPPORTED_SCHEMA_VERSION == MAX_SUPPORTED_SCHEMA_VERSION == 38
+    assert MIN_SUPPORTED_SCHEMA_VERSION == 38
+    assert MAX_SUPPORTED_SCHEMA_VERSION == 39
     base = Path("open_notebook/database/migrations")
     up38 = (base / "38.surrealql").read_text(encoding="utf-8")
     down38 = (base / "38_down.surrealql").read_text(encoding="utf-8")
@@ -87,7 +88,18 @@ def test_rg_p04_02_atomic_migration_sql_guards_and_recovery_markers():
         assert "BEGIN TRANSACTION;" in sql and "COMMIT TRANSACTION;" in sql
     assert 'THROW "MIGRATION_VERSION_CONFLICT"' in pre
     assert "state = 'migrating'" in pre
-    assert "state = 'normal'" in atomic and "state = 'completed'" in atomic
+    # P0.5: migration termina em 'validating', maintenance em 'migrating', policy em 'normal'
+    assert "state = 'validating'" in atomic
+    assert "state = 'migrating'" in atomic
+    assert "state = 'completed'" not in atomic
+    # Verifica que 'state = normal' não aparece no UPSERT de migration/maintenance
+    import re
+    migration_upserts = re.findall(r"UPSERT system_state:migration[^;]+;", atomic)
+    for upsert in migration_upserts:
+        assert "state = 'normal'" not in upsert
+    maintenance_upserts = re.findall(r"UPSERT system_state:maintenance[^;]+;", atomic)
+    for upsert in maintenance_upserts:
+        assert "state = 'normal'" not in upsert
     assert "UPSERT _sbl_migrations:38" in atomic
     assert "state = 'recovery_required'" in recovery
     assert async_migrate.ATOMIC_MIGRATION_MIN_VERSION == 37
@@ -108,7 +120,7 @@ def test_rg_p04_03_maintenance_state_matrix_and_fail_closed_compat():
     assert old["schema_compatible"] is False and old["mutations_allowed"] is False
     assert old["read_available"] is False and old["ready"] is False
     future = evaluate_compatibility(state(39, "normal"))
-    assert future["schema_compatible"] is False and future["mutations_allowed"] is False
+    assert future["schema_compatible"] is True and future["mutations_allowed"] is True
 
     draining = evaluate_compatibility(state(38, "draining"))
     assert draining["mutations_allowed"] is False and draining["ready"] is False
@@ -128,10 +140,9 @@ def test_rg_p04_04_downgrade_only_38_to_37_and_cli_status_contract(monkeypatch, 
         perform_guarded_schema_downgrade(
             None, current_version=37, target_version=36, down_sql="RETURN true;"
         )  # type: ignore[arg-type]
-    with pytest.raises(DowngradeBlockedError):
-        perform_guarded_schema_downgrade(
-            None, current_version=39, target_version=38, down_sql="RETURN true;"
-        )  # type: ignore[arg-type]
+    # 39 -> 38 é agora um downgrade suportado (não deve levantar erro apenas por versão)
+    # O erro viria apenas se o backend fosse None ou outros validadores falhassem
+    # Não testamos o caminho feliz aqui pois requer banco real
 
     from open_notebook.cli import maintenance as cli_maint
 
