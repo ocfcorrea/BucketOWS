@@ -25,7 +25,9 @@
    workers; `GET /health/live` permanece `200` e `GET /health/ready` passa a `503` (`ready=false`).
 8. **Drenar outbox e verificar cadeia:** confirmar `outbox pending_count == 0` em `/api/v1/admin/audit/outbox`
    (campo raiz `pending_count`) e executar `/api/v1/admin/audit/chain-verify`; não avançar com pendências,
-   falhas de publicação ou cadeia comprometida.
+   falhas de publicação ou cadeia comprometida. Antes de trocar imagem ou iniciar downgrade, aguarde também
+   requisições/jobs já em voo terminarem (o estado `draining` bloqueia novas mutações e transações
+   administrativas usam fencing por revisão, mas jobs HTTP/worker já iniciados podem concluir a escrita corrente).
 9. **Preparar a nova imagem (Coolify isolado):** atualizar somente a referência de imagem/commit da aplicação
    em stack/projeto isolado de homologação quando aplicável; **não** usar o botão/modo `new`, não recriar volumes
    e não alterar variáveis de ambiente/segredos existentes.
