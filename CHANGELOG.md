@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2026-12-18 (`FULL-SYSTEM-AUDIT-01-P0.5-A` — investigação e planejamento, sem alteração funcional)
+
+### Documentation & Security Audit
+- Criado o pacote `docs/audits/P0.5-A-*.md` e os planos `P0.5-B`/`P0.5-C`: 36 invariantes, inventário de mutações, máquina AS-IS/TO-BE, matriz de concorrência, 42 regressões projetadas, UPG-001..010 e 30 Release Gates da etapa A.
+- Reconciliados todos os 19 comentários inline, quatro achados arquiteturais, 14 comentários adicionais e um nitpick do PR #25, com matriz de rastreabilidade e revisão independente complementar.
+- Executados 30 cenários experimentais em cada engine SurrealDB v2.7.0 Memory e RocksDB (60 registros), reproduzindo falhas de autorização TOCTOU, liberação prematura de migration, takeover sem fencing, claim durante draining, bootstrap parcial, evidência não durável e pendências legadas na exportação. Nenhuma correção funcional, migration definitiva, publicação remota ou alteração em produção foi realizada.
+- Veredito limitado: **APROVADA PARA INICIAR A IMPLEMENTAÇÃO P0.5-B** após avaliação do proprietário; não representa aprovação de código, merge ou produção.
+
 ## [0.1.1-alpha] — 2026-12-17 (`FULL-SYSTEM-AUDIT-01-P0.4` — causas-raiz do PR #24, resiliência de controles e homologação real)
 
 ### Added & Security
