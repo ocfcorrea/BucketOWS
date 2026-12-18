@@ -34,7 +34,7 @@ from open_notebook.database.async_migrate import (
     get_latest_version,
 )
 from open_notebook.database.maintenance import DowngradeBlockedError
-from open_notebook.database.state_store import SurrealTransactionError, to_record_id
+from open_notebook.database.state_store import SurrealTransactionError, to_record_id, _canonical_user_id
 
 P = __import__("open_notebook.auth.models", fromlist=["PermissionCatalog"]).PermissionCatalog
 
@@ -89,28 +89,31 @@ async def test_p05_get_latest_version_fail_open_on_read_error(monkeypatch):
 # ======================================================================================
 
 
-def test_p05_atomic_up_sql_releases_maintenance_before_verify():
-    """EXP008: `_atomic_up_sql` grava `completed` + `normal` no MESMO COMMIT do DDL,
-    ANTES de `_verify_schema` executar. Isso abre janela em que workers/claims aceitam
-    trabalho antes da validação estrutural.
-
-    Após a correção, a migration deve terminar em `validating` e somente finalizar
-    para `completed`/`normal` depois que `_verify_schema` passar, com CAS de fence.
+def test_p05_atomic_up_sql_uses_validating_state():
+    """P0.5: `_atomic_up_sql` agora escreve `validating` em vez de `completed`/`normal`
+    no commit do DDL. A finalização para `completed`/`normal` ocorre após `_verify_schema`
+    passar, com CAS de fence em `_finalize_migration`.
     """
     sql = _atomic_up_sql("DEFINE TABLE IF NOT EXISTS probe;", 38, 37, "migrator:test")
     assert "BEGIN TRANSACTION;" in sql
     assert "COMMIT TRANSACTION;" in sql
-    # Defeito documentado: maintenance=normal e migration=completed estão no commit do DDL.
-    assert "state = 'normal'" in sql
-    assert "state = 'completed'" in sql
-    # Não há estado `validating` nem validação pós-commit dentro da transação.
-    assert "validating" not in sql
+    # Nova comportamento: migration termina em 'validating', não 'completed'
+    assert "state = 'validating'" in sql
+    assert "state = 'completed'" not in sql
+    # Maintenance deve ser 'migrating', não 'normal'
+    assert "state = 'migrating'" in sql
+    # Verifica que 'state = normal' não aparece no UPSERT de maintenance (pode aparecer em policy)
+    import re
+    maintenance_upserts = re.findall(r"UPSERT system_state:maintenance[^;]+;", sql)
+    for upsert in maintenance_upserts:
+        assert "state = 'normal'" not in upsert, f"maintenance não deve ter state=normal: {upsert}"
+    # Não há finalização prematura para completed/normal
 
 
-def test_p05_max_supported_schema_is_38_before_migration_39():
-    """Antes da migration 39 ser implementada, MAX_SUPPORTED_SCHEMA_VERSION == 38."""
+def test_p05_max_supported_schema_is_39_after_migration_39():
+    """Após a migration 39 ser implementada, MAX_SUPPORTED_SCHEMA_VERSION == 39."""
     assert MIN_SUPPORTED_SCHEMA_VERSION == 38
-    assert MAX_SUPPORTED_SCHEMA_VERSION == 38
+    assert MAX_SUPPORTED_SCHEMA_VERSION == 39
     assert ATOMIC_MIGRATION_MIN_VERSION == 37
 
 
@@ -190,15 +193,15 @@ def test_p05_sql_string_limit_preserves_delimiter():
 
 
 def test_p05_future_schema_version_rejected_before_index():
-    """EXP017: com schema 39, o runner tenta `self.down_migrations[38]` mas a lista só
-    contém v1..v38 → IndexError antes de `perform_guarded_schema_downgrade` recusar.
-
+    """EXP017: com schema 40, o runner tenta acessar índice inválido na lista de down migrations
+    → IndexError antes de `perform_guarded_schema_downgrade` recusar.
+    
     Após a correção, a versão é validada ANTES de acessar a lista de down migrations;
     versões futuras não suportadas são recusadas com mensagem clara.
     """
-    # MAX_SUPPORTED_SCHEMA_VERSION == 38 → 39 é futuro e não suportado
-    assert MAX_SUPPORTED_SCHEMA_VERSION == 38
-    assert 39 > MAX_SUPPORTED_SCHEMA_VERSION
+    # MAX_SUPPORTED_SCHEMA_VERSION == 39 → 40 é futuro e não suportado
+    assert MAX_SUPPORTED_SCHEMA_VERSION == 39
+    assert 40 > MAX_SUPPORTED_SCHEMA_VERSION
 
 
 # ======================================================================================
@@ -214,13 +217,12 @@ def test_p05_policy_revision_captured_after_pdp_is_defect():
     Este teste documenta a ordem incorreta no HEAD base; após a correção a revisão é
     capturada ANTES do primeiro PDP e revalidada no commit.
     """
-    # Neste HEAD base, não há mecanismo que force captura da revisão antes do PDP.
-    # O teste falha se tal mecanismo existir incorretamente permitindo decisão obsoleta.
-    from open_notebook.auth.rbac import _append_policy_guard
+    from open_notebook.auth.rbac import PolicyDecisionPoint
 
-    # _append_policy_guard existe, mas é invocado depois do PDP nas rotas de criação.
-    # Apenas confirmamos que o guard existe (será movido/usado corretamente na correção).
-    assert callable(_append_policy_guard)
+    # _append_policy_guard é método de instância do PDP
+    pdp = PolicyDecisionPoint(backend=None)
+    assert hasattr(pdp, "_append_policy_guard")
+    assert callable(pdp._append_policy_guard)
 
 
 # ======================================================================================
@@ -260,11 +262,12 @@ def test_p05_leave_validates_origin_state_same_transaction():
     Após a correção, `leave_maintenance` usa CAS por `expected_state`/`expected_version`
     + `operation_id`; origem inválida retorna 409 sem bump de política.
     """
-    from open_notebook.database.maintenance import _enter_transition
+    from open_notebook.database.maintenance import _enter_transition_with_fence
 
-    # Documenta que `_enter_transition` lê estado mas NÃO valida fence/proprietário;
-    # apenas rejeita `recovery_required`. A correção adiciona owner/fence.
-    assert callable(_enter_transition)
+    # Documenta que `_enter_transition_with_fence` valida estado+fence com CAS;
+    # apenas rejeita `recovery_required` sem owner/fence no HEAD base.
+    # A correção adiciona owner/fence obrigatórios.
+    assert callable(_enter_transition_with_fence)
 
 
 # ======================================================================================

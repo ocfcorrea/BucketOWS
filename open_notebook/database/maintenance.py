@@ -1,4 +1,4 @@
-"""Coordenação persistente de manutenção, compatibilidade de schema e downgrade seguro (P0.4).
+"""Coordenação persistente de manutenção, compatibilidade de schema e downgrade seguro (P0.4/P0.5).
 
 Todas as transições críticas usam linhas compartilhadas em ``system_state`` (política,
 manutenção e migração) para que mutações administrativas concorrentes sejam serializadas
@@ -27,7 +27,7 @@ class MaintenanceError(RuntimeError):
 
 
 class MaintenanceStateConflict(MaintenanceError):
-    """Transição de manutenção conflicts com o estado operacional atual."""
+    """Transição de manutenção conflita com o estado operacional atual."""
 
 
 class DowngradeBlockedError(MaintenanceError):
@@ -91,8 +91,15 @@ def _latest_version(backend: SurrealBackend) -> int:
         return 0
 
 
+def _operation_id() -> str:
+    return f"op:{os.getpid()}:{uuid.uuid4().hex[:12]}"
+
+
 def read_system_state(backend: SurrealBackend) -> Dict[str, Any]:
-    """Lê versão de schema e estado operacional persistido (fail-closed em erro)."""
+    """Lê versão de schema e estado operacional persistido (fail-closed em erro).
+
+    Retorna estado sintetizado; em schema suportado exige presença real das linhas de controle.
+    """
     schema_version = _latest_version(backend)
     state_rows = backend.query("SELECT * FROM system_state;")
     by_key: Dict[str, Dict[str, Any]] = {}
@@ -100,26 +107,62 @@ def read_system_state(backend: SurrealBackend) -> Dict[str, Any]:
         if isinstance(row, dict):
             key = str(row.get("key") or str(row.get("id") or "").split(":", 1)[-1])
             by_key[key] = row
-    maintenance = by_key.get("maintenance") or {
-        "key": "maintenance",
-        "state": "normal" if schema_version < MIN_SUPPORTED_SCHEMA_VERSION else "unknown",
-        "schema_version": schema_version,
-    }
-    migration = by_key.get("migration") or {
-        "key": "migration",
-        "state": "idle",
-        "schema_version": schema_version,
-    }
-    policy = by_key.get("policy") or {"key": "policy", "version": 0}
+
+    # Fail-closed: em schema suportado, exige linhas reais de controle.
+    if schema_version >= MIN_SUPPORTED_SCHEMA_VERSION:
+        maintenance = by_key.get("maintenance")
+        migration = by_key.get("migration")
+        policy = by_key.get("policy")
+
+        if not maintenance or not migration or not policy:
+            raise SchemaIncompatibilityError(
+                "Estado operacional persistido ausente ou incompleto em system_state."
+            )
+
+        maint_state = str(maintenance.get("state") or "unknown")
+        mig_state = str(migration.get("state") or "unknown")
+        policy_rev = int(policy.get("version") or 0)
+
+        # Estados desconhecidos/corrompidos são fail-closed
+        valid_maint_states = {"normal", "draining", "maintenance", "migrating", "recovery_required", "validating"}
+        valid_mig_states = {"idle", "migrating", "validating", "completed", "recovery_required"}
+
+        if maint_state not in valid_maint_states:
+            raise SchemaIncompatibilityError(
+                f"Estado de manutenção inválido: {maint_state}"
+            )
+        if mig_state not in valid_mig_states:
+            raise SchemaIncompatibilityError(
+                f"Estado de migração inválido: {mig_state}"
+            )
+    else:
+        # Schema não suportado ou novo banco
+        maintenance = by_key.get("maintenance") or {
+            "key": "maintenance",
+            "state": "normal" if schema_version < MIN_SUPPORTED_SCHEMA_VERSION else "unknown",
+            "schema_version": schema_version,
+        }
+        migration = by_key.get("migration") or {
+            "key": "migration",
+            "state": "idle",
+            "schema_version": schema_version,
+        }
+        policy = by_key.get("policy") or {"key": "policy", "version": 0}
+        maint_state = str(maintenance.get("state") or "unknown")
+        mig_state = str(migration.get("state") or "idle")
+        policy_rev = int(policy.get("version") or 0)
+
     return {
         "schema_version": schema_version,
         "min_supported_schema": MIN_SUPPORTED_SCHEMA_VERSION,
         "max_supported_schema": MAX_SUPPORTED_SCHEMA_VERSION,
-        "maintenance": maintenance,
-        "migration": migration,
-        "policy_revision": int(policy.get("version") or 0),
-        "maintenance_state": str(maintenance.get("state") or "unknown"),
-        "migration_state": str(migration.get("state") or "idle"),
+        "maintenance": maintenance if 'maintenance' in locals() else by_key.get("maintenance"),
+        "migration": migration if 'migration' in locals() else by_key.get("migration"),
+        "policy_revision": policy_rev,
+        "maintenance_state": maint_state,
+        "migration_state": mig_state,
+        "operation_id": maintenance.get("details", {}).get("operation_id") if 'maintenance' in locals() and maintenance else None,
+        "fencing_token": maintenance.get("version") if 'maintenance' in locals() and maintenance else None,
     }
 
 
@@ -150,7 +193,7 @@ def evaluate_compatibility(
     mutations_allowed = (
         compatible
         and maint_state == "normal"
-        and mig_state not in ("migrating", "recovery_required")
+        and mig_state not in ("migrating", "recovery_required", "validating")
     )
     read_available = compatible and maint_state != "recovery_required"
     if not compatible:
@@ -159,8 +202,8 @@ def evaluate_compatibility(
         readiness_reason = "Recuperação de migration/manutenção necessária (recovery_required)."
     elif maint_state == "draining":
         readiness_reason = "Drenagem de operações em andamento (draining)."
-    elif maint_state in ("maintenance", "migrating") or mig_state == "migrating":
-        readiness_reason = "Sistema em manutenção/migração; mutações bloqueadas."
+    elif maint_state in ("maintenance", "migrating", "validating") or mig_state in ("migrating", "validating"):
+        readiness_reason = "Sistema em manutenção/migração/validando; mutações bloqueadas."
     else:
         readiness_reason = None
     return {
@@ -185,32 +228,37 @@ def assert_schema_compatible_for_startup(
     compat = evaluate_compatibility(state)
     if not compat["schema_compatible"]:
         raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
-    # Em produção, schema 38 exige tabela de controle e estado conhecido; em ambiente de teste
-    # também falhamos fechado se o estado persistido estiver ausente/desconhecido.
-    if state.get("schema_version", 0) >= MIN_SUPPORTED_SCHEMA_VERSION:
-        if state.get("maintenance_state") not in (
-            "normal",
-            "draining",
-            "maintenance",
-            "migrating",
-            "recovery_required",
-        ):
-            raise SchemaIncompatibilityError(
-                "Estado operacional persistido ausente ou inválido em system_state:maintenance."
-            )
     return {"state": state, "compatibility": compat}
 
 
-def _enter_transition(backend: SurrealBackend, target_state: str, reason: str) -> Dict[str, Any]:
-    sql = """
+def _enter_transition_with_fence(
+    backend: SurrealBackend,
+    target_state: str,
+    reason: str,
+    expected_state: str,
+    expected_fence: int,
+    operation_id: str,
+    operation_type: str,
+) -> Dict[str, Any]:
+    """Transição de estado com CAS por estado/fence esperados e identidade da operação."""
+    sql = f"""
 BEGIN TRANSACTION;
-LET $m = (SELECT state FROM system_state:maintenance);
+LET $m = (SELECT state, version FROM system_state:maintenance);
 LET $current_state = ($m[0].state ?? 'unknown');
-IF $current_state == 'recovery_required' { THROW "MAINTENANCE_RECOVERY_REQUIRED"; };
-UPSERT system_state:maintenance SET key = 'maintenance', state = $target_state, details = { reason: $reason }, updated_at = time::now(), version = (version ?? 0) + 1;
+LET $current_fence = ($m[0].version ?? 0);
+IF $current_state != '{expected_state}' {{ THROW "MAINTENANCE_STATE_CONFLICT"; }};
+IF $current_fence != {expected_fence} {{ THROW "FENCE_CONFLICT"; }};
+LET $op_id = '{operation_id}';
+LET $op_type = '{operation_type}';
+UPSERT system_state:maintenance SET
+    key = 'maintenance',
+    state = '{target_state}',
+    details = {{ reason: $reason, operation_id: $op_id, operation_type: $op_type }},
+    updated_at = time::now(),
+    version = $current_fence + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
 COMMIT TRANSACTION;
-RETURN { state: $target_state };
+RETURN {{ state: $target_state, fence: $current_fence + 1 }};
 """
     try:
         _run_tx_with_conflict_retry(
@@ -219,22 +267,26 @@ RETURN { state: $target_state };
             {"target_state": target_state, "reason": reason},
         )
     except SurrealTransactionError as exc:
-        if exc.has_marker("MAINTENANCE_RECOVERY_REQUIRED"):
+        if exc.has_marker("MAINTENANCE_STATE_CONFLICT"):
             raise MaintenanceStateConflict(
-                "Sistema está em recovery_required; execute roll-forward/recovery antes de nova transição."
+                f"Estado de manutenção incompatível: esperado '{expected_state}', encontrado conflito."
+            ) from exc
+        if exc.has_marker("FENCE_CONFLICT"):
+            raise MaintenanceStateConflict(
+                f"Fence obsoleto: esperado {expected_fence}, operação concorrente modificou o estado."
             ) from exc
         raise
     return read_system_state(backend)
 
 
 def _mark_recovery(backend: SurrealBackend, reason: str) -> None:
-    sql = """
+    sql = f"""
 BEGIN TRANSACTION;
-UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', schema_version = $schema_version, details = { reason: $reason }, updated_at = time::now(), last_error = $reason, version = (version ?? 0) + 1;
-UPSERT system_state:maintenance SET key = 'maintenance', state = 'recovery_required', schema_version = $schema_version, details = { reason: $reason }, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', schema_version = $schema_version, details = {{ reason: $reason }}, updated_at = time::now(), last_error = $reason, version = (version ?? 0) + 1;
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'recovery_required', schema_version = $schema_version, details = {{ reason: $reason }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
 COMMIT TRANSACTION;
-RETURN { status: 'recovery_required' };
+RETURN {{ status: 'recovery_required' }};
 """
     try:
         version = _latest_version(backend)
@@ -242,8 +294,6 @@ RETURN { status: 'recovery_required' };
             backend, sql, {"schema_version": version, "reason": reason[:500]}
         )
     except Exception:
-        # Se a transação principal falhou porque a própria tabela foi removida/rollback,
-        # preserva a exceção original para o chamador.
         pass
 
 
@@ -255,11 +305,15 @@ def enter_maintenance(backend: SurrealBackend, *, reason: str = "maintenance") -
         raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
     if state["maintenance_state"] in ("draining", "maintenance"):
         return state
-    if state["maintenance_state"] in ("migrating", "recovery_required"):
+    if state["maintenance_state"] in ("migrating", "recovery_required", "validating"):
         raise MaintenanceStateConflict(
             f"Estado operacional atual não permite entrar em manutenção: {state['maintenance_state']}."
         )
-    return _enter_transition(backend, "draining", reason)
+    expected_fence = int(state.get("fencing_token") or 0)
+    operation_id = _operation_id()
+    return _enter_transition_with_fence(
+        backend, "draining", reason, "normal", expected_fence, operation_id, "maintenance_enter"
+    )
 
 
 def enter_full_maintenance(
@@ -271,7 +325,12 @@ def enter_full_maintenance(
     """Transita normal -> draining -> maintenance drenando a outbox de forma verificável."""
     enter_maintenance(backend, reason=reason)
     drain_outbox_for_maintenance(backend, timeout_seconds=timeout_seconds)
-    return _enter_transition(backend, "maintenance", reason)
+    state = read_system_state(backend)
+    expected_fence = int(state.get("fencing_token") or 0)
+    operation_id = _operation_id()
+    return _enter_transition_with_fence(
+        backend, "maintenance", reason, "draining", expected_fence, operation_id, "maintenance_enter_full"
+    )
 
 
 def leave_maintenance(backend: SurrealBackend, *, reason: str = "normal") -> Dict[str, Any]:
@@ -281,16 +340,20 @@ def leave_maintenance(backend: SurrealBackend, *, reason: str = "normal") -> Dic
         raise MaintenanceStateConflict(
             "Estado recovery_required exige roll-forward/recovery antes de sair da manutenção."
         )
-    if state["maintenance_state"] == "migrating":
+    if state["maintenance_state"] in ("migrating", "validating"):
         raise MaintenanceStateConflict(
-            "Sistema em migração; conclua a migração/roll-forward antes de sair da manutenção."
+            "Sistema em migração/validando; conclua a migração/roll-forward antes de sair da manutenção."
         )
     compat = evaluate_compatibility(state)
     if not compat["schema_compatible"]:
         raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
     if state["maintenance_state"] == "normal":
         return state
-    return _enter_transition(backend, "normal", reason)
+    expected_fence = int(state.get("fencing_token") or 0)
+    operation_id = _operation_id()
+    return _enter_transition_with_fence(
+        backend, "normal", reason, state["maintenance_state"], expected_fence, operation_id, "maintenance_leave"
+    )
 
 
 def drain_outbox_for_maintenance(
@@ -356,8 +419,6 @@ def _atomic_downgrade(
     body = down_sql.strip()
     if not body.endswith(";"):
         body += ";"
-    # O down SQL contém suas próprias guardas (outbox/manutenção) e remoção de estruturas
-    # exclusivas da versão alvo; o marcador de versão é removido na MESMA transação.
     sql = f"""
 BEGIN TRANSACTION;
 LET $current_version = (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1);
@@ -412,15 +473,12 @@ def perform_guarded_schema_downgrade(
         enter_maintenance(backend, reason=f"downgrade_{current_version}_to_{target_version}")
         drain_outbox_for_maintenance(backend, timeout_seconds=timeout_seconds)
         verify_chain_for_maintenance(backend)
-        _run_tx_with_conflict_retry(
-            backend,
-            """
-BEGIN TRANSACTION;
-UPSERT system_state:maintenance SET key = 'maintenance', state = 'migrating', details = { reason: 'downgrade' }, updated_at = time::now(), version = (version ?? 0) + 1;
-UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
-COMMIT TRANSACTION;
-RETURN { state: 'migrating' };
-""",
+        state = read_system_state(backend)
+        expected_fence = int(state.get("fencing_token") or 0)
+        operation_id = _operation_id()
+        _enter_transition_with_fence(
+            backend, "migrating", f"downgrade_{current_version}_to_{target_version}",
+            state["maintenance_state"], expected_fence, operation_id, "downgrade"
         )
         _atomic_downgrade(
             backend,
@@ -456,6 +514,7 @@ RETURN { state: 'migrating' };
         "downgraded": True,
         "from_version": current_version,
         "to_version": target_version,
-        "completed_at": _now_iso(),
+        "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
         "outbox_drained": True,
     }
+
