@@ -383,3 +383,28 @@ Auditoria independente somente leitura executada sobre o diff da branch (subagen
 - **Imagem histórica v37 e downgrade:** o runtime v38 recusa schema 37, mas imagem v37 publicada não conhece `system_state`; nunca subir v37 diretamente sobre schema 38 (seguir itens 18–19 do runbook: parar v38, downgrade guardado 38→37, nunca trocar imagem diretamente).
 - **Comparação de cauda da auditoria:** detecta novas publicações/alterações/remoção da cauda e pendências, mas não substitui a verificação criptográfica integral dos eventos históricos — a verificação manual explícita continua obrigatória para `intact`.
 - **Sem aprovação de produção:** esta etapa valida localmente/stacks isoladas; a publicação no GitHub, PR e deploy/homologação no servidor alvo são atos manuais exclusivos do proprietário (política Git, `DEC-GIT-005`/`DEC-GIT-006`).
+
+## 12. P0.5-A — Auditoria de invariantes e planejamento arquitetural
+
+A etapa `FULL-SYSTEM-AUDIT-01-P0.5-A` foi executada sobre o merge da P0.4 (`a615e0e733353d27367f78e5549ca29d88eeb6d5`),
+na branch `fix/full-system-audit-01-p0-5`, **exclusivamente como investigação, reprodução e planejamento**. Nenhuma
+correção funcional foi implementada e nenhuma migration definitiva foi criada nesta etapa.
+
+O pacote documental está em [`docs/audits/P0.5-A-AUDIT.md`](audits/P0.5-A-AUDIT.md) e inclui:
+
+- [`P0.5-A-INVARIANTS.md`](audits/P0.5-A-INVARIANTS.md): INV-001..036, mecanismos atuais, violações e estratégias;
+- [`P0.5-A-OPERATIONAL-STATE-MACHINE.md`](audits/P0.5-A-OPERATIONAL-STATE-MACHINE.md): AS-IS/TO-BE, transições e capacidades;
+- [`P0.5-A-CONCURRENCY-MATRIX.md`](audits/P0.5-A-CONCURRENCY-MATRIX.md): interleavings e diagramas;
+- [`P0.5-A-TEST-PLAN.md`](audits/P0.5-A-TEST-PLAN.md): cobertura existente, P05-T001..042 e UPG-001..010;
+- [`P0.5-B-IMPLEMENTATION-PLAN.md`](audits/P0.5-B-IMPLEMENTATION-PLAN.md): alternativas, migration 39 proposta e B01–B13;
+- [`P0.5-C-INDEPENDENT-REVIEW-PLAN.md`](audits/P0.5-C-INDEPENDENT-REVIEW-PLAN.md): roteiro da auditoria independente.
+
+Foram reconciliados os 19 comentários inline, quatro achados arquiteturais, 14 comentários adicionais e um nitpick do PR #25,
+além de achados independentes. Experimentos reais em SurrealDB v2.7.0 Memory e RocksDB reproduziram, entre outros, liberação
+antes da verificação da migration, takeover de downgrade ativo, transições sem CAS de origem, claim após draining,
+TOCTOU na criação de usuário/token, bootstrap parcial, evidência não durável e exportação legada com completude indevida.
+Também foram confirmados problemas novos de canonicalização de RecordID, hierarquia, recovery e delegação de escopo.
+
+O veredito da etapa A é **APROVADA PARA INICIAR A IMPLEMENTAÇÃO P0.5-B**, somente após avaliação do proprietário. Isso não
+aprova o código atual, merge ou produção. As propostas permanecem classificadas como **Proposta/Pendente de aprovação**;
+nenhum novo identificador DEC aprovado foi atribuído.
