@@ -6,7 +6,7 @@ import asyncio
 import hmac
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -31,7 +31,11 @@ from open_notebook.auth.models import (
     ScopeType,
     UserStatus,
 )
-from open_notebook.auth.rbac import GroupConflictError
+from open_notebook.auth.rbac import (
+    GroupConflictError,
+    MaintenanceModeError,
+    PolicyRevisionConflictError,
+)
 from open_notebook.security.egress import DataClassification
 from open_notebook.security.passwords import PasswordPolicyError
 
@@ -46,6 +50,24 @@ def _new_mutation_id() -> str:
 def _mutation_occurred_at() -> datetime:
     """Instante original da operação (preservado na outbox até a publicação)."""
     return datetime.now(timezone.utc)
+
+
+MAX_POLICY_REAUTH_ATTEMPTS = 3
+
+
+def _maintenance_http_error(exc: MaintenanceModeError) -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail=str(exc),
+        headers={"Retry-After": "5"},
+    )
+
+
+def _policy_conflict_http_error(exc: PolicyRevisionConflictError) -> HTTPException:
+    return HTTPException(
+        status_code=409,
+        detail=f"{exc} Recarregue o estado e tente novamente.",
+    )
 
 
 class AdminCreateUserRequest(BaseModel):
@@ -163,37 +185,52 @@ async def create_user(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_CREATE)
-    try:
-        user = rt.auth.create_user(
-            username=payload.username,
-            full_name=payload.full_name,
-            password=payload.password,
-            email=payload.email,
-            actor_id=actor.actor_id,
-        )
-    except (PasswordPolicyError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    actor_is_super = rt.pdp.is_superadmin(actor.actor_id)
-    actor_perms = rt.pdp.get_system_permissions(actor.actor_id)
-    for role_id in payload.role_ids:
+    if payload.role_ids:
+        require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+    created_user: Any = None
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        require_permission(rt, actor, PermissionCatalog.USERS_CREATE)
+        if payload.role_ids:
+            require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+        expected_revision = rt.pdp.current_policy_revision()
+        actor_is_super = rt.pdp.is_superadmin(actor.actor_id)
+        actor_perms = rt.pdp.get_system_permissions(actor.actor_id)
         try:
-            rt.pdp.assign_role(
-                RoleAssignment(
-                    subject_type="user",
-                    subject_id=user.id,
-                    role_id=role_id,
-                    scope_type=ScopeType.SYSTEM,
-                    scope_id="system",
-                    granted_by=actor.actor_id,
-                ),
+            created_user = rt.auth.create_user_with_roles(
+                username=payload.username,
+                full_name=payload.full_name,
+                password=payload.password,
+                email=payload.email,
+                actor_id=actor.actor_id,
+                role_ids=payload.role_ids,
                 actor_is_superadmin=actor_is_super,
                 actor_permissions=actor_perms,
+                expected_policy_revision=expected_revision,
             )
-        except (PermissionError, ValueError) as exc:
+            break
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except (PasswordPolicyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-
-    return {"id": user.id, "username": user.username, "status": user.status.value}
+    if created_user is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Conflito concorrente ao criar usuário; reavalie e tente novamente.",
+        )
+    rt.audit.drain_outbox()
+    if payload.role_ids:
+        rt.rag.invalidate_cache(bump_epoch=False)
+    return {
+        "id": created_user.id,
+        "username": created_user.username,
+        "status": created_user.status.value,
+    }
 
 
 @router.patch("/users/{user_id}/status")
@@ -210,8 +247,13 @@ async def update_user_status(
             payload.status,
             actor_id=actor.actor_id,
             library_service=rt.library,
+            required_permission=PermissionCatalog.USERS_DISABLE,
         )
         return {"id": user.id, "status": user.status.value}
+    except MaintenanceModeError as exc:
+        raise _maintenance_http_error(exc) from exc
+    except PolicyRevisionConflictError as exc:
+        raise _policy_conflict_http_error(exc) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
@@ -300,11 +342,6 @@ async def create_custom_role(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.ROLES_CREATE)
-    from uuid import uuid4
-
-    actor_perms = (
-        None if rt.pdp.is_superadmin(actor.actor_id) else rt.pdp.get_system_permissions(actor.actor_id)
-    )
     role = Role(
         id=f"role:custom_{uuid4().hex[:12]}",
         name=payload.name,
@@ -313,10 +350,52 @@ async def create_custom_role(
         applicable_scopes=payload.applicable_scopes,
         created_by=actor.actor_id,
     )
-    try:
-        rt.pdp.add_role(role, actor_permissions=actor_perms)
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    outbox_id = _new_mutation_id()
+    occurred_at = _mutation_occurred_at()
+    outbox_kwargs: Dict[str, Any] = {
+        "action": "roles.create",
+        "resource_type": "system",
+        "resource_id": role.id,
+        "outcome": "success",
+        "actor_id": actor.actor_id,
+        "occurred_at": occurred_at,
+        "details": {
+            "name": role.name,
+            "permissions": sorted(role.permissions),
+            "scopes": sorted(s.value for s in role.applicable_scopes),
+        },
+    }
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        expected_revision = rt.pdp.current_policy_revision()
+        require_permission(rt, actor, PermissionCatalog.ROLES_CREATE)
+        actor_perms = (
+            None
+            if rt.pdp.is_superadmin(actor.actor_id)
+            else rt.pdp.get_system_permissions(actor.actor_id)
+        )
+        try:
+            rt.pdp.add_role(
+                role,
+                actor_permissions=actor_perms,
+                expected_policy_revision=expected_revision,
+                audit_outbox=(outbox_id, outbox_kwargs),
+            )
+            break
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:  # pragma: no cover
+        raise HTTPException(status_code=409, detail="Conflito concorrente ao criar papel.")
+    rt.audit.drain_outbox()
+    if not rt.audit.is_persistent:
+        rt.audit.record(**outbox_kwargs)
     return {"id": role.id, "name": role.name}
 
 
@@ -327,32 +406,53 @@ async def assign_role(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+    assignment = RoleAssignment(
+        subject_type=payload.subject_type,
+        subject_id=payload.subject_id,
+        role_id=payload.role_id,
+        scope_type=payload.scope_type,
+        scope_id=payload.scope_id,
+        granted_by=actor.actor_id,
+    )
+    outbox_id = _new_mutation_id()
+    outbox_kwargs: Dict[str, Any] = {
+        "action": "roles.assign",
+        "resource_type": payload.scope_type.value,
+        "resource_id": payload.scope_id,
+        "outcome": "success",
+        "actor_id": actor.actor_id,
+        "occurred_at": _mutation_occurred_at(),
+        "details": {"subject": payload.subject_id, "role": payload.role_id},
+    }
     try:
-        target_user = rt.auth.users.get(payload.subject_id) if payload.subject_type == "user" else None
-        assn = rt.pdp.assign_role(
-            RoleAssignment(
-                subject_type=payload.subject_type,
-                subject_id=payload.subject_id,
-                role_id=payload.role_id,
-                scope_type=payload.scope_type,
-                scope_id=payload.scope_id,
-                granted_by=actor.actor_id,
-            ),
-            actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
-            actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
-            actor_id=actor.actor_id,
-            target_is_privileged=bool(target_user and target_user.is_emergency_admin),
-        )
-        rt.rag.invalidate_cache(bump_epoch=True)
-        rt.audit.record(
-            action="roles.assign",
-            resource_type=payload.scope_type.value,
-            resource_id=payload.scope_id,
-            outcome="success",
-            actor_id=actor.actor_id,
-            details={"subject": payload.subject_id, "role": payload.role_id},
-        )
-        return assn.model_dump(mode="json")
+        for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+            expected_revision = rt.pdp.current_policy_revision()
+            require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+            target_user = rt.auth.users.get(payload.subject_id) if payload.subject_type == "user" else None
+            try:
+                rt.pdp.assign_role(
+                    assignment,
+                    actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+                    actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
+                    actor_id=actor.actor_id,
+                    target_is_privileged=bool(target_user and target_user.is_emergency_admin),
+                    expected_policy_revision=expected_revision,
+                    audit_outbox=(outbox_id, outbox_kwargs),
+                )
+                break
+            except PolicyRevisionConflictError as exc:
+                if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                    raise _policy_conflict_http_error(exc) from exc
+                continue
+            except MaintenanceModeError as exc:
+                raise _maintenance_http_error(exc) from exc
+        else:  # pragma: no cover
+            raise HTTPException(status_code=409, detail="Conflito concorrente ao atribuir papel.")
+        rt.rag.invalidate_cache(bump_epoch=False)
+        rt.audit.drain_outbox()
+        if not rt.audit.is_persistent:
+            rt.audit.record(**outbox_kwargs)
+        return assignment.model_dump(mode="json")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
@@ -366,41 +466,67 @@ async def add_permission_rule(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
-    node = None
-    if payload.scope_type == ScopeType.LIBRARY and payload.scope_id in rt.library.libraries:
-        node = rt.library.library_node(payload.scope_id)
-    elif payload.scope_type == ScopeType.FOLDER and payload.scope_id in rt.library.folders:
-        node = rt.library.folder_node(payload.scope_id)
-    elif payload.scope_type == ScopeType.DOCUMENT and payload.scope_id in rt.library.documents:
-        node = rt.library.document_node(payload.scope_id)
+    rule = ResourcePermissionRule(
+        subject_type=payload.subject_type,
+        subject_id=payload.subject_id,
+        scope_type=payload.scope_type,
+        scope_id=payload.scope_id,
+        permission=payload.permission,
+        effect=payload.effect,
+        granted_by=actor.actor_id,
+    )
+    outbox_id = _new_mutation_id()
+    outbox_kwargs: Dict[str, Any] = {
+        "action": "permissions.rule.add",
+        "resource_type": payload.scope_type.value,
+        "resource_id": payload.scope_id,
+        "outcome": "success",
+        "actor_id": actor.actor_id,
+        "occurred_at": _mutation_occurred_at(),
+        "details": {
+            "rule_id": rule.id,
+            "subject": payload.subject_id,
+            "permission": payload.permission,
+            "effect": payload.effect,
+        },
+    }
     try:
-        rule = rt.pdp.add_rule(
-            ResourcePermissionRule(
-                subject_type=payload.subject_type,
-                subject_id=payload.subject_id,
-                scope_type=payload.scope_type,
-                scope_id=payload.scope_id,
-                permission=payload.permission,
-                effect=payload.effect,
-                granted_by=actor.actor_id,
-            ),
-            actor_id=actor.actor_id,
-            resource=node,
-        )
+        for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+            expected_revision = rt.pdp.current_policy_revision()
+            require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
+            node = None
+            if payload.scope_type == ScopeType.LIBRARY and payload.scope_id in rt.library.libraries:
+                node = rt.library.library_node(payload.scope_id)
+            elif payload.scope_type == ScopeType.FOLDER and payload.scope_id in rt.library.folders:
+                node = rt.library.folder_node(payload.scope_id)
+            elif payload.scope_type == ScopeType.DOCUMENT and payload.scope_id in rt.library.documents:
+                node = rt.library.document_node(payload.scope_id)
+            try:
+                rt.pdp.add_rule(
+                    rule,
+                    actor_id=actor.actor_id,
+                    resource=node,
+                    expected_policy_revision=expected_revision,
+                    audit_outbox=(outbox_id, outbox_kwargs),
+                )
+                break
+            except PolicyRevisionConflictError as exc:
+                if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                    raise _policy_conflict_http_error(exc) from exc
+                continue
+            except MaintenanceModeError as exc:
+                raise _maintenance_http_error(exc) from exc
+        else:  # pragma: no cover
+            raise HTTPException(status_code=409, detail="Conflito concorrente ao criar regra.")
+        rt.rag.invalidate_cache(bump_epoch=False)
+        rt.audit.drain_outbox()
+        if not rt.audit.is_persistent:
+            rt.audit.record(**outbox_kwargs)
+        return rule.model_dump(mode="json")
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    rt.rag.invalidate_cache(bump_epoch=True)
-    rt.audit.record(
-        action="permissions.rule.add",
-        resource_type=payload.scope_type.value,
-        resource_id=payload.scope_id,
-        outcome="success",
-        actor_id=actor.actor_id,
-        details={"permission": payload.permission, "effect": payload.effect},
-    )
-    return rule.model_dump(mode="json")
 
 
 @router.get("/permissions/catalog")
@@ -445,30 +571,48 @@ async def revoke_role_assignment(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
-    target_preview = next((a for a in rt.pdp.assignments if a.id == assignment_id), None)
     outbox_id = _new_mutation_id()
-    outbox_kwargs: Dict[str, Any] = {
-        "action": "roles.assignment.revoke",
-        "resource_type": target_preview.scope_type.value if target_preview else "system",
-        "resource_id": target_preview.scope_id if target_preview else None,
-        "outcome": "success",
-        "actor_id": actor.actor_id,
-        "occurred_at": _mutation_occurred_at(),
-        "details": {
-            "assignment_id": assignment_id,
-            "role_id": target_preview.role_id if target_preview else None,
-            "subject_id": target_preview.subject_id if target_preview else None,
-        },
-    }
+    occurred_at = _mutation_occurred_at()
+    removed = None
+    outbox_kwargs: Dict[str, Any] = {}
     try:
-        removed = rt.pdp.revoke_assignment(
-            assignment_id,
-            actor_id=actor.actor_id,
-            actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
-            actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
-            audit_outbox=(outbox_id, outbox_kwargs),
-        )
-        rt.rag.invalidate_cache(bump_epoch=True)
+        for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+            expected_revision = rt.pdp.current_policy_revision()
+            require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+            target_preview = next((a for a in rt.pdp.assignments if a.id == assignment_id), None)
+            candidate_outbox: Dict[str, Any] = {
+                "action": "roles.assignment.revoke",
+                "resource_type": target_preview.scope_type.value if target_preview else "system",
+                "resource_id": target_preview.scope_id if target_preview else None,
+                "outcome": "success",
+                "actor_id": actor.actor_id,
+                "occurred_at": occurred_at,
+                "details": {
+                    "assignment_id": assignment_id,
+                    "role_id": target_preview.role_id if target_preview else None,
+                    "subject_id": target_preview.subject_id if target_preview else None,
+                },
+            }
+            try:
+                removed = rt.pdp.revoke_assignment(
+                    assignment_id,
+                    actor_id=actor.actor_id,
+                    actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+                    actor_permissions=rt.pdp.get_system_permissions(actor.actor_id),
+                    audit_outbox=(outbox_id, candidate_outbox),
+                    expected_policy_revision=expected_revision,
+                )
+                outbox_kwargs = candidate_outbox
+                break
+            except PolicyRevisionConflictError as exc:
+                if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                    raise _policy_conflict_http_error(exc) from exc
+                continue
+            except MaintenanceModeError as exc:
+                raise _maintenance_http_error(exc) from exc
+        else:  # pragma: no cover
+            raise HTTPException(status_code=409, detail="Conflito concorrente ao revogar atribuição.")
+        rt.rag.invalidate_cache(bump_epoch=False)
     except GroupConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except KeyError as exc:
@@ -481,6 +625,7 @@ async def revoke_role_assignment(
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         rt.audit.record(**outbox_kwargs)
+    assert removed is not None
     return {"id": removed.id, "revoked": True}
 
 
@@ -500,38 +645,56 @@ async def delete_permission_rule(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
-    target_preview = next((r for r in rt.pdp.rules if r.id == rule_id), None)
-    resource_node = None
-    if target_preview is not None:
-        if target_preview.scope_type == ScopeType.LIBRARY and target_preview.scope_id in rt.library.libraries:
-            resource_node = rt.library.library_node(target_preview.scope_id)
-        elif target_preview.scope_type == ScopeType.FOLDER and target_preview.scope_id in rt.library.folders:
-            resource_node = rt.library.folder_node(target_preview.scope_id)
-        elif target_preview.scope_type == ScopeType.DOCUMENT and target_preview.scope_id in rt.library.documents:
-            resource_node = rt.library.document_node(target_preview.scope_id)
     outbox_id = _new_mutation_id()
-    outbox_kwargs: Dict[str, Any] = {
-        "action": "permissions.rule.remove",
-        "resource_type": target_preview.scope_type.value if target_preview else "system",
-        "resource_id": target_preview.scope_id if target_preview else None,
-        "outcome": "success",
-        "actor_id": actor.actor_id,
-        "occurred_at": _mutation_occurred_at(),
-        "details": {
-            "rule_id": rule_id,
-            "permission": target_preview.permission if target_preview else None,
-            "effect": target_preview.effect if target_preview else None,
-        },
-    }
+    occurred_at = _mutation_occurred_at()
+    removed = None
+    outbox_kwargs: Dict[str, Any] = {}
     try:
-        removed = rt.pdp.remove_rule(
-            rule_id,
-            actor_id=actor.actor_id,
-            actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
-            resource=resource_node,
-            audit_outbox=(outbox_id, outbox_kwargs),
-        )
-        rt.rag.invalidate_cache(bump_epoch=True)
+        for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+            expected_revision = rt.pdp.current_policy_revision()
+            require_permission(rt, actor, PermissionCatalog.PERMISSIONS_MANAGE)
+            target_preview = next((r for r in rt.pdp.rules if r.id == rule_id), None)
+            resource_node = None
+            if target_preview is not None:
+                if target_preview.scope_type == ScopeType.LIBRARY and target_preview.scope_id in rt.library.libraries:
+                    resource_node = rt.library.library_node(target_preview.scope_id)
+                elif target_preview.scope_type == ScopeType.FOLDER and target_preview.scope_id in rt.library.folders:
+                    resource_node = rt.library.folder_node(target_preview.scope_id)
+                elif target_preview.scope_type == ScopeType.DOCUMENT and target_preview.scope_id in rt.library.documents:
+                    resource_node = rt.library.document_node(target_preview.scope_id)
+            candidate_outbox: Dict[str, Any] = {
+                "action": "permissions.rule.remove",
+                "resource_type": target_preview.scope_type.value if target_preview else "system",
+                "resource_id": target_preview.scope_id if target_preview else None,
+                "outcome": "success",
+                "actor_id": actor.actor_id,
+                "occurred_at": occurred_at,
+                "details": {
+                    "rule_id": rule_id,
+                    "permission": target_preview.permission if target_preview else None,
+                    "effect": target_preview.effect if target_preview else None,
+                },
+            }
+            try:
+                removed = rt.pdp.remove_rule(
+                    rule_id,
+                    actor_id=actor.actor_id,
+                    actor_is_superadmin=rt.pdp.is_superadmin(actor.actor_id),
+                    resource=resource_node,
+                    audit_outbox=(outbox_id, candidate_outbox),
+                    expected_policy_revision=expected_revision,
+                )
+                outbox_kwargs = candidate_outbox
+                break
+            except PolicyRevisionConflictError as exc:
+                if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                    raise _policy_conflict_http_error(exc) from exc
+                continue
+            except MaintenanceModeError as exc:
+                raise _maintenance_http_error(exc) from exc
+        else:  # pragma: no cover
+            raise HTTPException(status_code=409, detail="Conflito concorrente ao remover regra.")
+        rt.rag.invalidate_cache(bump_epoch=False)
     except GroupConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except KeyError as exc:
@@ -541,6 +704,7 @@ async def delete_permission_rule(
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         rt.audit.record(**outbox_kwargs)
+    assert removed is not None
     return {"id": removed.id, "removed": True}
 
 
@@ -674,31 +838,52 @@ async def create_group(
         description=payload.description,
         member_user_ids=payload.member_user_ids,
     )
-    try:
-        rt.pdp.authorize_group_change(
-            actor.actor_id,
-            group_id=grp.id,
-            before_members=set(),
-            after_members=set(payload.member_user_ids),
-            is_create=True,
-        )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
     outbox_id = _new_mutation_id()
+    occurred_at = _mutation_occurred_at()
     outbox_kwargs: Dict[str, Any] = {
         "action": "groups.create",
         "resource_type": "group",
         "resource_id": grp.id,
         "outcome": "success",
         "actor_id": actor.actor_id,
-        "occurred_at": _mutation_occurred_at(),
+        "occurred_at": occurred_at,
         "details": {"name": grp.name, "members": len(grp.member_user_ids)},
     }
-    rt.pdp.persist_group_change(grp, audit_outbox=(outbox_id, outbox_kwargs))
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        # Captura a revisão ANTES da leitura/autorização e vincula a decisão ao commit.
+        expected_revision = rt.pdp.current_policy_revision()
+        require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+        try:
+            rt.pdp.authorize_group_change(
+                actor.actor_id,
+                group_id=grp.id,
+                before_members=set(),
+                after_members=set(payload.member_user_ids),
+                is_create=True,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        try:
+            rt.pdp.persist_group_change(
+                grp,
+                audit_outbox=(outbox_id, outbox_kwargs),
+                expected_policy_revision=expected_revision,
+            )
+            break
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+    else:  # pragma: no cover - defesa
+        raise HTTPException(status_code=409, detail="Conflito concorrente ao criar grupo.")
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         rt.audit.record(**outbox_kwargs)
-    rt.rag.invalidate_cache(bump_epoch=True)
+    rt.rag.invalidate_cache(bump_epoch=False)
     return grp.model_dump(mode="json")
 
 
@@ -718,85 +903,107 @@ async def update_group(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
-    grp = rt.pdp.groups.get(group_id)
-    if not grp:
-        raise HTTPException(status_code=404, detail="Grupo não encontrado.")
-    before_members = set(grp.member_user_ids)
-    current_version = int(getattr(grp, "version", 1) or 1)
-    # Controle de concorrência otimista: formulário desatualizado → 409
-    if payload.expected_version is not None and int(payload.expected_version) != current_version:
-        raise HTTPException(
-            status_code=409,
-            detail="Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista.",
-        )
-    if payload.expected_member_user_ids is not None and set(payload.expected_member_user_ids) != before_members:
-        raise HTTPException(
-            status_code=409,
-            detail="Os membros do grupo foram alterados por outro administrador. Recarregue a lista.",
-        )
-    new_members = set(grp.member_user_ids) if payload.member_user_ids is None else set(payload.member_user_ids)
-    if payload.member_user_ids is not None:
-        for uid in payload.member_user_ids:
-            if uid not in rt.auth.users:
-                raise HTTPException(status_code=400, detail=f"Usuário inexistente no grupo: {uid}")
-    try:
-        rt.pdp.authorize_group_change(
-            actor.actor_id,
-            group_id=group_id,
-            before_members=before_members,
-            after_members=new_members,
-        )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    updated = grp.model_copy(deep=True)
-    updated.member_user_ids = new_members
-    if payload.name is not None:
-        updated.name = payload.name
-    if payload.description is not None:
-        updated.description = payload.description
-    updated.version = current_version + 1
-    from datetime import datetime, timezone
-
-    updated.updated_at = datetime.now(timezone.utc)
-    added = new_members - before_members
-    removed = before_members - new_members
-    has_authz_effect = bool(
-        rt.pdp.group_assignments(group_id) or rt.pdp.group_rules(group_id)
-    )
-    epoch_users = sorted(added | removed) if has_authz_effect else []
     outbox_id = _new_mutation_id()
-    outbox_kwargs: Dict[str, Any] = {
-        "action": "groups.update",
-        "resource_type": "group",
-        "resource_id": group_id,
-        "outcome": "success",
-        "actor_id": actor.actor_id,
-        "occurred_at": _mutation_occurred_at(),
-        "details": {
-            "name": updated.name,
-            "members": len(updated.member_user_ids),
-            "added": sorted(added),
-            "removed": sorted(removed),
-            "version": updated.version,
-        },
-    }
-    try:
-        # Versão, membros e epochs individuais são confirmados juntos na mesma transação.
-        rt.pdp.persist_group_change(
-            updated,
-            audit_outbox=(outbox_id, outbox_kwargs),
-            expected_version=current_version,
-            expected_member_user_ids=before_members,
-            epoch_user_ids=epoch_users,
-        )
-    except GroupConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    if has_authz_effect and (added or removed):
-        rt.rag.invalidate_cache(bump_epoch=True)
+    occurred_at = _mutation_occurred_at()
+    updated = None
+    outbox_kwargs: Dict[str, Any] = {}
+    removed_members: Set[str] = set()
+    added_members: Set[str] = set()
+    had_authz_effect_after = False
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        # Revisão lida ANTES de reler estado/autorizar; qualquer mutação de política concorrente
+        # entre esta leitura e o commit invalida a decisão e força reautorização.
+        expected_revision = rt.pdp.current_policy_revision()
+        require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+        grp = rt.pdp.groups.get(group_id)
+        if not grp:
+            raise HTTPException(status_code=404, detail="Grupo não encontrado.")
+        before_members = set(grp.member_user_ids)
+        current_version = int(getattr(grp, "version", 1) or 1)
+        if payload.expected_version is not None and int(payload.expected_version) != current_version:
+            raise HTTPException(
+                status_code=409,
+                detail="Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista.",
+            )
+        if payload.expected_member_user_ids is not None and set(payload.expected_member_user_ids) != before_members:
+            raise HTTPException(
+                status_code=409,
+                detail="Os membros do grupo foram alterados por outro administrador. Recarregue a lista.",
+            )
+        new_members = set(grp.member_user_ids) if payload.member_user_ids is None else set(payload.member_user_ids)
+        if payload.member_user_ids is not None:
+            for uid in payload.member_user_ids:
+                if uid not in rt.auth.users:
+                    raise HTTPException(status_code=400, detail=f"Usuário inexistente no grupo: {uid}")
+        try:
+            rt.pdp.authorize_group_change(
+                actor.actor_id,
+                group_id=group_id,
+                before_members=before_members,
+                after_members=new_members,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        candidate = grp.model_copy(deep=True)
+        candidate.member_user_ids = new_members
+        if payload.name is not None:
+            candidate.name = payload.name
+        if payload.description is not None:
+            candidate.description = payload.description
+        candidate.version = current_version + 1
+        candidate.updated_at = datetime.now(timezone.utc)
+        added = new_members - before_members
+        removed = before_members - new_members
+        candidate_epoch_users = sorted(added | removed)
+        candidate_outbox: Dict[str, Any] = {
+            "action": "groups.update",
+            "resource_type": "group",
+            "resource_id": group_id,
+            "outcome": "success",
+            "actor_id": actor.actor_id,
+            "occurred_at": occurred_at,
+            "details": {
+                "name": candidate.name,
+                "members": len(candidate.member_user_ids),
+                "added": sorted(added),
+                "removed": sorted(removed),
+                "version": candidate.version,
+            },
+        }
+        try:
+            # A transação decide, pelo snapshot de vínculos, se epochs individuais avançam.
+            rt.pdp.persist_group_change(
+                candidate,
+                audit_outbox=(outbox_id, candidate_outbox),
+                expected_version=current_version,
+                expected_member_user_ids=before_members,
+                epoch_user_ids=candidate_epoch_users,
+                expected_policy_revision=expected_revision,
+            )
+            updated = candidate
+            outbox_kwargs = candidate_outbox
+            added_members = added
+            removed_members = removed
+            had_authz_effect_after = bool(
+                rt.pdp.group_assignments(group_id) or rt.pdp.group_rules(group_id)
+            )
+            break
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except GroupConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if updated is None:
+        raise HTTPException(status_code=409, detail="Conflito concorrente ao atualizar o grupo.")
+    if had_authz_effect_after and (added_members or removed_members):
+        rt.rag.invalidate_cache(bump_epoch=False)
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         rt.audit.record(**outbox_kwargs)
@@ -811,67 +1018,84 @@ async def delete_group(
     expected_version: Optional[int] = Query(default=None, ge=1),
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
-    grp = rt.pdp.groups.get(group_id)
-    if not grp:
-        raise HTTPException(status_code=404, detail="Grupo não encontrado.")
-    if expected_version is not None and int(expected_version) != int(getattr(grp, "version", 1) or 1):
-        raise HTTPException(
-            status_code=409,
-            detail="Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista.",
-        )
-    before_members = set(grp.member_user_ids)
-    try:
-        rt.pdp.authorize_group_change(
-            actor.actor_id,
-            group_id=group_id,
-            before_members=before_members,
-            after_members=set(),
-            is_delete=True,
-        )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    current_version = int(getattr(grp, "version", 1) or 1)
-    current_assignments = rt.pdp.group_assignments(group_id)
-    current_rules = rt.pdp.group_rules(group_id)
-    has_authz_effect = bool(current_assignments or current_rules)
-    epoch_users = sorted(before_members) if has_authz_effect else []
     outbox_id = _new_mutation_id()
-    outbox_kwargs: Dict[str, Any] = {
-        "action": "groups.delete",
-        "resource_type": "group",
-        "resource_id": group_id,
-        "outcome": "success",
-        "actor_id": actor.actor_id,
-        "occurred_at": _mutation_occurred_at(),
-        "details": {
-            "name": grp.name,
-            "members": sorted(before_members),
-            "removed_assignments": len(current_assignments),
-            "removed_rules": len(current_rules),
-            "assignment_ids": [a.id for a in current_assignments],
-            "version": current_version,
-        },
-    }
-    try:
-        result = rt.pdp.persist_group_change(
-            grp,
-            audit_outbox=(outbox_id, outbox_kwargs),
-            remove_group=True,
-            remove_group_id=group_id,
-            expected_version=current_version,
-            expected_member_user_ids=before_members,
-            epoch_user_ids=epoch_users,
-        )
-    except GroupConflictError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    if has_authz_effect:
-        rt.rag.invalidate_cache(bump_epoch=True)
+    occurred_at = _mutation_occurred_at()
+    result = None
+    outbox_kwargs: Dict[str, Any] = {}
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        expected_revision = rt.pdp.current_policy_revision()
+        require_permission(rt, actor, PermissionCatalog.USERS_UPDATE)
+        grp = rt.pdp.groups.get(group_id)
+        if not grp:
+            raise HTTPException(status_code=404, detail="Grupo não encontrado.")
+        current_version = int(getattr(grp, "version", 1) or 1)
+        if expected_version is not None and int(expected_version) != current_version:
+            raise HTTPException(
+                status_code=409,
+                detail="Grupo foi alterado por outro administrador (versão desatualizada). Recarregue a lista.",
+            )
+        before_members = set(grp.member_user_ids)
+        try:
+            rt.pdp.authorize_group_change(
+                actor.actor_id,
+                group_id=group_id,
+                before_members=before_members,
+                after_members=set(),
+                is_delete=True,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        candidate_outbox: Dict[str, Any] = {
+            "action": "groups.delete",
+            "resource_type": "group",
+            "resource_id": group_id,
+            "outcome": "success",
+            "actor_id": actor.actor_id,
+            "occurred_at": occurred_at,
+            "details": {
+                "name": grp.name,
+                "members": sorted(before_members),
+                "version": current_version,
+            },
+        }
+        try:
+            # Contagens/assignment_ids da outbox e epochs são derivados dentro da transação.
+            result = rt.pdp.persist_group_change(
+                grp,
+                audit_outbox=(outbox_id, candidate_outbox),
+                remove_group=True,
+                remove_group_id=group_id,
+                expected_version=current_version,
+                expected_member_user_ids=before_members,
+                epoch_user_ids=sorted(before_members),
+                expected_policy_revision=expected_revision,
+            )
+            outbox_kwargs = candidate_outbox
+            break
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except GroupConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=409, detail="Conflito concorrente ao excluir o grupo.")
+    if result.removed_assignments or result.removed_rules:
+        rt.rag.invalidate_cache(bump_epoch=False)
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
+        # Em memória, enriquece os detalhes com contagens/ids reais da remoção.
+        outbox_kwargs["details"] = {
+            **outbox_kwargs.get("details", {}),
+            "removed_assignments": result.removed_assignments,
+            "removed_rules": result.removed_rules,
+        }
         rt.audit.record(**outbox_kwargs)
     return {
         "id": group_id,
@@ -1046,12 +1270,15 @@ async def list_audit_events(
     )
     total = await asyncio.to_thread(rt.audit.count, **filters)
     events = await asyncio.to_thread(rt.audit.query, **filters, order=order, limit=limit, offset=offset)
-    cached_verification = rt.audit.get_chain_verification()
-    outbox = await asyncio.to_thread(rt.audit.outbox_status)
+    integrity = await asyncio.to_thread(rt.audit.integrity_report)
     return {
-        "chain_verification": cached_verification,
-        "chain_status": rt.audit.chain_integrity_status(cached_verification, outbox),
-        "outbox": outbox,
+        "chain_verification": integrity["chain_verification"],
+        "chain_status": integrity["chain_status"],
+        "integrity_state": integrity["state"],
+        "legacy_chain_status": integrity["legacy_chain_status"],
+        "chain_status_version": "p0.4",
+        "integrity": integrity,
+        "outbox": integrity["outbox"],
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -1068,13 +1295,17 @@ async def get_audit_outbox_status(
 ):
     """Indicadores independentes da outbox durável de auditoria e da reconciliação."""
     require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
-    outbox = await asyncio.to_thread(rt.audit.outbox_status)
-    cached_verification = rt.audit.get_chain_verification()
+    integrity = await asyncio.to_thread(rt.audit.integrity_report)
+    outbox = integrity["outbox"]
     reconciler = rt.audit_reconciler_status()
     return {
         **outbox,
-        "chain_status": rt.audit.chain_integrity_status(cached_verification, outbox),
-        "last_chain_verification": cached_verification,
+        "chain_status": integrity["chain_status"],
+        "integrity_state": integrity["state"],
+        "legacy_chain_status": integrity["legacy_chain_status"],
+        "chain_status_version": "p0.4",
+        "last_chain_verification": integrity["last_manual_verification"],
+        "integrity": integrity,
         "reconciler": reconciler,
     }
 
@@ -1084,21 +1315,40 @@ async def verify_audit_chain(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    """Executa verificação integral explícita da cadeia de auditoria (fora do loop), com horário/resultado."""
+    """Executa verificação integral explícita da cadeia (evidência manual persistida)."""
     require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
-    result = await asyncio.to_thread(rt.audit.verify_chain_full)
-    rt.audit.record(
-        action="audit.chain.verify",
-        resource_type="audit",
-        outcome="success",
-        actor_id=actor.actor_id,
-        details={"valid": result["valid"], "events_checked": result["events_checked"]},
+    result = await asyncio.to_thread(
+        rt.audit.verify_chain_full, actor_id=actor.actor_id
     )
-    outbox = await asyncio.to_thread(rt.audit.outbox_status)
+    try:
+        await asyncio.to_thread(
+            rt.audit.record_security,
+            severity="info" if result.get("valid") else "high",
+            category="audit",
+            message=(
+                "Verificação manual da cadeia de auditoria executada "
+                f"(valid={result.get('valid')})."
+            ),
+            actor_id=actor.actor_id,
+            metadata={
+                "valid": result.get("valid"),
+                "events_checked": result.get("events_checked"),
+                "last_seq": result.get("last_seq"),
+                "tail_hash": result.get("tail_hash"),
+                "failure_reason": result.get("failure_reason"),
+            },
+        )
+    except Exception:
+        pass
+    integrity = await asyncio.to_thread(rt.audit.integrity_report)
     return {
         **result,
-        "outbox": outbox,
-        "chain_status": rt.audit.chain_integrity_status(result, outbox),
+        "outbox": integrity["outbox"],
+        "chain_status": integrity["chain_status"],
+        "integrity_state": integrity["state"],
+        "legacy_chain_status": integrity["legacy_chain_status"],
+        "chain_status_version": "p0.4",
+        "integrity": integrity,
     }
 
 
@@ -1135,25 +1385,46 @@ async def export_audit_events(
         until=until_norm,
         search=search,
     )
-    total = await asyncio.to_thread(rt.audit.count, **filters)
-    events = await asyncio.to_thread(rt.audit.query, **filters, order=order, limit=max_export, offset=0)
+    snapshot = await asyncio.to_thread(
+        rt.audit.export_snapshot,
+        **filters,
+        order=order,
+        limit=max_export,
+    )
+    total = int(snapshot["total_matched"])
+    events = snapshot["events"]
     rt.audit.record(
         action="audit.export",
         resource_type="audit",
         outcome="success",
         actor_id=actor.actor_id,
-        details={"total_matched": total, "exported": len(events), "filters": {k: v for k, v in filters.items() if v}},
+        details={
+            "total_matched": total,
+            "exported": len(events),
+            "boundary_seq": snapshot["boundary_seq"],
+            "filters": {k: v for k, v in filters.items() if v},
+        },
     )
-    export_verification = rt.audit.get_chain_verification()
-    export_outbox = await asyncio.to_thread(rt.audit.outbox_status)
+    integrity = await asyncio.to_thread(rt.audit.integrity_report)
     return {
-        "chain_verification": export_verification,
-        "chain_status": rt.audit.chain_integrity_status(export_verification, export_outbox),
-        "outbox": export_outbox,
+        "chain_verification": integrity["chain_verification"],
+        "chain_status": integrity["chain_status"],
+        "integrity_state": integrity["state"],
+        "legacy_chain_status": integrity["legacy_chain_status"],
+        "chain_status_version": "p0.4",
+        "integrity": integrity,
+        "outbox": integrity["outbox"],
         "total_matched": total,
         "exported": len(events),
-        "truncated": total > len(events),
+        "truncated": snapshot["truncated"],
         "max_export": max_export,
+        "complete": snapshot["consistency"]["complete"],
+        "consistency": snapshot["consistency"],
+        "reference_time": snapshot["reference_time"],
+        "boundary_seq": snapshot["boundary_seq"],
+        "boundary_event_id": snapshot["boundary_event_id"],
+        "boundary_tail_hash": snapshot["boundary_tail_hash"],
+        "outbox_snapshot": snapshot["outbox_snapshot"],
         "filters": {k: v for k, v in {**filters, "since": since, "until": until}.items() if v},
         "events": [e.model_dump(mode="json") for e in events],
     }
@@ -1187,21 +1458,13 @@ async def security_center(
     quarantined = sum(
         1 for d in rt.library.documents.values() if d.status.value == "quarantined"
     )
-    # O painel afirma integridade ATUAL: executa verificação efetiva; o cache permanece
-    # disponível como "última verificação" (com horário), nunca como afirmação atual.
-    last_chain_verification = rt.audit.get_chain_verification()
-    chain_verification = await asyncio.to_thread(rt.audit.verify_chain_full)
-    try:
-        audit_outbox = await asyncio.to_thread(rt.audit.outbox_status)
-    except Exception as exc:
-        audit_outbox = {
-            "persistent": rt.audit.is_persistent,
-            "available": False,
-            "pending_count": None,
-            "publication_state": "unknown",
-            "error": f"{type(exc).__name__}: {exc}"[:300],
-        }
-    chain_integrity = rt.audit.chain_integrity_status(chain_verification, audit_outbox)
+    # Indicador sustentado por evidência manual + cauda atual + outbox (nunca cache obsoleto
+    # promovido a intact; nova publicação exige nova verificação).
+    audit_integrity = await asyncio.to_thread(rt.audit.integrity_report)
+    audit_outbox = audit_integrity["outbox"]
+    chain_integrity = audit_integrity["chain_status"]
+    last_chain_verification = audit_integrity["last_manual_verification"]
+    chain_verification = audit_integrity["chain_verification"]
     return {
         "auth_mode": rt.auth.google_settings.mode.value,
         "public_registration": False,
@@ -1216,8 +1479,10 @@ async def security_center(
         "emergency_kill_switch": rt.egress_guard.config.emergency_kill_switch,
         "uploads_blocked": rt.uploads_blocked,
         "maintenance_mode": rt.maintenance_mode,
-        "audit_chain_valid": bool(chain_verification.get("valid")),
+        "audit_chain_valid": chain_integrity == "intact",
         "audit_chain_status": chain_integrity,
+        "audit_integrity_state": audit_integrity["state"],
+        "audit_integrity": audit_integrity,
         "chain_verification": chain_verification,
         "last_chain_verification": last_chain_verification,
         "audit_outbox": audit_outbox,
@@ -1327,20 +1592,38 @@ async def create_service_token(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
-    try:
-        svc, raw_tok, tok = rt.auth.create_service_token(
-            name=payload.name,
-            scopes=payload.scopes,
-            library_ids=payload.library_ids,
-            created_by=actor.actor_id,
-            expires_days=payload.expires_days,
-            library_service=rt.library,
+    created: Optional[Tuple[Any, str, Any]] = None
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
+        expected_revision = rt.pdp.current_policy_revision()
+        try:
+            created = rt.auth.create_service_token(
+                name=payload.name,
+                scopes=payload.scopes,
+                library_ids=payload.library_ids,
+                created_by=actor.actor_id,
+                expires_days=payload.expires_days,
+                library_service=rt.library,
+                expected_policy_revision=expected_revision,
+            )
+            break
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if created is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Política alterada durante a criação do token; reavalie e tente novamente.",
         )
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    svc, raw_tok, tok = created
+    rt.audit.drain_outbox()
     return {
         "service_account_id": svc.id,
         "token_id": tok.id,
@@ -1362,27 +1645,44 @@ async def update_service_account(
         or payload.scopes is not None
         or payload.active is True
     )
-    if will_deactivate:
-        require_permission(rt, actor, PermissionCatalog.API_TOKENS_REVOKE)
-    if has_config_changes or not will_deactivate:
-        require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
-    try:
-        svc = rt.auth.update_service_account(
-            service_account_id,
-            actor_id=actor.actor_id,
-            library_ids=payload.library_ids,
-            scopes=payload.scopes,
-            active=payload.active,
-            library_service=rt.library,
+    updated_svc: Any = None
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        if will_deactivate:
+            require_permission(rt, actor, PermissionCatalog.API_TOKENS_REVOKE)
+        if has_config_changes or not will_deactivate:
+            require_permission(rt, actor, PermissionCatalog.API_TOKENS_CREATE)
+        expected_revision = rt.pdp.current_policy_revision()
+        try:
+            updated_svc = rt.auth.update_service_account(
+                service_account_id,
+                actor_id=actor.actor_id,
+                library_ids=payload.library_ids,
+                scopes=payload.scopes,
+                active=payload.active,
+                library_service=rt.library,
+                expected_policy_revision=expected_revision,
+            )
+            break
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if updated_svc is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Política alterada durante a atualização da conta de serviço; reavalie e tente novamente.",
         )
-        rt.rag.invalidate_cache(bump_epoch=True)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return svc.model_dump(mode="json")
+    rt.audit.drain_outbox()
+    rt.rag.invalidate_cache(bump_epoch=False)
+    return updated_svc.model_dump(mode="json")
 
 
 @router.post("/tokens/{service_account_id}/revoke")
@@ -1391,14 +1691,34 @@ async def revoke_service_account(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    require_permission(rt, actor, PermissionCatalog.API_TOKENS_REVOKE)
-    try:
-        revoked = rt.auth.revoke_service_account(service_account_id, actor_id=actor.actor_id)
-        rt.rag.invalidate_cache(bump_epoch=True)
-    except KeyError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    revoked: Optional[int] = None
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        require_permission(rt, actor, PermissionCatalog.API_TOKENS_REVOKE)
+        expected_revision = rt.pdp.current_policy_revision()
+        try:
+            revoked = rt.auth.revoke_service_account(
+                service_account_id,
+                actor_id=actor.actor_id,
+                expected_policy_revision=expected_revision,
+            )
+            break
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+    if revoked is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Política alterada durante a revogação da conta de serviço; reavalie e tente novamente.",
+        )
+    rt.audit.drain_outbox()
+    rt.rag.invalidate_cache(bump_epoch=False)
     return {"service_account_id": service_account_id, "revoked_tokens": revoked}
 
 
@@ -1447,21 +1767,35 @@ async def system_health(
     except Exception:
         libraries_count = None
         documents_count = None
+    audit_integrity: Optional[Dict[str, Any]] = None
     audit_outbox: Optional[Dict[str, Any]] = None
     audit_outbox_error: Optional[str] = None
     try:
-        audit_outbox = await asyncio.wait_for(
-            asyncio.to_thread(rt.audit.outbox_status), timeout=3.0
+        audit_integrity = await asyncio.wait_for(
+            asyncio.to_thread(rt.audit.integrity_report), timeout=3.0
         )
+        raw_outbox = audit_integrity.get("outbox")
+        audit_outbox = raw_outbox if isinstance(raw_outbox, dict) else None
     except asyncio.TimeoutError:
         audit_outbox_error = "Timeout ao consultar indicadores da outbox de auditoria."
     except Exception as exc:
         audit_outbox_error = f"Indisponível ({type(exc).__name__})."
+    outbox_available = audit_outbox is not None and audit_outbox.get("available") is True
+    if audit_outbox is not None and not outbox_available and not audit_outbox_error:
+        audit_outbox_error = str(audit_outbox.get("error") or "Outbox indisponível.")
+    audit_outbox_pending: Optional[int] = None
+    raw_pending_count = audit_outbox.get("pending_count") if audit_outbox is not None else None
+    if outbox_available and raw_pending_count is not None:
+        try:
+            audit_outbox_pending = int(raw_pending_count)
+        except (TypeError, ValueError):
+            audit_outbox_pending = None
     audit_chain_status = (
-        rt.audit.chain_integrity_status(rt.audit.get_chain_verification(), audit_outbox)
-        if audit_outbox is not None
-        else "unknown"
+        audit_integrity.get("chain_status")
+        if isinstance(audit_integrity, dict)
+        else ("unavailable" if audit_outbox_error else "verification_required")
     )
+    readiness = await asyncio.to_thread(rt.readiness_status)
     return {
         "status": report["status"],
         "checked_at": report["checked_at"],
@@ -1492,12 +1826,17 @@ async def system_health(
         "disk_measured_at": primary_area.get("measured_at") if primary_area else None,
         "disk_available": primary_area.get("available") if primary_area else None,
         "audit_outbox": audit_outbox,
-        "audit_outbox_available": audit_outbox is not None and bool(audit_outbox.get("available")),
-        "audit_outbox_pending": (
-            audit_outbox.get("pending_count") if audit_outbox is not None else None
-        ),
+        "audit_outbox_available": outbox_available,
+        "audit_outbox_pending": audit_outbox_pending,
         "audit_outbox_error": audit_outbox_error,
         "audit_chain_status": audit_chain_status,
+        "audit_integrity_state": audit_chain_status,
+        "audit_integrity": audit_integrity,
+        "readiness": readiness,
+        "schema_compatible": readiness.get("schema_compatible"),
+        "maintenance_state": readiness.get("maintenance_state"),
+        "migration_state": readiness.get("migration_state"),
+        "mutations_allowed": readiness.get("mutations_allowed"),
     }
 
 

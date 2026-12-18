@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Sequence, Set
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -110,12 +110,27 @@ class VaultStorage:
         alert_pct: float = 85.0,
         critical_pct: float = 90.0,
         min_free_reserve_bytes: int = 256 * 1024 * 1024,
+        writable_areas: Optional[Sequence[str]] = None,
     ) -> None:
         self.root = Path(root or os.environ.get("STORAGE_ROOT", "./data/vault")).resolve()
         self.warn_pct = warn_pct
         self.alert_pct = alert_pct
         self.critical_pct = critical_pct
         self.min_free_reserve_bytes = min_free_reserve_bytes
+        if writable_areas is None:
+            raw_env = os.environ.get("BUCKETOWS_STORAGE_WRITABLE_AREAS", "").strip()
+            if raw_env:
+                writable_areas = tuple(
+                    item.strip() for item in raw_env.split(",") if item.strip()
+                )
+            else:
+                writable_areas = self.WRITABLE_AREAS
+        unknown_areas = set(writable_areas) - set(self.SUBDIRS)
+        if unknown_areas:
+            raise ValueError(
+                f"Áreas graváveis inválidas para VaultStorage: {sorted(unknown_areas)}"
+            )
+        self.writable_areas: tuple[str, ...] = tuple(writable_areas)
         # Cache de integridade por assinatura de arquivo (tamanho/mtime/inode/device):
         # evita reler o SHA-256 integral a cada requisição Range/HEAD do mesmo original imutável,
         # detectando alteração por mudança de assinatura e invalidando por TTL.
@@ -201,7 +216,7 @@ class VaultStorage:
             must_write = (
                 bool(writable)
                 if writable is not None
-                else (area in self.WRITABLE_AREAS if area is not None else False)
+                else (area in self.writable_areas if area is not None else False)
             )
             required_mode = os.R_OK | os.X_OK | (os.W_OK if must_write else 0)
             try:
@@ -361,7 +376,7 @@ class VaultStorage:
         areas: List[Dict[str, Any]] = []
         for area in self.SUBDIRS:
             path = self.subdir(area)
-            writable = area in self.WRITABLE_AREAS
+            writable = area in self.writable_areas
             status = self.check_path_disk_status(
                 path,
                 incoming_bytes=incoming_bytes if writable and area in ("quarantine", "tmp", "originals") else 0,

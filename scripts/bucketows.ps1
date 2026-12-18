@@ -77,7 +77,7 @@ switch ($Command) {
         }
     }
     "lint" {
-        uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/setup scripts/coolify tests/security tests/integration tests/test_docs_integrity.py
+        uv run ruff check open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py open_notebook/database/async_migrate.py open_notebook/database/maintenance.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/setup scripts/coolify tests/security tests/integration tests/test_docs_integrity.py
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Push-Location frontend
         try {
@@ -86,7 +86,7 @@ switch ($Command) {
         } finally { Pop-Location }
     }
     "typecheck" {
-        uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/setup scripts/coolify
+        uv run python -m mypy open_notebook/security open_notebook/auth open_notebook/vault open_notebook/processing open_notebook/transcriber open_notebook/rag open_notebook/chat open_notebook/ai open_notebook/backup open_notebook/cli open_notebook/database/state_store.py open_notebook/database/async_migrate.py open_notebook/database/maintenance.py api/bucketows_app.py api/v1 commands/bucketows_worker.py commands/transcriber_worker.py scripts/validate_docs.py scripts/validate_compose.py scripts/setup scripts/coolify
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
     "build" {

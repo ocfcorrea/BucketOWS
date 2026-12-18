@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import secrets
@@ -28,6 +27,11 @@ from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
 from open_notebook.auth.service import AuthService
 from open_notebook.backup.service import BackupService
 from open_notebook.chat.service import IsolatedChatService
+from open_notebook.database.maintenance import (
+    assert_schema_compatible_for_startup,
+    evaluate_compatibility,
+    read_system_state,
+)
 from open_notebook.database.state_store import (
     DistributedLeaseLock,
     DistributedLockConflictError,
@@ -213,6 +217,24 @@ class BucketOWSRuntime:
         else:
             self.backend = None
 
+        # Fail-closed de compatibilidade schema/runtime ANTES de qualquer escrita do runtime
+        # (inclusive migração idempotente de papéis nativos do PDP).
+        self._operational_state: Dict[str, Any] = {}
+        self._operational_compat: Dict[str, Any] = {
+            "schema_version": 0 if self.backend is None else -1,
+            "schema_compatible": True,
+            "maintenance_state": "normal",
+            "migration_state": "idle",
+            "mutations_allowed": True,
+            "read_available": True,
+            "ready": True,
+            "readiness_reason": None,
+        }
+        if self.backend is not None:
+            compat_info = assert_schema_compatible_for_startup(self.backend, environment=app_env)
+            self._operational_state = compat_info["state"]
+            self._operational_compat = compat_info["compatibility"]
+
         enc_key = sec_provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY")
         session_secret = sec_provider.get_secret("SESSION_SECRET")
         if not enc_key or not session_secret:
@@ -242,7 +264,16 @@ class BucketOWSRuntime:
             session_pepper=session_secret,
             backend=self.backend,
         )
-        self.storage = VaultStorage(root=storage_root)
+        raw_writable_areas = os.environ.get("BUCKETOWS_STORAGE_WRITABLE_AREAS", "").strip()
+        if raw_writable_areas:
+            writable_areas = tuple(
+                area.strip() for area in raw_writable_areas.split(",") if area.strip()
+            )
+        else:
+            # API monta derivatives/extracted/transcripts/previews como somente leitura;
+            # exige escrita apenas nas áreas efetivamente gravadas pelo processo API.
+            writable_areas = ("originals", "quarantine", "tmp", "exports")
+        self.storage = VaultStorage(root=storage_root, writable_areas=writable_areas)
         self.quarantine = QuarantinePipeline()
         self.library = LibraryService(
             pdp=self.pdp,
@@ -291,12 +322,95 @@ class BucketOWSRuntime:
         self._backup_fencing_token: int = 0
         self._load_system_flags()
         self.audit_reconciler = AuditOutboxReconciler(self.audit)
-        if self.backend is not None:
-            try:
-                self.recover_audit_outbox_on_startup()
-            except Exception:
-                # Reconciliador periódico tentará novamente; nunca derruba o startup por pendência.
-                pass
+
+    def refresh_operational_state(self) -> Dict[str, Any]:
+        """Relê o estado persistido de schema/manutenção (sem cache para decisões críticas)."""
+        if self.backend is None:
+            self._operational_compat = {
+                "schema_version": 0,
+                "schema_compatible": True,
+                "maintenance_state": "normal",
+                "migration_state": "idle",
+                "mutations_allowed": True,
+                "read_available": True,
+                "ready": True,
+                "readiness_reason": None,
+            }
+            return self._operational_compat
+        try:
+            state = read_system_state(self.backend)
+            compat = evaluate_compatibility(state)
+            self._operational_state = state
+            self._operational_compat = compat
+            return compat
+        except Exception as exc:
+            compat = {
+                "schema_version": -1,
+                "schema_compatible": False,
+                "maintenance_state": "unavailable",
+                "migration_state": "unavailable",
+                "mutations_allowed": False,
+                "read_available": False,
+                "ready": False,
+                "readiness_reason": f"Banco/estado operacional indisponível: {type(exc).__name__}.",
+            }
+            self._operational_compat = compat
+            return compat
+
+    def mutations_allowed(self) -> bool:
+        return bool(self.refresh_operational_state().get("mutations_allowed"))
+
+    def require_mutations_allowed(self) -> None:
+        compat = self.refresh_operational_state()
+        if not compat.get("mutations_allowed"):
+            from open_notebook.auth.rbac import MaintenanceModeError
+
+            raise MaintenanceModeError(
+                compat.get("readiness_reason")
+                or "Sistema em manutenção/migração: mutações bloqueadas."
+            )
+
+    def readiness_status(self) -> Dict[str, Any]:
+        """Diferencia liveness (processo), leitura, mutações, schema e auditoria/outbox."""
+        compat = self.refresh_operational_state()
+        outbox_available: Optional[bool] = None
+        outbox_pending: Optional[int] = None
+        outbox_error: Optional[str] = None
+        try:
+            outbox = self.audit.outbox_status() if self.backend is not None else None
+            if isinstance(outbox, dict):
+                outbox_available = bool(outbox.get("available"))
+                outbox_pending = (
+                    int(outbox.get("pending_count") or 0)
+                    if outbox_available and outbox.get("pending_count") is not None
+                    else None
+                )
+                if not outbox_available:
+                    outbox_error = outbox.get("error")
+        except Exception as exc:
+            outbox_available = False
+            outbox_error = f"{type(exc).__name__}: {exc}"[:300]
+        ready = bool(compat.get("ready")) and outbox_available is not False
+        reason = compat.get("readiness_reason")
+        if ready is False and not reason:
+            reason = outbox_error or "Dependência de auditoria indisponível."
+        return {
+            "status": "ready" if ready else "not_ready",
+            "ready": ready,
+            "liveness": "alive",
+            "read_available": bool(compat.get("read_available")),
+            "mutations_allowed": bool(compat.get("mutations_allowed")),
+            "schema_compatible": bool(compat.get("schema_compatible")),
+            "schema_version": compat.get("schema_version"),
+            "min_supported_schema": compat.get("min_supported_schema"),
+            "max_supported_schema": compat.get("max_supported_schema"),
+            "maintenance_state": compat.get("maintenance_state"),
+            "migration_state": compat.get("migration_state"),
+            "outbox_available": outbox_available,
+            "outbox_pending_count": outbox_pending,
+            "outbox_error": outbox_error,
+            "reason": reason,
+        }
 
     def _resolve_resource_node(
         self, scope_type: ScopeType, scope_id: str
@@ -339,10 +453,13 @@ class BucketOWSRuntime:
             return 0
 
     async def start_audit_reconciliation(self) -> None:
-        """Executa drenagem inicial e inicia a reconciliação periódica em background."""
+        """Inicia UM reconciliador em background; o primeiro ciclo drena sem bloquear o startup.
+
+        Recuperação síncrona explícita permanece disponível via
+        ``recover_audit_outbox_on_startup`` para manutenção/testes.
+        """
         if self.backend is None:
             return
-        await asyncio.to_thread(self.recover_audit_outbox_on_startup)
         self.audit_reconciler.start()
 
     async def stop_audit_reconciliation(self) -> None:

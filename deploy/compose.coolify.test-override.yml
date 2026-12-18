@@ -4,7 +4,11 @@
 services:
   bucketows-init:
     environment:
+      # Isolamento de teste usa diretório temporário (sem mount dedicado): a política
+      # de produção (APP_ENV=production/CLAMAV_REQUIRED=true) segue ativa nos serviços,
+      # mas o init-stack não pode exigir REQUIRE_DEDICATED_MOUNT=true neste override.
       - REQUIRE_DEDICATED_MOUNT=false
+      - BUCKETOWS_ENFORCE_PRODUCTION_POLICY=false
       - MIN_FREE_SPACE_MB=64
     volumes: !override
       - type: bind

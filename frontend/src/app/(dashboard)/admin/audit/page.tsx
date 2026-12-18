@@ -31,17 +31,95 @@ interface ChainVerification {
   events_total: number
   duration_ms?: number
   scope?: string
+  last_seq?: number
+  last_event_id?: string | null
+  tail_hash?: string
+  failure_reason?: string | null
+  persisted?: boolean
+}
+
+interface OutboxStatusView {
+  available?: boolean
+  pending_count?: number | null
+  failed_pending_count?: number | null
+  publication_state?: string
+  error?: string | null
+  oldest_pending_occurred_at?: string | null
+  last_failure?: string | null
+}
+
+interface IntegrityView {
+  state?: string
+  chain_status?: string
+  legacy_chain_status?: string
+  chain_verification?: ChainVerification | null
+  last_manual_verification?: ChainVerification | null
+  outbox?: OutboxStatusView
+  current_tail?: { last_seq?: number; last_event_id?: string | null; tail_hash?: string }
+  limitations?: string
 }
 
 interface AuditResponse {
   chain_verification?: ChainVerification | null
+  chain_status?: string
+  integrity_state?: string
+  legacy_chain_status?: string
+  integrity?: IntegrityView | null
+  outbox?: OutboxStatusView | null
   total: number
   limit: number
   offset: number
   events: AuditEvent[]
 }
 
+interface ChainVerifyResponse extends ChainVerification {
+  chain_status?: string
+  integrity_state?: string
+  integrity?: IntegrityView | null
+  outbox?: OutboxStatusView | null
+}
+
 const PAGE_SIZE = 50
+
+/**
+ * Compara horários UTC canônicos preservando microssegundos (Date.parse trunca para ms).
+ * Retorna true apenas se `incoming` for estritamente mais recente que `prev`.
+ */
+export function isNewerChainVerification(
+  incoming: ChainVerification | null | undefined,
+  prev: ChainVerification | null | undefined,
+): boolean {
+  if (!incoming) return false
+  if (!prev) return true
+  const rawIncoming = String(incoming.checked_at || '').trim()
+  const rawPrev = String(prev.checked_at || '').trim()
+  if (!rawIncoming) return false
+  if (!rawPrev) return true
+  const canonicalRe = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|\+00:00)$/
+  const matchIncoming = rawIncoming.match(canonicalRe)
+  const matchPrev = rawPrev.match(canonicalRe)
+  if (matchIncoming && matchPrev) {
+    const key = (m: RegExpMatchArray) =>
+      `${m[1]}.${(m[2] || '').padEnd(6, '0').slice(0, 6)}+00:00`
+    return key(matchIncoming) > key(matchPrev)
+  }
+  const incomingMs = Date.parse(rawIncoming)
+  const prevMs = Date.parse(rawPrev)
+  if (Number.isNaN(incomingMs)) return false
+  if (Number.isNaN(prevMs)) return true
+  return incomingMs > prevMs
+}
+
+const INTEGRITY_LABELS: Record<string, string> = {
+  intact: 'Cadeia íntegra',
+  intact_with_pending: 'Íntegra com pendências',
+  verification_required: 'Verificação necessária',
+  compromised: 'Cadeia comprometida',
+  violated: 'Cadeia comprometida',
+  unavailable: 'Auditoria indisponível',
+  unknown: 'Auditoria indisponível',
+  verification: 'Verificação necessária',
+}
 
 export default function AdminAuditPage() {
   const { permissions } = useAuth()
@@ -49,7 +127,10 @@ export default function AdminAuditPage() {
   const [total, setTotal] = useState(0)
   const [offset, setOffset] = useState(0)
   const [chainVerification, setChainVerification] = useState<ChainVerification | null>(null)
+  const [integrityState, setIntegrityState] = useState<string | null>(null)
+  const [outbox, setOutbox] = useState<OutboxStatusView | null>(null)
   const [verifyingChain, setVerifyingChain] = useState(false)
+  const latestVerificationRef = useRef<ChainVerification | null>(null)
   const [actionFilter, setActionFilter] = useState('')
   const [outcomeFilter, setOutcomeFilter] = useState('')
   const [userFilter, setUserFilter] = useState('')
@@ -93,18 +174,35 @@ export default function AdminAuditPage() {
       if (gen !== requestGenRef.current) return
       setEvents(resp.data.events || [])
       setTotal(resp.data.total || 0)
-      // A consulta NÃO declara a cadeia íntegra; apenas exibe a última verificação efetiva.
-      // Não sobrescreve uma verificação manual mais recente com cache ausente/antigo.
-      setChainVerification((prev) => {
-        const incoming = resp.data.chain_verification ?? null
-        if (!incoming) return prev
-        if (!prev) return incoming
-        const incomingTime = Date.parse(incoming.checked_at)
-        const prevTime = Date.parse(prev.checked_at)
-        if (Number.isNaN(incomingTime)) return prev
-        if (!Number.isNaN(prevTime) && incomingTime < prevTime) return prev
-        return incoming
-      })
+      // Preserva a verificação manual mais recente mesmo que a listagem responda depois
+      // com cache ausente/antigo; comparação textual UTC preserva microssegundos.
+      const incomingManual =
+        resp.data.chain_verification ??
+        resp.data.integrity?.last_manual_verification ??
+        resp.data.integrity?.chain_verification ??
+        null
+      const previousManual = latestVerificationRef.current
+      const localManualIsNewer =
+        previousManual !== null &&
+        (incomingManual === null || isNewerChainVerification(previousManual, incomingManual))
+      if (!localManualIsNewer) {
+        if (incomingManual && isNewerChainVerification(incomingManual, previousManual)) {
+          latestVerificationRef.current = incomingManual
+          setChainVerification(incomingManual)
+        }
+        if (!previousManual && incomingManual) {
+          latestVerificationRef.current = incomingManual
+          setChainVerification(incomingManual)
+        }
+        const nextIntegrityState =
+          resp.data.integrity_state ??
+          resp.data.chain_status ??
+          resp.data.integrity?.state ??
+          null
+        if (nextIntegrityState) setIntegrityState(nextIntegrityState)
+        const nextOutbox = resp.data.outbox ?? resp.data.integrity?.outbox ?? null
+        setOutbox(nextOutbox)
+      }
     } catch (err) {
       if (gen !== requestGenRef.current) return
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao carregar auditoria.'))
@@ -118,18 +216,31 @@ export default function AdminAuditPage() {
     setError(null)
     setInfo(null)
     try {
-      const resp = await apiClient.get<ChainVerification>('/v1/admin/audit/chain-verify')
-      setChainVerification(resp.data)
+      const resp = await apiClient.get<ChainVerifyResponse>('/v1/admin/audit/chain-verify')
+      const incoming = resp.data
+      const previousManual = latestVerificationRef.current
+      const accepted = isNewerChainVerification(incoming, previousManual)
+      if (accepted) {
+        latestVerificationRef.current = incoming
+        setChainVerification(incoming)
+        const nextState =
+          incoming.integrity_state ??
+          incoming.chain_status ??
+          incoming.integrity?.state ??
+          (incoming.valid ? 'intact' : 'compromised')
+        setIntegrityState(nextState)
+        setOutbox(incoming.outbox ?? incoming.integrity?.outbox ?? null)
+      }
       setInfo(
-        resp.data.valid
-          ? `Cadeia íntegra: ${resp.data.events_checked} de ${resp.data.events_total} evento(s) verificados em ${resp.data.checked_at}.`
-          : `Cadeia VIOLADA: falha detectada após ${resp.data.events_checked} evento(s) verificado(s) em ${resp.data.checked_at}.`,
+        incoming.valid
+          ? `Cadeia íntegra verificada: ${incoming.events_checked} de ${incoming.events_total} evento(s) até a sequência ${incoming.last_seq ?? incoming.events_checked}, em ${incoming.checked_at}.`
+          : `Cadeia COMPROMETIDA: falha${incoming.failure_reason ? ` (${incoming.failure_reason})` : ''} detectada após ${incoming.events_checked} evento(s) verificado(s) em ${incoming.checked_at}.`,
       )
     } catch (err) {
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao verificar a cadeia de auditoria.'))
     } finally {
       setVerifyingChain(false)
-      }
+    }
   }
 
   useEffect(() => {
@@ -172,9 +283,16 @@ export default function AdminAuditPage() {
     try {
       const resp = await apiClient.get('/v1/admin/audit/export', { params: buildParams(false) })
       downloadBlob(resp.data, `auditoria-completa-${new Date().toISOString().slice(0, 10)}.json`)
+      const consistency = (resp.data as { consistency?: { complete?: boolean; reason?: string; boundary_seq?: number } }).consistency
+      const completeness =
+        consistency?.complete === false
+          ? ` (incompleta: ${consistency.reason || 'pendências no escopo'}; fronteira seq ${consistency.boundary_seq ?? '—'})`
+          : ` (fronteira seq ${consistency?.boundary_seq ?? (resp.data as { boundary_seq?: number }).boundary_seq ?? '—'})`
       setInfo(
         `Exportação integral autorizada: ${resp.data.exported} de ${resp.data.total_matched} evento(s)` +
-          (resp.data.truncated ? ' (truncada pelo limite operacional).' : '.'),
+          (resp.data.truncated ? ' (truncada pelo limite operacional)' : '') +
+          completeness +
+          '.',
       )
     } catch (err) {
       setError(getApiErrorMessage(err, (k) => k, 'Falha ao exportar auditoria completa.'))
@@ -184,6 +302,31 @@ export default function AdminAuditPage() {
   const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE))
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1
   const applyFilters = () => setOffset(0)
+  const effectiveIntegrityState =
+    integrityState ??
+    (chainVerification
+      ? chainVerification.valid
+        ? 'intact'
+        : 'compromised'
+      : 'verification_required')
+  const integrityLabel =
+    INTEGRITY_LABELS[effectiveIntegrityState] ?? 'Verificação necessária'
+  const integrityVariant:
+    | 'default'
+    | 'secondary'
+    | 'destructive'
+    | 'outline' =
+    effectiveIntegrityState === 'intact'
+      ? 'default'
+      : effectiveIntegrityState === 'compromised' ||
+          effectiveIntegrityState === 'violated'
+        ? 'destructive'
+        : 'secondary'
+  const outboxAvailable = outbox ? outbox.available !== false : null
+  const outboxPending =
+    outboxAvailable && outbox && typeof outbox.pending_count === 'number'
+      ? outbox.pending_count
+      : null
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6 space-y-6" data-testid="admin-audit-page">
@@ -196,28 +339,34 @@ export default function AdminAuditPage() {
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <Badge
-            variant={
-              chainVerification === null
-                ? 'secondary'
-                : chainVerification.valid
-                  ? 'default'
-                  : 'destructive'
-            }
+            data-testid="audit-integrity-badge"
+            variant={integrityVariant}
             title={
               chainVerification
-                ? `Última verificação efetiva: ${chainVerification.checked_at}`
-                : 'Nenhuma verificação integral da cadeia foi executada ainda'
+                ? `Última verificação manual: ${chainVerification.checked_at} · estado atual: ${effectiveIntegrityState}`
+                : `Estado atual: ${effectiveIntegrityState} (nenhuma verificação manual registrada)`
             }
           >
-            {chainVerification === null
-              ? 'Cadeia não verificada'
-              : chainVerification.valid
-                ? 'Cadeia íntegra'
-                : 'Cadeia VIOLADA'}
+            {integrityLabel}
           </Badge>
           {chainVerification && (
-            <span className="text-xs text-muted-foreground">
-              Verificada em {chainVerification.checked_at} ({chainVerification.events_checked}/{chainVerification.events_total})
+            <span className="text-xs text-muted-foreground" data-testid="audit-last-manual-verification">
+              Última verificação manual em {chainVerification.checked_at} ({chainVerification.events_checked}/{chainVerification.events_total})
+            </span>
+          )}
+          {outboxAvailable === false && (
+            <span className="text-xs text-destructive" role="alert">
+              Outbox indisponível{outbox?.error ? `: ${outbox.error}` : ''}
+            </span>
+          )}
+          {outboxPending !== null && outboxPending > 0 && (
+            <span className="text-xs text-muted-foreground" data-testid="audit-outbox-pending">
+              {outboxPending} pendência(s) na outbox
+            </span>
+          )}
+          {effectiveIntegrityState === 'verification_required' && (
+            <span className="text-xs text-muted-foreground" data-testid="audit-verification-required">
+              Evidência não cobre a cauda atual; execute &quot;Verificar cadeia&quot;.
             </span>
           )}
           <Button type="button" size="sm" variant="outline" onClick={() => void verifyChain()} disabled={verifyingChain}>

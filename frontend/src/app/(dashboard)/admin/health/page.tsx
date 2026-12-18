@@ -7,6 +7,11 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { getApiErrorMessage } from '@/lib/utils/error-handler'
+import {
+  auditIntegrityBadgeVariant,
+  auditIntegrityLabel,
+  resolveAuditIntegrityState,
+} from '@/lib/audit-integrity'
 
 interface HealthComponent {
   status: 'available' | 'degraded' | 'unavailable' | 'disabled' | 'unknown'
@@ -40,6 +45,10 @@ interface HealthData {
 
 interface SecurityCenterData {
   audit_chain_valid?: boolean
+  audit_chain_status?: string
+  audit_integrity_state?: string
+  audit_integrity?: { state?: string; last_manual_verification?: { checked_at?: string } | null } | null
+  audit_outbox?: { available?: boolean; pending_count?: number | null; error?: string | null } | null
   quarantined_documents?: number
   active_sessions_count?: number
   active_users_count?: number
@@ -239,8 +248,23 @@ export default function AdminHealthPage() {
           <CardHeader className="pb-2">
             <CardDescription>Integridade</CardDescription>
             <CardTitle className="text-xl">
-              <Badge variant={security?.audit_chain_valid ? 'default' : 'secondary'}>
-                {security?.audit_chain_valid == null ? '—' : security.audit_chain_valid ? 'Auditoria íntegra' : 'Auditoria violada'}
+              <Badge
+                variant={auditIntegrityBadgeVariant(
+                  resolveAuditIntegrityState(
+                    security?.audit_integrity_state ?? security?.audit_chain_status ?? security?.audit_integrity?.state,
+                    security?.audit_chain_valid,
+                  ),
+                )}
+              >
+                {security
+                  ? auditIntegrityLabel(
+                      resolveAuditIntegrityState(
+                        security.audit_integrity_state ?? security.audit_chain_status ?? security.audit_integrity?.state,
+                        security.audit_chain_valid,
+                      ),
+                      { prefix: 'Auditoria' },
+                    )
+                  : '—'}
               </Badge>
             </CardTitle>
           </CardHeader>

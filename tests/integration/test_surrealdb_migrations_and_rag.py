@@ -51,14 +51,14 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_migrations_reach_version_37_and_runtime_user_connects(
+async def test_migrations_reach_version_38_and_runtime_user_connects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     mgr = AsyncMigrationManager()
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 37
+    assert version == 38
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
@@ -729,9 +729,9 @@ async def test_rg05_2_migration_34_to_35_backfills_legacy_jobs_and_recovers(
         pre_jobs = await repo_query("SELECT id FROM processing_job;")
         assert len(pre_jobs) == 3
 
-        # 3. Aplica migrations pendentes (35 + 36 + 37) e confirma backfill fencing_token=0 + preservação de dados
+        # 3. Aplica migrations pendentes (35 + 36 + 37 + 38) e confirma backfill fencing_token=0 + preservação de dados
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 37
+        assert await mgr.get_current_version() == 38
 
         rows = await repo_query("SELECT * FROM processing_job;")
         by_id = {str(r["id"]): r for r in rows}

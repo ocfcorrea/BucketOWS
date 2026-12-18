@@ -1,0 +1,74 @@
+-- Migration 38: estado operacional persistente (maintenance/migration), revisão de políticas,
+-- invariante do último superadmin com IDs normalizados (inclusive IDs numéricos) e reparo
+-- idempotente do schema P0.3. FULL-SYSTEM-AUDIT-01-P0.4 (P04-01/02/03/04/07)
+
+-- 1. Garantia idempotente dos campos P0.3 (recuperação de v37 parcialmente aplicada)
+DEFINE FIELD IF NOT EXISTS version ON TABLE user_group TYPE option<int> DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE user_group TYPE option<datetime> DEFAULT time::now();
+UPDATE user_group SET version = 1 WHERE version IS NONE;
+UPDATE user_group SET updated_at = (created_at ?? time::now()) WHERE updated_at IS NONE;
+DEFINE FIELD OVERWRITE version ON TABLE user_group TYPE int DEFAULT 1;
+DEFINE FIELD OVERWRITE updated_at ON TABLE user_group TYPE datetime DEFAULT time::now();
+
+-- 2. Estado operacional persistente: manutenção, migração e revisão de política
+DEFINE TABLE IF NOT EXISTS system_state SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS key ON TABLE system_state TYPE string;
+DEFINE FIELD IF NOT EXISTS state ON TABLE system_state TYPE string DEFAULT 'normal';
+DEFINE FIELD IF NOT EXISTS schema_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS version ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS value ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS details ON TABLE system_state FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS last_error ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS target_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS from_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS owner ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS started_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS finished_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE system_state TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE system_state TYPE datetime DEFAULT time::now();
+DEFINE INDEX IF NOT EXISTS idx_system_state_key ON TABLE system_state FIELDS key UNIQUE;
+
+-- Cria somente se ausente: nunca sobrescreve estado de manutenção/recuperação existente.
+LET $policy_exists = array::len((SELECT id FROM system_state:policy));
+IF $policy_exists == 0 {
+    CREATE system_state:policy SET key = 'policy', state = 'normal', version = 0, updated_at = time::now();
+};
+LET $maint_exists = array::len((SELECT id FROM system_state:maintenance));
+IF $maint_exists == 0 {
+    CREATE system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = 38, version = 0, updated_at = time::now();
+};
+LET $mig_exists = array::len((SELECT id FROM system_state:migration));
+IF $mig_exists == 0 {
+    CREATE system_state:migration SET key = 'migration', state = 'idle', schema_version = 38, version = 0, updated_at = time::now();
+};
+
+-- 3. Invariante do último superadmin ativo com normalização canônica dos IDs
+-- (IDs numéricos/all-digit são escapados por type::string(id); usamos record::id + string::concat).
+DEFINE FUNCTION OVERWRITE fn::bucketows_active_superadmin_ids(
+    $exclude_assignment: option<record<role_assignment>>,
+    $exclude_user: option<string>
+) {
+    LET $super_assignments = (SELECT id, subject_type, subject_id FROM role_assignment WHERE role_id = 'role:superadmin' AND scope_type = 'system');
+    LET $direct = (SELECT VALUE subject_id FROM $super_assignments WHERE subject_type = 'user' AND ($exclude_assignment == NONE OR id != $exclude_assignment));
+    LET $group_ids = (SELECT VALUE subject_id FROM $super_assignments WHERE subject_type = 'group' AND ($exclude_assignment == NONE OR id != $exclude_assignment));
+    LET $group_members = array::flatten((SELECT VALUE array::map(member_user_ids ?? [], |$m| string::concat('user:', type::string(record::id($m)))) FROM user_group WHERE string::concat('user_group:', type::string(record::id(id))) IN $group_ids));
+    LET $candidates = array::concat($direct, $group_members);
+    LET $active = (SELECT VALUE string::concat('user:', type::string(record::id(id))) FROM user WHERE status = 'active');
+    LET $active_supers = array::intersect($candidates, $active);
+    RETURN IF $exclude_user == NONE THEN $active_supers ELSE array::difference($active_supers, [$exclude_user]) END;
+};
+
+DEFINE FUNCTION OVERWRITE fn::bucketows_active_superadmin_ids_after_group(
+    $group_id: string,
+    $after_members: array<record<user>>,
+    $delete_group: bool
+) {
+    LET $direct = (SELECT VALUE subject_id FROM role_assignment WHERE role_id = 'role:superadmin' AND scope_type = 'system' AND subject_type = 'user');
+    LET $other_groups = (SELECT VALUE subject_id FROM role_assignment WHERE role_id = 'role:superadmin' AND scope_type = 'system' AND subject_type = 'group' AND subject_id != $group_id);
+    LET $other_members = array::flatten((SELECT VALUE array::map(member_user_ids ?? [], |$m| string::concat('user:', type::string(record::id($m)))) FROM user_group WHERE string::concat('user_group:', type::string(record::id(id))) IN $other_groups));
+    LET $target_has = array::len((SELECT id FROM role_assignment WHERE role_id = 'role:superadmin' AND scope_type = 'system' AND subject_type = 'group' AND subject_id = $group_id)) > 0;
+    LET $target_members = IF $delete_group == false AND $target_has THEN array::map($after_members, |$m| string::concat('user:', type::string(record::id($m)))) ELSE [] END;
+    LET $candidates = array::concat($direct, $other_members, $target_members);
+    LET $active = (SELECT VALUE string::concat('user:', type::string(record::id(id))) FROM user WHERE status = 'active');
+    RETURN array::intersect($candidates, $active);
+};

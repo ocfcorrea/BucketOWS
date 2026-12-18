@@ -182,7 +182,9 @@ async def probe_storage(storage: Any, timeout: float = 3.0) -> Dict[str, Any]:
     return _result(status, source="vault", detail=f"Filesystems do vault: {worst_level}.", extra={"report": report})
 
 
-def probe_workers(rt: Any, timeout: float = 2.0) -> Dict[str, Dict[str, Any]]:
+def probe_workers(
+    rt: Any, timeout: float = 2.0, *, now_fn: Optional[Any] = None
+) -> Dict[str, Dict[str, Any]]:
     """Deriva estado de worker/transcriber a partir de heartbeats de jobs em execução.
 
     Consulta apenas jobs ``running`` diretamente na fila/banco (sem carregar todo o histórico).
@@ -198,7 +200,11 @@ def probe_workers(rt: Any, timeout: float = 2.0) -> Dict[str, Dict[str, Any]]:
             "worker": _result("unknown", source="processing_job", detail=f"Não foi possível consultar a fila: {type(exc).__name__}.", checked_at=checked),
             "transcriber": _result("unknown", source="processing_job", detail=f"Não foi possível consultar a fila: {type(exc).__name__}.", checked_at=checked),
         }
-    now = datetime.now(timezone.utc)
+    now = now_fn() if now_fn is not None else datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    else:
+        now = now.astimezone(timezone.utc)
     checked = _iso_of(now)
     out: Dict[str, Dict[str, Any]] = {
         "worker": _result("unknown", source="processing_job", detail="Sem jobs de ingestão em execução para comprovar heartbeat.", checked_at=checked),

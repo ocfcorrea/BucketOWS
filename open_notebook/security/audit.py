@@ -189,45 +189,228 @@ class AuditLogger:
         self._events: List[AuditEvent] = []
         self._security_events: List[SecurityEvent] = []
         self._chain_verification: Optional[Dict[str, Any]] = None
+        self._manual_verification_loaded = False
         self._outbox_last_reconciliation_at: Optional[str] = None
         self._outbox_last_reconciliation_error: Optional[str] = None
         self._outbox_last_published_at: Optional[str] = None
 
-    def get_chain_verification(self, *, max_age_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
-        """Resultado efetivo da última verificação integral da cadeia (com horário)."""
-        if self._chain_verification is None:
+    def _load_persisted_manual_verification(self) -> Optional[Dict[str, Any]]:
+        if self._backend is None:
             return None
-        checked = self._chain_verification.get("checked_monotonic")
+        try:
+            rows = self._backend.query(
+                "SELECT details FROM system_state:audit_verification LIMIT 1;"
+            )
+        except Exception:
+            return None
+        if not rows or not isinstance(rows[0], dict):
+            return None
+        details = rows[0].get("details")
+        if isinstance(details, dict) and "valid" in details:
+            return details
+        return None
+
+    def _persist_manual_verification(self, result: Dict[str, Any]) -> bool:
+        if self._backend is None:
+            return False
+        try:
+            self._backend.query(
+                "UPSERT system_state:audit_verification SET key = 'audit_verification', "
+                "state = $state, details = $details, updated_at = time::now(), "
+                "version = (version ?? 0) + 1;",
+                {
+                    "state": "valid" if result.get("valid") else "compromised",
+                    "details": result,
+                },
+            )
+            return True
+        except Exception:
+            return False
+
+    def get_chain_verification(self, *, max_age_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
+        """Resultado histórico da última verificação MANUAL da cadeia (com horário)."""
+        with self._lock:
+            if self._chain_verification is None and not self._manual_verification_loaded:
+                self._manual_verification_loaded = True
+                persisted = self._load_persisted_manual_verification()
+                if persisted is not None:
+                    self._chain_verification = persisted
+            cached = self._chain_verification
+        if cached is None:
+            return None
+        checked = cached.get("checked_monotonic")
         if max_age_seconds is not None and checked is not None:
             if (time.monotonic() - float(checked)) > float(max_age_seconds):
                 return None
-        return {k: v for k, v in self._chain_verification.items() if k != "checked_monotonic"}
+        return {k: v for k, v in cached.items() if k != "checked_monotonic"}
 
-    def verify_chain_full(self, *, events_override: Optional[List[AuditEvent]] = None) -> Dict[str, Any]:
-        """Executa a verificação integral da cadeia, registra horário/resultado e retorna evidência."""
+    def verify_chain_full(
+        self,
+        *,
+        events_override: Optional[List[AuditEvent]] = None,
+        persist_manual: bool = True,
+        actor_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Verifica integralmente hash/encadeamento/sequência e registra evidência auditável.
+
+        ``persist_manual=True`` preserva o resultado como última verificação manual (memória +
+        ``system_state:audit_verification`` persistente); chamadas automáticas/operacionais usam
+        ``persist_manual=False`` e nunca substituem a evidência manual histórica.
+        """
         started = time.perf_counter()
         events = events_override if events_override is not None else self.events
         expected_prev = "GENESIS"
         valid = True
         checked_count = 0
-        for event in events:
+        last_seq = 0
+        last_event_id: Optional[str] = None
+        tail_hash = "GENESIS"
+        failure_reason: Optional[str] = None
+        failure_seq: Optional[int] = None
+        failure_event_id: Optional[str] = None
+        for index, event in enumerate(events, start=1):
             checked_count += 1
-            if event.previous_hash != expected_prev or event.event_hash != event.compute_hash():
+            if int(event.seq) != index:
                 valid = False
+                failure_reason = "sequence_gap_or_duplicate"
+                failure_seq = int(event.seq)
+                failure_event_id = event.id
+                break
+            if event.previous_hash != expected_prev:
+                valid = False
+                failure_reason = "previous_hash_mismatch"
+                failure_seq = int(event.seq)
+                failure_event_id = event.id
+                break
+            if event.event_hash != event.compute_hash():
+                valid = False
+                failure_reason = "event_hash_mismatch"
+                failure_seq = int(event.seq)
+                failure_event_id = event.id
                 break
             expected_prev = event.event_hash
+            last_seq = int(event.seq)
+            last_event_id = event.id
+            tail_hash = event.event_hash
+        checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
         result: Dict[str, Any] = {
             "valid": valid,
-            "checked_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
+            "checked_at": checked_at,
             "events_checked": checked_count,
             "events_total": len(events),
             "duration_ms": duration_ms,
             "scope": "full_chain",
+            "last_seq": last_seq,
+            "last_event_id": last_event_id,
+            "tail_hash": tail_hash,
+            "failure_reason": failure_reason,
+            "failure_seq": failure_seq,
+            "failure_event_id": failure_event_id,
+            "actor_id": actor_id,
         }
-        with self._lock:
-            self._chain_verification = {**result, "checked_monotonic": time.monotonic()}
+        if persist_manual and events_override is None:
+            persisted = self._persist_manual_verification(result)
+            result["persisted"] = persisted
+            with self._lock:
+                self._manual_verification_loaded = True
+                self._chain_verification = {
+                    **result,
+                    "checked_monotonic": time.monotonic(),
+                }
         return result
+
+    def current_chain_tail(self) -> Dict[str, Any]:
+        """Lê a cauda atual da cadeia pública sem rehash completo."""
+        if self._backend is None:
+            with self._lock:
+                if not self._events:
+                    return {
+                        "last_seq": 0,
+                        "last_event_id": None,
+                        "tail_hash": "GENESIS",
+                        "events_total": 0,
+                    }
+                last = self._events[-1]
+                return {
+                    "last_seq": int(last.seq),
+                    "last_event_id": last.id,
+                    "tail_hash": last.event_hash,
+                    "events_total": len(self._events),
+                }
+        rows = self._backend.query(
+            "SELECT seq, id, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1;"
+        )
+        if not rows or not isinstance(rows[0], dict):
+            return {
+                "last_seq": 0,
+                "last_event_id": None,
+                "tail_hash": "GENESIS",
+                "events_total": 0,
+            }
+        row = rows[0]
+        return {
+            "last_seq": int(row.get("seq") or 0),
+            "last_event_id": row.get("id"),
+            "tail_hash": str(row.get("event_hash") or "GENESIS"),
+        }
+
+    @staticmethod
+    def legacy_chain_status(state: str) -> str:
+        if state == "compromised":
+            return "violated"
+        if state in ("verification_required", "unavailable"):
+            return "unknown"
+        return state
+
+    def integrity_report(self) -> Dict[str, Any]:
+        """Relatório de integridade sustentado por evidência manual + cauda + outbox atuais."""
+        verification = self.get_chain_verification()
+        try:
+            outbox = self.outbox_status()
+        except Exception as exc:
+            outbox = {
+                "persistent": self._backend is not None,
+                "available": False,
+                "pending_count": None,
+                "failed_pending_count": None,
+                "publication_state": "unknown",
+                "error": f"{type(exc).__name__}: {exc}"[:300],
+            }
+        current_tail: Optional[Dict[str, Any]] = None
+        tail_error: Optional[str] = None
+        try:
+            current_tail = self.current_chain_tail()
+        except Exception as exc:
+            tail_error = f"{type(exc).__name__}: {exc}"[:300]
+        state = self.chain_integrity_status(
+            verification,
+            outbox,
+            current_tail=current_tail,
+            tail_error=tail_error,
+        )
+        return {
+            "state": state,
+            "integrity_state": state,
+            "chain_status": state,
+            "legacy_chain_status": self.legacy_chain_status(state),
+            "chain_status_version": "p0.4",
+            "chain_verification": verification,
+            "last_manual_verification": verification,
+            "current_tail": current_tail,
+            "tail_error": tail_error,
+            "outbox": outbox,
+            "pending_count": outbox.get("pending_count") if outbox.get("available") else None,
+            "evidence_basis": (
+                "last_manual_full_verification_and_tail_match"
+                if state in ("intact", "intact_with_pending")
+                else None
+            ),
+            "limitations": (
+                "A comparação de cauda detecta novas publicações/remoção da cauda, mas não "
+                "substitui a verificação criptográfica integral dos eventos históricos."
+            ),
+        }
 
     @property
     def is_persistent(self) -> bool:
@@ -477,8 +660,8 @@ class AuditLogger:
         except Exception:
             pass
 
-    def _publish_outbox_row(self, row: Dict[str, Any], owner: str) -> bool:
-        """Publica UMA linha da outbox em transação atômica (claim + dedup + cauda + evento + marcação)."""
+    def _publish_outbox_row(self, row: Dict[str, Any], owner: str) -> str:
+        """Publica UMA linha da outbox; retorna published|dedup|not_claimed|failed."""
         from surrealdb import RecordID  # type: ignore
 
         from open_notebook.database.state_store import (
@@ -489,66 +672,68 @@ class AuditLogger:
         )
 
         if self._backend is None:
-            return False
+            return "failed"
         oid = str(row.get("id") or "")
         if not oid:
-            return False
+            return "failed"
         outbox_rid = RecordID.parse(oid) if ":" in oid else to_record_id("audit_outbox", oid)
         try:
             fields = self._outbox_row_to_event_fields(row)
         except ValueError as exc:
             self._mark_outbox_failure(outbox_rid, row, str(exc))
-            return False
+            return "failed"
         corr_id = fields["correlation_id"]
         for _attempt in range(4):
-            tail = self._backend.query(
-                "SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1;"
-            )
-            expected_seq = int(tail[0]["seq"]) if tail else 0
-            expected_prev = str(tail[0]["event_hash"]) if tail else "GENESIS"
-            now = datetime.now(timezone.utc)
-            published_at = now.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
-            event = AuditEvent(
-                seq=expected_seq + 1,
-                timestamp_utc=fields["timestamp_utc"],
-                published_at=published_at,
-                actor_id=fields["actor_id"],
-                actor_username=fields["actor_username"],
-                action=fields["action"],
-                resource_type=fields["resource_type"],
-                resource_id=fields["resource_id"],
-                outcome=fields["outcome"],
-                source_ip=fields["source_ip"],
-                correlation_id=corr_id,
-                reason=fields["reason"],
-                details=fields["details"],
-                previous_hash=expected_prev,
-            )
-            event.event_hash = event.compute_hash()
-            event_data = _prepare_payload("audit_event", event.model_dump(mode="python"))
-            event_rid = to_record_id("audit_event", event.id)
-            lease_until = now + timedelta(seconds=60)
-            sql = """
+            try:
+                tail = self._backend.query(
+                    "SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1;"
+                )
+                expected_seq = int(tail[0]["seq"]) if tail else 0
+                expected_prev = str(tail[0]["event_hash"]) if tail else "GENESIS"
+                now = datetime.now(timezone.utc)
+                published_at = now.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+                event = AuditEvent(
+                    seq=expected_seq + 1,
+                    timestamp_utc=fields["timestamp_utc"],
+                    published_at=published_at,
+                    actor_id=fields["actor_id"],
+                    actor_username=fields["actor_username"],
+                    action=fields["action"],
+                    resource_type=fields["resource_type"],
+                    resource_id=fields["resource_id"],
+                    outcome=fields["outcome"],
+                    source_ip=fields["source_ip"],
+                    correlation_id=corr_id,
+                    reason=fields["reason"],
+                    details=fields["details"],
+                    previous_hash=expected_prev,
+                )
+                event.event_hash = event.compute_hash()
+                event_data = _prepare_payload("audit_event", event.model_dump(mode="python"))
+                event_rid = to_record_id("audit_event", event.id)
+                lease_until = now + timedelta(seconds=60)
+                sql = """
 BEGIN TRANSACTION;
-LET $claim = (UPDATE $obrid SET lock_owner = $owner, locked_until = $until WHERE processed_at = NONE AND (locked_until = NONE OR locked_until <= time::now()) RETURN AFTER);
+LET $claim = (UPDATE $obrid SET lock_owner = $owner, locked_until = $until WHERE processed_at = NONE AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) AND (locked_until = NONE OR locked_until <= time::now()) RETURN AFTER);
 LET $claim_len = array::len($claim);
 IF $claim_len != 1 { THROW "OUTBOX_NOT_CLAIMED"; };
-LET $existing = (SELECT id FROM audit_event WHERE correlation_id = $cid LIMIT 1);
+LET $existing = (SELECT id, published_at, timestamp_utc FROM audit_event WHERE correlation_id = $cid LIMIT 1);
 LET $dedup = array::len($existing) > 0;
 LET $tail = (SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1);
 LET $chain_ok = (($tail[0].seq ?? 0) == $expected_seq) AND (($tail[0].event_hash ?? 'GENESIS') == $expected_prev);
 IF $dedup == false AND $chain_ok == false { THROW "OUTBOX_CHAIN_CONFLICT"; };
+LET $dedup_published_at = ($existing[0].published_at ?? $existing[0].timestamp_utc ?? time::now());
 IF $dedup == true {
-    UPDATE $obrid SET correlation_id = $cid, processed_at = time::now(), published_at = time::now(), event_id = $existing[0].id, lock_owner = NONE, locked_until = NONE, last_error = NONE, next_attempt_at = NONE;
+    UPDATE $obrid SET correlation_id = $cid, processed_at = time::now(), published_at = $dedup_published_at, event_id = $existing[0].id, lock_owner = NONE, locked_until = NONE, last_error = NONE, next_attempt_at = NONE;
 } ELSE {
     CREATE $event_rid CONTENT $event_data;
     UPDATE $obrid SET correlation_id = $cid, processed_at = time::now(), published_at = $published_at, event_id = $event_rid, lock_owner = NONE, locked_until = NONE, last_error = NONE, next_attempt_at = NONE;
 };
+LET $result_status = IF $dedup == true THEN "dedup" ELSE "published" END;
 COMMIT TRANSACTION;
-RETURN {status: "published"};
+RETURN {status: $result_status};
 """
-            try:
-                self._backend.run_transaction(
+                result = self._backend.run_transaction(
                     sql,
                     {
                         "obrid": outbox_rid,
@@ -562,33 +747,42 @@ RETURN {status: "published"};
                         "published_at": _coerce_datetime(published_at),
                     },
                 )
-                return True
+                status_obj = result[0] if result and isinstance(result[0], dict) else {}
+                status = str(status_obj.get("status") or "published")
+                return "dedup" if status == "dedup" else "published"
             except SurrealTransactionError as exc:
                 if exc.has_marker("OUTBOX_NOT_CLAIMED"):
-                    return False
+                    return "not_claimed"
                 if exc.has_marker("OUTBOX_CHAIN_CONFLICT"):
                     continue
                 self._mark_outbox_failure(outbox_rid, row, str(exc))
-                return False
+                return "failed"
             except Exception as exc:
                 self._mark_outbox_failure(outbox_rid, row, f"{type(exc).__name__}: {exc}")
-                return False
+                return "failed"
         self._mark_outbox_failure(
             outbox_rid, row, "OUTBOX_CHAIN_CONFLICT: limite de tentativas de cadeia excedido"
         )
-        return False
+        return "failed"
 
-    def drain_outbox(self, limit: int = 200, *, owner: Optional[str] = None) -> int:
+    def drain_outbox(
+        self,
+        limit: int = 200,
+        *,
+        owner: Optional[str] = None,
+        stop_requested: Optional[Any] = None,
+    ) -> int:
         """Reconcilia eventos pendentes da outbox para ``audit_event`` de forma atômica e idempotente.
 
-        Claim por lease, deduplicação por ``correlation_id``, verificação da cauda da cadeia e
-        criação do evento + marcação da outbox ocorrem na MESMA transação; conflitos de cadeia
-        são recalculados em nova tentativa sem duplicar evidência.
+        Claim por lease (com validação de backoff), deduplicação por ``correlation_id``,
+        verificação da cauda da cadeia e criação/marcação ocorrem na MESMA transação.
+        ``stop_requested`` é consultado entre linhas para shutdown cooperativo.
         """
         if self._backend is None:
             return 0
         owner = owner or f"{os.getpid()}:{uuid4().hex[:8]}"
         self._outbox_last_reconciliation_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+        self._outbox_last_reconciliation_error = None
         try:
             rows = self._backend.query(
                 "SELECT * FROM audit_outbox WHERE processed_at = NONE "
@@ -600,24 +794,30 @@ RETURN {status: "published"};
         except Exception as exc:
             self._outbox_last_reconciliation_error = f"leitura outbox: {type(exc).__name__}: {exc}"[:400]
             return 0
-        published = 0
+        processed = 0
         failed = False
         for row in rows or []:
+            if stop_requested is not None and stop_requested():
+                break
             if not isinstance(row, dict):
                 continue
             try:
-                if self._publish_outbox_row(row, owner):
-                    published += 1
+                status = self._publish_outbox_row(row, owner)
+                if status in ("published", "dedup"):
+                    processed += 1
+                elif status == "not_claimed":
+                    # Outra instância reivindicou/excluiu a linha: não é falha de publicação.
+                    continue
                 else:
                     failed = True
             except Exception as exc:
                 failed = True
                 self._outbox_last_reconciliation_error = f"{type(exc).__name__}: {exc}"[:400]
-        if published:
+        if processed:
             self._outbox_last_published_at = self._outbox_last_reconciliation_at
-        if not failed and self._outbox_last_reconciliation_error and published:
+        if not failed:
             self._outbox_last_reconciliation_error = None
-        return published
+        return processed
 
     def outbox_status(self) -> Dict[str, Any]:
         """Indicadores de publicação da outbox (pendentes, falhas, última reconciliação)."""
@@ -654,7 +854,7 @@ RETURN {status: "published"};
                 "WHERE processed_at = NONE AND last_error != NONE ORDER BY created_at DESC LIMIT 1;"
             )
             last_pub = self._backend.query(
-                "SELECT processed_at FROM audit_outbox WHERE processed_at != NONE ORDER BY processed_at DESC LIMIT 1;"
+                "SELECT published_at FROM audit_outbox WHERE published_at != NONE ORDER BY published_at DESC LIMIT 1;"
             )
             status["pending_count"] = pending
             status["failed_pending_count"] = failed_count
@@ -664,32 +864,70 @@ RETURN {status: "published"};
             if last_fail and isinstance(last_fail[0], dict):
                 status["last_failure"] = last_fail[0].get("last_error")
                 status["last_failure_at"] = last_fail[0].get("occurred_at") or last_fail[0].get("created_at")
-            if last_pub and isinstance(last_pub[0], dict):
-                status["last_published_at"] = last_pub[0].get("processed_at") or status["last_published_at"]
+            if last_pub and isinstance(last_pub[0], dict) and last_pub[0].get("published_at"):
+                status["last_published_at"] = last_pub[0].get("published_at")
             status["publication_state"] = (
                 "idle" if pending == 0 else ("degraded" if failed_count > 0 else "pending")
             )
         except Exception as exc:
             status["available"] = False
+            status["pending_count"] = None
+            status["failed_pending_count"] = None
+            status["oldest_pending_at"] = None
+            status["oldest_pending_occurred_at"] = None
             status["publication_state"] = "unknown"
             status["error"] = f"{type(exc).__name__}: {exc}"[:300]
         return status
 
     @staticmethod
     def chain_integrity_status(
-        verification: Optional[Dict[str, Any]], outbox: Optional[Dict[str, Any]]
+        verification: Optional[Dict[str, Any]],
+        outbox: Optional[Dict[str, Any]],
+        *,
+        current_tail: Optional[Dict[str, Any]] = None,
+        tail_error: Optional[str] = None,
     ) -> str:
-        """Estado combinado: intact | intact_with_pending | violated | unknown."""
-        if not isinstance(verification, dict) or "valid" not in verification:
-            return "unknown"
-        if verification.get("valid") is False:
-            return "violated"
+        """Estado canônico P0.4: intact | intact_with_pending | verification_required | compromised | unavailable.
+
+        - ``compromised``: evidência de verificação integral com falha criptográfica/estrutural.
+        - ``verification_required``: sem evidência manual ou cauda atual não coberta por ela
+          (novos eventos publicados, lacuna, hash de cauda divergente ou evidência legada sem
+          ``last_seq``/``tail_hash``).
+        - ``intact_with_pending``: evidência válida cobre a cauda atual e há outbox pendente.
+        - ``intact``: evidência válida cobre a cauda atual e não há pendências.
+        - ``unavailable``: não foi possível consultar outbox/cauda/banco.
+        """
+        if isinstance(verification, dict) and verification.get("valid") is False:
+            return "compromised"
+        if tail_error:
+            return "unavailable"
         if not isinstance(outbox, dict) or not outbox.get("available"):
-            return "unknown"
+            return "unavailable"
+        if not isinstance(verification, dict) or "valid" not in verification:
+            return "verification_required"
+        if current_tail is None:
+            return "verification_required"
+        if verification.get("last_seq") is None or verification.get("tail_hash") is None:
+            return "verification_required"
+        try:
+            verified_seq = int(verification.get("last_seq") or 0)
+            current_seq = int(current_tail.get("last_seq") or 0)
+        except (TypeError, ValueError):
+            return "verification_required"
+        if verified_seq != current_seq:
+            return "verification_required"
+        if str(verification.get("tail_hash") or "") != str(
+            current_tail.get("tail_hash") or ""
+        ):
+            return "verification_required"
+        if verified_seq > 0 and str(verification.get("last_event_id") or "") != str(
+            current_tail.get("last_event_id") or ""
+        ):
+            return "verification_required"
         try:
             pending = int(outbox.get("pending_count") or 0)
         except (TypeError, ValueError):
-            return "unknown"
+            return "unavailable"
         if pending > 0:
             return "intact_with_pending"
         return "intact"
@@ -866,12 +1104,14 @@ RETURN {status: "published"};
         since: Optional[str] = None,
         until: Optional[str] = None,
         search: Optional[str] = None,
+        timestamp_field: str = "timestamp_utc",
     ) -> tuple[str, Dict[str, Any]]:
-        """Cláusulas WHERE + params consistentes para query e count no SurrealDB.
+        """Cláusulas WHERE + params consistentes para query/count/export no SurrealDB.
 
-        ``since``/``until`` são convertidos para ``datetime`` UTC (não strings) para comparar
-        corretamente com ``timestamp_utc`` tipado; ``actor_username`` casa nome OU ``actor_id``.
+        ``since``/``until`` são convertidos para ``datetime`` UTC (não strings); ``actor_username``
+        casa nome OU ``actor_id``. ``timestamp_field`` restrito a colunas conhecidas.
         """
+        ts_field = "occurred_at" if timestamp_field == "occurred_at" else "timestamp_utc"
         clauses: List[str] = []
         params: Dict[str, Any] = {}
         if actor_id:
@@ -899,10 +1139,10 @@ RETURN {status: "published"};
         since_dt = parse_utc_datetime(since)
         until_dt = parse_utc_datetime(until, end_of_minute=True)
         if since_dt is not None:
-            clauses.append("timestamp_utc >= $since")
+            clauses.append(f"{ts_field} >= $since")
             params["since"] = since_dt
         if until_dt is not None:
-            clauses.append("timestamp_utc <= $until")
+            clauses.append(f"{ts_field} <= $until")
             params["until"] = until_dt
         if search:
             clauses.append(
@@ -962,8 +1202,190 @@ RETURN {status: "published"};
             )
         )
 
+    def export_snapshot(
+        self,
+        *,
+        actor_id: Optional[str] = None,
+        actor_username: Optional[str] = None,
+        action: Optional[str] = None,
+        outcome: Optional[str] = None,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+        since: Optional[str] = None,
+        until: Optional[str] = None,
+        search: Optional[str] = None,
+        order: str = "desc",
+        limit: int = 50000,
+    ) -> Dict[str, Any]:
+        """Exportação consistente com fronteira/watermark e pendências no mesmo snapshot.
+
+        No SurrealDB, eventos, total, cauda e pendências da outbox são lidos na MESMA transação;
+        a publicação concorrente ocorre antes (incluída) ou depois (fora do boundary declarado).
+        """
+        reference_time = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+        filters = {
+            k: v
+            for k, v in {
+                "actor_id": actor_id,
+                "actor_username": actor_username,
+                "action": action,
+                "outcome": outcome,
+                "resource_type": resource_type,
+                "resource_id": resource_id,
+                "since": since,
+                "until": until,
+                "search": search,
+            }.items()
+            if v
+        }
+        max_events = max(1, int(limit))
+        events: List[AuditEvent] = []
+        total = 0
+        truncated = False
+        pending_in_scope = 0
+        pending_total = 0
+        boundary_seq = 0
+        boundary_event_id: Optional[str] = None
+        boundary_tail_hash = "GENESIS"
+        if self._backend is None:
+            with self._lock:
+                snapshot = list(self._events)
+            all_filtered = self._filter_events(
+                snapshot,
+                actor_id=actor_id,
+                actor_username=actor_username,
+                action=action,
+                outcome=outcome,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                since=since,
+                until=until,
+                search=search,
+                order="asc",
+            )
+            total = len(all_filtered)
+            ordered = list(all_filtered if order == "asc" else reversed(all_filtered))
+            events = ordered[:max_events]
+            truncated = total > len(events)
+            if snapshot:
+                boundary_seq = int(snapshot[-1].seq)
+                boundary_event_id = snapshot[-1].id
+                boundary_tail_hash = snapshot[-1].event_hash
+            snapshot_kind = "memory_lock"
+        else:
+            where_events, params = self._persistent_where(
+                actor_id=actor_id,
+                actor_username=actor_username,
+                action=action,
+                outcome=outcome,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                since=since,
+                until=until,
+                search=search,
+                timestamp_field="timestamp_utc",
+            )
+            where_outbox, outbox_params = self._persistent_where(
+                actor_id=actor_id,
+                actor_username=actor_username,
+                action=action,
+                outcome=outcome,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                since=since,
+                until=until,
+                search=search,
+                timestamp_field="occurred_at",
+            )
+            params.update(outbox_params)
+            outbox_extra = where_outbox.replace(" WHERE ", "", 1) if where_outbox else ""
+            outbox_where = (
+                f" WHERE processed_at = NONE AND {outbox_extra}"
+                if outbox_extra
+                else " WHERE processed_at = NONE"
+            )
+            order_sql = "ASC" if order == "asc" else "DESC"
+            params["lim"] = max_events
+            sql = f"""
+BEGIN TRANSACTION;
+LET $events = (SELECT * FROM audit_event{where_events} ORDER BY seq {order_sql} LIMIT $lim START 0);
+LET $total_rows = (SELECT count() AS total FROM audit_event{where_events} GROUP ALL);
+LET $tail_rows = (SELECT seq, id, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1);
+LET $pending_rows = (SELECT count() AS c FROM audit_outbox{outbox_where} GROUP ALL);
+LET $pending_total_rows = (SELECT count() AS c FROM audit_outbox WHERE processed_at = NONE GROUP ALL);
+COMMIT TRANSACTION;
+RETURN {{events: $events, total_rows: $total_rows, tail_rows: $tail_rows, pending_rows: $pending_rows, pending_total_rows: $pending_total_rows}};
+"""
+            result = self._backend.run_transaction(sql, params)
+            payload = result[0] if result and isinstance(result[0], dict) else {}
+            raw_events = payload.get("events") or []
+            for row in raw_events:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    events.append(AuditEvent.model_validate(row))
+                except Exception as exc:
+                    raise ValueError(f"Evento inválido no snapshot de exportação: {exc}") from exc
+
+            def _first_int(rows: Any) -> int:
+                if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+                    return int(rows[0].get("total") or rows[0].get("c") or 0)
+                if isinstance(rows, dict):
+                    return int(rows.get("total") or rows.get("c") or 0)
+                return 0
+
+            total = _first_int(payload.get("total_rows"))
+            pending_in_scope = _first_int(payload.get("pending_rows"))
+            pending_total = _first_int(payload.get("pending_total_rows"))
+            tail_rows = payload.get("tail_rows") or []
+            tail = (
+                tail_rows[0]
+                if isinstance(tail_rows, list) and tail_rows and isinstance(tail_rows[0], dict)
+                else {}
+            )
+            boundary_seq = int(tail.get("seq") or 0)
+            boundary_event_id = tail.get("id")
+            boundary_tail_hash = str(tail.get("event_hash") or "GENESIS")
+            truncated = total > len(events)
+            snapshot_kind = "surreal_transaction"
+        complete = (not truncated) and pending_in_scope == 0
+        reason = "complete"
+        if truncated:
+            reason = "truncated_by_limit"
+        elif pending_in_scope > 0:
+            reason = "pending_outbox_in_scope"
+        return {
+            "events": events,
+            "total_matched": total,
+            "exported": len(events),
+            "truncated": truncated,
+            "filters": filters,
+            "reference_time": reference_time,
+            "consistency": {
+                "snapshot": snapshot_kind,
+                "complete": complete,
+                "reason": reason,
+                "truncated": truncated,
+                "boundary_seq": boundary_seq,
+                "boundary_event_id": boundary_event_id,
+                "boundary_tail_hash": boundary_tail_hash,
+                "outbox_pending_in_scope": pending_in_scope,
+                "outbox_pending_total": pending_total,
+            },
+            "boundary_seq": boundary_seq,
+            "boundary_event_id": boundary_event_id,
+            "boundary_tail_hash": boundary_tail_hash,
+            "outbox_snapshot": {
+                "available": True,
+                "pending_count": pending_total,
+                "pending_in_scope": pending_in_scope,
+                "snapshot": snapshot_kind,
+            },
+        }
+
+
 class AuditOutboxReconciler:
-    """Reconciliação periódica da outbox de auditoria, independente de novas mutações (FIX-004)."""
+    """Reconciliação periódica da outbox, com shutdown cooperativo sem cancelar threads."""
 
     def __init__(
         self,
@@ -986,19 +1408,23 @@ class AuditOutboxReconciler:
         self.batch_limit = max(1, int(batch_limit))
         self._task: Optional["asyncio.Task[Any]"] = None
         self._stop_event: Optional[asyncio.Event] = None
+        self._stop_thread = threading.Event()
         self.last_run_at: Optional[str] = None
         self.last_error: Optional[str] = None
         self.last_published_count: int = 0
 
     async def run_once(self) -> int:
         try:
-            published = await asyncio.to_thread(
-                self.audit.drain_outbox, self.batch_limit, owner=self.owner
+            processed = await asyncio.to_thread(
+                self.audit.drain_outbox,
+                self.batch_limit,
+                owner=self.owner,
+                stop_requested=self._stop_thread.is_set,
             )
             self.last_run_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
-            self.last_published_count = published
+            self.last_published_count = processed
             self.last_error = self.audit._outbox_last_reconciliation_error
-            return published
+            return processed
         except Exception as exc:  # pragma: no cover - falha defensiva
             self.last_error = f"{type(exc).__name__}: {exc}"[:400]
             return 0
@@ -1008,6 +1434,7 @@ class AuditOutboxReconciler:
             return
         if self._task is not None and not self._task.done():
             return
+        self._stop_thread.clear()
         self._stop_event = asyncio.Event()
         self._task = asyncio.get_running_loop().create_task(self._run_forever())
 
@@ -1015,19 +1442,28 @@ class AuditOutboxReconciler:
         assert self._stop_event is not None
         while not self._stop_event.is_set():
             await self.run_once()
+            if self._stop_event.is_set():
+                break
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.interval_seconds)
             except asyncio.TimeoutError:
                 continue
 
-    async def stop(self) -> None:
+    async def stop(self, *, timeout: float = 15.0) -> None:
+        """Sinaliza parada e aguarda o ciclo em andamento terminar (sem matar thread de DB)."""
         if self._stop_event is not None:
             self._stop_event.set()
+        self._stop_thread.set()
         task = self._task
-        self._task = None
-        if task is not None and not task.done():
-            task.cancel()
+        if task is None:
+            return
+        if not task.done():
             try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+                await asyncio.wait_for(asyncio.shield(task), timeout=max(0.1, float(timeout)))
+            except asyncio.TimeoutError as exc:
+                self.last_error = (
+                    "Timeout aguardando drenagem em andamento no shutdown; thread pode concluir "
+                    "a operação de banco corrente antes de encerrar."
+                )
+                raise RuntimeError(self.last_error) from exc
+        self._task = None

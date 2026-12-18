@@ -41,6 +41,11 @@ async function main() {
 
   const context = await browser.newContext({ acceptDownloads: true })
   const page = await context.newPage()
+  if (process.env.PLAYWRIGHT_DEBUG_404 === '1') {
+    page.on('response', (resp) => {
+      if (resp.status() === 404) console.error('PW_404', resp.url())
+    })
+  }
 
   let expectHttpError = true
   page.on('console', (msg) => {
@@ -140,10 +145,28 @@ async function main() {
       const fileInput = page.locator('input[type="file"]')
       await fileInput.setInputFiles(tmpTxtPath)
       await page.waitForSelector('[data-testid="library-status"]', { timeout: 20000 })
+      await page.waitForFunction(
+        () => {
+          const el = document.querySelector('[data-testid="library-status"]')
+          const text = el ? el.innerText || '' : ''
+          return text.includes('approved') || text.includes('rejeitado') || text.includes('quarentena') || text.includes('Falha')
+        },
+        null,
+        { timeout: 25000 }
+      )
       const statusText = await page.locator('[data-testid="library-status"]').innerText()
       assert(statusText.includes('approved'), `Esperado status approved na UI, obtido: ${statusText}`)
     } finally {
-      if (fs.existsSync(tmpTxtPath)) fs.unlinkSync(tmpTxtPath)
+      // No Windows o navegador pode manter o arquivo temporário aberto por alguns ms após o upload.
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        try {
+          if (fs.existsSync(tmpTxtPath)) fs.unlinkSync(tmpTxtPath)
+          break
+        } catch (err) {
+          if (err && err.code !== 'EBUSY' && err.code !== 'EPERM') throw err
+          await new Promise((resolve) => setTimeout(resolve, 150))
+        }
+      }
     }
 
     // Recarrega /library até o documento específico desta biblioteca aparecer como ready no worker

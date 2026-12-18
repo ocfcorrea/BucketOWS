@@ -73,22 +73,6 @@ class BucketOWSTranscriberWorker:
         if self.backend is None:
             raise RuntimeError("SURREAL_URL obrigatório para iniciar bucketows-transcriber.")
         self.worker_id = f"transcriber:{socket.gethostname()}:{os.getpid()}"
-        self.audit = AuditLogger(backend=self.backend)
-        self.pdp = PolicyDecisionPoint(backend=self.backend)
-        self.storage = VaultStorage()
-        self.quarantine = QuarantinePipeline()
-        self.library = LibraryService(
-            pdp=self.pdp,
-            storage=self.storage,
-            quarantine=self.quarantine,
-            audit=self.audit,
-            backend=self.backend,
-        )
-        self.queue = ProcessingQueue(backend=self.backend)
-        self.gpu = GPUConcurrencyController(
-            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1")),
-            backend=self.backend,
-        )
         self.transcriber = TranscriberService(backend=self.backend)
         if (
             self.transcriber.device.lower() != "cpu"
@@ -100,18 +84,7 @@ class BucketOWSTranscriberWorker:
                 "Defina WHISPER_ALLOW_EXPERIMENTAL_GPU=true somente após homologação explícita "
                 "(consulte docs/RISKS.md)."
             )
-        self.rag = IsolatedRAGEngine(self.library, backend=self.backend)
-        self.ollama_url = (
-            os.environ.get("OLLAMA_URL")
-            or os.environ.get("OLLAMA_BASE_URL")
-            or os.environ.get("OLLAMA_API_BASE")
-            or "http://bucketows-ollama:11434"
-        ).strip()
-        self.embedding_model = (
-            os.environ.get("OLLAMA_EMBEDDING_MODEL")
-            or os.environ.get("DEFAULT_EMBEDDING_MODEL")
-            or "embeddinggemma"
-        ).strip()
+        # Validações de configuração antes de qualquer escrita/DB (preserva fail-fast).
         self.lease_seconds = max(60, int(os.environ.get("TRANSCRIBER_LEASE_SECONDS", "600")))
         self.heartbeat_interval_seconds = max(
             1.0,
@@ -130,6 +103,53 @@ class BucketOWSTranscriberWorker:
         self.healthcheck_file = Path(
             os.environ.get("TRANSCRIBER_HEARTBEAT_FILE", "/tmp/bucketows-transcriber.heartbeat")
         )
+        from open_notebook.database.maintenance import (
+            assert_schema_compatible_for_startup,
+        )
+
+        # Guarda de schema/manutenção ANTES de construir o PDP (que pode persistir sementeira
+        # ou migração de papéis nativos em transação guardada).
+        compat_info = assert_schema_compatible_for_startup(self.backend, environment=os.environ.get("APP_ENV"))
+        if not compat_info["compatibility"]["mutations_allowed"]:
+            raise RuntimeError(
+                "bucketows-transcriber bloqueado: sistema em manutenção/migração ou schema incompatível "
+                f"({compat_info['compatibility'].get('readiness_reason')})."
+            )
+        self.audit = AuditLogger(backend=self.backend)
+        self.pdp = PolicyDecisionPoint(backend=self.backend)
+        raw_writable = os.environ.get("BUCKETOWS_STORAGE_WRITABLE_AREAS", "").strip()
+        self.storage = VaultStorage(
+            writable_areas=(
+                tuple(a.strip() for a in raw_writable.split(",") if a.strip())
+                if raw_writable
+                else ("transcripts", "tmp")
+            )
+        )
+        self.quarantine = QuarantinePipeline()
+        self.library = LibraryService(
+            pdp=self.pdp,
+            storage=self.storage,
+            quarantine=self.quarantine,
+            audit=self.audit,
+            backend=self.backend,
+        )
+        self.queue = ProcessingQueue(backend=self.backend)
+        self.gpu = GPUConcurrencyController(
+            max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1")),
+            backend=self.backend,
+        )
+        self.rag = IsolatedRAGEngine(self.library, backend=self.backend)
+        self.ollama_url = (
+            os.environ.get("OLLAMA_URL")
+            or os.environ.get("OLLAMA_BASE_URL")
+            or os.environ.get("OLLAMA_API_BASE")
+            or "http://bucketows-ollama:11434"
+        ).strip()
+        self.embedding_model = (
+            os.environ.get("OLLAMA_EMBEDDING_MODEL")
+            or os.environ.get("DEFAULT_EMBEDDING_MODEL")
+            or "embeddinggemma"
+        ).strip()
 
     def _touch_healthcheck(self) -> None:
         try:
@@ -174,8 +194,26 @@ class BucketOWSTranscriberWorker:
             logger.warning("Erro ao consultar estado de backup_lock no transcriber (falha segura): {}", exc)
             return True
 
+    def _mutations_blocked_by_maintenance(self) -> bool:
+        """Fail-closed: não reivindica/processa jobs se schema/manutenção bloquear mutações."""
+        if self.backend is None or not hasattr(self.backend, "query"):
+            return False
+        try:
+            from open_notebook.database.maintenance import (
+                evaluate_compatibility,
+                read_system_state,
+            )
+
+            return not bool(
+                evaluate_compatibility(read_system_state(self.backend)).get("mutations_allowed")
+            )
+        except Exception:
+            return True
+
     async def process_one_job(self) -> bool:
         if await asyncio.to_thread(self._is_backup_quiesce_active):
+            return False
+        if await asyncio.to_thread(self._mutations_blocked_by_maintenance):
             return False
         job = await asyncio.to_thread(
             self.queue.claim_next_job,
