@@ -302,6 +302,24 @@ class _FakeRoleBackend:
     def __init__(self, roles: dict[str, dict]):
         self.data = dict(roles)
         self.upserts: list[str] = []
+        self.transactions: list[tuple[str, dict]] = []
+
+    def run_transaction(self, sql, params=None):
+        params = params or {}
+        self.transactions.append((sql, params))
+        for key, value in list(params.items()):
+            if not key.startswith("rid_"):
+                continue
+            suffix = key[4:]
+            data_key = f"data_{suffix}"
+            if data_key not in params:
+                continue
+            rid = str(value)
+            row = dict(params[data_key])
+            row.setdefault("id", rid)
+            self.data[rid] = row
+            self.upserts.append(rid)
+        return [{"status": "ok"}]
 
     def get_by_id(self, record_id, *, table=None):
         key = str(record_id)
@@ -354,6 +372,13 @@ def test_native_role_migration_adds_new_permission_without_touching_custom_roles
     assert PermissionCatalog.API_TOKENS_READ not in pdp.roles["role:custom_x"].permissions
     assert pdp.roles["role:custom_x"].version == 1
     assert any("role:superadmin" in k for k in backend.upserts)
+    # Sementeira/migração de papéis nativos é transacional com revisão de política + epoch.
+    assert backend.transactions
+    guard_sql, guard_params = backend.transactions[0]
+    assert "system_state:policy" in guard_sql
+    assert "system_setting:permission_epoch" in guard_sql
+    assert "BEGIN TRANSACTION;" in guard_sql and "COMMIT TRANSACTION;" in guard_sql
+    assert any("role:superadmin" in str(v) for v in guard_params.values())
 
 
 # --------------------------------------------------------------------------

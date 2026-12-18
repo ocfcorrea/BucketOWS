@@ -73,6 +73,48 @@ class BucketOWSTranscriberWorker:
         if self.backend is None:
             raise RuntimeError("SURREAL_URL obrigatório para iniciar bucketows-transcriber.")
         self.worker_id = f"transcriber:{socket.gethostname()}:{os.getpid()}"
+        self.transcriber = TranscriberService(backend=self.backend)
+        if (
+            self.transcriber.device.lower() != "cpu"
+            and os.environ.get("WHISPER_ALLOW_EXPERIMENTAL_GPU", "false").strip().lower() != "true"
+        ):
+            raise RuntimeError(
+                "Transcrição Whisper em GPU é experimental e permanece desabilitada por padrão "
+                "(perfil aprovado: WHISPER_DEVICE=cpu e WHISPER_COMPUTE_TYPE=int8). "
+                "Defina WHISPER_ALLOW_EXPERIMENTAL_GPU=true somente após homologação explícita "
+                "(consulte docs/RISKS.md)."
+            )
+        # Validações de configuração antes de qualquer escrita/DB (preserva fail-fast).
+        self.lease_seconds = max(60, int(os.environ.get("TRANSCRIBER_LEASE_SECONDS", "600")))
+        self.heartbeat_interval_seconds = max(
+            1.0,
+            float(
+                os.environ.get(
+                    "WORKER_HEARTBEAT_INTERVAL_SECONDS",
+                    str(min(60.0, self.lease_seconds / 3.0)),
+                )
+            ),
+        )
+        if self.heartbeat_interval_seconds >= self.lease_seconds:
+            raise ValueError(
+                f"WORKER_HEARTBEAT_INTERVAL_SECONDS ({self.heartbeat_interval_seconds}s) "
+                f"deve ser estritamente menor que TRANSCRIBER_LEASE_SECONDS ({self.lease_seconds}s)."
+            )
+        self.healthcheck_file = Path(
+            os.environ.get("TRANSCRIBER_HEARTBEAT_FILE", "/tmp/bucketows-transcriber.heartbeat")
+        )
+        from open_notebook.database.maintenance import (
+            assert_schema_compatible_for_startup,
+        )
+
+        # Guarda de schema/manutenção ANTES de construir o PDP (que pode persistir sementeira
+        # ou migração de papéis nativos em transação guardada).
+        compat_info = assert_schema_compatible_for_startup(self.backend, environment=os.environ.get("APP_ENV"))
+        if not compat_info["compatibility"]["mutations_allowed"]:
+            raise RuntimeError(
+                "bucketows-transcriber bloqueado: sistema em manutenção/migração ou schema incompatível "
+                f"({compat_info['compatibility'].get('readiness_reason')})."
+            )
         self.audit = AuditLogger(backend=self.backend)
         self.pdp = PolicyDecisionPoint(backend=self.backend)
         raw_writable = os.environ.get("BUCKETOWS_STORAGE_WRITABLE_AREAS", "").strip()
@@ -96,17 +138,6 @@ class BucketOWSTranscriberWorker:
             max_gpu_tasks=int(os.environ.get("GPU_CONCURRENCY", "1")),
             backend=self.backend,
         )
-        self.transcriber = TranscriberService(backend=self.backend)
-        if (
-            self.transcriber.device.lower() != "cpu"
-            and os.environ.get("WHISPER_ALLOW_EXPERIMENTAL_GPU", "false").strip().lower() != "true"
-        ):
-            raise RuntimeError(
-                "Transcrição Whisper em GPU é experimental e permanece desabilitada por padrão "
-                "(perfil aprovado: WHISPER_DEVICE=cpu e WHISPER_COMPUTE_TYPE=int8). "
-                "Defina WHISPER_ALLOW_EXPERIMENTAL_GPU=true somente após homologação explícita "
-                "(consulte docs/RISKS.md)."
-            )
         self.rag = IsolatedRAGEngine(self.library, backend=self.backend)
         self.ollama_url = (
             os.environ.get("OLLAMA_URL")
@@ -119,34 +150,6 @@ class BucketOWSTranscriberWorker:
             or os.environ.get("DEFAULT_EMBEDDING_MODEL")
             or "embeddinggemma"
         ).strip()
-        self.lease_seconds = max(60, int(os.environ.get("TRANSCRIBER_LEASE_SECONDS", "600")))
-        self.heartbeat_interval_seconds = max(
-            1.0,
-            float(
-                os.environ.get(
-                    "WORKER_HEARTBEAT_INTERVAL_SECONDS",
-                    str(min(60.0, self.lease_seconds / 3.0)),
-                )
-            ),
-        )
-        if self.heartbeat_interval_seconds >= self.lease_seconds:
-            raise ValueError(
-                f"WORKER_HEARTBEAT_INTERVAL_SECONDS ({self.heartbeat_interval_seconds}s) "
-                f"deve ser estritamente menor que TRANSCRIBER_LEASE_SECONDS ({self.lease_seconds}s)."
-            )
-        self.healthcheck_file = Path(
-            os.environ.get("TRANSCRIBER_HEARTBEAT_FILE", "/tmp/bucketows-transcriber.heartbeat")
-        )
-        from open_notebook.database.maintenance import (
-            assert_schema_compatible_for_startup,
-        )
-
-        compat_info = assert_schema_compatible_for_startup(self.backend, environment=os.environ.get("APP_ENV"))
-        if not compat_info["compatibility"]["mutations_allowed"]:
-            raise RuntimeError(
-                "bucketows-transcriber bloqueado: sistema em manutenção/migração ou schema incompatível "
-                f"({compat_info['compatibility'].get('readiness_reason')})."
-            )
 
     def _touch_healthcheck(self) -> None:
         try:

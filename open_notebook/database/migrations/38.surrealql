@@ -18,6 +18,12 @@ DEFINE FIELD IF NOT EXISTS schema_version ON TABLE system_state TYPE option<int>
 DEFINE FIELD IF NOT EXISTS version ON TABLE system_state TYPE int DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS value ON TABLE system_state TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS details ON TABLE system_state FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS last_error ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS target_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS from_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS owner ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS started_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS finished_at ON TABLE system_state TYPE option<datetime>;
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE system_state TYPE datetime DEFAULT time::now();
 DEFINE FIELD IF NOT EXISTS created_at ON TABLE system_state TYPE datetime DEFAULT time::now();
 DEFINE INDEX IF NOT EXISTS idx_system_state_key ON TABLE system_state FIELDS key UNIQUE;

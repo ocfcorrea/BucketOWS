@@ -351,6 +351,255 @@ async def test_p04_published_37_down_marker_and_empty_queue_control(
         await _drop_database(db, monkeypatch)
 
 
+@pytest.mark.asyncio
+async def test_p04_policy_revision_epochs_tokens_and_indirect_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from open_notebook.auth.models import PermissionCatalog, Role
+    from open_notebook.auth.rbac import PolicyDecisionPoint
+
+    def permission_epoch(backend: Any) -> int:
+        rows = backend.query(
+            "SELECT int_value FROM system_setting:permission_epoch LIMIT 1;"
+        )
+        if not rows or not isinstance(rows[0], dict):
+            return 0
+        return int(rows[0].get("int_value") or 0)
+
+    db = f"bucketows_p04_indirect_{uuid.uuid4().hex[:8]}"
+    monkeypatch.setenv("SURREAL_DATABASE", db)
+    try:
+        await _run_migrations(db, monkeypatch)
+        backend = _backend(db)
+        rev_after_migrations = read_system_state(backend)["policy_revision"]
+        # Sementeira dos papéis nativos no primeiro PDP é transacional e incrementa revisão+epoch.
+        rt = _runtime(tmp_path, db, tag="indirect")
+        assert read_system_state(backend)["policy_revision"] == rev_after_migrations + 1
+        epoch_seed = permission_epoch(backend)
+        assert epoch_seed >= 1
+        rt2 = _runtime(tmp_path, db, tag="indirect2")
+        assert read_system_state(backend)["policy_revision"] == rev_after_migrations + 1
+        assert permission_epoch(backend) == epoch_seed
+        sup, sup_user, sup_pass = _create_persistent_superadmin(rt, "ind")
+
+        # Revogação individual de token de API: revisão/manutenção/epoch/outbox transacionais.
+        svc, raw_tok, tok = rt.auth.create_service_token(
+            name="token-indireto",
+            scopes={PermissionCatalog.AI_SEARCH},
+            library_ids=set(),
+            created_by=sup.id,
+        )
+        # Uso do token atualiza APENAS last_used_at de forma atômica (não regrava escopos/revoked).
+        auth_svc, auth_tok = rt.auth.authenticate_api_token(raw_tok)
+        assert auth_svc.id == svc.id and auth_tok.id == tok.id
+        used_row = backend.query(
+            "SELECT last_used_at, revoked, scopes FROM $rid;",
+            {"rid": to_record_id("api_token", tok.id)},
+        )[0]
+        assert used_row.get("last_used_at") is not None
+        assert used_row.get("revoked") is False
+        assert PermissionCatalog.AI_SEARCH in list(used_row.get("scopes") or [])
+        rev_tok = rt.pdp.current_policy_revision()
+        epoch_tok = permission_epoch(backend)
+        with pytest.raises(PolicyRevisionConflictError):
+            rt.auth.revoke_api_token(
+                tok.id, actor_id=sup.id, expected_policy_revision=rev_tok - 1
+            )
+        assert rt.auth.api_tokens_by_hash.get(tok.token_hash).revoked is False
+        assert rt.pdp.current_policy_revision() == rev_tok
+        assert permission_epoch(backend) == epoch_tok
+        assert (
+            backend.query(
+                "SELECT count() AS c FROM audit_outbox WHERE action = 'integrations.api_token.revoke' GROUP ALL;"
+            )
+            == []
+        )
+        revoked = rt.auth.revoke_api_token(
+            tok.id, actor_id=sup.id, expected_policy_revision=rev_tok
+        )
+        assert revoked.revoked is True
+        assert rt.auth.api_tokens_by_hash.get(tok.token_hash).revoked is True
+        assert rt.pdp.current_policy_revision() == rev_tok + 1
+        assert permission_epoch(backend) == epoch_tok + 1
+        assert int(
+            backend.query(
+                "SELECT count() AS c FROM audit_outbox WHERE action = 'integrations.api_token.revoke' GROUP ALL;"
+            )[0]["c"]
+        ) == 1
+        rt.audit.drain_outbox()
+
+        # Manutenção bloqueia revogação de token sem efeitos/revisão/epoch.
+        svc2, raw2, tok2 = rt.auth.create_service_token(
+            name="token-manutencao",
+            scopes={PermissionCatalog.AI_SEARCH},
+            library_ids=set(),
+            created_by=sup.id,
+        )
+        rt.audit.drain_outbox()
+        enter_maintenance(backend, reason="token-guard")
+        rev_maint = rt.pdp.current_policy_revision()
+        epoch_maint = permission_epoch(backend)
+        with pytest.raises(MaintenanceModeError):
+            rt.auth.revoke_api_token(
+                tok2.id, actor_id=sup.id, expected_policy_revision=rev_maint
+            )
+        assert rt.auth.api_tokens_by_hash.get(tok2.token_hash).revoked is False
+        assert rt.pdp.current_policy_revision() == rev_maint
+        assert permission_epoch(backend) == epoch_maint
+        leave_maintenance(backend)
+
+        # Migração idempotente de papel nativo (PDP init) também é transacional com guarda.
+        role_row = backend.query("SELECT permissions, version FROM role:superadmin LIMIT 1;")[0]
+        original_version = int(role_row.get("version") or 1)
+        canonical_perm = PermissionCatalog.API_TOKENS_READ
+        perms = list(role_row.get("permissions") or [])
+        assert canonical_perm in perms
+        backend.query(
+            "UPDATE role:superadmin SET permissions = $perms;",
+            {"perms": [p for p in perms if p != canonical_perm]},
+        )
+        rev_native = rt.pdp.current_policy_revision()
+        epoch_native = permission_epoch(backend)
+        migrated_pdp = PolicyDecisionPoint(backend=backend)
+        assert canonical_perm in set(migrated_pdp.roles["role:superadmin"].permissions)
+        assert int(migrated_pdp.roles["role:superadmin"].version) == original_version + 1
+        assert rt.pdp.current_policy_revision() == rev_native + 1
+        assert permission_epoch(backend) == epoch_native + 1
+        # Segunda inicialização não repete migração nem incrementa revisão/epoch.
+        PolicyDecisionPoint(backend=backend)
+        assert rt.pdp.current_policy_revision() == rev_native + 1
+        assert permission_epoch(backend) == epoch_native + 1
+
+        # Durante janela de manutenção controlada (draining/maintenance) a compatibilização
+        # de papéis nativos no startup é permitida, porém transacional com bump de política/epoch
+        # (a nova imagem precisa subir read-only para validação antes do leave).
+        auditor_row = backend.query("SELECT permissions FROM role:auditor LIMIT 1;")[0]
+        auditor_perms = list(auditor_row.get("permissions") or [])
+        assert auditor_perms
+        removed_perm = auditor_perms[0]
+        backend.query(
+            "UPDATE role:auditor SET permissions = $perms;",
+            {"perms": auditor_perms[1:]},
+        )
+        enter_maintenance(backend, reason="native-role-maintenance")
+        rev_block = rt.pdp.current_policy_revision()
+        epoch_block = permission_epoch(backend)
+        maint_pdp = PolicyDecisionPoint(backend=backend)
+        assert removed_perm in set(maint_pdp.roles["role:auditor"].permissions)
+        assert rt.pdp.current_policy_revision() == rev_block + 1
+        assert permission_epoch(backend) == epoch_block + 1
+        leave_maintenance(backend)
+
+        # Em migrating/recovery_required a migração de papel nativo é bloqueada sem escrita parcial.
+        auditor_row2 = backend.query("SELECT permissions FROM role:auditor LIMIT 1;")[0]
+        auditor_perms2 = list(auditor_row2.get("permissions") or [])
+        removed_perm2 = auditor_perms2[0]
+        backend.query(
+            "UPDATE role:auditor SET permissions = $perms;",
+            {"perms": auditor_perms2[1:]},
+        )
+        backend.query("UPDATE system_state:maintenance SET state = 'migrating', updated_at = time::now();")
+        rev_block2 = rt.pdp.current_policy_revision()
+        epoch_block2 = permission_epoch(backend)
+        with pytest.raises(MaintenanceModeError):
+            PolicyDecisionPoint(backend=backend)
+        after_block = backend.query("SELECT permissions FROM role:auditor LIMIT 1;")[0]
+        assert removed_perm2 not in set(after_block.get("permissions") or [])
+        assert rt.pdp.current_policy_revision() == rev_block2
+        assert permission_epoch(backend) == epoch_block2
+        backend.query("UPDATE system_state:maintenance SET state = 'normal', updated_at = time::now();")
+
+        # Criação de usuário com papéis (operação administrativa indireta) usa revisão fresca,
+        # transação e outbox; incrementa revisão/epoch e cria a atribuição.
+        client, headers = _login_client(rt, sup_user, sup_pass)
+        rev_user = rt.pdp.current_policy_revision()
+        epoch_user = permission_epoch(backend)
+        username = f"ind.user.{uuid.uuid4().hex[:8]}"
+        created = client.post(
+            "/api/v1/admin/users",
+            json={
+                "username": username,
+                "full_name": "Usuario Indireto",
+                "password": "FraseUsuarioIndireto2026!",
+                "role_ids": ["role:reader"],
+            },
+            headers=headers,
+        )
+        assert created.status_code == 201, created.text
+        new_user_id = created.json()["id"]
+        assign_rows = backend.query(
+            "SELECT id FROM role_assignment WHERE subject_type = 'user' AND subject_id = $uid;",
+            {"uid": new_user_id},
+        )
+        assert len(assign_rows) == 1
+        assert rt.pdp.current_policy_revision() == rev_user + 1
+        assert permission_epoch(backend) == epoch_user + 1
+        assert int(
+            backend.query(
+                "SELECT count() AS c FROM audit_outbox WHERE action = 'users.create' GROUP ALL;"
+            )[0]["c"]
+        ) == 1
+        assert int(
+            backend.query(
+                "SELECT count() AS c FROM audit_outbox WHERE action = 'roles.assign' GROUP ALL;"
+            )[0]["c"]
+        ) == 1
+        rt.audit.drain_outbox()
+
+        # Papel inválido na criação de usuário não deixa usuário/credencial/atribuição parciais.
+        invalid_username = f"ind.invalid.{uuid.uuid4().hex[:8]}"
+        invalid_created = client.post(
+            "/api/v1/admin/users",
+            json={
+                "username": invalid_username,
+                "full_name": "Usuario Invalido",
+                "password": "FraseUsuarioInvalido2026!",
+                "role_ids": ["role:nao_existe"],
+            },
+            headers=headers,
+        )
+        assert invalid_created.status_code == 400, invalid_created.text
+        assert backend.query(
+            "SELECT id FROM user WHERE username = $u;", {"u": invalid_username}
+        ) == []
+
+        # Controles ausentes em system_state falham fechado (sem mutação de política).
+        from open_notebook.auth.models import PermissionCatalog as PC
+
+        backend.query("DELETE system_state:maintenance;")
+        blocked_role = Role(
+            id=f"role:nostate_{uuid.uuid4().hex[:8]}",
+            name="Sem Estado",
+            description="",
+            permissions={PC.USERS_READ},
+        )
+        with pytest.raises(MaintenanceModeError):
+            rt.pdp.add_role(blocked_role)
+        assert backend.query(
+            "SELECT id FROM role WHERE id = $rid;",
+            {"rid": to_record_id("role", blocked_role.id)},
+        ) == []
+        backend.query("DELETE system_state:policy;")
+        blocked_role2 = Role(
+            id=f"role:nopol_{uuid.uuid4().hex[:8]}",
+            name="Sem Politica",
+            description="",
+            permissions={PC.USERS_READ},
+        )
+        with pytest.raises(MaintenanceModeError):
+            rt.pdp.add_role(blocked_role2)
+        assert backend.query(
+            "SELECT id FROM role WHERE id = $rid;",
+            {"rid": to_record_id("role", blocked_role2.id)},
+        ) == []
+
+        backend.reset_connection()
+        rt.backend.reset_connection()
+        rt2.backend.reset_connection()
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
 # ---------------------------------------------------------------------------
 # P04-01 — Revisão de política transacional, concorrência legítima, manutenção e
 # ausência de efeitos/auditoria parciais (grupos, papéis, usuários, serviço)

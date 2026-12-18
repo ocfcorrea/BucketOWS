@@ -9,7 +9,17 @@ import os
 import secrets
 import threading
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, MutableMapping, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    MutableMapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 from urllib.parse import urlencode
 from uuid import uuid4
 
@@ -690,6 +700,151 @@ class AuthService:
         )
         return user
 
+    def create_user_with_roles(
+        self,
+        *,
+        username: str,
+        full_name: str,
+        password: str,
+        email: Optional[str] = None,
+        actor_id: str,
+        role_ids: Sequence[str] = (),
+        actor_is_superadmin: bool = False,
+        actor_permissions: Optional[Set[str]] = None,
+        expected_policy_revision: Optional[int] = None,
+    ) -> User:
+        """Cria usuário/credencial/identidade e atribui papéis na MESMA transação guardada.
+
+        A criação do usuário (e cada atribuição) participa da fronteira transacional com
+        checagem de revisão/manutenção, bump de política/epoch e outbox de auditoria; uma
+        rejeição (revisão obsoleta, manutenção, papel inválido/sem autoridade) não deixa
+        usuário, credencial, identidade, atribuição ou evento parciais.
+        """
+        norm_username = username.strip().lower()
+        if not norm_username or len(norm_username) < 3:
+            raise ValueError("Nome de usuário deve ter ao menos 3 caracteres.")
+        if self._find_user_by_username(norm_username) is not None:
+            raise ValueError("Nome de usuário já está em uso.")
+        self.passwords.validate_policy(
+            password, username=norm_username, extra_forbidden=[full_name, email or ""]
+        )
+        user = User(
+            username=norm_username,
+            full_name=full_name.strip(),
+            email=email.strip().lower() if email else None,
+            password_changed_at=datetime.now(timezone.utc),
+        )
+        pw_hash = self.passwords.hash_password(password)
+        cred = UserCredential(user_id=user.id, password_hash=pw_hash)
+        ident = UserIdentity(
+            user_id=user.id,
+            provider=AuthProviderType.LOCAL,
+            subject=norm_username,
+            email_at_link=user.email,
+            verified=True,
+        )
+        assignments: List[RoleAssignment] = []
+        for role_id in dict.fromkeys(str(r) for r in role_ids):
+            assignment = RoleAssignment(
+                subject_type="user",
+                subject_id=user.id,
+                role_id=role_id,
+                scope_type=ScopeType.SYSTEM,
+                scope_id="system",
+                granted_by=actor_id,
+            )
+            self.pdp.validate_role_assignment(
+                assignment,
+                actor_is_superadmin=actor_is_superadmin,
+                actor_permissions=actor_permissions,
+                target_is_privileged=False,
+            )
+            assignments.append(assignment)
+        if self._backend is not None:
+            from open_notebook.database.state_store import (
+                _prepare_payload,
+                to_record_id,
+            )
+
+            stmts: List[str] = ["BEGIN TRANSACTION;"]
+            params: Dict[str, Any] = {}
+            self.pdp._append_policy_guard(stmts, params, expected_policy_revision)
+            params["user_rid"] = to_record_id("user", user.id)
+            params["user_data"] = _prepare_payload("user", user.model_dump(mode="python"))
+            stmts.append("UPSERT $user_rid CONTENT $user_data;")
+            params["cred_rid"] = to_record_id("user_credential", cred.id)
+            params["cred_data"] = _prepare_payload(
+                "user_credential", cred.model_dump(mode="python")
+            )
+            stmts.append("UPSERT $cred_rid CONTENT $cred_data;")
+            params["ident_rid"] = to_record_id("user_identity", ident.id)
+            params["ident_data"] = _prepare_payload(
+                "user_identity", ident.model_dump(mode="python")
+            )
+            stmts.append("UPSERT $ident_rid CONTENT $ident_data;")
+            self._append_policy_outbox(
+                stmts,
+                params,
+                action="users.create",
+                resource_type="user",
+                resource_id=user.id,
+                actor_id=actor_id,
+                details={"username": user.username},
+            )
+            for idx, assignment in enumerate(assignments):
+                params[f"assign_rid_{idx}"] = to_record_id(
+                    "role_assignment", assignment.id
+                )
+                params[f"assign_data_{idx}"] = _prepare_payload(
+                    "role_assignment", assignment.model_dump(mode="python")
+                )
+                stmts.append(f"UPSERT $assign_rid_{idx} CONTENT $assign_data_{idx};")
+                stmts.append("UPDATE $user_rid SET permission_epoch += 1;")
+                self._append_policy_outbox(
+                    stmts,
+                    params,
+                    action="roles.assign",
+                    resource_type="system",
+                    resource_id="system",
+                    actor_id=actor_id,
+                    details={
+                        "subject": user.id,
+                        "role": assignment.role_id,
+                        "via": "users.create",
+                    },
+                )
+            stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+            self.pdp._execute_policy_transaction("\n".join(stmts), params)
+            return user
+        self.users[user.id] = user
+        self.credentials_by_user[user.id] = cred
+        self.identities[ident.id] = ident
+        self.audit.record(
+            action="users.create",
+            resource_type="user",
+            resource_id=user.id,
+            outcome="success",
+            actor_id=actor_id,
+            details={"username": user.username},
+        )
+        for assignment in assignments:
+            self.pdp.assignments.append(assignment)
+            user.permission_epoch += 1
+            self.audit.record(
+                action="roles.assign",
+                resource_type="system",
+                resource_id="system",
+                outcome="success",
+                actor_id=actor_id,
+                details={
+                    "subject": user.id,
+                    "role": assignment.role_id,
+                    "via": "users.create",
+                },
+            )
+        self.users[user.id] = user
+        return user
+
     def login_local(
         self,
         *,
@@ -1031,10 +1186,10 @@ class AuthService:
                 [
                     "BEGIN TRANSACTION;",
                     "LET $policy_state = (SELECT version FROM system_state:policy);",
-                    'IF (($policy_state[0].version ?? 0) != $expected_revision) '
+                    'IF array::len($policy_state) != 1 OR (($policy_state[0].version ?? -1) != $expected_revision) '
                     '{ THROW "POLICY_REVISION_CONFLICT"; };',
                     "LET $maintenance_state = (SELECT state FROM system_state:maintenance);",
-                    'IF (($maintenance_state[0].state ?? "normal") != "normal") '
+                    'IF array::len($maintenance_state) != 1 OR (($maintenance_state[0].state ?? "missing") != "normal") '
                     '{ THROW "MAINTENANCE_MODE"; };',
                     "UPSERT system_state:policy SET key = 'policy', state = 'normal', "
                     "version = (version ?? 0) + 1, updated_at = time::now();",
@@ -1581,8 +1736,18 @@ class AuthService:
             actor_id=actor_id,
             details=details or {},
         )
+        # Parâmetros únicos por evento: múltiplos eventos na mesma transação (ex.: users.create +
+        # roles.assign ou revoke + update de conta de serviço) não podem sobrescrever uns aos outros.
+        suffix = uuid4().hex[:10]
+        rid_key = f"outbox_rid_{suffix}"
+        data_key = f"outbox_data_{suffix}"
+        outbox_sql = (
+            outbox_sql.replace("$outbox_rid", f"${rid_key}")
+            .replace("$outbox_data", f"${data_key}")
+        )
         stmts.append(outbox_sql)
-        params.update(extra)
+        params[rid_key] = extra["outbox_rid"]
+        params[data_key] = extra["outbox_data"]
 
     def create_service_token(
         self,
@@ -1868,23 +2033,56 @@ class AuthService:
             )
         return updated_svc
 
-    def revoke_api_token(self, token_id: str, *, actor_id: str) -> ApiToken:
+    def revoke_api_token(
+        self,
+        token_id: str,
+        *,
+        actor_id: str,
+        expected_policy_revision: Optional[int] = None,
+    ) -> ApiToken:
         if not self.pdp.is_superadmin(actor_id) and not self.pdp.evaluate(
             actor_id, PermissionCatalog.API_TOKENS_REVOKE
         ).allowed:
             raise PermissionError("Operador não possui permissão para revogar tokens de API.")
-        for t_hash, tok in list(self.api_tokens_by_hash.items()):
+        for tok in list(self.api_tokens_by_hash.values()):
             if tok.id == token_id:
                 revoked_tok = tok.model_copy(update={"revoked": True})
-                self.api_tokens_by_hash[t_hash] = revoked_tok
-                self.audit.record(
-                    action="integrations.api_token.revoke",
-                    resource_type="api_token",
-                    resource_id=tok.id,
-                    outcome="success",
-                    actor_id=actor_id,
-                    details={"service_account_id": tok.service_account_id},
-                )
+                if self._backend is not None:
+                    from open_notebook.database.state_store import (
+                        _prepare_payload,
+                        to_record_id,
+                    )
+
+                    stmts = ["BEGIN TRANSACTION;"]
+                    params: Dict[str, Any] = {
+                        "trid": to_record_id("api_token", revoked_tok.id),
+                        "tdata": _prepare_payload(
+                            "api_token", revoked_tok.model_dump(mode="python")
+                        ),
+                    }
+                    self.pdp._append_policy_guard(stmts, params, expected_policy_revision)
+                    stmts.append("UPSERT $trid CONTENT $tdata;")
+                    self._append_policy_outbox(
+                        stmts,
+                        params,
+                        action="integrations.api_token.revoke",
+                        resource_type="api_token",
+                        resource_id=revoked_tok.id,
+                        actor_id=actor_id,
+                        details={"service_account_id": revoked_tok.service_account_id},
+                    )
+                    stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+                    self.pdp._execute_policy_transaction("\n".join(stmts), params)
+                else:
+                    self.api_tokens_by_hash[tok.token_hash] = revoked_tok
+                    self.audit.record(
+                        action="integrations.api_token.revoke",
+                        resource_type="api_token",
+                        resource_id=tok.id,
+                        outcome="success",
+                        actor_id=actor_id,
+                        details={"service_account_id": tok.service_account_id},
+                    )
                 return revoked_tok
         raise KeyError("Token de API não encontrado.")
 
@@ -1965,6 +2163,27 @@ class AuthService:
             raise AuthenticationFailure("Conta de serviço desativada.")
         if not verify_token_hash(raw_token, tok.token_hash, pepper=self.session_pepper):
             raise AuthenticationFailure("Token inválido.")
-        tok.last_used_at = datetime.now(timezone.utc)
+        now = datetime.now(timezone.utc)
+        if self._backend is not None:
+            from open_notebook.database.state_store import to_record_id
+
+            # Atualização parcial atômica: nunca regrava escopos/revoked a partir de leitura antiga
+            # (evita lost update concorrente com update/revoke do token ou da conta de serviço).
+            updated_rows = self._backend.query(
+                "UPDATE $rid SET last_used_at = $now WHERE revoked = false RETURN AFTER;",
+                {"rid": to_record_id("api_token", tok.id), "now": now},
+            )
+            if not updated_rows:
+                raise AuthenticationFailure("Token de API inválido ou revogado.")
+            fresh_tok = self.api_tokens_by_hash.get(t_hash)
+            if not fresh_tok or fresh_tok.revoked:
+                raise AuthenticationFailure("Token de API inválido ou revogado.")
+            if fresh_tok.expires_at and now >= fresh_tok.expires_at:
+                raise AuthenticationFailure("Token de API expirado.")
+            fresh_svc = self.service_accounts.get(fresh_tok.service_account_id)
+            if not fresh_svc or not fresh_svc.active:
+                raise AuthenticationFailure("Conta de serviço desativada.")
+            return fresh_svc, fresh_tok
+        tok.last_used_at = now
         self.api_tokens_by_hash[t_hash] = tok
         return svc, tok

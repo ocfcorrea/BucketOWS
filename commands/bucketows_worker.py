@@ -126,6 +126,32 @@ class BucketOWSWorker:
         if self.backend is None:
             raise RuntimeError("SURREAL_URL obrigatório para iniciar bucketows-worker.")
         self.worker_id = f"worker:{socket.gethostname()}:{os.getpid()}"
+        # Validações de configuração antes de qualquer escrita/DB (preserva fail-fast).
+        self.lease_seconds = max(30, int(os.environ.get("WORKER_LEASE_SECONDS", "300")))
+        self.heartbeat_interval_seconds = max(
+            1.0,
+            float(os.environ.get("WORKER_HEARTBEAT_INTERVAL_SECONDS", str(min(60.0, self.lease_seconds / 3.0)))),
+        )
+        if self.heartbeat_interval_seconds >= self.lease_seconds:
+            raise ValueError(
+                f"WORKER_HEARTBEAT_INTERVAL_SECONDS ({self.heartbeat_interval_seconds}s) "
+                f"deve ser estritamente menor que WORKER_LEASE_SECONDS ({self.lease_seconds}s)."
+            )
+        self.healthcheck_file = Path(
+            os.environ.get("WORKER_HEARTBEAT_FILE", "/tmp/bucketows-worker.heartbeat")
+        )
+        from open_notebook.database.maintenance import (
+            assert_schema_compatible_for_startup,
+        )
+
+        # Guarda de schema/manutenção ANTES de construir o PDP (que pode persistir sementeira
+        # ou migração de papéis nativos em transação guardada).
+        compat_info = assert_schema_compatible_for_startup(self.backend, environment=os.environ.get("APP_ENV"))
+        if not compat_info["compatibility"]["mutations_allowed"]:
+            raise RuntimeError(
+                "bucketows-worker bloqueado: sistema em manutenção/migração ou schema incompatível "
+                f"({compat_info['compatibility'].get('readiness_reason')})."
+            )
         self.audit = AuditLogger(backend=self.backend)
         self.pdp = PolicyDecisionPoint(backend=self.backend)
         raw_writable = os.environ.get("BUCKETOWS_STORAGE_WRITABLE_AREAS", "").strip()
@@ -171,29 +197,6 @@ class BucketOWSWorker:
         self.require_embeddings = (
             os.environ.get("REQUIRE_EMBEDDINGS", "false").strip().lower() == "true"
         )
-        self.lease_seconds = max(30, int(os.environ.get("WORKER_LEASE_SECONDS", "300")))
-        self.heartbeat_interval_seconds = max(
-            1.0,
-            float(os.environ.get("WORKER_HEARTBEAT_INTERVAL_SECONDS", str(min(60.0, self.lease_seconds / 3.0)))),
-        )
-        if self.heartbeat_interval_seconds >= self.lease_seconds:
-            raise ValueError(
-                f"WORKER_HEARTBEAT_INTERVAL_SECONDS ({self.heartbeat_interval_seconds}s) "
-                f"deve ser estritamente menor que WORKER_LEASE_SECONDS ({self.lease_seconds}s)."
-            )
-        self.healthcheck_file = Path(
-            os.environ.get("WORKER_HEARTBEAT_FILE", "/tmp/bucketows-worker.heartbeat")
-        )
-        from open_notebook.database.maintenance import (
-            assert_schema_compatible_for_startup,
-        )
-
-        compat_info = assert_schema_compatible_for_startup(self.backend, environment=os.environ.get("APP_ENV"))
-        if not compat_info["compatibility"]["mutations_allowed"]:
-            raise RuntimeError(
-                "bucketows-worker bloqueado: sistema em manutenção/migração ou schema incompatível "
-                f"({compat_info['compatibility'].get('readiness_reason')})."
-            )
 
     def _touch_healthcheck(self) -> None:
         try:

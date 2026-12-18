@@ -292,15 +292,29 @@ class PolicyDecisionPoint:
             table="role", model_cls=Role, backend=backend
         )
         defaults = build_default_roles()
+        pending_role_updates: List[Role] = []
         for r_id, role in defaults.items():
             existing = self.roles.get(r_id)
             if existing is None:
-                self.roles[r_id] = role
+                if backend is None:
+                    self.roles[r_id] = role
+                else:
+                    pending_role_updates.append(role)
                 continue
             # Migração idempotente e versionada dos papéis nativos já persistidos:
             # garante que recebam permissões previstas no catálogo oficial (ex.: api.tokens.read)
             # sem tocar em papéis personalizados.
-            self._migrate_native_role(existing, role)
+            migrated = self._migrate_native_role(existing, role)
+            if migrated is None:
+                continue
+            if backend is None:
+                self.roles[r_id] = migrated
+            else:
+                pending_role_updates.append(migrated)
+        if backend is not None and pending_role_updates:
+            # Sementeira/migração de papéis nativos altera decisões de autorização: persiste na
+            # MESMA transação com guarda de manutenção + bump de revisão de política/epoch.
+            self._persist_role_bootstrap_or_migration(pending_role_updates)
         self.assignments = PersistentModelList(
             table="role_assignment", model_cls=RoleAssignment, backend=backend
         )
@@ -315,16 +329,70 @@ class PolicyDecisionPoint:
         self._resource_resolver: Optional[Callable[[ScopeType, str], Optional[ResourceNode]]] = None
         self.system_restrictions: Set[str] = set()
 
-    def _migrate_native_role(self, existing: Role, canonical: Role) -> None:
-        """Adiciona permissões canônicas ausentes em papel nativo persistido (versionado)."""
+    def _migrate_native_role(self, existing: Role, canonical: Role) -> Optional[Role]:
+        """Calcula migração idempotente de papel nativo (sem escrever fora de transação)."""
         if not existing.is_system_role:
-            return
+            return None
         missing = set(canonical.permissions) - set(existing.permissions)
         if not missing:
+            return None
+        updated = existing.model_copy(deep=True)
+        updated.permissions = set(existing.permissions) | missing
+        updated.version = int(existing.version) + 1
+        return updated
+
+    def _persist_role_bootstrap_or_migration(self, roles: Sequence[Role]) -> None:
+        """Persiste sementeira/migração de papéis nativos sob guarda transacional de política."""
+        if self._backend is None:
             return
-        existing.permissions = set(existing.permissions) | missing
-        existing.version = int(existing.version) + 1
-        self.roles[existing.id] = existing
+        from open_notebook.database.state_store import _prepare_payload, to_record_id
+
+        stmts: List[str] = ["BEGIN TRANSACTION;"]
+        params: Dict[str, Any] = {}
+        self._append_role_bootstrap_guard(stmts)
+        for idx, role in enumerate(roles):
+            rid_key = f"rid_{idx}"
+            data_key = f"data_{idx}"
+            params[rid_key] = to_record_id("role", role.id)
+            params[data_key] = _prepare_payload("role", role.model_dump(mode="python"))
+            stmts.append(f"UPSERT ${rid_key} CONTENT ${data_key};")
+        stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+        self._execute_policy_transaction("\n".join(stmts), params)
+
+    def _append_role_bootstrap_guard(self, stmts: List[str]) -> None:
+        """Guarda transacional para sementeira/migração de papéis nativos no startup.
+
+        Diferentemente das mutações administrativas, a compatibilização de papéis nativos
+        precisa poder ocorrer durante uma janela de manutenção controlada (draining/maintenance)
+        para que a nova imagem suba read-only e possa ser validada antes de `leave`; estados
+        `migrating`/`recovery_required` e controles ausentes continuam bloqueados (fail-closed).
+        A revisão de política e o permission_epoch são incrementados na mesma transação.
+        """
+        stmts.append("LET $policy_state = (SELECT version FROM system_state:policy);")
+        stmts.append(
+            'IF array::len($policy_state) != 1 '
+            '{ THROW "POLICY_STATE_INVALID"; };'
+        )
+        stmts.append("LET $maintenance_state = (SELECT state FROM system_state:maintenance);")
+        stmts.append(
+            'IF array::len($maintenance_state) != 1 '
+            '{ THROW "MAINTENANCE_MODE"; };'
+        )
+        stmts.append(
+            'LET $maint_state = ($maintenance_state[0].state ?? "missing");'
+        )
+        stmts.append(
+            'IF $maint_state != "normal" AND $maint_state != "draining" AND $maint_state != "maintenance" '
+            '{ THROW "MAINTENANCE_MODE"; };'
+        )
+        stmts.append(
+            "UPSERT system_state:policy SET key = 'policy', state = 'normal', "
+            "version = (version ?? 0) + 1, updated_at = time::now();"
+        )
+        stmts.append(
+            "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
+            "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();"
+        )
 
     def set_service_account_lookup(
         self, accounts: MutableMapping[str, ServiceAccount]
@@ -369,23 +437,26 @@ class PolicyDecisionPoint:
 
         Compara pelo conjunto canônico de IDs ativos (normalizados como ``user:<id>``) para
         cobrir também IDs numéricos escapados pelo SDK/SurrealDB sem depender do tipo do
-        identificador na consulta pontual.
+        identificador na consulta pontual. Em erro de leitura do lookup com backend presente,
+        falha fechado (não presuma usuário ativo).
         """
         if self._users_lookup is None:
             return True
         active = self._active_user_ids()
-        if active is None:
-            return True
-        return user_id in active
+        return active is not None and user_id in active
 
     def _active_user_ids(self) -> Optional[Set[str]]:
-        """Carrega uma única vez os IDs de usuários ativos (None quando não há lookup)."""
+        """Carrega uma única vez os IDs de usuários ativos (None apenas sem lookup).
+
+        Se o lookup existir mas falhar na leitura, retorna conjunto vazio (fail-closed) em vez
+        de None para não tratar contas bloqueadas/inexistentes como ativas.
+        """
         if self._users_lookup is None:
             return None
         try:
             users = self._users_lookup.values()
         except Exception:
-            return None
+            return set()
         active: Set[str] = set()
         for user in users:
             status = getattr(user, "status", None)
@@ -454,21 +525,30 @@ class PolicyDecisionPoint:
         expected_policy_revision: Optional[int],
     ) -> None:
         """Inclui na transação a checagem de revisão de política e de manutenção + bump."""
+        stmts.append("LET $policy_state = (SELECT version FROM system_state:policy);")
         if expected_policy_revision is not None:
-            stmts.append("LET $policy_state = (SELECT version FROM system_state:policy);")
             stmts.append(
-                'IF (($policy_state[0].version ?? 0) != $expected_policy_revision) '
+                'IF array::len($policy_state) != 1 OR (($policy_state[0].version ?? -1) != $expected_policy_revision) '
                 '{ THROW "POLICY_REVISION_CONFLICT"; };'
             )
             params["expected_policy_revision"] = int(expected_policy_revision)
+        else:
+            stmts.append(
+                'IF array::len($policy_state) != 1 '
+                '{ THROW "POLICY_STATE_INVALID"; };'
+            )
         stmts.append("LET $maintenance_state = (SELECT state FROM system_state:maintenance);")
         stmts.append(
-            'IF (($maintenance_state[0].state ?? "normal") != "normal") '
+            'IF array::len($maintenance_state) != 1 OR (($maintenance_state[0].state ?? "missing") != "normal") '
             '{ THROW "MAINTENANCE_MODE"; };'
         )
         stmts.append(
             "UPSERT system_state:policy SET key = 'policy', state = 'normal', "
             "version = (version ?? 0) + 1, updated_at = time::now();"
+        )
+        stmts.append(
+            "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
+            "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();"
         )
 
     def _execute_policy_transaction(
@@ -486,6 +566,10 @@ class PolicyDecisionPoint:
             if exc.has_marker("MAINTENANCE_MODE"):
                 raise MaintenanceModeError(
                     "Sistema em manutenção/migração: mutações administrativas bloqueadas."
+                ) from exc
+            if exc.has_marker("POLICY_STATE_INVALID"):
+                raise MaintenanceModeError(
+                    "Estado persistente de política ausente ou inválido: mutações bloqueadas (fail-closed)."
                 ) from exc
             raise
 
@@ -602,17 +686,15 @@ class PolicyDecisionPoint:
         self._execute_policy_transaction("\n".join(stmts), params)
         return clone
 
-    def assign_role(
+    def validate_role_assignment(
         self,
         assignment: RoleAssignment,
         *,
         actor_is_superadmin: bool = False,
         actor_permissions: Optional[Set[str]] = None,
-        actor_id: Optional[str] = None,
         target_is_privileged: bool = False,
-        expected_policy_revision: Optional[int] = None,
-        audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
-    ) -> RoleAssignment:
+    ) -> Role:
+        """Valida regras de domínio de atribuição de papel sem persistir (reutilizável em transações)."""
         role = self.roles.get(assignment.role_id)
         if not role or not role.active:
             raise ValueError(f"Papel inválido ou inativo: {assignment.role_id}")
@@ -644,6 +726,25 @@ class PolicyDecisionPoint:
                 raise PermissionError(
                     "Somente Superadministrador pode delegar leitura emergencial."
                 )
+        return role
+
+    def assign_role(
+        self,
+        assignment: RoleAssignment,
+        *,
+        actor_is_superadmin: bool = False,
+        actor_permissions: Optional[Set[str]] = None,
+        actor_id: Optional[str] = None,
+        target_is_privileged: bool = False,
+        expected_policy_revision: Optional[int] = None,
+        audit_outbox: Optional[Tuple[str, Dict[str, Any]]] = None,
+    ) -> RoleAssignment:
+        self.validate_role_assignment(
+            assignment,
+            actor_is_superadmin=actor_is_superadmin,
+            actor_permissions=actor_permissions,
+            target_is_privileged=target_is_privileged,
+        )
         if self._backend is None:
             self.assignments.append(assignment)
             return assignment
@@ -804,8 +905,6 @@ class PolicyDecisionPoint:
                 [
                     "LET $removed = (DELETE $rid RETURN BEFORE);",
                     'IF array::len($removed) != 1 { THROW "ASSIGNMENT_NOT_FOUND"; };',
-                    "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
-                    "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
                 ]
             )
             if target.subject_type == "user":
@@ -879,8 +978,6 @@ class PolicyDecisionPoint:
                 [
                     "LET $removed = (DELETE $rid RETURN BEFORE);",
                     'IF array::len($removed) != 1 { THROW "RULE_NOT_FOUND"; };',
-                    "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
-                    "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();",
                 ]
             )
             if audit_outbox is not None:
@@ -1232,10 +1329,6 @@ class PolicyDecisionPoint:
             stmts.append("LET $removed_group = (DELETE $gid RETURN BEFORE);")
             stmts.append('IF array::len($removed_group) != 1 { THROW "GROUP_NOT_FOUND"; };')
             stmts.append(
-                "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
-                "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();"
-            )
-            stmts.append(
                 "LET $has_links = (array::len($removed_assignments) + array::len($removed_rules)) > 0;"
             )
             for idx, uid in enumerate(epoch_users):
@@ -1338,10 +1431,6 @@ class PolicyDecisionPoint:
             "subject_type = 'group' AND subject_id = $gid_text))) > 0;"
         )
         stmts.append("UPSERT $gid CONTENT $data;")
-        stmts.append(
-            "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', "
-            "int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();"
-        )
         for idx, uid in enumerate(epoch_users):
             params[f"uid_{idx}"] = to_record_id("user", uid)
             stmts.append(

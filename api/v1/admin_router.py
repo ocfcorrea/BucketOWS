@@ -185,37 +185,52 @@ async def create_user(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.USERS_CREATE)
-    try:
-        user = rt.auth.create_user(
-            username=payload.username,
-            full_name=payload.full_name,
-            password=payload.password,
-            email=payload.email,
-            actor_id=actor.actor_id,
-        )
-    except (PasswordPolicyError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    actor_is_super = rt.pdp.is_superadmin(actor.actor_id)
-    actor_perms = rt.pdp.get_system_permissions(actor.actor_id)
-    for role_id in payload.role_ids:
+    if payload.role_ids:
+        require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+    created_user: Any = None
+    for attempt in range(MAX_POLICY_REAUTH_ATTEMPTS):
+        require_permission(rt, actor, PermissionCatalog.USERS_CREATE)
+        if payload.role_ids:
+            require_permission(rt, actor, PermissionCatalog.ROLES_ASSIGN)
+        expected_revision = rt.pdp.current_policy_revision()
+        actor_is_super = rt.pdp.is_superadmin(actor.actor_id)
+        actor_perms = rt.pdp.get_system_permissions(actor.actor_id)
         try:
-            rt.pdp.assign_role(
-                RoleAssignment(
-                    subject_type="user",
-                    subject_id=user.id,
-                    role_id=role_id,
-                    scope_type=ScopeType.SYSTEM,
-                    scope_id="system",
-                    granted_by=actor.actor_id,
-                ),
+            created_user = rt.auth.create_user_with_roles(
+                username=payload.username,
+                full_name=payload.full_name,
+                password=payload.password,
+                email=payload.email,
+                actor_id=actor.actor_id,
+                role_ids=payload.role_ids,
                 actor_is_superadmin=actor_is_super,
                 actor_permissions=actor_perms,
+                expected_policy_revision=expected_revision,
             )
-        except (PermissionError, ValueError) as exc:
+            break
+        except MaintenanceModeError as exc:
+            raise _maintenance_http_error(exc) from exc
+        except PolicyRevisionConflictError as exc:
+            if attempt + 1 >= MAX_POLICY_REAUTH_ATTEMPTS:
+                raise _policy_conflict_http_error(exc) from exc
+            continue
+        except (PasswordPolicyError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
-
-    return {"id": user.id, "username": user.username, "status": user.status.value}
+    if created_user is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Conflito concorrente ao criar usuário; reavalie e tente novamente.",
+        )
+    rt.audit.drain_outbox()
+    if payload.role_ids:
+        rt.rag.invalidate_cache(bump_epoch=False)
+    return {
+        "id": created_user.id,
+        "username": created_user.username,
+        "status": created_user.status.value,
+    }
 
 
 @router.patch("/users/{user_id}/status")
@@ -433,7 +448,7 @@ async def assign_role(
                 raise _maintenance_http_error(exc) from exc
         else:  # pragma: no cover
             raise HTTPException(status_code=409, detail="Conflito concorrente ao atribuir papel.")
-        rt.rag.invalidate_cache(bump_epoch=True)
+        rt.rag.invalidate_cache(bump_epoch=False)
         rt.audit.drain_outbox()
         if not rt.audit.is_persistent:
             rt.audit.record(**outbox_kwargs)
@@ -503,7 +518,7 @@ async def add_permission_rule(
                 raise _maintenance_http_error(exc) from exc
         else:  # pragma: no cover
             raise HTTPException(status_code=409, detail="Conflito concorrente ao criar regra.")
-        rt.rag.invalidate_cache(bump_epoch=True)
+        rt.rag.invalidate_cache(bump_epoch=False)
         rt.audit.drain_outbox()
         if not rt.audit.is_persistent:
             rt.audit.record(**outbox_kwargs)
@@ -597,7 +612,7 @@ async def revoke_role_assignment(
                 raise _maintenance_http_error(exc) from exc
         else:  # pragma: no cover
             raise HTTPException(status_code=409, detail="Conflito concorrente ao revogar atribuição.")
-        rt.rag.invalidate_cache(bump_epoch=True)
+        rt.rag.invalidate_cache(bump_epoch=False)
     except GroupConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except KeyError as exc:
@@ -679,7 +694,7 @@ async def delete_permission_rule(
                 raise _maintenance_http_error(exc) from exc
         else:  # pragma: no cover
             raise HTTPException(status_code=409, detail="Conflito concorrente ao remover regra.")
-        rt.rag.invalidate_cache(bump_epoch=True)
+        rt.rag.invalidate_cache(bump_epoch=False)
     except GroupConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except KeyError as exc:
@@ -868,7 +883,7 @@ async def create_group(
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         rt.audit.record(**outbox_kwargs)
-    rt.rag.invalidate_cache(bump_epoch=True)
+    rt.rag.invalidate_cache(bump_epoch=False)
     return grp.model_dump(mode="json")
 
 
@@ -988,7 +1003,7 @@ async def update_group(
     if updated is None:
         raise HTTPException(status_code=409, detail="Conflito concorrente ao atualizar o grupo.")
     if had_authz_effect_after and (added_members or removed_members):
-        rt.rag.invalidate_cache(bump_epoch=True)
+        rt.rag.invalidate_cache(bump_epoch=False)
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         rt.audit.record(**outbox_kwargs)
@@ -1072,7 +1087,7 @@ async def delete_group(
     if result is None:
         raise HTTPException(status_code=409, detail="Conflito concorrente ao excluir o grupo.")
     if result.removed_assignments or result.removed_rules:
-        rt.rag.invalidate_cache(bump_epoch=True)
+        rt.rag.invalidate_cache(bump_epoch=False)
     rt.audit.drain_outbox()
     if not rt.audit.is_persistent:
         # Em memória, enriquece os detalhes com contagens/ids reais da remoção.
@@ -1608,6 +1623,7 @@ async def create_service_token(
             detail="Política alterada durante a criação do token; reavalie e tente novamente.",
         )
     svc, raw_tok, tok = created
+    rt.audit.drain_outbox()
     return {
         "service_account_id": svc.id,
         "token_id": tok.id,
@@ -1664,7 +1680,8 @@ async def update_service_account(
             status_code=409,
             detail="Política alterada durante a atualização da conta de serviço; reavalie e tente novamente.",
         )
-    rt.rag.invalidate_cache(bump_epoch=True)
+    rt.audit.drain_outbox()
+    rt.rag.invalidate_cache(bump_epoch=False)
     return updated_svc.model_dump(mode="json")
 
 
@@ -1700,7 +1717,8 @@ async def revoke_service_account(
             status_code=409,
             detail="Política alterada durante a revogação da conta de serviço; reavalie e tente novamente.",
         )
-    rt.rag.invalidate_cache(bump_epoch=True)
+    rt.audit.drain_outbox()
+    rt.rag.invalidate_cache(bump_epoch=False)
     return {"service_account_id": service_account_id, "revoked_tokens": revoked}
 
 

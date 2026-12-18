@@ -419,6 +419,126 @@ def test_rg_p04_07_superadmin_canonical_direct_group_status_and_numeric_ids():
     )
 
 
+def test_rg_p04_07_lookup_failure_is_fail_closed_for_superadmin_checks():
+    class FailingLookup(dict):
+        def values(self):
+            raise RuntimeError("lookup indisponível")
+
+    pdp = PolicyDecisionPoint(backend=None)
+    pdp.set_user_lookup(FailingLookup())
+    pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id="user:failclosed",
+            role_id="role:superadmin",
+            scope_type=ScopeType.SYSTEM,
+            scope_id="system",
+            granted_by="user:failclosed",
+        ),
+        actor_is_superadmin=True,
+    )
+    assert pdp.is_superadmin("user:failclosed") is False
+    assert pdp.active_superadmin_user_ids() == set()
+
+
+def test_rg_p04_01_policy_guard_sql_is_fail_closed_and_outbox_params_unique():
+    import inspect
+
+    from open_notebook.auth.service import AuthService
+
+    guard_src = inspect.getsource(PolicyDecisionPoint._append_policy_guard)
+    assert "array::len($policy_state) != 1" in guard_src
+    assert "array::len($maintenance_state) != 1" in guard_src
+    assert '"?? \\"normal\\""' not in guard_src
+    stmts: list[str] = []
+    params: Dict[str, Any] = {}
+    AuthService._append_policy_outbox(
+        stmts, params, action="users.create", resource_type="user", resource_id="user:1", actor_id="user:a"
+    )
+    AuthService._append_policy_outbox(
+        stmts, params, action="roles.assign", resource_type="system", resource_id="system", actor_id="user:a"
+    )
+    assert len(stmts) == 2 and stmts[0] != stmts[1]
+    assert len([k for k in params if k.startswith("outbox_rid_")]) == 2
+    assert len([k for k in params if k.startswith("outbox_data_")]) == 2
+
+
+def test_rg_p04_01_create_user_requires_roles_assign_and_is_atomic(tmp_path: Path, monkeypatch):
+    rt = _runtime(tmp_path, monkeypatch)
+    sup = rt.auth.bootstrap_superadmin(
+        username="cu.sup", full_name="CU Sup", password="FraseCriacaoSuperSegura2026!"
+    )
+    op = rt.auth.create_user(
+        username="cu.op",
+        full_name="CU Op",
+        password="FraseCriacaoOperador2026!",
+        actor_id=sup.id,
+    )
+    rt.pdp.add_role(
+        Role(
+            id="role:only_users_create",
+            name="Criador sem atribuir",
+            description="",
+            permissions={PermissionCatalog.USERS_CREATE},
+            applicable_scopes={ScopeType.SYSTEM},
+        )
+    )
+    rt.pdp.assign_role(
+        RoleAssignment(
+            subject_type="user",
+            subject_id=op.id,
+            role_id="role:only_users_create",
+            scope_type=ScopeType.SYSTEM,
+            scope_id="system",
+            granted_by=sup.id,
+        ),
+        actor_is_superadmin=True,
+    )
+    op_client = TestClient(create_bucketows_app(runtime=rt))
+    headers = _login(op_client, "cu.op", "FraseCriacaoOperador2026!")
+
+    forbidden_name = "cu.semrole"
+    denied = op_client.post(
+        "/api/v1/admin/users",
+        json={
+            "username": forbidden_name,
+            "full_name": "Sem Papel",
+            "password": "FraseCriacaoUsuario2026!",
+            "role_ids": ["role:reader"],
+        },
+        headers=headers,
+    )
+    assert denied.status_code == 403
+    assert not any(u.username == forbidden_name for u in rt.auth.users.values())
+
+    ok = op_client.post(
+        "/api/v1/admin/users",
+        json={
+            "username": "cu.sempapeis",
+            "full_name": "Sem Papeis",
+            "password": "FraseCriacaoUsuario2026!",
+            "role_ids": [],
+        },
+        headers=headers,
+    )
+    assert ok.status_code == 201, ok.text
+
+    sup_client = TestClient(create_bucketows_app(runtime=rt))
+    sup_headers = _login(sup_client, "cu.sup", "FraseCriacaoSuperSegura2026!")
+    invalid = sup_client.post(
+        "/api/v1/admin/users",
+        json={
+            "username": "cu.invalido",
+            "full_name": "Papel Invalido",
+            "password": "FraseCriacaoUsuario2026!",
+            "role_ids": ["role:nao_existe"],
+        },
+        headers=sup_headers,
+    )
+    assert invalid.status_code in (400, 403, 409)
+    assert not any(u.username == "cu.invalido" for u in rt.auth.users.values())
+
+
 def test_rg_p04_08_reconciler_background_stop_cooperative_and_no_thread_cancel():
     events: List[str] = []
 
