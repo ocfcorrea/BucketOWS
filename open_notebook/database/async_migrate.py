@@ -80,6 +80,8 @@ LET $m = array::len((SELECT id FROM system_state:maintenance));
 IF $m == 0 { CREATE system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = 0, version = 0, updated_at = time::now(); };
 LET $g = array::len((SELECT id FROM system_state:migration));
 IF $g == 0 { CREATE system_state:migration SET key = 'migration', state = 'idle', schema_version = 0, version = 0, updated_at = time::now(); };
+LET $r = array::len((SELECT id FROM system_state:runtime));
+IF $r == 0 { CREATE system_state:runtime SET key = 'runtime', state = 'normal', operation_revision = 0, restore_epoch = 1, version = 0, created_at = time::now(), updated_at = time::now(); };
 """
 
 _VERIFY_37_TABLES: Dict[str, Tuple[str, ...]] = {
@@ -141,6 +143,11 @@ _VERIFY_39_TABLES: Dict[str, Tuple[str, ...]] = {
     ),
     "egress_policy": (
         "config_version",
+    ),
+    "restore_execution": (
+        "restore_epoch",
+        "previous_restore_epoch",
+        "maintenance_state",
     ),
     "processing_job": (
         "operation_revision",
@@ -297,7 +304,7 @@ async def _verify_schema(connection: Any, version: int) -> bool:
                     return False
             states = await _query_rows(connection, "SELECT * FROM system_state;")
             by_key = {str(row.get("key")): row for row in states}
-            if not {"policy", "maintenance", "migration"} <= set(by_key):
+            if not {"policy", "maintenance", "migration", "runtime"} <= set(by_key):
                 return False
             if str(by_key["maintenance"].get("state") or "") not in (
                 "normal",
@@ -324,6 +331,14 @@ def _owner_tag() -> str:
     return raw if re.fullmatch(r"[A-Za-z0-9:_.-]+", raw) else "migrator"
 
 
+_RUNTIME_AUTHORITY_BUMP_SQL = (
+    "UPSERT system_state:runtime SET key = 'runtime', "
+    "operation_revision = (operation_revision ?? 0) + 1, "
+    "restore_epoch = (restore_epoch ?? 1), version = (version ?? 0) + 1, "
+    "updated_at = time::now();"
+)
+
+
 def _premark_sql(version: int, expected_current: int, owner: str) -> str:
     return f"""
 BEGIN TRANSACTION;
@@ -332,6 +347,7 @@ IF (($current_version[0] ?? 0) != {expected_current}) {{ THROW "MIGRATION_VERSIO
 UPSERT system_state:migration SET key = 'migration', state = 'migrating', target_version = {version}, from_version = {expected_current}, schema_version = {expected_current}, started_at = time::now(), updated_at = time::now(), last_error = NONE, owner = $owner, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'migrating', schema_version = {expected_current}, details = {{ reason: 'migration', target_version: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'prepared' }};
 """
@@ -352,6 +368,7 @@ UPSERT _sbl_migrations:{version} SET version = {version}, applied_at = time::now
 UPSERT system_state:migration SET key = 'migration', state = 'validating', target_version = {version}, from_version = {expected_current}, schema_version = {version}, updated_at = time::now(), last_error = NONE, owner = $owner, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'migrating', schema_version = {version}, details = {{ reason: 'migration', last_migration: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'applied', version: {version}, state: 'validating' }};
 """
@@ -367,6 +384,7 @@ BEGIN TRANSACTION;
 UPSERT system_state:migration SET key = 'migration', state = 'completed', target_version = {version}, schema_version = {version}, finished_at = time::now(), updated_at = time::now(), last_error = NONE, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = {version}, details = {{ reason: 'normal', repaired: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'repaired', version: {version} }};
 """
@@ -378,6 +396,7 @@ BEGIN TRANSACTION;
 UPSERT system_state:migration SET key = 'migration', state = 'completed', schema_version = {version}, updated_at = time::now(), last_error = NONE, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = {version}, details = {{ reason: 'normal' }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'normal' }};
 """
@@ -389,6 +408,7 @@ BEGIN TRANSACTION;
 UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', target_version = {target_version}, from_version = {expected_current}, schema_version = {expected_current}, updated_at = time::now(), last_error = $error, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'recovery_required', schema_version = {expected_current}, details = {{ reason: 'migration_failed', target_version: {target_version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'recovery_required' }};
 """
@@ -773,6 +793,7 @@ IF (($current_version[0] ?? 0) != {version}) {{ THROW "MIGRATION_VERSION_CONFLIC
 UPSERT system_state:migration SET key = 'migration', state = 'completed', target_version = {version}, from_version = {version - 1}, schema_version = {version}, finished_at = time::now(), updated_at = time::now(), last_error = NONE, owner = $owner, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = {version}, details = {{ reason: 'normal', last_migration: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'finalized', version: {version} }};
 """

@@ -17,6 +17,8 @@ from pydantic import BaseModel, Field
 from open_notebook.database.state_store import (
     PersistentModelMap,
     SurrealBackend,
+    SurrealTransactionError,
+    _prepare_payload,
     to_record_id,
     validate_single_record,
 )
@@ -52,6 +54,9 @@ class ProcessingJob(BaseModel):
     payload: Dict[str, Any] = Field(default_factory=dict)
     result: Optional[Dict[str, Any]] = None
     error_message: Optional[str] = None
+    operation_revision: int = 0
+    restore_epoch: int = 1
+    pause_reason: Optional[str] = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -62,6 +67,14 @@ class GpuLeaseLostError(RuntimeError):
 
 class JobOwnershipError(RuntimeError):
     """Worker perdeu titularidade, claim_token ou fencing_token da tarefa."""
+
+
+class JobAdmissionBlockedError(RuntimeError):
+    """Admissão de novo job bloqueada por manutenção/draining/quiesce/authority."""
+
+
+class QueueAuthorityUnavailableError(RuntimeError):
+    """Estado operacional de autoridade ausente/inválido (fail-closed)."""
 
 
 class GPUConcurrencyController:
@@ -186,6 +199,43 @@ class ProcessingQueue:
         )
         self.idempotency_index: Dict[str, str] = {}
 
+    @staticmethod
+    def _now_iso(now: Optional[datetime] = None) -> str:
+        return (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%S.%f+00:00"
+        )
+
+    @staticmethod
+    def _authority_gate_sql(job_expr: str) -> str:
+        """Fragmento SQL transacional de autoridade operacional (normal|draining-finish)."""
+        return f"""
+LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+LET $mt = (SELECT state, details FROM system_state:maintenance LIMIT 1);
+LET $schema_v = ((SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1)[0] ?? 0);
+IF array::len($rt) != 1 OR array::len($mt) != 1 {{ THROW "QUEUE_AUTHORITY_UNAVAILABLE"; }};
+IF (({job_expr}.restore_epoch ?? 1) != ($rt[0].restore_epoch ?? 1)) {{ THROW "JOB_RESTORE_EPOCH_MISMATCH"; }};
+LET $maint_ok = IF ($mt[0].state ?? 'unknown') == 'normal' THEN
+    (($schema_v < 39) OR (({job_expr}.operation_revision ?? 0) == ($rt[0].operation_revision ?? 0)))
+  ELSE IF ($mt[0].state ?? 'unknown') == 'draining' THEN
+    ((($schema_v < 39) OR (({job_expr}.operation_revision ?? 0) < ($rt[0].operation_revision ?? 0)))
+      AND (($mt[0].details.drain_deadline_at ?? '') != '')
+      AND (($mt[0].details.drain_deadline_at ?? '') >= $now_iso))
+  ELSE false END;
+IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
+"""
+
+    def _handle_authority_marker(self, exc: SurrealTransactionError) -> None:
+        if exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE"):
+            raise QueueAuthorityUnavailableError(str(exc)) from exc
+        if exc.has_marker("JOB_RESTORE_EPOCH_MISMATCH"):
+            raise JobOwnershipError(
+                "Job pertence a linha temporal de restore anterior (restore_epoch obsoleto)."
+            ) from exc
+        if exc.has_marker("JOB_OPERATION_AUTHORITY_LOST"):
+            raise JobOwnershipError(
+                "Publicação/alteração rejeitada pela autoridade operacional vigente."
+            ) from exc
+
     def _find_by_idempotency(self, idempotency_key: str) -> Optional[ProcessingJob]:
         if self.backend is not None:
             row = self.backend.find_one("processing_job", "idempotency_key", idempotency_key)
@@ -221,6 +271,67 @@ class ProcessingQueue:
             priority=priority,
             payload=payload or {},
         )
+        if self.backend is not None:
+            rid = to_record_id("processing_job", job.id)
+            data = _prepare_payload("processing_job", job.model_dump(mode="python"))
+            tx_sql = """
+BEGIN TRANSACTION;
+LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "QUEUE_AUTHORITY_UNAVAILABLE"; };
+IF ($mt[0].state ?? 'unknown') != 'normal' { THROW "ADMISSION_BLOCKED_MAINTENANCE"; };
+IF array::len($bl) == 1
+   AND (($bl[0].lock_state ?? 'released') IN ['active', 'pending'])
+   AND ($bl[0].expires_at ?? NONE) != NONE
+   AND $bl[0].expires_at > time::now()
+{ THROW "ADMISSION_BLOCKED_BACKUP"; };
+UPSERT $rid CONTENT $data;
+UPDATE $rid SET
+    operation_revision = ($rt[0].operation_revision ?? 0),
+    restore_epoch = ($rt[0].restore_epoch ?? 1),
+    updated_at = $now;
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($rt[0].restore_epoch ?? 1)};
+"""
+            result: Any = None
+            for attempt in range(6):
+                try:
+                    result = self.backend.run_transaction(
+                        tx_sql, {"rid": rid, "data": data, "now": datetime.now(timezone.utc)}
+                    )
+                    break
+                except SurrealTransactionError as exc:
+                    if exc.has_marker("ADMISSION_BLOCKED_MAINTENANCE"):
+                        raise JobAdmissionBlockedError(
+                            "Admissão de novo job bloqueada: sistema em manutenção/draining."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_BLOCKED_BACKUP"):
+                        raise JobAdmissionBlockedError(
+                            "Admissão de novo job bloqueada: janela de backup/quiesce ativa."
+                        ) from exc
+                    if exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE"):
+                        raise QueueAuthorityUnavailableError(str(exc)) from exc
+                    if attempt < 5 and (
+                        exc.has_marker("read or write conflict")
+                        or exc.has_marker("can be retried")
+                        or exc.has_marker("failed transaction")
+                    ):
+                        time.sleep(0.01 * (attempt + 1))
+                        continue
+                    raise
+            payload_result = result[0] if result and isinstance(result[0], dict) else {}
+            stored = self.jobs.get(job.id)
+            if stored is None:
+                raise QueueAuthorityUnavailableError(
+                    "Job não confirmado após transação de admissão."
+                )
+            if isinstance(payload_result.get("operation_revision"), int):
+                stored.operation_revision = int(payload_result["operation_revision"])
+            if isinstance(payload_result.get("restore_epoch"), int):
+                stored.restore_epoch = int(payload_result["restore_epoch"])
+            return stored
         self.jobs[job.id] = job
         self.idempotency_index[idempotency_key] = job.id
         return job
@@ -239,72 +350,127 @@ class ProcessingQueue:
         if self.backend is not None:
             # Primeiro recupera leases expirados antes de disputar novo job
             self.recover_interrupted_on_startup()
+            runtime_row = self.backend.get_by_id("system_state:runtime", table="system_state")
+            try:
+                current_epoch = int((runtime_row or {}).get("restore_epoch") or 1)
+            except (TypeError, ValueError):
+                current_epoch = -1
             if allowed_types is not None:
                 rows = self.backend.query(
                     """
                     SELECT id, priority, created_at FROM processing_job
                     WHERE status = 'pending' AND job_type IN $types
+                      AND (restore_epoch ?? 1) = $epoch
                     ORDER BY priority ASC, created_at ASC
                     LIMIT 5;
                     """,
-                    {"types": allowed_types},
+                    {"types": allowed_types, "epoch": current_epoch},
                 )
             else:
                 rows = self.backend.query(
                     """
                     SELECT id, priority, created_at FROM processing_job
                     WHERE status = 'pending'
+                      AND (restore_epoch ?? 1) = $epoch
                     ORDER BY priority ASC, created_at ASC
                     LIMIT 5;
-                    """
+                    """,
+                    {"epoch": current_epoch},
                 )
+            claim_sql = """
+BEGIN TRANSACTION;
+LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "CLAIM_STATE_UNAVAILABLE"; };
+IF ($mt[0].state ?? 'unknown') != 'normal' { THROW "CLAIM_BLOCKED_MAINTENANCE"; };
+IF array::len($bl) == 1
+   AND (($bl[0].lock_state ?? 'released') IN ['active', 'pending'])
+   AND ($bl[0].expires_at ?? NONE) != NONE
+   AND $bl[0].expires_at > time::now()
+{ THROW "CLAIM_BLOCKED_BACKUP"; };
+LET $job = (SELECT restore_epoch FROM $rid LIMIT 1);
+IF array::len($job) != 1 OR (($job[0].restore_epoch ?? 1) != ($rt[0].restore_epoch ?? 1)) {
+    THROW "CLAIM_EPOCH_MISMATCH";
+};
+LET $updated = (UPDATE $rid SET
+    status = 'running',
+    worker_id = $wid,
+    claim_token = $ctok,
+    fencing_token = (fencing_token ?? 0) + 1,
+    lease_until = $lease,
+    attempts = (attempts ?? 0) + 1,
+    operation_revision = ($rt[0].operation_revision ?? 0),
+    restore_epoch = ($rt[0].restore_epoch ?? 1),
+    pause_reason = NONE,
+    updated_at = $now
+  WHERE status = 'pending'
+    AND (restore_epoch ?? 1) = ($rt[0].restore_epoch ?? 1)
+  RETURN AFTER);
+IF array::len($updated) != 1 { THROW "JOB_CLAIM_CONFLICT"; };
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN {job: $updated[0]};
+"""
             for row in rows:
                 jid = str(row.get("id", ""))
                 if not jid:
                     continue
-                ctok = uuid4().hex
-                try:
-                    updated = self.backend.query_with_retry(
-                        """
-                        UPDATE $rid SET
-                            status = 'running',
-                            worker_id = $wid,
-                            claim_token = $ctok,
-                            fencing_token += 1,
-                            lease_until = $lease,
-                            attempts += 1,
-                            updated_at = $now
-                        WHERE status = 'pending'
-                        RETURN AFTER;
-                        """,
-                        {
-                            "rid": to_record_id("processing_job", jid),
-                            "wid": worker_id,
-                            "ctok": ctok,
-                            "lease": lease_until,
-                            "now": now,
+                for _attempt in range(4):
+                    ctok = uuid4().hex
+                    try:
+                        tx_result = self.backend.run_transaction(
+                            claim_sql,
+                            {
+                                "rid": to_record_id("processing_job", jid),
+                                "wid": worker_id,
+                                "ctok": ctok,
+                                "lease": lease_until,
+                                "now": now,
+                            },
+                        )
+                    except SurrealTransactionError as exc:
+                        if (
+                            exc.has_marker("CLAIM_BLOCKED_MAINTENANCE")
+                            or exc.has_marker("CLAIM_BLOCKED_BACKUP")
+                            or exc.has_marker("CLAIM_EPOCH_MISMATCH")
+                            or exc.has_marker("CLAIM_STATE_UNAVAILABLE")
+                        ):
+                            return None
+                        if exc.has_marker("JOB_CLAIM_CONFLICT") or exc.has_marker(
+                            "read or write conflict"
+                        ) or exc.has_marker("can be retried"):
+                            continue
+                        return None
+                    payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+                    job_row = payload.get("job")
+                    if not isinstance(job_row, dict):
+                        continue
+                    claimed = validate_single_record(
+                        [job_row],
+                        expected_id=jid if ":" in jid else f"processing_job:{jid}",
+                        required_fields={
+                            "status": "running",
+                            "worker_id": worker_id,
+                            "claim_token": ctok,
                         },
-                        max_retries=6,
                     )
-                except Exception:
-                    continue
-                claimed = validate_single_record(
-                    updated,
-                    expected_id=jid if ":" in jid else f"processing_job:{jid}",
-                    required_fields={"status": "running", "worker_id": worker_id, "claim_token": ctok},
-                )
-                if claimed is None:
-                    continue
-                # Em engines sem abort transacional (memory), confirma titularidade após estabilização mínima
-                if getattr(self.backend, "is_memory_engine", False):
-                    time.sleep(0.012)
-                verified = self.backend.get_by_id(jid, table="processing_job")
-                if (
-                    verified
-                    and verified.get("status") == "running"
-                    and verified.get("worker_id") == worker_id
-                    and verified.get("claim_token") == ctok
-                ):
+                    if claimed is None:
+                        continue
+                    # Em engines sem abort transacional (memory) confirma a titularidade estável
+                    # após a janela mínima: duas disputas não podem retornar o mesmo job.
+                    if getattr(self.backend, "is_memory_engine", False):
+                        time.sleep(0.012)
+                    verified = self.backend.get_by_id(jid, table="processing_job")
+                    if not (
+                        verified
+                        and verified.get("status") == "running"
+                        and verified.get("worker_id") == worker_id
+                        and verified.get("claim_token") == ctok
+                        and int(verified.get("fencing_token") or 0)
+                        == int(claimed.get("fencing_token") or 0)
+                    ):
+                        return None
                     return ProcessingJob.model_validate(verified)
             return None
 
@@ -385,19 +551,34 @@ class ProcessingQueue:
             if fencing_token is not None:
                 where_parts.append("fencing_token = $fence")
                 params["fence"] = int(fencing_token)
-            rows = self.backend.query_with_retry(
-                f"""
-                UPDATE $rid SET lease_until = $lease, updated_at = $now
-                WHERE {' AND '.join(where_parts)}
-                RETURN AFTER;
-                """,
-                params,
+            params["now_iso"] = self._now_iso(now)
+            sql = (
+                "BEGIN TRANSACTION;\n"
+                "LET $jobs = (SELECT operation_revision, restore_epoch, status, worker_id, claim_token, fencing_token FROM $rid LIMIT 1);\n"
+                'IF array::len($jobs) != 1 { THROW "HEARTBEAT_OWNERSHIP_LOST"; };\n'
+                + self._authority_gate_sql("$jobs[0]")
+                + f"""
+LET $updated = (UPDATE $rid SET lease_until = $lease, updated_at = $now
+  WHERE {' AND '.join(where_parts)}
+  RETURN AFTER);
+IF array::len($updated) != 1 {{ THROW "HEARTBEAT_OWNERSHIP_LOST"; }};
+COMMIT TRANSACTION;
+RETURN {{job: $updated[0]}};
+"""
             )
+            try:
+                tx_result = self.backend.run_transaction(sql, params)
+            except SurrealTransactionError:
+                return None
+            payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+            job_row = payload.get("job")
+            if not isinstance(job_row, dict):
+                return None
             expected_id = job_id if ":" in job_id else f"processing_job:{job_id}"
             req: Dict[str, Any] = {"status": "running", "worker_id": worker_id}
             if claim_token is not None:
                 req["claim_token"] = claim_token
-            row = validate_single_record(rows, expected_id=expected_id, required_fields=req)
+            row = validate_single_record([job_row], expected_id=expected_id, required_fields=req)
             return ProcessingJob.model_validate(row) if row else None
         job = self.jobs.get(job_id)
         if (
@@ -430,30 +611,63 @@ class ProcessingQueue:
         )
         if self.backend is not None:
             rid = to_record_id("processing_job", job_id)
-            if worker_id is not None or claim_token is not None or fencing_token is not None:
-                where_parts = [
-                    "status = 'running'",
-                    "(lease_until = NONE OR lease_until > time::now())",
-                ]
-            else:
-                where_parts = ["status IN ['pending', 'running']"]
+            has_ownership = (
+                worker_id is not None or claim_token is not None or fencing_token is not None
+            )
             params: Dict[str, Any] = {
                 "rid": rid,
                 "st": target_status,
                 "res": result or {},
                 "now": now,
+                "now_iso": self._now_iso(now),
             }
-            if worker_id is not None:
-                where_parts.append("worker_id = $wid")
-                params["wid"] = worker_id
-            if claim_token is not None:
-                where_parts.append("claim_token = $ctok")
-                params["ctok"] = claim_token
-            if fencing_token is not None:
-                where_parts.append("fencing_token = $fence")
-                params["fence"] = int(fencing_token)
+            if has_ownership:
+                where_parts = [
+                    "status = 'running'",
+                    "(lease_until = NONE OR lease_until > $now)",
+                ]
+                if worker_id is not None:
+                    where_parts.append("worker_id = $wid")
+                    params["wid"] = worker_id
+                if claim_token is not None:
+                    where_parts.append("claim_token = $ctok")
+                    params["ctok"] = claim_token
+                if fencing_token is not None:
+                    where_parts.append("fencing_token = $fence")
+                    params["fence"] = int(fencing_token)
+                sql = (
+                    "BEGIN TRANSACTION;\n"
+                    "LET $jobs = (SELECT operation_revision, restore_epoch FROM $rid LIMIT 1);\n"
+                    'IF array::len($jobs) != 1 { THROW "JOB_OWNERSHIP_LOST"; };\n'
+                    + self._authority_gate_sql("$jobs[0]")
+                    + f"""
+LET $updated = (UPDATE $rid SET
+    status = $st, progress_pct = 100.0, result = $res,
+    worker_id = NONE, claim_token = NONE, lease_until = NONE, updated_at = $now
+  WHERE {' AND '.join(where_parts)}
+  RETURN AFTER);
+IF array::len($updated) != 1 {{ THROW "JOB_OWNERSHIP_LOST"; }};
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN {{job: $updated[0]}};
+"""
+                )
+                try:
+                    tx_result = self.backend.run_transaction(sql, params)
+                except SurrealTransactionError as exc:
+                    self._handle_authority_marker(exc)
+                    raise JobOwnershipError(
+                        f"Conflito ao concluir tarefa {job_id}: titularidade, lease, autoridade ou estado alterado."
+                    ) from exc
+                payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+                row = payload.get("job")
+                if not isinstance(row, dict):
+                    raise JobOwnershipError(
+                        f"Conflito ao concluir tarefa {job_id}: resposta de transação inválida."
+                    )
+                return ProcessingJob.model_validate(row)
             rows = self.backend.query_with_retry(
-                f"""
+                """
                 UPDATE $rid SET
                     status = $st,
                     progress_pct = 100.0,
@@ -462,7 +676,7 @@ class ProcessingQueue:
                     claim_token = NONE,
                     lease_until = NONE,
                     updated_at = $now
-                WHERE {' AND '.join(where_parts)}
+                WHERE status IN ['pending', 'running']
                 RETURN AFTER;
                 """,
                 params,
@@ -512,30 +726,66 @@ class ProcessingQueue:
         now = datetime.now(timezone.utc)
         err = error_message[:500]
         if self.backend is not None:
-            if worker_id is not None or claim_token is not None or fencing_token is not None:
-                where_parts = [
-                    "status = 'running'",
-                    "(lease_until = NONE OR lease_until > time::now())",
-                ]
-            else:
-                where_parts = ["status IN ['pending', 'running']"]
+            rid = to_record_id("processing_job", job_id)
+            has_ownership = (
+                worker_id is not None or claim_token is not None or fencing_token is not None
+            )
             params: Dict[str, Any] = {
-                "rid": to_record_id("processing_job", job_id),
+                "rid": rid,
                 "err": err,
                 "sec": security_block,
                 "now": now,
+                "now_iso": self._now_iso(now),
             }
-            if worker_id is not None:
-                where_parts.append("worker_id = $wid")
-                params["wid"] = worker_id
-            if claim_token is not None:
-                where_parts.append("claim_token = $ctok")
-                params["ctok"] = claim_token
-            if fencing_token is not None:
-                where_parts.append("fencing_token = $fence")
-                params["fence"] = int(fencing_token)
+            if has_ownership:
+                where_parts = [
+                    "status = 'running'",
+                    "(lease_until = NONE OR lease_until > $now)",
+                ]
+                if worker_id is not None:
+                    where_parts.append("worker_id = $wid")
+                    params["wid"] = worker_id
+                if claim_token is not None:
+                    where_parts.append("claim_token = $ctok")
+                    params["ctok"] = claim_token
+                if fencing_token is not None:
+                    where_parts.append("fencing_token = $fence")
+                    params["fence"] = int(fencing_token)
+                sql = (
+                    "BEGIN TRANSACTION;\n"
+                    "LET $jobs = (SELECT operation_revision, restore_epoch FROM $rid LIMIT 1);\n"
+                    'IF array::len($jobs) != 1 { THROW "JOB_OWNERSHIP_LOST"; };\n'
+                    + self._authority_gate_sql("$jobs[0]")
+                    + f"""
+LET $updated = (UPDATE $rid SET
+    error_message = $err,
+    status = IF $sec THEN 'blocked_by_security' ELSE IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
+    pause_reason = NONE,
+    worker_id = NONE, claim_token = NONE, lease_until = NONE, updated_at = $now
+  WHERE {' AND '.join(where_parts)}
+  RETURN AFTER);
+IF array::len($updated) != 1 {{ THROW "JOB_OWNERSHIP_LOST"; }};
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN {{job: $updated[0]}};
+"""
+                )
+                try:
+                    tx_result = self.backend.run_transaction(sql, params)
+                except SurrealTransactionError as exc:
+                    self._handle_authority_marker(exc)
+                    raise JobOwnershipError(
+                        f"Falha rejeitada por perda ou expiração de titularidade da tarefa {job_id}."
+                    ) from exc
+                payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+                row = payload.get("job")
+                if not isinstance(row, dict):
+                    raise JobOwnershipError(
+                        f"Falha rejeitada por resposta inválida da tarefa {job_id}."
+                    )
+                return ProcessingJob.model_validate(row)
             rows = self.backend.query_with_retry(
-                f"""
+                """
                 UPDATE $rid SET
                     error_message = $err,
                     status = IF $sec THEN 'blocked_by_security' ELSE IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
@@ -543,7 +793,7 @@ class ProcessingQueue:
                     claim_token = NONE,
                     lease_until = NONE,
                     updated_at = $now
-                WHERE {' AND '.join(where_parts)}
+                WHERE status IN ['pending', 'running']
                 RETURN AFTER;
                 """,
                 params,
@@ -552,10 +802,6 @@ class ProcessingQueue:
             row = validate_single_record(rows, expected_id=expected_id)
             if row is not None:
                 return ProcessingJob.model_validate(row)
-            if worker_id is not None or claim_token is not None or fencing_token is not None:
-                raise JobOwnershipError(
-                    f"Falha rejeitada por perda ou expiração de titularidade da tarefa {job_id}."
-                )
             return self.jobs[job_id]
 
         with self._mem_lock:
@@ -625,11 +871,13 @@ class ProcessingQueue:
                 "st": target_status,
                 "res": result or {},
                 "now": now,
+                "now_iso": self._now_iso(now),
             }
             stmts = [
                 "BEGIN TRANSACTION;",
                 "LET $jobs = (SELECT * FROM $jrid WHERE status = 'running' AND worker_id = $wid AND claim_token = $ctok AND fencing_token = $fence AND (lease_until = NONE OR lease_until > time::now()));",
                 'IF array::len($jobs) != 1 { THROW "JOB_OWNERSHIP_LOST"; };',
+                self._authority_gate_sql("$jobs[0]").strip(),
                 "LET $docs = (SELECT id FROM $drid WHERE deleted_at = NONE);",
                 'IF array::len($docs) != 1 { THROW "DOCUMENT_NOT_FOUND"; };',
             ]
@@ -652,25 +900,46 @@ class ProcessingQueue:
                     "UPDATE $drid SET status = 'ready', active_generation_id = $gen_id, last_fencing_token = $fence, updated_at = $now;",
                     "UPDATE $jrid SET status = $st, progress_pct = 100.0, result = $res, worker_id = NONE, claim_token = NONE, lease_until = NONE, updated_at = $now;",
                     "UPSERT system_setting:permission_epoch SET key = 'permission_epoch', int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = $now;",
+                    "UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();",
                     "COMMIT TRANSACTION;",
                 ]
             )
-            try:
-                self.backend.query_with_retry("\n".join(stmts), params)
-            except Exception as exc:
-                err_txt = str(exc)
-                if "JOB_OWNERSHIP_LOST" in err_txt or "failed transaction" in err_txt.lower():
-                    self.verify_ownership(
-                        job_id,
-                        worker_id,
-                        claim_token=claim_token,
-                        fencing_token=fencing_token,
-                    )
-                    if "JOB_OWNERSHIP_LOST" in err_txt:
-                        raise JobOwnershipError(
-                            f"Titularidade ou lease perdido durante publicação atômica de {job_id}."
-                        ) from exc
-                raise
+            for attempt in range(6):
+                try:
+                    self.backend.run_transaction("\n".join(stmts), params)
+                    break
+                except SurrealTransactionError as exc:
+                    self._handle_authority_marker(exc)
+                    if exc.has_marker("DOCUMENT_NOT_FOUND"):
+                        raise
+                    if attempt < 5 and (
+                        exc.has_marker("read or write conflict")
+                        or exc.has_marker("can be retried")
+                    ):
+                        time.sleep(0.01 * (attempt + 1))
+                        continue
+                    if exc.has_marker("JOB_OWNERSHIP_LOST") or exc.has_marker(
+                        "read or write conflict"
+                    ) or exc.has_marker("can be retried"):
+                        try:
+                            self.verify_ownership(
+                                job_id,
+                                worker_id,
+                                claim_token=claim_token,
+                                fencing_token=fencing_token,
+                            )
+                        except JobOwnershipError:
+                            if exc.has_marker("JOB_OWNERSHIP_LOST"):
+                                raise JobOwnershipError(
+                                    f"Titularidade ou lease perdido durante publicação atômica de {job_id}."
+                                ) from exc
+                            raise
+                        if exc.has_marker("JOB_OWNERSHIP_LOST"):
+                            raise JobOwnershipError(
+                                f"Titularidade ou lease perdido durante publicação atômica de {job_id}."
+                            ) from exc
+                        raise
+                    raise
             if rag_engine is not None:
                 # A época compartilhada já foi incrementada atomicamente dentro da transação acima.
                 rag_engine.invalidate_cache(bump_epoch=False)
@@ -745,40 +1014,53 @@ class ProcessingQueue:
         if self.backend is not None:
             jrid = to_record_id("processing_job", job_id)
             drid = to_record_id("document", document_id)
-            try:
-                self.backend.query_with_retry(
-                    """
-                    BEGIN TRANSACTION;
-                    LET $jobs = (SELECT * FROM $jrid WHERE status = 'running' AND worker_id = $wid AND claim_token = $ctok AND fencing_token = $fence AND (lease_until = NONE OR lease_until > time::now()));
-                    IF array::len($jobs) != 1 { THROW "JOB_OWNERSHIP_LOST"; };
-                    UPDATE $drid SET status = 'quarantined', quarantine_reason = $reason, updated_at = $now;
-                    UPDATE $jrid SET error_message = $reason, status = 'blocked_by_security', worker_id = NONE, claim_token = NONE, lease_until = NONE, updated_at = $now;
-                    COMMIT TRANSACTION;
-                    """,
-                    {
-                        "jrid": jrid,
-                        "drid": drid,
-                        "wid": worker_id,
-                        "ctok": claim_token,
-                        "fence": int(fencing_token),
-                        "reason": err,
-                        "now": now,
-                    },
-                )
-            except Exception as exc:
-                err_txt = str(exc)
-                if "JOB_OWNERSHIP_LOST" in err_txt or "failed transaction" in err_txt.lower():
-                    self.verify_ownership(
-                        job_id,
-                        worker_id,
-                        claim_token=claim_token,
-                        fencing_token=fencing_token,
+            sql = (
+                "BEGIN TRANSACTION;\n"
+                "LET $jobs = (SELECT * FROM $jrid WHERE status = 'running' AND worker_id = $wid AND claim_token = $ctok AND fencing_token = $fence AND (lease_until = NONE OR lease_until > time::now()));\n"
+                'IF array::len($jobs) != 1 { THROW "JOB_OWNERSHIP_LOST"; };\n'
+                + self._authority_gate_sql("$jobs[0]")
+                + """
+UPDATE $drid SET status = 'quarantined', quarantine_reason = $reason, updated_at = $now;
+UPDATE $jrid SET error_message = $reason, status = 'blocked_by_security', worker_id = NONE, claim_token = NONE, lease_until = NONE, updated_at = $now;
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+"""
+            )
+            for attempt in range(6):
+                try:
+                    self.backend.run_transaction(
+                        sql,
+                        {
+                            "jrid": jrid,
+                            "drid": drid,
+                            "wid": worker_id,
+                            "ctok": claim_token,
+                            "fence": int(fencing_token),
+                            "reason": err,
+                            "now": now,
+                            "now_iso": self._now_iso(now),
+                        },
                     )
-                    if "JOB_OWNERSHIP_LOST" in err_txt:
+                    break
+                except SurrealTransactionError as exc:
+                    self._handle_authority_marker(exc)
+                    if attempt < 5 and (
+                        exc.has_marker("read or write conflict")
+                        or exc.has_marker("can be retried")
+                    ):
+                        time.sleep(0.01 * (attempt + 1))
+                        continue
+                    if exc.has_marker("JOB_OWNERSHIP_LOST"):
+                        self.verify_ownership(
+                            job_id,
+                            worker_id,
+                            claim_token=claim_token,
+                            fencing_token=fencing_token,
+                        )
                         raise JobOwnershipError(
                             f"Titularidade perdida ao colocar {document_id} em quarentena."
                         ) from exc
-                raise
+                    raise
             updated = self.jobs.get(job_id)
             if updated is None:
                 raise JobOwnershipError(f"Job {job_id} ausente após quarentena.")
@@ -811,7 +1093,78 @@ class ProcessingQueue:
             self.jobs[job.id] = job
             return job
 
+    def cancel_owned(
+        self,
+        job_id: str,
+        *,
+        worker_id: str,
+        claim_token: str,
+        fencing_token: int,
+    ) -> ProcessingJob:
+        """Cancela uma tarefa somente pelo worker titular (claim/fence válidos)."""
+        now = datetime.now(timezone.utc)
+        if self.backend is not None:
+            sql = (
+                "BEGIN TRANSACTION;\n"
+                "LET $jobs = (SELECT operation_revision, restore_epoch FROM $rid LIMIT 1);\n"
+                'IF array::len($jobs) != 1 { THROW "JOB_OWNERSHIP_LOST"; };\n'
+                + self._authority_gate_sql("$jobs[0]")
+                + """
+LET $updated = (UPDATE $rid SET
+    status = 'cancelled', worker_id = NONE, claim_token = NONE, lease_until = NONE, updated_at = $now
+  WHERE status = 'running' AND worker_id = $wid AND claim_token = $ctok AND fencing_token = $fence
+    AND (lease_until = NONE OR lease_until > $now)
+  RETURN AFTER);
+IF array::len($updated) != 1 { THROW "JOB_OWNERSHIP_LOST"; };
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN {job: $updated[0]};
+"""
+            )
+            try:
+                result = self.backend.run_transaction(
+                    sql,
+                    {
+                        "rid": to_record_id("processing_job", job_id),
+                        "wid": worker_id,
+                        "ctok": claim_token,
+                        "fence": int(fencing_token),
+                        "now": now,
+                        "now_iso": self._now_iso(now),
+                    },
+                )
+            except SurrealTransactionError as exc:
+                self._handle_authority_marker(exc)
+                raise JobOwnershipError(
+                    f"Cancelamento rejeitado: titularidade perdida para {job_id}."
+                ) from exc
+            payload = result[0] if result and isinstance(result[0], dict) else {}
+            row = payload.get("job")
+            if not isinstance(row, dict):
+                raise JobOwnershipError(f"Cancelamento não confirmado para {job_id}.")
+            return ProcessingJob.model_validate(row)
+        with self._mem_lock:
+            job = self.jobs[job_id]
+            if (
+                job.status != JobStatus.RUNNING
+                or job.worker_id != worker_id
+                or job.claim_token != claim_token
+                or int(job.fencing_token) != int(fencing_token)
+                or (job.lease_until is not None and job.lease_until <= now)
+            ):
+                raise JobOwnershipError(
+                    f"Cancelamento rejeitado: titularidade inválida para {job_id}."
+                )
+            job.status = JobStatus.CANCELLED
+            job.worker_id = None
+            job.claim_token = None
+            job.lease_until = None
+            job.updated_at = now
+            self.jobs[job.id] = job
+            return job
+
     def cancel(self, job_id: str) -> ProcessingJob:
+        """Cancelamento administrativo explícito (não usar como worker sem ownership)."""
         now = datetime.now(timezone.utc)
         if self.backend is not None:
             rows = self.backend.query_with_retry(
@@ -842,46 +1195,98 @@ class ProcessingQueue:
         return job
 
     def recover_interrupted_on_startup(self, *, only_expired_leases: bool = False) -> int:
-        """Reenfileira tarefas presas em 'running' (por reinício inesperado ou lease expirado)."""
+        """Reenfileira tarefas presas em 'running' respeitando autoridade e max_attempts.
+
+        Em estado operacional diferente de ``normal`` a recuperação não revive jobs
+        (permanecem preservados para tratamento explícito após a janela de manutenção).
+        Jobs de ``restore_epoch`` anterior nunca são reexecutados automaticamente.
+        """
         now = datetime.now(timezone.utc)
         if self.backend is not None:
-            if only_expired_leases:
-                rows = self.backend.query_with_retry(
-                    """
-                    UPDATE processing_job SET
-                        status = 'pending',
-                        worker_id = NONE,
-                        claim_token = NONE,
-                        lease_until = NONE,
-                        updated_at = $now
-                    WHERE status = 'running' AND (lease_until = NONE OR lease_until <= $now)
-                    RETURN AFTER;
-                    """,
+            lease_clause = (
+                "(lease_until = NONE OR lease_until <= $now)"
+                if only_expired_leases
+                else "(lease_until = NONE OR lease_until <= $now OR worker_id = NONE)"
+            )
+            # Evita transação de escrita (e contenção na autoridade runtime) quando não há job a recuperar.
+            try:
+                pending_recovery = self.backend.query(
+                    f"SELECT id FROM processing_job WHERE status = 'running' AND {lease_clause} LIMIT 1;",
                     {"now": now},
                 )
-            else:
-                rows = self.backend.query_with_retry(
-                    """
-                    UPDATE processing_job SET
-                        status = 'pending',
-                        worker_id = NONE,
-                        claim_token = NONE,
-                        lease_until = NONE,
-                        updated_at = $now
-                    WHERE status = 'running' AND (lease_until = NONE OR lease_until <= $now OR worker_id = NONE)
-                    RETURN AFTER;
-                    """,
-                    {"now": now},
-                )
-            return len(rows)
+            except Exception:
+                pending_recovery = [{"id": "unknown"}]
+            if not pending_recovery:
+                return 0
+            sql = f"""
+BEGIN TRANSACTION;
+LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+IF array::len($rt) != 1 OR array::len($mt) != 1 {{ THROW "QUEUE_AUTHORITY_UNAVAILABLE"; }};
+IF ($mt[0].state ?? 'unknown') != 'normal' {{ THROW "QUEUE_RECOVERY_DEFERRED"; }};
+LET $updated = (UPDATE processing_job SET
+    status = IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
+    error_message = IF attempts < max_attempts THEN 'recovered_after_lease_expiry' ELSE 'max_attempts_exceeded' END,
+    pause_reason = NONE,
+    worker_id = NONE,
+    claim_token = NONE,
+    lease_until = NONE,
+    updated_at = $now
+  WHERE status = 'running'
+    AND (restore_epoch ?? 1) = ($rt[0].restore_epoch ?? 1)
+    AND {lease_clause}
+  RETURN AFTER);
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN {{recovered: array::len($updated)}};
+"""
+            result: Any = None
+            for attempt in range(6):
+                try:
+                    result = self.backend.run_transaction(
+                        sql,
+                        {"now": now, "now_iso": self._now_iso(now)},
+                    )
+                    break
+                except SurrealTransactionError as exc:
+                    if exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE"):
+                        raise QueueAuthorityUnavailableError(str(exc)) from exc
+                    if exc.has_marker("QUEUE_RECOVERY_DEFERRED"):
+                        return 0
+                    if attempt < 5 and (
+                        exc.has_marker("read or write conflict")
+                        or exc.has_marker("can be retried")
+                        or exc.has_marker("failed transaction")
+                    ):
+                        time.sleep(0.01 * (attempt + 1))
+                        continue
+                    if exc.has_marker("read or write conflict") or exc.has_marker(
+                        "can be retried"
+                    ) or exc.has_marker("failed transaction"):
+                        return 0
+                    raise
+            payload = result[0] if result and isinstance(result[0], dict) else {}
+            try:
+                return int(payload.get("recovered") or 0)
+            except (TypeError, ValueError):
+                return 0
 
         recovered = 0
         for job in list(self.jobs.values()):
             if job.status == JobStatus.RUNNING:
                 if only_expired_leases and job.lease_until and job.lease_until > now:
                     continue
-                job.status = JobStatus.PENDING
+                job.status = (
+                    JobStatus.PENDING if job.attempts < job.max_attempts else JobStatus.ERROR
+                )
+                job.error_message = (
+                    "recovered_after_lease_expiry"
+                    if job.attempts < job.max_attempts
+                    else "max_attempts_exceeded"
+                )
+                job.pause_reason = None
                 job.worker_id = None
+                job.claim_token = None
                 job.lease_until = None
                 job.updated_at = now
                 self.jobs[job.id] = job

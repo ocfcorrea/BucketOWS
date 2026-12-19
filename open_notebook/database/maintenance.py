@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from open_notebook.database.async_migrate import (
@@ -113,11 +113,18 @@ def read_system_state(backend: SurrealBackend) -> Dict[str, Any]:
         maintenance = by_key.get("maintenance")
         migration = by_key.get("migration")
         policy = by_key.get("policy")
+        runtime = by_key.get("runtime")
 
         if not maintenance or not migration or not policy:
             raise SchemaIncompatibilityError(
                 "Estado operacional persistido ausente ou incompleto em system_state."
             )
+        if schema_version >= 39 and not runtime:
+            raise SchemaIncompatibilityError(
+                "Estado de autoridade operacional (system_state:runtime) ausente no schema 39."
+            )
+        if runtime is None:
+            runtime = {"key": "runtime", "operation_revision": 0, "restore_epoch": 1}
 
         maint_state = str(maintenance.get("state") or "unknown")
         mig_state = str(migration.get("state") or "unknown")
@@ -135,6 +142,13 @@ def read_system_state(backend: SurrealBackend) -> Dict[str, Any]:
             raise SchemaIncompatibilityError(
                 f"Estado de migração inválido: {mig_state}"
             )
+        try:
+            operation_revision = int(runtime.get("operation_revision") or 0)
+            restore_epoch = int(runtime.get("restore_epoch") or 1)
+        except (TypeError, ValueError) as exc:
+            raise SchemaIncompatibilityError(
+                "Estado de autoridade operacional inválido em system_state:runtime."
+            ) from exc
     else:
         # Schema não suportado ou novo banco
         maintenance = by_key.get("maintenance") or {
@@ -148,20 +162,35 @@ def read_system_state(backend: SurrealBackend) -> Dict[str, Any]:
             "schema_version": schema_version,
         }
         policy = by_key.get("policy") or {"key": "policy", "version": 0}
+        runtime = by_key.get("runtime") or {
+            "key": "runtime",
+            "operation_revision": 0,
+            "restore_epoch": 1,
+        }
         maint_state = str(maintenance.get("state") or "unknown")
         mig_state = str(migration.get("state") or "idle")
         policy_rev = int(policy.get("version") or 0)
+        operation_revision = int(runtime.get("operation_revision") or 0)
+        restore_epoch = int(runtime.get("restore_epoch") or 1)
 
+    details = maintenance.get("details") if isinstance(maintenance, dict) else None
+    details_dict = details if isinstance(details, dict) else {}
     return {
         "schema_version": schema_version,
         "min_supported_schema": MIN_SUPPORTED_SCHEMA_VERSION,
         "max_supported_schema": MAX_SUPPORTED_SCHEMA_VERSION,
         "maintenance": maintenance if 'maintenance' in locals() else by_key.get("maintenance"),
         "migration": migration if 'migration' in locals() else by_key.get("migration"),
+        "runtime": runtime,
         "policy_revision": policy_rev,
         "maintenance_state": maint_state,
         "migration_state": mig_state,
-        "operation_id": maintenance.get("details", {}).get("operation_id") if 'maintenance' in locals() and maintenance else None,
+        "operation_revision": operation_revision,
+        "restore_epoch": restore_epoch,
+        "operation_id": details_dict.get("operation_id"),
+        "operation_type": details_dict.get("operation_type"),
+        "drain_deadline_at": details_dict.get("drain_deadline_at"),
+        "previous_maintenance_state": details_dict.get("previous_maintenance_state"),
         "fencing_token": maintenance.get("version") if 'maintenance' in locals() and maintenance else None,
     }
 
@@ -239,8 +268,17 @@ def _enter_transition_with_fence(
     expected_fence: int,
     operation_id: str,
     operation_type: str,
+    *,
+    drain_deadline_at: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Transição de estado com CAS por estado/fence esperados e identidade da operação."""
+    """Transição de estado com CAS por estado/fence esperados e identidade da operação.
+
+    Incrementa ``system_state:runtime.operation_revision`` na MESMA transação para que
+    claims/publicações/transições concorrentes disputem a mesma autoridade persistente.
+    """
+    deadline_field = (
+        f", drain_deadline_at: '{drain_deadline_at}'" if drain_deadline_at else ""
+    )
     sql = f"""
 BEGIN TRANSACTION;
 LET $m = (SELECT state, version FROM system_state:maintenance);
@@ -253,10 +291,15 @@ LET $op_type = '{operation_type}';
 UPSERT system_state:maintenance SET
     key = 'maintenance',
     state = '{target_state}',
-    details = {{ reason: $reason, operation_id: $op_id, operation_type: $op_type }},
+    details = {{ reason: $reason, operation_id: $op_id, operation_type: $op_type, previous_maintenance_state: $current_state{deadline_field} }},
     updated_at = time::now(),
     version = $current_fence + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_state:runtime SET key = 'runtime', state = 'normal',
+    operation_revision = (operation_revision ?? 0) + 1,
+    restore_epoch = (restore_epoch ?? 1),
+    version = (version ?? 0) + 1,
+    updated_at = time::now();
 COMMIT TRANSACTION;
 RETURN {{ state: $target_state, fence: $current_fence + 1 }};
 """
@@ -279,12 +322,45 @@ RETURN {{ state: $target_state, fence: $current_fence + 1 }};
     return read_system_state(backend)
 
 
+def _backup_quiesce_active(backend: SurrealBackend) -> bool:
+    try:
+        row = backend.get_by_id("backup_lock:singleton", table="backup_lock")
+    except Exception:
+        return True
+    if not row:
+        return False
+    state = str(row.get("lock_state") or "released")
+    if state not in ("active", "pending"):
+        return False
+    raw_until = row.get("expires_at")
+    if not raw_until:
+        return False
+    try:
+        until = (
+            datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+            if not isinstance(raw_until, datetime)
+            else raw_until
+        )
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return until > datetime.now(timezone.utc)
+    except Exception:
+        return True
+
+
+def _drain_deadline_iso(timeout_seconds: float) -> str:
+    return (
+        datetime.now(timezone.utc) + timedelta(seconds=max(0.0, float(timeout_seconds)))
+    ).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
 def _mark_recovery(backend: SurrealBackend, reason: str) -> None:
     sql = f"""
 BEGIN TRANSACTION;
 UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', schema_version = $schema_version, details = {{ reason: $reason }}, updated_at = time::now(), last_error = $reason, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'recovery_required', schema_version = $schema_version, details = {{ reason: $reason }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_state:runtime SET key = 'runtime', operation_revision = (operation_revision ?? 0) + 1, restore_epoch = (restore_epoch ?? 1), version = (version ?? 0) + 1, updated_at = time::now();
 COMMIT TRANSACTION;
 RETURN {{ status: 'recovery_required' }};
 """
@@ -297,7 +373,12 @@ RETURN {{ status: 'recovery_required' }};
         pass
 
 
-def enter_maintenance(backend: SurrealBackend, *, reason: str = "maintenance") -> Dict[str, Any]:
+def enter_maintenance(
+    backend: SurrealBackend,
+    *,
+    reason: str = "maintenance",
+    timeout_seconds: float = 60.0,
+) -> Dict[str, Any]:
     """Bloqueia novas mutações (draining) incrementando a revisão de política atomicamente."""
     state = read_system_state(backend)
     compat = evaluate_compatibility(state)
@@ -309,11 +390,65 @@ def enter_maintenance(backend: SurrealBackend, *, reason: str = "maintenance") -
         raise MaintenanceStateConflict(
             f"Estado operacional atual não permite entrar em manutenção: {state['maintenance_state']}."
         )
+    if _backup_quiesce_active(backend):
+        raise MaintenanceStateConflict(
+            "Backup/quiesce ativo: operação de manutenção concorrente bloqueada."
+        )
     expected_fence = int(state.get("fencing_token") or 0)
     operation_id = _operation_id()
+    deadline_iso = _drain_deadline_iso(timeout_seconds)
     return _enter_transition_with_fence(
-        backend, "draining", reason, "normal", expected_fence, operation_id, "maintenance_enter"
+        backend,
+        "draining",
+        reason,
+        "normal",
+        expected_fence,
+        operation_id,
+        "maintenance_enter",
+        drain_deadline_at=deadline_iso,
     )
+
+
+def _running_jobs_count(backend: SurrealBackend) -> int:
+    rows = backend.query(
+        "SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;"
+    )
+    if rows and isinstance(rows[0], dict):
+        return int(rows[0].get("total") or 0)
+    return 0
+
+
+def _interrupt_jobs_past_drain_deadline(backend: SurrealBackend) -> int:
+    """Interrompe jobs que ultrapassaram o deadline de draining sem publicar resultados.
+
+    Jobs ainda dentro de max_attempts voltam a ``pending`` com ``pause_reason`` explícito
+    (não são reivindicáveis durante manutenção); os que esgotaram tentativas vão a ``error``.
+    Claims/worker/lease são limpos para que o worker antigo não confirme publicação.
+    """
+    now = datetime.now(timezone.utc)
+    sql = """
+BEGIN TRANSACTION;
+LET $rt = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
+LET $updated = (UPDATE processing_job SET
+    status = IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
+    error_message = 'drain_deadline_exceeded',
+    pause_reason = 'drain_deadline_exceeded',
+    worker_id = NONE,
+    claim_token = NONE,
+    lease_until = NONE,
+    updated_at = $now
+  WHERE status = 'running'
+  RETURN AFTER);
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN {interrupted: array::len($updated)};
+"""
+    result = _run_tx_with_conflict_retry(backend, sql, {"now": now})
+    payload = result[0] if result and isinstance(result[0], dict) else {}
+    try:
+        return int(payload.get("interrupted") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def enter_full_maintenance(
@@ -322,9 +457,29 @@ def enter_full_maintenance(
     reason: str = "maintenance",
     timeout_seconds: float = 60.0,
 ) -> Dict[str, Any]:
-    """Transita normal -> draining -> maintenance drenando a outbox de forma verificável."""
-    enter_maintenance(backend, reason=reason)
-    drain_outbox_for_maintenance(backend, timeout_seconds=timeout_seconds)
+    """Transita normal -> draining -> maintenance com finish-current limitado por deadline.
+
+    Jobs já admitidos podem concluir dentro do deadline; após expirá-lo são interrompidos
+    de forma segura (claim limpo, status pending/error, sem publicação) e a outbox é drenada
+    de forma verificável antes da barreira final de manutenção.
+    """
+    started = time.monotonic()
+    deadline_monotonic = started + max(0.0, float(timeout_seconds))
+    enter_maintenance(backend, reason=reason, timeout_seconds=timeout_seconds)
+    while True:
+        running = _running_jobs_count(backend)
+        if running == 0:
+            break
+        if time.monotonic() >= deadline_monotonic:
+            _interrupt_jobs_past_drain_deadline(backend)
+            if _running_jobs_count(backend) != 0:
+                raise DowngradeBlockedError(
+                    "Draining não comprovado: jobs em execução persistem após o deadline."
+                )
+            break
+        time.sleep(0.05)
+    remaining_timeout = max(1.0, deadline_monotonic - time.monotonic())
+    drain_outbox_for_maintenance(backend, timeout_seconds=remaining_timeout)
     state = read_system_state(backend)
     expected_fence = int(state.get("fencing_token") or 0)
     operation_id = _operation_id()

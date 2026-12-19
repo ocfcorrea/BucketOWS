@@ -862,7 +862,10 @@ RETURN {released: $mine};
             "payload": None,
         }
         return (
-            "UPSERT $outbox_rid CONTENT $outbox_data;",
+            "UPSERT $outbox_rid CONTENT $outbox_data; "
+            "UPDATE $outbox_rid SET "
+            "restore_epoch = ((SELECT VALUE restore_epoch FROM system_state:runtime LIMIT 1)[0] ?? 1), "
+            "operation_revision = ((SELECT VALUE operation_revision FROM system_state:runtime LIMIT 1)[0] ?? 0);",
             {"outbox_rid": to_record_id("audit_outbox", outbox_id), "outbox_data": row},
         )
 
@@ -924,6 +927,36 @@ RETURN {released: $mine};
             "reason": row.get("reason") if row.get("reason") is not None else legacy.get("reason"),
             "details": details_val,
         }
+
+    def _backup_quiesce_blocks_publication(self) -> bool:
+        """Durante quiesce de backup a publicação automática da outbox é pausada."""
+        if self._backend is None or not hasattr(self._backend, "get_by_id"):
+            return False
+        try:
+            row = self._backend.get_by_id("backup_lock:singleton", table="backup_lock")
+        except Exception:
+            return True
+        if not row:
+            return False
+        state = str(row.get("lock_state") or "released")
+        if state not in ("active", "pending"):
+            return False
+        raw_until = row.get("expires_at")
+        if not raw_until:
+            return False
+        try:
+            until: Optional[datetime]
+            if isinstance(raw_until, datetime):
+                until = raw_until
+            else:
+                until = parse_utc_datetime(raw_until)
+            if until is None:
+                return True
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=timezone.utc)
+        except Exception:
+            return True
+        return until > datetime.now(timezone.utc)
 
     def _mark_outbox_failure(self, outbox_rid: Any, row: Dict[str, Any], error: str) -> None:
         if self._backend is None:
@@ -1002,6 +1035,21 @@ RETURN {released: $mine};
                 lease_until = now + timedelta(seconds=60)
                 sql = """
 BEGIN TRANSACTION;
+LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+LET $ob = (SELECT operation_revision, restore_epoch FROM $obrid LIMIT 1);
+LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+IF array::len($rt) != 1 OR array::len($ob) != 1 { THROW "OUTBOX_AUTHORITY_UNAVAILABLE"; };
+IF (($ob[0].restore_epoch ?? 1) != ($rt[0].restore_epoch ?? 1)) { THROW "OUTBOX_RESTORE_EPOCH_MISMATCH"; };
+IF array::len($bl) == 1
+   AND (($bl[0].lock_state ?? 'released') IN ['active', 'pending'])
+   AND ($bl[0].expires_at ?? NONE) != NONE
+   AND $bl[0].expires_at > time::now()
+{ THROW "OUTBOX_BACKUP_QUIESCE"; };
+LET $maint_state = ($mt[0].state ?? 'unknown');
+LET $op_ok = ($maint_state IN ['normal', 'draining'])
+  AND (($ob[0].operation_revision ?? 0) <= ($rt[0].operation_revision ?? 0));
+IF $op_ok != true { THROW "OUTBOX_OPERATION_AUTHORITY_LOST"; };
 LET $claim = (UPDATE $obrid SET lock_owner = $owner, locked_until = $until WHERE processed_at = NONE AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) AND (locked_until = NONE OR locked_until <= time::now()) RETURN AFTER);
 LET $claim_len = array::len($claim);
 IF $claim_len == 0 { THROW "OUTBOX_NOT_CLAIMED"; };
@@ -1017,6 +1065,7 @@ IF $dedup == true {
     CREATE $event_rid CONTENT $event_data;
     UPDATE $obrid SET correlation_id = $cid, processed_at = time::now(), published_at = $published_at, event_id = $event_rid, lock_owner = NONE, locked_until = NONE, last_error = NONE, next_attempt_at = NONE;
 };
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
 LET $result_status = IF $dedup == true THEN "dedup" ELSE "published" END;
 COMMIT TRANSACTION;
 RETURN {status: $result_status};
@@ -1067,6 +1116,8 @@ RETURN {status: $result_status};
         ``stop_requested`` é consultado entre linhas para shutdown cooperativo.
         """
         if self._backend is None:
+            return 0
+        if self._backup_quiesce_blocks_publication():
             return 0
         owner = owner or f"{os.getpid()}:{uuid4().hex[:8]}"
         self._outbox_last_reconciliation_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")

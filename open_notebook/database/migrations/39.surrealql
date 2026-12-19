@@ -50,6 +50,11 @@ DEFINE FIELD IF NOT EXISTS acquired_at ON TABLE system_state TYPE option<datetim
 -- 4.2. Versão persistente da política de egress (revalidação entre processos)
 DEFINE FIELD IF NOT EXISTS config_version ON TABLE egress_policy TYPE option<int> DEFAULT 1;
 
+-- 4.3. Evidência de restauração com nova linha temporal (FINAL-02/B07)
+DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE restore_execution TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS previous_restore_epoch ON TABLE restore_execution TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS maintenance_state ON TABLE restore_execution TYPE string DEFAULT 'normal';
+
 -- 5. Índices para performance
 DEFINE INDEX IF NOT EXISTS idx_system_state_operation_id ON TABLE system_state FIELDS operation_id;
 DEFINE INDEX IF NOT EXISTS idx_system_state_operation_type ON TABLE system_state FIELDS operation_type;
@@ -59,6 +64,19 @@ DEFINE INDEX IF NOT EXISTS idx_audit_outbox_operation_revision ON TABLE audit_ou
 DEFINE INDEX IF NOT EXISTS idx_audit_outbox_restore_epoch ON TABLE audit_outbox FIELDS restore_epoch;
 DEFINE INDEX IF NOT EXISTS idx_audit_outbox_normalization ON TABLE audit_outbox FIELDS normalization_version;
 DEFINE INDEX IF NOT EXISTS idx_audit_event_hash_version ON TABLE audit_event FIELDS hash_version;
+
+-- 5.1. Autoridade operacional runtime (op_revision/restore_epoch) como registro persistente
+LET $runtime_exists = array::len((SELECT id FROM system_state:runtime));
+IF $runtime_exists == 0 {
+    CREATE system_state:runtime SET
+        key = 'runtime',
+        state = 'normal',
+        operation_revision = 0,
+        restore_epoch = 1,
+        version = 0,
+        created_at = time::now(),
+        updated_at = time::now();
+};
 
 -- 6. Backfill para registros existentes
 UPDATE system_state SET operation_revision = 0 WHERE operation_revision IS NONE;
