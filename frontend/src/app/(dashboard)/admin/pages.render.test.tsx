@@ -270,6 +270,8 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
     )
     expect(screen.queryByText('Cadeia íntegra')).toBeNull()
     expect(screen.getByTestId('audit-verification-required')).toBeDefined()
+    // Usuário só com audit.read não pode disparar POST mutante de verificação.
+    expect(screen.getByRole('button', { name: 'Verificar cadeia' })).toBeDisabled()
   })
 
   it('compara verificações preservando microssegundos canônicos UTC', () => {

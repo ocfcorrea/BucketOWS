@@ -36,7 +36,8 @@ from open_notebook.auth.rbac import (
     MaintenanceModeError,
     PolicyRevisionConflictError,
 )
-from open_notebook.security.egress import DataClassification
+from open_notebook.security.audit import VerificationInProgressError
+from open_notebook.security.egress import DataClassification, EgressPolicyViolation
 from open_notebook.security.passwords import PasswordPolicyError
 
 router = APIRouter(prefix="/admin", tags=["v1-admin"])
@@ -1105,13 +1106,58 @@ async def delete_group(
     }
 
 
+async def _apply_egress_policy_update(
+    rt: BucketOWSRuntime, updates: Dict[str, Any]
+) -> Any:
+    """Aplica alteração sobre a política efetiva e persiste com versão atômica.
+
+    Recarrega a linha persistida antes de compor a alteração (não sobrescreve campos
+    alterados por outro processo) e restaura a configuração local se a persistência falhar.
+    """
+    guard = rt.egress_guard
+    try:
+        base = await asyncio.to_thread(
+            guard.resolve_effective_config, allow_unconfigured=True
+        )
+    except EgressPolicyViolation as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    candidate = base.model_copy(deep=True)
+    for field_name, val in updates.items():
+        if field_name == "config_version":
+            continue
+        setattr(candidate, field_name, val)
+    previous = guard.config
+    guard.config = candidate
+    try:
+        await asyncio.to_thread(guard.save_to_backend)
+    except EgressPolicyViolation as exc:
+        guard.config = previous
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        guard.config = previous
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Falha ao persistir a política de comunicação externa; alteração não "
+                f"confirmada (fail-closed): {type(exc).__name__}"
+            ),
+        ) from exc
+    return guard.config
+
+
 @router.get("/egress")
 async def get_egress_policy(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
-    return rt.egress_guard.config.model_dump(mode="json")
+    try:
+        cfg = await asyncio.to_thread(
+            rt.egress_guard.resolve_effective_config, allow_unconfigured=True
+        )
+    except EgressPolicyViolation as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return cfg.model_dump(mode="json")
 
 
 @router.put("/egress")
@@ -1121,15 +1167,15 @@ async def update_egress_policy(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_UPDATE)
-    cfg = rt.egress_guard.config
-    for field_name, val in payload.model_dump(exclude_none=True).items():
-        setattr(cfg, field_name, val)
-    rt.egress_guard.save_to_backend()
+    cfg = await _apply_egress_policy_update(
+        rt, payload.model_dump(exclude_none=True)
+    )
     rt.audit.record(
         action="egress.policy.update",
         resource_type="system",
         outcome="success",
         actor_id=actor.actor_id,
+        details={"config_version": cfg.config_version},
     )
     return cfg.model_dump(mode="json")
 
@@ -1311,15 +1357,52 @@ async def get_audit_outbox_status(
 
 
 @router.get("/audit/chain-verify")
+async def get_audit_chain_verification(
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Consulta a evidência persistida da última verificação da cadeia (NÃO executa nem muta).
+
+    Contrato GET/POST (FINAL-01 / V11):
+    - GET é estritamente leitura: retorna a evidência durável disponível e o estado atual
+      derivado dela (``chain_status``/``integrity_state``/``outbox``), sem iniciar
+      verificação integral nem escrever em ``system_state:audit_verification``.
+    - A execução explícita da verificação (com persistência da evidência) é feita por
+      ``POST /api/v1/admin/audit/chain-verify``, protegida por CSRF e permissão própria.
+    """
+    require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
+    integrity = await asyncio.to_thread(rt.audit.integrity_report)
+    return {
+        "read_only": True,
+        "chain_verification": integrity["chain_verification"],
+        "last_manual_verification": integrity["last_manual_verification"],
+        "chain_status": integrity["chain_status"],
+        "integrity_state": integrity["state"],
+        "legacy_chain_status": integrity["legacy_chain_status"],
+        "chain_status_version": "p0.4",
+        "outbox": integrity["outbox"],
+        "integrity": integrity,
+    }
+
+
+@router.post("/audit/chain-verify")
 async def verify_audit_chain(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    """Executa verificação integral explícita da cadeia (evidência manual persistida)."""
-    require_permission(rt, actor, PermissionCatalog.AUDIT_READ)
-    result = await asyncio.to_thread(
-        rt.audit.verify_chain_full, actor_id=actor.actor_id
-    )
+    """Executa verificação integral explícita da cadeia e persiste a evidência (mutante).
+
+    Requer ``audit.export`` (capacidade de auditoria plena) + CSRF de sessão aplicado pelo
+    middleware. Concorrência é limitada por singleflight persistente com fencing; se outra
+    verificação está em andamento responde 409 sem executar uma segunda varredura.
+    """
+    require_permission(rt, actor, PermissionCatalog.AUDIT_EXPORT)
+    try:
+        result = await asyncio.to_thread(
+            rt.audit.verify_chain_full, actor_id=actor.actor_id
+        )
+    except VerificationInProgressError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     try:
         await asyncio.to_thread(
             rt.audit.record_security,
@@ -1327,11 +1410,14 @@ async def verify_audit_chain(
             category="audit",
             message=(
                 "Verificação manual da cadeia de auditoria executada "
-                f"(valid={result.get('valid')})."
+                f"(valid={result.get('valid')}, persisted={result.get('persisted')})."
             ),
             actor_id=actor.actor_id,
             metadata={
                 "valid": result.get("valid"),
+                "persisted": result.get("persisted"),
+                "run_id": result.get("run_id"),
+                "generation": result.get("generation"),
                 "events_checked": result.get("events_checked"),
                 "last_seq": result.get("last_seq"),
                 "tail_hash": result.get("tail_hash"),
@@ -1465,6 +1551,18 @@ async def security_center(
     chain_integrity = audit_integrity["chain_status"]
     last_chain_verification = audit_integrity["last_manual_verification"]
     chain_verification = audit_integrity["chain_verification"]
+    try:
+        egress_effective = await asyncio.to_thread(
+            rt.egress_guard.resolve_effective_config, allow_unconfigured=True
+        )
+        egress_policy_available = True
+        external_ai_enabled = bool(egress_effective.allow_external_ai)
+        emergency_kill_switch = bool(egress_effective.emergency_kill_switch)
+    except EgressPolicyViolation:
+        # Estado indisponível/corrompido: visão conservadora fail-closed.
+        egress_policy_available = False
+        external_ai_enabled = False
+        emergency_kill_switch = True
     return {
         "auth_mode": rt.auth.google_settings.mode.value,
         "public_registration": False,
@@ -1475,8 +1573,9 @@ async def security_center(
             1 for s in rt.auth.sessions_by_hash.values() if not s.revoked
         ),
         "quarantined_documents": quarantined,
-        "external_ai_enabled": rt.egress_guard.config.allow_external_ai,
-        "emergency_kill_switch": rt.egress_guard.config.emergency_kill_switch,
+        "egress_policy_available": egress_policy_available,
+        "external_ai_enabled": external_ai_enabled,
+        "emergency_kill_switch": emergency_kill_switch,
         "uploads_blocked": rt.uploads_blocked,
         "maintenance_mode": rt.maintenance_mode,
         "audit_chain_valid": chain_integrity == "intact",
@@ -1510,8 +1609,10 @@ async def emergency_controls(
     if payload.uploads_blocked is not None:
         rt.set_system_flag(uploads_blocked=payload.uploads_blocked)
     if payload.external_ai_kill_switch is not None:
-        rt.egress_guard.config.emergency_kill_switch = payload.external_ai_kill_switch
-        rt.egress_guard.save_to_backend()
+        await _apply_egress_policy_update(
+            rt,
+            {"emergency_kill_switch": bool(payload.external_ai_kill_switch)},
+        )
     rt.audit.record(
         action="security.emergency.toggle",
         resource_type="system",
