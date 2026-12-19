@@ -72,7 +72,11 @@ def redact_sensitive(data: Any) -> Any:
 
 
 class AuditEvent(BaseModel):
-    """Registro de auditoria estruturado com encadeamento criptográfico SHA-256."""
+    """Registro de auditoria estruturado com encadeamento criptográfico SHA-256.
+
+    Suporta hash v1 (formato original) e hash v2 (formato estendido com actor_username,
+    published_at e hash_version para integridade aprimorada).
+    """
 
     id: str = Field(default_factory=lambda: f"audit_event:{uuid4().hex}")
     seq: int = 0
@@ -93,8 +97,21 @@ class AuditEvent(BaseModel):
     details: Dict[str, Any] = Field(default_factory=dict)
     previous_hash: str = "GENESIS"
     event_hash: str = ""
+    # Versão do algoritmo de hash: 1 = v1 (formato original), 2 = v2 (formato estendido)
+    hash_version: int = 1
 
     def compute_hash(self) -> str:
+        """Calcula o hash do evento conforme a versão configurada.
+
+        v1: formato original (compatibilidade com eventos históricos)
+        v2: formato estendido incluindo actor_username, published_at, hash_version
+        """
+        if self.hash_version == 2:
+            return self._compute_hash_v2()
+        return self._compute_hash_v1()
+
+    def _compute_hash_v1(self) -> str:
+        """Hash v1 - formato original para compatibilidade com eventos históricos."""
         try:
             dt = datetime.fromisoformat(str(self.timestamp_utc).replace("Z", "+00:00"))
             ts_canon = (
@@ -115,6 +132,49 @@ class AuditEvent(BaseModel):
             "reason": self.reason,
             "details": self.details,
             "previous_hash": self.previous_hash,
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _compute_hash_v2(self) -> str:
+        """Hash v2 - formato estendido com campos adicionais de integridade.
+
+        Inclui: actor_username, published_at, hash_version, além dos campos v1.
+        """
+        try:
+            dt = datetime.fromisoformat(str(self.timestamp_utc).replace("Z", "+00:00"))
+            ts_canon = (
+                dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            ).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+        except Exception:
+            ts_canon = str(self.timestamp_utc)
+
+        pub_canon = "NULL"
+        if self.published_at:
+            try:
+                dt_pub = datetime.fromisoformat(str(self.published_at).replace("Z", "+00:00"))
+                pub_canon = (
+                    dt_pub.astimezone(timezone.utc) if dt_pub.tzinfo else dt_pub.replace(tzinfo=timezone.utc)
+                ).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+            except Exception:
+                pub_canon = str(self.published_at)
+
+        payload = {
+            "id": self.id,
+            "timestamp_utc": ts_canon,
+            "published_at": pub_canon,
+            "actor_id": self.actor_id,
+            "actor_username": self.actor_username,
+            "action": self.action,
+            "resource_type": self.resource_type,
+            "resource_id": self.resource_id,
+            "outcome": self.outcome,
+            "source_ip": self.source_ip,
+            "correlation_id": self.correlation_id,
+            "reason": self.reason,
+            "details": self.details,
+            "previous_hash": self.previous_hash,
+            "hash_version": self.hash_version,
         }
         canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -210,17 +270,38 @@ class AuditLogger:
             return details
         return None
 
-    def _persist_manual_verification(self, result: Dict[str, Any]) -> bool:
+    def _supports_hash_v2(self) -> bool:
+        """Verifica se o schema atual suporta hash v2 (migration 39+)."""
         if self._backend is None:
             return False
         try:
+            rows = self._backend.query(
+                "SELECT schema_version FROM system_state:maintenance LIMIT 1;"
+            )
+            if rows and isinstance(rows[0], dict):
+                schema_version = rows[0].get("schema_version")
+                if isinstance(schema_version, int):
+                    return schema_version >= 39
+        except Exception:
+            pass
+        return False
+
+    def _persist_manual_verification(self, result: Dict[str, Any], run_id: Optional[str] = None) -> bool:
+        if self._backend is None:
+            return False
+        try:
+            from uuid import uuid4
+            run_id = run_id or f"run_{uuid4().hex}"
+            generation = int(time.time() * 1000)
             self._backend.query(
                 "UPSERT system_state:audit_verification SET key = 'audit_verification', "
                 "state = $state, details = $details, updated_at = time::now(), "
-                "version = (version ?? 0) + 1;",
+                "version = (version ?? 0) + 1, run_id = $run_id, generation = $generation;",
                 {
                     "state": "valid" if result.get("valid") else "compromised",
                     "details": result,
+                    "run_id": run_id,
+                    "generation": generation,
                 },
             )
             return True
@@ -244,6 +325,64 @@ class AuditLogger:
                 return None
         return {k: v for k, v in cached.items() if k != "checked_monotonic"}
 
+    def _acquire_verification_lock(self, timeout: float = 30.0) -> Optional[str]:
+        """Adquire lock distribuído para verificação singleflight.
+        
+        Returns:
+            run_id if lock acquired, None if timeout or another verification in progress.
+        """
+        if self._backend is None:
+            return None
+        run_id = f"verify_{uuid4().hex}"
+        try:
+            # Tenta adquirir lock com CAS na system_state
+            result = self._backend.query(
+                """
+                BEGIN TRANSACTION;
+                LET $lock = (SELECT run_id, expires_at FROM system_state:verification_lock LIMIT 1);
+                IF ($lock[0].run_id == NONE OR $lock[0].expires_at < time::now()) {
+                    UPSERT system_state:verification_lock SET key = 'verification_lock', run_id = $run_id, expires_at = time::now() + 5m;
+                    COMMIT TRANSACTION;
+                    RETURN {acquired: true, run_id: $run_id};
+                } ELSE {
+                    COMMIT TRANSACTION;
+                    RETURN {acquired: false, run_id: $lock[0].run_id};
+                };
+                """,
+                {"run_id": run_id}
+            )
+            if result and isinstance(result[0], dict) and result[0].get("acquired"):
+                return run_id
+        except Exception:
+            pass
+        return None
+
+    def _release_verification_lock(self, run_id: str) -> bool:
+        """Libera o lock de verificação (CAS para evitar race conditions)."""
+        if self._backend is None:
+            return False
+        try:
+            result = self._backend.query(
+                """
+                BEGIN TRANSACTION;
+                LET $lock = (SELECT run_id FROM system_state:verification_lock LIMIT 1);
+                IF ($lock[0].run_id == $run_id) {
+                    DELETE system_state:verification_lock;
+                    COMMIT TRANSACTION;
+                    RETURN {released: true};
+                } ELSE {
+                    COMMIT TRANSACTION;
+                    RETURN {released: false};
+                };
+                """,
+                {"run_id": run_id}
+            )
+            if result and isinstance(result[0], dict) and result[0].get("released"):
+                return True
+        except Exception:
+            pass
+        return False
+
     def verify_chain_full(
         self,
         *,
@@ -257,6 +396,10 @@ class AuditLogger:
         ``system_state:audit_verification`` persistente); chamadas automáticas/operacionais usam
         ``persist_manual=False`` e nunca substituem a evidência manual histórica.
         """
+        from uuid import uuid4
+        run_id = f"run_{uuid4().hex}"
+        generation = int(time.time() * 1000)
+
         started = time.perf_counter()
         events = events_override if events_override is not None else self.events
         expected_prev = "GENESIS"
@@ -294,8 +437,12 @@ class AuditLogger:
             tail_hash = event.event_hash
         checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
         duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        generation = int(time.time() * 1000)
+        run_id = f"run_{uuid4().hex}"
         result: Dict[str, Any] = {
             "valid": valid,
+            "run_id": run_id,
+            "generation": generation,
             "checked_at": checked_at,
             "events_checked": checked_count,
             "events_total": len(events),
@@ -310,7 +457,7 @@ class AuditLogger:
             "actor_id": actor_id,
         }
         if persist_manual and events_override is None:
-            persisted = self._persist_manual_verification(result)
+            persisted = self._persist_manual_verification(result, run_id)
             result["persisted"] = persisted
             with self._lock:
                 self._manual_verification_loaded = True
@@ -476,6 +623,7 @@ class AuditLogger:
                 )
                 prev_hash = str(tail[0]["event_hash"]) if tail else "GENESIS"
                 next_seq = int(tail[0]["seq"]) + 1 if tail else 1
+                hash_version = 2 if self._supports_hash_v2() else 1
                 event = AuditEvent(
                     seq=next_seq,
                     timestamp_utc=occurred_ts,
@@ -491,6 +639,7 @@ class AuditLogger:
                     reason=reason,
                     details=clean_details,
                     previous_hash=prev_hash,
+                    hash_version=hash_version,
                 )
                 event.event_hash = event.compute_hash()
                 rid = RecordID.parse(event.id)
@@ -518,6 +667,7 @@ class AuditLogger:
         with self._lock:
             prev_hash = self._events[-1].event_hash if self._events else "GENESIS"
             next_seq = len(self._events) + 1
+            hash_version = 2 if self._supports_hash_v2() else 1
             event = AuditEvent(
                 seq=next_seq,
                 timestamp_utc=occurred_ts,
@@ -533,6 +683,7 @@ class AuditLogger:
                 reason=reason,
                 details=clean_details,
                 previous_hash=prev_hash,
+                hash_version=hash_version,
             )
             event.event_hash = event.compute_hash()
             self._events.append(event)
@@ -692,6 +843,7 @@ class AuditLogger:
                 expected_prev = str(tail[0]["event_hash"]) if tail else "GENESIS"
                 now = datetime.now(timezone.utc)
                 published_at = now.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+                hash_version = 2 if self._supports_hash_v2() else 1
                 event = AuditEvent(
                     seq=expected_seq + 1,
                     timestamp_utc=fields["timestamp_utc"],
@@ -707,6 +859,7 @@ class AuditLogger:
                     reason=fields["reason"],
                     details=fields["details"],
                     previous_hash=expected_prev,
+                    hash_version=hash_version,
                 )
                 event.event_hash = event.compute_hash()
                 event_data = _prepare_payload("audit_event", event.model_dump(mode="python"))
