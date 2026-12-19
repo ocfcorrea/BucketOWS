@@ -41,6 +41,18 @@ interface HealthData {
   disk_used_bytes?: number | null
   disk_measured_at?: string | null
   disk_available?: boolean | null
+  ready?: boolean
+  maintenance_state?: string
+  migration_state?: string
+  readiness?: {
+    ready?: boolean
+    status?: string
+    maintenance_state?: string
+    migration_state?: string
+    reason_code?: string | null
+    reason?: string | null
+    outbox_available?: boolean
+  } | null
 }
 
 interface SecurityCenterData {
@@ -173,11 +185,35 @@ export default function AdminHealthPage() {
             <Badge variant={statusVariant(health?.status)} data-testid="health-aggregate">
               {loading ? '...' : STATUS_LABEL[health?.status || ''] || health?.status || 'Desconhecido'}
             </Badge>
+            <Badge
+              variant={
+                (health?.readiness?.ready ?? health?.ready) === true
+                  ? 'default'
+                  : (health?.readiness?.ready ?? health?.ready) === false
+                    ? 'destructive'
+                    : 'secondary'
+              }
+              data-testid="health-readiness"
+            >
+              {(health?.readiness?.ready ?? health?.ready) === true
+                ? 'Prontidão: pronta'
+                : (health?.readiness?.ready ?? health?.ready) === false
+                  ? 'Prontidão: não pronta'
+                  : 'Prontidão: indeterminada'}
+            </Badge>
             <span className="text-xs font-normal text-muted-foreground">
               Última verificação: {health?.checked_at || '—'}
             </span>
           </CardTitle>
         </CardHeader>
+        {(health?.readiness?.ready ?? health?.ready) === false && (
+          <CardContent className="pt-0 text-xs text-destructive" role="alert">
+            {(health?.readiness?.maintenance_state ?? health?.maintenance_state)
+              ? `Estado operacional: ${health?.readiness?.maintenance_state ?? health?.maintenance_state}${health?.readiness?.migration_state && health.readiness.migration_state !== 'idle' ? ` · migração: ${health.readiness.migration_state}` : ''}. `
+              : ''}
+            {health?.readiness?.reason || 'Readiness indisponível; indicadores de saúde não comprovam prontidão.'}
+          </CardContent>
+        )}
       </Card>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
