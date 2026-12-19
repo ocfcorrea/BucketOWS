@@ -46,6 +46,7 @@ from open_notebook.auth.rbac import (
     MaintenanceModeError,
     PolicyDecisionPoint,
     PolicyRevisionConflictError,
+    ResourceNode,
 )
 from open_notebook.database.state_store import PersistentIdentityMap, PersistentModelMap
 from open_notebook.security.audit import AuditLogger
@@ -456,6 +457,42 @@ class AuthService:
             self.pdp.is_superadmin(user.id) and user.status == UserStatus.ACTIVE
             for user in self.users.values()
         )
+
+    def _authorize_with_revision(
+        self,
+        actor_id: str,
+        permission: str,
+        resource: Optional[ResourceNode] = None,
+        *,
+        token_scopes: Optional[Set[str]] = None,
+        reason: Optional[str] = None,
+        action: Optional[str] = None,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+    ) -> int:
+        """Autoriza capturando policy revision ANTES da avaliação e retorna a revision capturada.
+
+        Garante atomicidade: revision capturada -> autorização -> uso na transação.
+        Se a autorização falhar, registra auditoria de denied e levanta PermissionError.
+        """
+        revision = self.pdp.current_policy_revision()
+        node = resource if hasattr(resource, 'scope_type') else None
+        decision = self.pdp.evaluate(
+            actor_id, permission, node, token_scopes=token_scopes
+        )
+        if not decision.allowed:
+            self.audit.record(
+                action=action or f"auth.{permission}.check",
+                resource_type=resource_type or "unknown",
+                resource_id=resource_id or "unknown",
+                outcome="denied",
+                actor_id=actor_id,
+                reason=reason or decision.reason or f"Permissão '{permission}' negada.",
+            )
+            raise PermissionError(
+                reason or decision.reason or f"Operador não possui permissão '{permission}'."
+            )
+        return revision
 
     def bootstrap_superadmin(
         self,
@@ -1216,9 +1253,15 @@ class AuthService:
                     if attempt == 0 and expected_policy_revision is not None
                     else self.pdp.current_policy_revision()
                 )
-                if required_permission and not self.pdp.evaluate(
-                    actor_id, required_permission
-                ).allowed:
+                if required_permission and not self.pdp.is_superadmin(actor_id):
+                    revision = self._authorize_with_revision(
+                        actor_id,
+                        required_permission,
+                        reason=f"Operador não possui permissão '{required_permission}' para alterar status.",
+                        action="users.status.change",
+                        resource_type="user",
+                        resource_id=uid_full,
+                    )
                     reason = (
                         f"Operador não possui permissão '{required_permission}' para alterar status."
                     )
@@ -1307,12 +1350,20 @@ class AuthService:
                 )
             user = applied_user
         else:
-            if required_permission and not self.pdp.evaluate(
-                actor_id, required_permission
-            ).allowed:
-                raise PermissionError(
-                    f"Operador não possui permissão '{required_permission}' para alterar status."
+            if required_permission and not self.pdp.is_superadmin(actor_id):
+                self._authorize_with_revision(
+                    actor_id,
+                    required_permission,
+                    reason=f"Operador não possui permissão '{required_permission}' para alterar status.",
+                    action="users.status.change",
+                    resource_type="user",
+                    resource_id=uid_full,
                 )
+            revision = (
+                int(expected_policy_revision)
+                if expected_policy_revision is not None
+                else self.pdp.current_policy_revision()
+            )
             user = self.users.get(uid_full)
             if not user:
                 raise KeyError("Usuário não encontrado.")
@@ -1572,10 +1623,20 @@ class AuthService:
             if rec.created_by and rec.created_by != rec.user_id:
                 creator = self.users.get(rec.created_by)
                 creator_active = bool(creator and creator.status == UserStatus.ACTIVE)
-                creator_has_reset = bool(
-                    creator_active
-                    and self.pdp.evaluate(rec.created_by, PermissionCatalog.USERS_RESET_PASSWORD).allowed
-                )
+                creator_has_reset = False
+                if creator_active:
+                    try:
+                        self._authorize_with_revision(
+                            rec.created_by,
+                            PermissionCatalog.USERS_RESET_PASSWORD,
+                            reason="Emissor não possui mais permissão efetiva USERS_RESET_PASSWORD.",
+                            action="auth.recovery_token.consume",
+                            resource_type="user",
+                            resource_id=rec.user_id,
+                        )
+                        creator_has_reset = True
+                    except PermissionError:
+                        creator_has_reset = False
                 if not creator_active:
                     still_allowed, deny_reason = False, "Emissor do token inativo"
                 elif not creator_has_reset:
@@ -1790,24 +1851,33 @@ class AuthService:
         if not creator_is_super:
             for sc in scopes:
                 if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
-                    if not self.pdp.evaluate(created_by, sc).allowed:
-                        raise PermissionError(
-                            f"Operador não possui permissão delegável '{sc}' no sistema."
-                        )
+                    self._authorize_with_revision(
+                        created_by, sc,
+                        reason=f"Operador não possui permissão delegável '{sc}' no sistema.",
+                        action="service_account.create_token",
+                        resource_type="service_account",
+                        resource_id=f"pending:{name}",
+                    )
             for lid in clean_libs:
                 if library_service is not None:
                     node = library_service.library_node(lid)  # type: ignore[attr-defined]
-                    if not self.pdp.evaluate(created_by, PermissionCatalog.LIBRARIES_READ, node).allowed:
-                        raise PermissionError(
-                            f"Operador não possui autorização sobre a biblioteca '{lid}'."
-                        )
+                    self._authorize_with_revision(
+                        created_by, PermissionCatalog.LIBRARIES_READ, node,
+                        reason=f"Operador não possui autorização sobre a biblioteca '{lid}'.",
+                        action="service_account.create_token",
+                        resource_type="library",
+                        resource_id=lid,
+                    )
                     for sc in scopes:
                         if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                             continue
-                        if not self.pdp.evaluate(created_by, sc, node).allowed:
-                            raise PermissionError(
-                                f"Operador não possui permissão delegável '{sc}' na biblioteca '{lid}'."
-                            )
+                        self._authorize_with_revision(
+                            created_by, sc, node,
+                            reason=f"Operador não possui permissão delegável '{sc}' na biblioteca '{lid}'.",
+                            action="service_account.create_token",
+                            resource_type="library",
+                            resource_id=lid,
+                        )
 
         svc = ServiceAccount(
             name=name,
@@ -1914,37 +1984,55 @@ class AuthService:
         )
         actor_is_super = self.pdp.is_superadmin(actor_id)
         if not actor_is_super:
-            if will_deactivate and not self.pdp.evaluate(actor_id, PermissionCatalog.API_TOKENS_REVOKE).allowed:
-                raise PermissionError(
-                    "Operador não possui permissão 'api_tokens.revoke' para desativar conta de serviço."
+            if will_deactivate:
+                self._authorize_with_revision(
+                    actor_id, PermissionCatalog.API_TOKENS_REVOKE,
+                    reason="Operador não possui permissão 'api_tokens.revoke' para desativar conta de serviço.",
+                    action="service_account.deactivate",
+                    resource_type="service_account",
+                    resource_id=service_account_id,
                 )
-            if (has_config_changes or not will_deactivate) and not self.pdp.evaluate(
-                actor_id, PermissionCatalog.API_TOKENS_CREATE
-            ).allowed:
-                raise PermissionError("Operador não possui permissão para gerenciar contas de serviço.")
+            if (has_config_changes or not will_deactivate):
+                self._authorize_with_revision(
+                    actor_id, PermissionCatalog.API_TOKENS_CREATE,
+                    reason="Operador não possui permissão para gerenciar contas de serviço.",
+                    action="service_account.update",
+                    resource_type="service_account",
+                    resource_id=service_account_id,
+                )
             added_libs = next_libs - set(svc.library_ids)
             check_libs = next_libs if (scopes is not None or added_libs) else set()
             if has_config_changes:
                 for sc in next_scopes:
                     if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
-                        if not self.pdp.evaluate(actor_id, sc).allowed:
-                            raise PermissionError(
-                                f"Operador não possui permissão delegável '{sc}' no sistema."
-                            )
+                        continue
+                    self._authorize_with_revision(
+                        actor_id, sc,
+                        reason=f"Operador não possui permissão delegável '{sc}' no sistema.",
+                        action="service_account.update",
+                        resource_type="service_account",
+                        resource_id=service_account_id,
+                    )
                 for lid in check_libs:
                     if library_service is not None:
                         node = library_service.library_node(lid)  # type: ignore[attr-defined]
-                        if not self.pdp.evaluate(actor_id, PermissionCatalog.LIBRARIES_READ, node).allowed:
-                            raise PermissionError(
-                                f"Operador não possui autorização sobre a biblioteca '{lid}'."
-                            )
+                        self._authorize_with_revision(
+                            actor_id, PermissionCatalog.LIBRARIES_READ, node,
+                            reason=f"Operador não possui autorização sobre a biblioteca '{lid}'.",
+                            action="service_account.update",
+                            resource_type="library",
+                            resource_id=lid,
+                        )
                         for sc in next_scopes:
                             if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                                 continue
-                            if not self.pdp.evaluate(actor_id, sc, node).allowed:
-                                raise PermissionError(
-                                    f"Operador não pode delegar '{sc}' na biblioteca '{lid}'."
-                                )
+                            self._authorize_with_revision(
+                                actor_id, sc, node,
+                                reason=f"Operador não pode delegar '{sc}' na biblioteca '{lid}'.",
+                                action="service_account.update",
+                                resource_type="library",
+                                resource_id=lid,
+                            )
 
         # 3. Persiste conta e tokens juntos de forma consistente (incluindo revogação quando active=False)
         updated_svc = svc.model_copy(
@@ -2040,10 +2128,14 @@ class AuthService:
         actor_id: str,
         expected_policy_revision: Optional[int] = None,
     ) -> ApiToken:
-        if not self.pdp.is_superadmin(actor_id) and not self.pdp.evaluate(
-            actor_id, PermissionCatalog.API_TOKENS_REVOKE
-        ).allowed:
-            raise PermissionError("Operador não possui permissão para revogar tokens de API.")
+        if not self.pdp.is_superadmin(actor_id):
+            self._authorize_with_revision(
+                actor_id, PermissionCatalog.API_TOKENS_REVOKE,
+                reason="Operador não possui permissão para revogar tokens de API.",
+                action="api_token.revoke",
+                resource_type="api_token",
+                resource_id=token_id,
+            )
         for tok in list(self.api_tokens_by_hash.values()):
             if tok.id == token_id:
                 revoked_tok = tok.model_copy(update={"revoked": True})
@@ -2093,10 +2185,14 @@ class AuthService:
         actor_id: str,
         expected_policy_revision: Optional[int] = None,
     ) -> int:
-        if not self.pdp.is_superadmin(actor_id) and not self.pdp.evaluate(
-            actor_id, PermissionCatalog.API_TOKENS_REVOKE
-        ).allowed:
-            raise PermissionError("Operador não possui permissão para revogar conta de serviço.")
+        if not self.pdp.is_superadmin(actor_id):
+            self._authorize_with_revision(
+                actor_id, PermissionCatalog.API_TOKENS_REVOKE,
+                reason="Operador não possui permissão para revogar conta de serviço.",
+                action="service_account.revoke",
+                resource_type="service_account",
+                resource_id=service_account_id,
+            )
         svc = self.service_accounts.get(service_account_id)
         if not svc:
             raise KeyError("Conta de serviço não encontrada.")
