@@ -1,68 +1,106 @@
-# Runbook Seguro de Atualização e Manutenção — BucketOWS (P0.4)
+# Runbook Seguro de Atualização e Manutenção — BucketOWS (FINAL-02 / schema 39)
 
 > Procedimento operacional para atualização controlada de instalações existentes (Docker-Native ou Coolify),
-> com migrations atômicas, estado de manutenção persistente, roll-forward e downgrade guardado `38 -> 37`.
+> com schema alvo `39`, autoridades persistentes `system_state:runtime`/`maintenance`, migrations atômicas,
+> roll-forward, drenagem com deadline, backup consistente e restauração em nova linha temporal.
 > **Nunca** usar o modo `new` do Coolify, **nunca** regenerar segredos e **nunca** executar `git push`/deploy
 > automático por agentes (ver `docs/DECISIONS.md` — `DEC-GIT-005`/`DEC-GIT-006`). Em caso de dúvida, pare na
-> manutenção e execute roll-forward — não troque imagens às cegas.
+> manutenção e execute roll-forward ou restauração controlada — não troque imagens às cegas.
 
-1. **Pré-condições e janela:** confirmar commit/imagem homologada (CI verde, `docs/FULL-SYSTEM-AUDIT-01.md`),
-   janela de manutenção aprovada, backup recente verificado e acesso administrativo de emergência disponível.
+1. **Pré-condições e janela:** confirmar commit/imagem homologada (CI local verde), janela de manutenção aprovada,
+   backup recente verificado e acesso administrativo de emergência disponível. A homologação integral de
+   upgrades/restart/E2E/Gates pertence à `FINAL-03`; este runbook descreve o contrato operacional implementado.
 2. **Preservação de identidade e segredos:** manter intactos `.env`, arquivos `*_FILE`, variáveis secretas do
    Coolify/Compose e `OPEN_NOTEBOOK_ENCRYPTION_KEY*`; **não** executar modo `new`, **não** regenerar chaves,
-   senhas, tokens de bootstrap, `SESSION_SECRET` ou credenciais do SurrealDB.
+   senhas, tokens de bootstrap, `SESSION_SECRET`, `BACKUP_COORD_TOKEN` ou credenciais do SurrealDB.
 3. **Preservação de volumes e storage:** manter todos os volumes persistentes (banco SurrealDB/RocksDB, vault,
    modelos Ollama/Whisper, backups Restic, logs/config) e o storage host existente
    `/mnt/storage-dockers/SISTEMAS/bucketows` (referência do mantenedor; nunca apagar, mover ou recriar diretórios).
 4. **Preservação de rede/porta/domínio:** não alterar a porta `3010`, o domínio `https://bucket.ows`, o proxy
    reverso/TLS, as redes internas nem `TRUSTED_PROXY_IPS`/`TRUSTED_PROXY_HOSTS` durante a atualização.
-5. **Backup obrigatório:** executar backup completo (SurrealDB + vault + configuração), `scripts/verify-backup`
-   e confirmar manifesto/restauração previamente testada em stack isolada; sem backup válido, não prosseguir.
+5. **Backup obrigatório e consistente:** parar/aguardar writers quando exigido pelo procedimento e executar
+   `bucketows-backup` com `BACKUP_QUIESCE_URL` e `BACKUP_COORD_TOKEN` (ou procedimento offline equivalente).
+   O manifesto oficial só pode ser aceito com `consistent=true`, `quiesce_coordinated=true`,
+   `quiesce_verified=true`, `restore_epoch`/`operation_revision` registrados, `quiesce_fencing_token` coerente
+   com a trava real `backup_lock:singleton`, `restic_snapshot_confirmed=true` e `integrity_verified=true`.
+   Manifesto sem quiescência comprovada é classificado como não consistente/falho (`unquiesced_snapshot`),
+   aparece em `unquiesced_manifest_count` e **não** atualiza a saúde de backup. Executar `scripts/verify-backup`
+   (valida Restic/checksum e reconcilia manifestos legados sem promover `consistent=false`).
 6. **Inspeção do estado atual:** consultar `status` da manutenção/migração antes de qualquer troca de imagem
-   (`uv run python -m open_notebook.cli.maintenance status` dentro do ambiente da API) e registrar versão do schema.
-7. **Entrar em manutenção (drenagem):** executar `uv run python -m open_notebook.cli.maintenance enter --reason "atualizacao"`.
-   O estado transita `normal -> draining -> maintenance`, bloqueia mutações na API (`503` + `Retry-After: 5`) e nos
-   workers; `GET /health/live` permanece `200` e `GET /health/ready` passa a `503` (`ready=false`).
+   (`uv run python -m open_notebook.cli.maintenance status` no ambiente da API) e registrar versão do schema.
+   O runtime atual aceita a faixa mínima/máxima declarada (`38..39`) e exige a linha persistente
+   `system_state:runtime`; o alvo desta atualização é o schema `39`.
+7. **Entrar em manutenção (drenagem com deadline):** executar
+   `uv run python -m open_notebook.cli.maintenance enter --reason "atualizacao"`.
+   O estado transita `normal -> draining` na mesma transação que incrementa `operation_revision` em
+   `system_state:runtime`, bloqueia novas mutações/admissões/claims e grava `drain_deadline_at` nos detalhes.
+   `GET /health/live` permanece `200`; `GET /health/ready` retorna `503` com resposta pública mínima
+   (`status/ready/liveness/reason_code`, sem schema/estado/erro interno). Jobs já admitidos podem concluir
+   (*finish-current*) dentro do deadline com heartbeat/publicação fenced; após o deadline são interrompidos
+   com segurança (`status=pending` se `attempts < max_attempts`, senão `error`; `pause_reason=drain_deadline_exceeded`,
+   worker/claim/lease limpos, sem publicação). `enter_full_maintenance` aguarda os jobs em execução, drena a
+   outbox em `draining` e só então promove para `maintenance`; se a drenagem não for comprovada, permanece em
+   `draining`/falha explícita e não libera mutações.
 8. **Drenar outbox e verificar cadeia:** confirmar `outbox pending_count == 0` em `/api/v1/admin/audit/outbox`
    (campo raiz `pending_count`) e executar `/api/v1/admin/audit/chain-verify`; não avançar com pendências,
-   falhas de publicação ou cadeia comprometida. Antes de trocar imagem ou iniciar downgrade, aguarde também
-   requisições/jobs já em voo terminarem (o estado `draining` bloqueia novas mutações e transações
-   administrativas usam fencing por revisão, mas jobs HTTP/worker já iniciados podem concluir a escrita corrente).
+   falhas de publicação ou cadeia comprometida. Antes de trocar imagem ou iniciar migration, aguarde também
+   requisições/jobs já em voo terminarem; o middleware bloqueia mutações `/api/` em `draining`/`maintenance`/
+   `migrating`/`validating`/`recovery_required` (exceto login/logout) e a trava `backup_lock` ativa pausa
+   admissões, claims e publicação da outbox.
 9. **Preparar a nova imagem (Coolify isolado):** atualizar somente a referência de imagem/commit da aplicação
    em stack/projeto isolado de homologação quando aplicável; **não** usar o botão/modo `new`, não recriar volumes
    e não alterar variáveis de ambiente/segredos existentes.
 10. **Aplicar migration/roll-forward:** executar a migration versionada (`scripts/migrate-db` ou
-    `uv run python -m open_notebook.cli.maintenance roll-forward`). A migration 38 executa DDL + backfills +
-    índices + funções + marcador de versão + estado operacional na **mesma transação**; falha injetada/rede
-    deixa o schema íntegro e marca `recovery_required` para recuperação explícita.
-11. **Confirmar schema e estado:** repetir `... maintenance status` e verificar `schema_version = 38`,
-    `maintenance_state = maintenance` (ou `migrating` apenas durante a transição), `migration_state = completed`
-    e ausência de `recovery_required`.
+    `uv run python -m open_notebook.cli.maintenance roll-forward`) com a imagem nova. A migration `39` executa
+    DDL (`system_state:runtime`, `operation_revision`/`restore_epoch`/`pause_reason`, normalização de outbox,
+    evidência de restore), backfills, índices, marcador `_sbl_migrations:39` e estado operacional na **mesma
+    transação**; a pré-marca persistente `migrating` e a bump de `system_state:runtime.operation_revision`
+    fazem parte da fronteira. Falha injetada/rede deixa `recovery_required` e exige roll-forward explícito.
+11. **Confirmar schema e estado:** repetir `... maintenance status` e verificar `schema_version = 39`,
+    `maintenance_state = maintenance` (ou `migrating`/`validating` apenas durante a transição),
+    `migration_state = completed` (ou `validating` até finalizar), `restore_epoch` monotônico e ausência de
+    `recovery_required`. O row `system_state:runtime` precisa existir; ausência/valor inválido é fail-closed.
 12. **Subir/recriar serviços da aplicação** (API, worker, transcriber, web) preservando volumes, `.env`/segredos,
-    storage, porta `3010` e domínio `https://bucket.ows`; o runtime novo recusa schema `< 38` ou `> 38` (fail-closed)
-    antes de criar PDP/auditar.
-13. **Validar liveness e readiness:** `GET /health/live` deve retornar `200` (`liveness=alive`) e `GET /health/ready`
-    deve retornar `200` com `ready=true`, `schema_compatible=true`, `mutations_allowed=true` e
-    `maintenance_state=normal` (após sair da manutenção) ou motivo explícito quando ainda em manutenção.
+    storage, porta `3010` e domínio `https://bucket.ows`; o runtime novo valida schema/estado/linha runtime no
+    startup e recusa incompatibilidade/estado desconhecido (fail-closed) antes de criar PDP/auditar.
+13. **Validar liveness e readiness:** `GET /health/live` deve retornar `200` (`liveness=alive`) e
+    `GET /health/ready` deve retornar `200` quando pronto ou `503` com resposta pública mínima quando não pronto.
+    As sondas de readiness usam executor limitado, deadline real, singleflight e saturação fail-closed; um driver
+    lento não bloqueia o event loop nem a rota de liveness. Diagnóstico detalhado (schema, manutenção, migração,
+    outbox, motivos) fica restrito aos endpoints administrativos autenticados (`/api/v1/admin/system/health`,
+    `/api/v1/admin/security-center`).
 14. **Validar funcionalidades críticas:** login/step-up, RBAC (papéis/grupos/último superadmin), upload e
     quarentena/ClamAV, indexação/worker/transcriber, busca RAG/chat, `GET /api/config` (`dbStatus=online`).
 15. **Validar auditoria e outbox:** confirmar `/api/v1/admin/audit` (pendências em `outbox.pending_count`) e
-    `/api/v1/admin/audit/outbox` (pendências em `pending_count` na raiz, reconciler ativo), executar
-    verificação manual da cadeia (`/api/v1/admin/audit/chain-verify`) e confirmar estado `intact` com outbox vazia
-    (ou `intact_with_pending` apenas enquanto houver pendência real, nunca declarando `intact` sem evidência atual).
+    `/api/v1/admin/audit/outbox` (pendências em `pending_count` na raiz, reconciler ativo), executar verificação
+    manual da cadeia (`/api/v1/admin/audit/chain-verify`) e confirmar estado `intact` com outbox vazia (ou
+    `intact_with_pending` apenas enquanto houver pendência real, nunca declarando `intact` sem evidência atual).
 16. **Sair da manutenção:** executar `uv run python -m open_notebook.cli.maintenance leave` e confirmar
-    `maintenance_state=normal`, `mutations_allowed=true` e nova checagem de readiness; somente então liberar usuários.
-17. **Falha durante a migração/downgrade:** manter o sistema em manutenção, não apagar volumes nem a outbox,
+    `maintenance_state=normal`, incremento de `operation_revision`, `mutations_allowed=true` e nova checagem de
+    readiness; somente então liberar usuários. Em `recovery_required`/`migrating`/`validating`, `leave` é
+    recusado com conflito explícito.
+17. **Falha durante migration/downgrade:** manter o sistema em manutenção, não apagar volumes nem a outbox,
     coletar logs/`status` e executar `... maintenance roll-forward` para reparar/reverificar o schema e limpar
-    `recovery_required`; se necessário, restaurar backup verificado em stack isolada.
-18. **Downgrade guardado (somente 38 -> 37):** usar `uv run python -m open_notebook.cli.maintenance downgrade --from 38 --to 37`;
-    exige outbox vazia (`ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX` se houver pendência), cadeia válida e estado
-    `draining`/`maintenance`/`migrating`. Versões abaixo de 37 são bloqueadas: use roll-forward ou restauração explícita.
-19. **Limitação de imagens históricas v37:** uma imagem v37 já publicada não pode ser bloqueada retroativamente
-    pelo código novo; o controle operacional é **parar a imagem v38 antes**, executar o downgrade guardado e
-    **nunca** iniciar/subir imagem v37 diretamente sobre schema 38. O runtime novo (v38) recusa schema 37,
-    mas o runtime antigo não conhece `system_state`; por isso a ordem operacional é obrigatória.
-20. **Pós-atualização e encerramento:** monitorar readiness, outbox/reconciler, workers e alertas de storage por
-    pelo menos um ciclo de backups; registrar evidências (logs, status, `chain-verify`, backup) e atualizar
-    `.ai-local/status/STATUS.md`/`CHANGELOG.md` conforme política local, sem `git push`, sem deploy automático
-    e sem alterar segredos ou volumes do proprietário.
+    `recovery_required`; se necessário, restaurar backup verificado em stack isolada conforme o item 18.
+18. **Restauração controlada (nova linha temporal):** com todos os writers antigos parados e destino
+    isolado/novo, executar `bucketows-restore <snapshot> <dir> --apply-to-clean-stack` com
+    `BUCKETOWS_RESTORE_ALLOW_IMPORT=true` e `BUCKETOWS_RESTORE_DESTINATION_STOPPED=true` (além de credenciais do
+    destino; nomes `bucketows` de produção exigem confirmação administrativa explícita). O dump importado recebe
+    `restore_epoch` estritamente maior que o snapshot e que o destino anterior, `operation_revision` incrementado,
+    estado `maintenance` com `reason=restore_validation_required`, revogação de sessões restauradas, liberação de
+    `backup_lock`/flag de quiesce, bump de `permission_epoch` e remoção de documentos presentes em
+    `deletion_tombstone`. Jobs/outbox de epoch antigo permanecem preservados, porém não são reivindicados nem
+    publicados automaticamente (erro explícito `JOB_RESTORE_EPOCH_MISMATCH`/`OUTBOX_RESTORE_EPOCH_MISMATCH`);
+    reinicie todos os processos, valide schema/cadeia/outbox/readiness em leitura, trate pendências antigas de
+    forma explícita e só então execute `leave`.
+19. **Downgrade e imagens históricas:** o downgrade automático `39 -> 38` não é suportado (use roll-forward ou
+    restauração de backup compatível). O suporte histórico permanece apenas `38 -> 37` pelo transicionador
+    guardado (`python -m open_notebook.cli.maintenance downgrade --from 38 --to 37`, com outbox vazia/cadeia
+    válida e marcador `ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX`). Uma imagem v37 já publicada não pode ser
+    bloqueada retroativamente; o controle operacional é parar a imagem atual antes, nunca subir imagem antiga
+    diretamente sobre schema mais novo.
+20. **Pós-atualização e encerramento:** monitorar readiness, outbox/reconciler, workers, falhas de backup e
+    alertas de storage por pelo menos um ciclo; registrar evidências (logs, status, `chain-verify`, backup,
+    `verify-backup`, restore testado) e atualizar `.ai-local/status/STATUS.md`/`CHANGELOG.md` conforme política
+    local, sem `git push`, sem deploy automático e sem alterar segredos ou volumes do proprietário. Backup
+    off-site e execução no host de produção permanecem **NOT_EXECUTED** até ação manual do proprietário.
