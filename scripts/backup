@@ -100,8 +100,13 @@ release_quiesce() {
   fi
 }
 
+CLEANUP_DONE="false"
 cleanup() {
-  local exit_code=$?
+  local exit_code="${1:-1}"
+  if [[ "$CLEANUP_DONE" == "true" ]]; then
+    return 0
+  fi
+  CLEANUP_DONE="true"
   release_quiesce
   if [[ "$exit_code" -ne 0 && "$STATUS_RECORDED_FAILURE" != "true" ]]; then
     write_status "interrupted_or_failed" "failed" || true
@@ -109,7 +114,9 @@ cleanup() {
   rm -rf "$STAGING"
   exit "$exit_code"
 }
-trap cleanup EXIT INT TERM
+trap 'cleanup $?' EXIT
+trap 'cleanup 130' INT
+trap 'cleanup 143' TERM
 
 mkdir -p "$STAGING" /backup/manifests
 write_status "attempt_started" "running"

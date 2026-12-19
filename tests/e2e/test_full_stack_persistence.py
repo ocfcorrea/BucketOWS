@@ -396,6 +396,8 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
             "-e",
             "BUCKETOWS_RESTORE_ALLOW_IMPORT=true",
             "-e",
+            "BUCKETOWS_RESTORE_DESTINATION_STOPPED=true",
+            "-e",
             "SURREAL_DATABASE=bucketows_restore_verify",
             "-e",
             "SURREAL_USER=e2e_root",

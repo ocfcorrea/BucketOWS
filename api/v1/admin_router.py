@@ -2258,23 +2258,9 @@ async def backup_quiesce_renew(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except BackupLockConflictError as exc:
-        rt.audit.record(
-            action="backup.quiesce.renew_failed",
-            resource_type="backup_lock",
-            resource_id="backup_lock:singleton",
-            outcome="denied",
-            actor_id=holder,
-            reason=str(exc),
-        )
+        # Renovação é heartbeat de coordenação durante o snapshot: não gravar eventos
+        # de negócio/auditoria no banco enquanto a fronteira de backup está congelada.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    rt.audit.record(
-        action="backup.quiesce.renew",
-        resource_type="backup_lock",
-        resource_id="backup_lock:singleton",
-        outcome="success",
-        actor_id=holder,
-        details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
-    )
     return {
         "quiesce_active": True,
         "holder": lease.holder,

@@ -106,15 +106,11 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Token de coordenação de backup inválido ou ausente."},
             )
 
-        # Guard de manutenção/migração e quiesce de backup aplica-se inclusive a rotas
-        # públicas mutantes (bootstrap/recovery), exceto login/logout; GET/HEAD ficam livres.
-        # Leituras de estado rodam em executor limitado para não bloquear o event loop.
-        if (
-            path.startswith("/api/")
-            and method not in ("GET", "HEAD", "OPTIONS")
-            and path not in _MAINTENANCE_SAFE_PATHS
-        ):
-            rt_for_guard: Optional[BucketOWSRuntime] = None
+        # Guard de manutenção/migração para mutações /api (exceto login/logout).
+        is_api_path = path.startswith("/api/")
+        is_safe_read_method = method in ("GET", "HEAD", "OPTIONS")
+        rt_for_guard: Optional[BucketOWSRuntime] = None
+        if is_api_path and not is_safe_read_method and path not in _MAINTENANCE_SAFE_PATHS:
             try:
                 rt_for_guard = self._runtime_for(request)
                 allowed_mutations = (
@@ -138,25 +134,37 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
                     },
                     headers={"Retry-After": "5"},
                 )
-            if rt_for_guard is not None:
+
+        # Quiesce de backup consistente: pausa TODA a API /api/ (inclusive GET/login/logout)
+        # porque leituras autenticadas também atualizam sessão/auditoria e poderiam cruzar a
+        # fronteira do snapshot; health/liveness/readiness e rotas internas de backup seguem.
+        if is_api_path:
+            if rt_for_guard is None:
+                try:
+                    rt_for_guard = self._runtime_for(request)
+                except Exception:
+                    rt_for_guard = None
+            if rt_for_guard is None:
+                backup_active = True
+            else:
                 try:
                     backup_active = await run_bounded(
                         "ops", rt_for_guard.is_backup_quiesce_active, timeout=1.0
                     )
                 except Exception:
                     backup_active = True
-                if backup_active:
-                    return JSONResponse(
-                        status_code=503,
-                        content={
-                            "detail": (
-                                "Janela de backup consistente (quiesce) ativa: novas mutações "
-                                "temporariamente bloqueadas."
-                            ),
-                            "code": "BACKUP_QUIESCE_ACTIVE",
-                        },
-                        headers={"Retry-After": "5"},
-                    )
+            if backup_active:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": (
+                            "Janela de backup consistente (quiesce) ativa: API temporariamente "
+                            "pausada até a conclusão do snapshot."
+                        ),
+                        "code": "BACKUP_QUIESCE_ACTIVE",
+                    },
+                    headers={"Retry-After": "5"},
+                )
 
         if method == "OPTIONS" or path in PUBLIC_V1_PATHS:
             return await call_next(request)

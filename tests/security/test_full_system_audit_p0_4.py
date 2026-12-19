@@ -603,6 +603,7 @@ def test_rg_p04_09_liveness_readiness_and_maintenance_middleware(tmp_path: Path,
     # Runtime pronto com backend presente mas manutenção bloqueando mutações.
     rt.backend = object()  # type: ignore[assignment]
     monkeypatch.setattr(rt, "mutations_allowed", lambda: False)
+    monkeypatch.setattr(rt, "is_backup_quiesce_active", lambda: False)
 
     class _FakeReady:
         pass

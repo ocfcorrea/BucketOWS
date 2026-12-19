@@ -13,13 +13,17 @@ import os
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
 from open_notebook.database.async_migrate import (
     MAX_SUPPORTED_SCHEMA_VERSION,
     MIN_SUPPORTED_SCHEMA_VERSION,
 )
-from open_notebook.database.state_store import SurrealBackend, SurrealTransactionError
+from open_notebook.database.state_store import (
+    SurrealBackend,
+    SurrealTransactionError,
+    to_record_id,
+)
 
 
 class MaintenanceError(RuntimeError):
@@ -509,6 +513,219 @@ def leave_maintenance(backend: SurrealBackend, *, reason: str = "normal") -> Dic
     return _enter_transition_with_fence(
         backend, "normal", reason, state["maintenance_state"], expected_fence, operation_id, "maintenance_leave"
     )
+
+
+def list_restored_intent_candidates(backend: SurrealBackend) -> Dict[str, Any]:
+    """Lista jobs/outbox de epoch anterior que podem ser reconciliados explicitamente.
+
+    Não altera nenhuma linha. Requer schema 39+ com autoridade runtime.
+    """
+    state = read_system_state(backend)
+    if int(state["schema_version"]) < 39:
+        raise MaintenanceStateConflict(
+            "Reconciliação de intenções restauradas exige schema 39 ou superior."
+        )
+    epoch = int(state.get("restore_epoch") or 1)
+    jobs = backend.query(
+        """
+        SELECT id, status, attempts, max_attempts, restore_epoch, operation_revision,
+               pause_reason, document_id, job_type, created_at
+        FROM processing_job
+        WHERE (restore_epoch ?? 1) < $epoch
+          AND (status = 'pending' OR (status = 'error' AND attempts < max_attempts))
+        ORDER BY created_at ASC LIMIT 500;
+        """,
+        {"epoch": epoch},
+    )
+    outbox = backend.query(
+        """
+        SELECT id, correlation_id, action, resource_type, outcome, attempts,
+               restore_epoch, operation_revision, last_error, created_at
+        FROM audit_outbox
+        WHERE processed_at = NONE AND (restore_epoch ?? 1) < $epoch
+        ORDER BY created_at ASC LIMIT 500;
+        """,
+        {"epoch": epoch},
+    )
+    return {
+        "dry_run": True,
+        "current_restore_epoch": epoch,
+        "operation_revision": int(state.get("operation_revision") or 0),
+        "maintenance_state": state["maintenance_state"],
+        "eligible_job_count": len(jobs or []),
+        "eligible_outbox_count": len(outbox or []),
+        "jobs": jobs or [],
+        "outbox": outbox or [],
+    }
+
+
+def reconcile_restored_intents(
+    backend: SurrealBackend,
+    *,
+    job_ids: Sequence[str] = (),
+    outbox_ids: Sequence[str] = (),
+    reason: str = "reconcile_restored_intents",
+    actor_id: str = "system:maintenance",
+) -> Dict[str, Any]:
+    """Reconciliação explícita e controlada de intenções de epoch histórico.
+
+    Após restore, jobs/outbox antigos ficam preservados e bloqueados por epoch. Esta
+    operação (requerida apenas após validação humana e estado ``normal``) re-fenceia
+    **somente os IDs informados** para o ``restore_epoch`` atual e uma nova
+    ``operation_revision`` runtime, registra auditoria na outbox e nunca é automática.
+    Jobs ``pending`` ou ``error`` com tentativas restantes retornam a ``pending``;
+    linhas de outbox pendentes voltam a ser elegíveis à publicação normal.
+    """
+    from open_notebook.security.audit import AuditLogger
+
+    state = read_system_state(backend)
+    if int(state["schema_version"]) < 39:
+        raise MaintenanceStateConflict(
+            "Reconciliação de intenções restauradas exige schema 39 ou superior."
+        )
+    normalized_jobs = list(dict.fromkeys(str(j) for j in job_ids if str(j).strip()))
+    normalized_outbox = list(dict.fromkeys(str(o) for o in outbox_ids if str(o).strip()))
+    if not normalized_jobs and not normalized_outbox:
+        return list_restored_intent_candidates(backend)
+    clean_reason = str(reason or "reconcile_restored_intents")[:300]
+    if state["maintenance_state"] != "normal":
+        raise MaintenanceStateConflict(
+            "Reconciliação explícita exige maintenance_state=normal após validação/leave; "
+            f"estado atual: {state['maintenance_state']}."
+        )
+    if _backup_quiesce_active(backend):
+        raise MaintenanceStateConflict(
+            "Backup/quiesce ativo: reconciliação explícita bloqueada durante janela de backup."
+        )
+    epoch = int(state.get("restore_epoch") or 1)
+    current_revision = int(state.get("operation_revision") or 0)
+    new_revision = current_revision + 1
+
+    job_rids = [to_record_id("processing_job", jid) for jid in normalized_jobs]
+    outbox_rids = [to_record_id("audit_outbox", oid) for oid in normalized_outbox]
+    now = datetime.now(timezone.utc)
+    audit_outbox_id = f"reconcile-restored-{uuid.uuid4().hex}"
+    audit_sql, audit_params = AuditLogger.build_outbox_upsert(
+        outbox_id=audit_outbox_id,
+        action="restore.intents.reconcile",
+        resource_type="system",
+        resource_id="system",
+        outcome="success",
+        actor_id=actor_id,
+        reason=clean_reason,
+        details={
+            "job_count": len(job_rids),
+            "outbox_count": len(outbox_rids),
+            "job_ids": normalized_jobs,
+            "outbox_ids": normalized_outbox,
+            "restore_epoch": epoch,
+            "operation_revision": new_revision,
+        },
+        occurred_at=now,
+    )
+
+    lines: List[str] = [
+        "BEGIN TRANSACTION;",
+        "LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);",
+        "LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);",
+        'IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "RECONCILE_AUTHORITY_UNAVAILABLE"; };',
+        "IF ($mt[0].state ?? 'unknown') != 'normal' { THROW \"RECONCILE_REQUIRES_NORMAL\"; };",
+        "LET $epoch = ($rt[0].restore_epoch ?? 1);",
+        "IF $epoch != $expected_epoch { THROW \"RECONCILE_EPOCH_CHANGED\"; };",
+        "LET $new_rev = (($rt[0].operation_revision ?? 0) + 1);",
+        "UPSERT system_state:runtime SET key = 'runtime', state = 'normal', "
+        "operation_revision = $new_rev, restore_epoch = $epoch, "
+        "version = (version ?? 0) + 1, updated_at = time::now();",
+    ]
+    params: Dict[str, Any] = {
+        "expected_epoch": epoch,
+        "expected_revision": current_revision,
+        "now": now,
+        **audit_params,
+    }
+    if job_rids:
+        lines.extend(
+            [
+                "LET $eligible_jobs = (SELECT id FROM processing_job WHERE id IN $job_rids "
+                "AND (restore_epoch ?? 1) < $epoch "
+                "AND (status = 'pending' OR (status = 'error' AND attempts < max_attempts)));",
+                'IF array::len($eligible_jobs) != array::len($job_rids) { THROW "RECONCILE_JOB_NOT_ELIGIBLE"; };',
+                "LET $jobs_updated = (UPDATE processing_job SET "
+                "status = 'pending', restore_epoch = $epoch, operation_revision = $new_rev, "
+                "pause_reason = NONE, worker_id = NONE, claim_token = NONE, lease_until = NONE, "
+                "error_message = NONE, updated_at = $now "
+                "WHERE id IN $job_rids AND (restore_epoch ?? 1) < $epoch "
+                "AND (status = 'pending' OR (status = 'error' AND attempts < max_attempts)) "
+                "RETURN AFTER);",
+            ]
+        )
+        params["job_rids"] = job_rids
+    else:
+        lines.append("LET $jobs_updated = [];")
+    if outbox_rids:
+        lines.extend(
+            [
+                "LET $eligible_outbox = (SELECT id FROM audit_outbox WHERE id IN $outbox_rids "
+                "AND processed_at = NONE AND (restore_epoch ?? 1) < $epoch);",
+                'IF array::len($eligible_outbox) != array::len($outbox_rids) { THROW "RECONCILE_OUTBOX_NOT_ELIGIBLE"; };',
+                "LET $outbox_updated = (UPDATE audit_outbox SET "
+                "restore_epoch = $epoch, operation_revision = $new_rev, attempts = 0, "
+                "last_error = NONE, next_attempt_at = NONE, lock_owner = NONE, locked_until = NONE "
+                "WHERE id IN $outbox_rids AND processed_at = NONE "
+                "AND (restore_epoch ?? 1) < $epoch RETURN AFTER);",
+            ]
+        )
+        params["outbox_rids"] = outbox_rids
+    else:
+        lines.append("LET $outbox_updated = [];")
+    lines.extend(
+        [
+            audit_sql,
+            "COMMIT TRANSACTION;",
+            "RETURN {jobs: array::len($jobs_updated), outbox: array::len($outbox_updated), "
+            "restore_epoch: $epoch, operation_revision: $new_rev};",
+        ]
+    )
+    sql = "\n".join(lines)
+    try:
+        result = _run_tx_with_conflict_retry(backend, sql, params)
+    except SurrealTransactionError as exc:
+        if exc.has_marker("RECONCILE_AUTHORITY_UNAVAILABLE"):
+            raise MaintenanceStateConflict(
+                "Autoridade operacional indisponível para reconciliação."
+            ) from exc
+        if exc.has_marker("RECONCILE_REQUIRES_NORMAL"):
+            raise MaintenanceStateConflict(
+                "Reconciliação explícita exige maintenance_state=normal."
+            ) from exc
+        if exc.has_marker("RECONCILE_EPOCH_CHANGED"):
+            raise MaintenanceStateConflict(
+                "restore_epoch alterado concorrentemente; reavalie candidatos e tente novamente."
+            ) from exc
+        if exc.has_marker("RECONCILE_JOB_NOT_ELIGIBLE"):
+            raise MaintenanceStateConflict(
+                "Um ou mais jobs informados não são elegíveis (ausentes, epoch atual, status "
+                "não pendente/erro ou max_attempts esgotado); nenhuma alteração aplicada."
+            ) from exc
+        if exc.has_marker("RECONCILE_OUTBOX_NOT_ELIGIBLE"):
+            raise MaintenanceStateConflict(
+                "Uma ou mais linhas de outbox informadas não são elegíveis (ausentes, já "
+                "processadas ou epoch atual); nenhuma alteração aplicada."
+            ) from exc
+        raise
+    payload = result[0] if result and isinstance(result[0], dict) else {}
+    return {
+        "dry_run": False,
+        "jobs_reconciled": int(payload.get("jobs") or 0),
+        "outbox_reconciled": int(payload.get("outbox") or 0),
+        "restore_epoch": int(payload.get("restore_epoch") or epoch),
+        "operation_revision": int(payload.get("operation_revision") or new_revision),
+        "previous_operation_revision": current_revision,
+        "job_ids": normalized_jobs,
+        "outbox_ids": normalized_outbox,
+        "audit_outbox_correlation_id": audit_outbox_id,
+        "reason": clean_reason,
+    }
 
 
 def drain_outbox_for_maintenance(

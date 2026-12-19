@@ -24,6 +24,7 @@ from open_notebook.database.maintenance import (
     leave_maintenance,
     perform_guarded_schema_downgrade,
     read_system_state,
+    reconcile_restored_intents,
 )
 from open_notebook.database.state_store import build_backend_from_env
 
@@ -59,6 +60,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "roll-forward",
         help="Reaplica a migration pendente ou repara/reverifica o schema e limpa recovery_required.",
     )
+
+    p_reconcile = sub.add_parser(
+        "reconcile-restored",
+        help=(
+            "Lista (sem IDs) ou reconcilia explicitamente jobs/outbox de restore_epoch "
+            "anterior para o epoch atual (exige estado normal)."
+        ),
+    )
+    p_reconcile.add_argument(
+        "--jobs",
+        default="",
+        help="IDs de processing_job separados por vírgula (ex.: processing_job:abc,processing_job:def).",
+    )
+    p_reconcile.add_argument(
+        "--outbox",
+        default="",
+        help="IDs de audit_outbox separados por vírgula (ex.: audit_outbox:abc).",
+    )
+    p_reconcile.add_argument("--reason", default="reconcile_restored_intents")
+    p_reconcile.add_argument("--actor-id", default="system:maintenance")
 
     args = parser.parse_args(argv)
     backend = _backend()
@@ -102,6 +123,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     ensure_ascii=False,
                 )
             )
+            return 0
+        if args.command == "reconcile-restored":
+            job_ids = [item.strip() for item in args.jobs.split(",") if item.strip()]
+            outbox_ids = [item.strip() for item in args.outbox.split(",") if item.strip()]
+            result = reconcile_restored_intents(
+                backend,
+                job_ids=job_ids,
+                outbox_ids=outbox_ids,
+                reason=args.reason,
+                actor_id=args.actor_id,
+            )
+            print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
             return 0
     except (MaintenanceError, DowngradeBlockedError, RuntimeError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)

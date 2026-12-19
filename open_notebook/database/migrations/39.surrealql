@@ -55,17 +55,7 @@ DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE restore_execution TYPE int DEF
 DEFINE FIELD IF NOT EXISTS previous_restore_epoch ON TABLE restore_execution TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS maintenance_state ON TABLE restore_execution TYPE string DEFAULT 'normal';
 
--- 5. Índices para performance
-DEFINE INDEX IF NOT EXISTS idx_system_state_operation_id ON TABLE system_state FIELDS operation_id;
-DEFINE INDEX IF NOT EXISTS idx_system_state_operation_type ON TABLE system_state FIELDS operation_type;
-DEFINE INDEX IF NOT EXISTS idx_processing_job_operation_revision ON TABLE processing_job FIELDS operation_revision;
-DEFINE INDEX IF NOT EXISTS idx_processing_job_restore_epoch ON TABLE processing_job FIELDS restore_epoch;
-DEFINE INDEX IF NOT EXISTS idx_audit_outbox_operation_revision ON TABLE audit_outbox FIELDS operation_revision;
-DEFINE INDEX IF NOT EXISTS idx_audit_outbox_restore_epoch ON TABLE audit_outbox FIELDS restore_epoch;
-DEFINE INDEX IF NOT EXISTS idx_audit_outbox_normalization ON TABLE audit_outbox FIELDS normalization_version;
-DEFINE INDEX IF NOT EXISTS idx_audit_event_hash_version ON TABLE audit_event FIELDS hash_version;
-
--- 5.1. Autoridade operacional runtime (op_revision/restore_epoch) como registro persistente
+-- 5. Autoridade operacional runtime (op_revision/restore_epoch) como registro persistente
 LET $runtime_exists = array::len((SELECT id FROM system_state:runtime));
 IF $runtime_exists == 0 {
     CREATE system_state:runtime SET
@@ -103,6 +93,17 @@ UPDATE audit_outbox SET normalization_version = 0 WHERE normalization_version IS
 UPDATE audit_outbox SET normalization_error = NONE WHERE normalization_error IS NONE;
 
 UPDATE audit_event SET hash_version = 1 WHERE hash_version IS NONE;
+
+-- 6.1. Índices para performance (após o backfill: criar índice sobre campo recém-adicionado
+-- antes do UPDATE WHERE ... IS NONE impede o backfill no SurrealDB v2.7.0).
+DEFINE INDEX IF NOT EXISTS idx_system_state_operation_id ON TABLE system_state FIELDS operation_id;
+DEFINE INDEX IF NOT EXISTS idx_system_state_operation_type ON TABLE system_state FIELDS operation_type;
+DEFINE INDEX IF NOT EXISTS idx_processing_job_operation_revision ON TABLE processing_job FIELDS operation_revision;
+DEFINE INDEX IF NOT EXISTS idx_processing_job_restore_epoch ON TABLE processing_job FIELDS restore_epoch;
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_operation_revision ON TABLE audit_outbox FIELDS operation_revision;
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_restore_epoch ON TABLE audit_outbox FIELDS restore_epoch;
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_normalization ON TABLE audit_outbox FIELDS normalization_version;
+DEFINE INDEX IF NOT EXISTS idx_audit_event_hash_version ON TABLE audit_event FIELDS hash_version;
 
 -- 7. Tornar campos obrigatórios após backfill (apenas campos críticos para CAS/fencing)
 -- normalization_version, normalization_error, hash_version permanecem opcionais para compatibilidade v1

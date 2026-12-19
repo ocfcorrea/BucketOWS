@@ -318,7 +318,8 @@ def test_final02_backup_and_restore_scripts_contracts_fail_closed():
     assert "BUCKETOWS_RESTORE_DESTINATION_STOPPED" in restore_src
     assert 'tr \'\\n\' \' \'' in restore_src
     assert "restore_epoch = $new_epoch" in restore_src
-    assert "operation_revision = (operation_revision ?? 0) + 1" in restore_src
+    assert "operation_revision = $new_op" in restore_src
+    assert "NEW_OPERATION_REVISION" in restore_src
     assert "state = 'maintenance'" in restore_src
     assert "restore_validation_required" in restore_src
     assert "UPDATE user_session SET revoked = true" in restore_src

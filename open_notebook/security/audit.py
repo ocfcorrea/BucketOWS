@@ -71,6 +71,25 @@ def redact_sensitive(data: Any) -> Any:
     return data
 
 
+def _canonicalize_details(data: Any) -> Any:
+    """Remove chaves com valor None em objetos para garantir round-trip e hash estável.
+
+    O cliente SurrealDB serializa valores Python ``None`` de objetos como ``NONE`` e o
+    SCHEMAFULL retorna o objeto sem essas chaves; listas preservam ``null``.  A remoção
+    recursiva de chaves nulas em dicionários mantém o mesmo formato antes de calcular o
+    hash e depois de recarregar o evento do banco.
+    """
+    if isinstance(data, dict):
+        return {
+            str(k): _canonicalize_details(v)
+            for k, v in data.items()
+            if v is not None
+        }
+    if isinstance(data, list):
+        return [_canonicalize_details(item) for item in data]
+    return data
+
+
 class VerificationInProgressError(RuntimeError):
     """Outra verificação integral da cadeia já está em andamento (singleflight)."""
 
@@ -717,7 +736,9 @@ RETURN {released: $mine};
         occurred_at: Optional[Any] = None,
     ) -> AuditEvent:
         safe_details = redact_sensitive(details or {})
-        clean_details = safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        clean_details = _canonicalize_details(
+            safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        )
         corr_id = correlation_id or uuid4().hex
         ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
         if timestamp_utc:
@@ -834,7 +855,9 @@ RETURN {released: $mine};
         from open_notebook.database.state_store import _coerce_datetime, to_record_id
 
         safe_details = redact_sensitive(details or {})
-        clean_details = safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        clean_details = _canonicalize_details(
+            safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        )
         occurred = _coerce_datetime(occurred_at) if occurred_at is not None else datetime.now(timezone.utc)
         if not isinstance(occurred, datetime):
             occurred = datetime.now(timezone.utc)
@@ -911,9 +934,15 @@ RETURN {released: $mine};
         )
         if occurred_dt.tzinfo is None:
             occurred_dt = occurred_dt.replace(tzinfo=timezone.utc)
-        details_val = row.get("details")
-        if not isinstance(details_val, dict):
-            details_val = legacy.get("details") if isinstance(legacy.get("details"), dict) else {}
+        details_val = _canonicalize_details(
+            row.get("details")
+            if isinstance(row.get("details"), dict)
+            else (
+                legacy.get("details")
+                if isinstance(legacy.get("details"), dict)
+                else {}
+            )
+        )
         return {
             "correlation_id": str(corr_id),
             "timestamp_utc": occurred_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
@@ -1090,8 +1119,20 @@ RETURN {status: $result_status};
             except SurrealTransactionError as exc:
                 if exc.has_marker("OUTBOX_NOT_CLAIMED"):
                     return "not_claimed"
-                if exc.has_marker("OUTBOX_CHAIN_CONFLICT"):
-                    continue
+                lower_msg = str(exc).lower()
+                retryable_conflict = (
+                    exc.has_marker("OUTBOX_CHAIN_CONFLICT")
+                    or "read or write conflict" in lower_msg
+                    or "can be retried" in lower_msg
+                )
+                if retryable_conflict:
+                    if _attempt < 3:
+                        # Conflito otimista/colisão de cauda: relê a cauda e tenta novamente
+                        # com jitter curto antes de classificar falha definitiva.
+                        time.sleep(0.004 * (_attempt + 1) + (uuid4().int % 4000) / 1_000_000)
+                        continue
+                    self._mark_outbox_failure(outbox_rid, row, str(exc))
+                    return "failed"
                 self._mark_outbox_failure(outbox_rid, row, str(exc))
                 return "failed"
             except Exception as exc:
@@ -1120,43 +1161,81 @@ RETURN {status: $result_status};
         if self._backup_quiesce_blocks_publication():
             return 0
         owner = owner or f"{os.getpid()}:{uuid4().hex[:8]}"
-        self._outbox_last_reconciliation_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
-        self._outbox_last_reconciliation_error = None
+        # Serializa a publicação da outbox entre processos/reconciliadores. SurrealDB
+        # não garante aborto confiável de transações sobrepostas em todos os engines
+        # (ex.: memory); sem a trava dois reconciladores poderiam contar a mesma linha
+        # como publicada ou disputar a cauda da cadeia. A trava reutiliza a tabela de
+        # leases com fencing monotônico; conflito significa que outro reconciliador já
+        # está drenando e este ciclo apenas coopera (retorna 0).
+        from open_notebook.database.state_store import (
+            DistributedLeaseLock,
+            DistributedLockConflictError,
+        )
+
+        lock_holder = f"audit-outbox:{owner}"
+        lease_lock = DistributedLeaseLock(
+            backend=self._backend,
+            table="backup_lock",
+            record_key="outbox_drain",
+            holder_field="holder",
+            storage_engine=getattr(self._backend, "storage_engine", None),
+        )
         try:
-            rows = self._backend.query(
-                "SELECT * FROM audit_outbox WHERE processed_at = NONE "
-                "AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) "
-                "AND (locked_until = NONE OR locked_until <= time::now()) "
-                "ORDER BY created_at ASC LIMIT $lim;",
-                {"lim": max(1, int(limit))},
-            )
-        except Exception as exc:
-            self._outbox_last_reconciliation_error = f"leitura outbox: {type(exc).__name__}: {exc}"[:400]
+            lease = lease_lock.acquire(holder=lock_holder, ttl_seconds=120)
+        except DistributedLockConflictError:
             return 0
-        processed = 0
-        failed = False
-        for row in rows or []:
-            if stop_requested is not None and stop_requested():
-                break
-            if not isinstance(row, dict):
-                continue
-            try:
-                status = self._publish_outbox_row(row, owner)
-                if status in ("published", "dedup"):
-                    processed += 1
-                elif status == "not_claimed":
-                    # Outra instância reivindicou/excluiu a linha: não é falha de publicação.
-                    continue
-                else:
-                    failed = True
-            except Exception as exc:
-                failed = True
-                self._outbox_last_reconciliation_error = f"{type(exc).__name__}: {exc}"[:400]
-        if processed:
-            self._outbox_last_published_at = self._outbox_last_reconciliation_at
-        if not failed:
+        except Exception as exc:
+            self._outbox_last_reconciliation_error = (
+                f"lock outbox: {type(exc).__name__}: {exc}"[:400]
+            )
+            return 0
+        try:
+            self._outbox_last_reconciliation_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
             self._outbox_last_reconciliation_error = None
-        return processed
+            try:
+                rows = self._backend.query(
+                    "SELECT * FROM audit_outbox WHERE processed_at = NONE "
+                    "AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) "
+                    "AND (locked_until = NONE OR locked_until <= time::now()) "
+                    "ORDER BY created_at ASC LIMIT $lim;",
+                    {"lim": max(1, int(limit))},
+                )
+            except Exception as exc:
+                self._outbox_last_reconciliation_error = f"leitura outbox: {type(exc).__name__}: {exc}"[:400]
+                return 0
+            processed = 0
+            failed = False
+            for row in rows or []:
+                if stop_requested is not None and stop_requested():
+                    break
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    status = self._publish_outbox_row(row, owner)
+                    if status in ("published", "dedup"):
+                        processed += 1
+                    elif status == "not_claimed":
+                        # Outra instância reivindicou/excluiu a linha: não é falha de publicação.
+                        continue
+                    else:
+                        failed = True
+                except Exception as exc:
+                    failed = True
+                    self._outbox_last_reconciliation_error = f"{type(exc).__name__}: {exc}"[:400]
+            if processed:
+                self._outbox_last_published_at = self._outbox_last_reconciliation_at
+            if not failed:
+                self._outbox_last_reconciliation_error = None
+            return processed
+        finally:
+            try:
+                lease_lock.release(
+                    holder=lock_holder,
+                    owner_token=lease.owner_token,
+                    fencing_token=lease.fencing_token,
+                )
+            except Exception:
+                pass
 
     def outbox_status(self) -> Dict[str, Any]:
         """Indicadores de publicação da outbox (pendentes, falhas, última reconciliação)."""
