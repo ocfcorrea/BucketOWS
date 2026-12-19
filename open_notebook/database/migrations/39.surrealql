@@ -29,9 +29,26 @@ DEFINE FIELD IF NOT EXISTS operation_revision ON TABLE audit_outbox TYPE option<
 DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE audit_outbox TYPE option<int>;
 DEFINE FIELD IF NOT EXISTS normalization_version ON TABLE audit_outbox TYPE option<int> DEFAULT 0;
 DEFINE FIELD IF NOT EXISTS normalization_error ON TABLE audit_outbox TYPE option<string>;
+-- Fail-closed (FINAL-01): remove o default 'success' da migration 37; linhas legadas já
+-- têm valor preenchido/placeholder e são normalizadas pelo payload em código, mas novas
+-- linhas sem outcome permanecem NONE e falham explicitamente na publicação.
+DEFINE FIELD OVERWRITE outcome ON TABLE audit_outbox TYPE option<string>;
 
 -- 4. Hash versionado em audit_event (opcional para compatibilidade v1, P0.5-B06)
 DEFINE FIELD IF NOT EXISTS hash_version ON TABLE audit_event TYPE option<int> DEFAULT 1;
+
+-- 4.1. Fencing/geração da evidência de verificação e lock singleflight (FINAL-01)
+-- Campos usados em system_state:verification_lock e system_state:audit_verification.
+-- option<int> para não invalidar registros preexistentes de system_state (SCHEMAFULL).
+DEFINE FIELD IF NOT EXISTS owner_run_id ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS run_id ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fence ON TABLE system_state TYPE option<int> DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS generation ON TABLE system_state TYPE option<int> DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS acquired_at ON TABLE system_state TYPE option<datetime>;
+
+-- 4.2. Versão persistente da política de egress (revalidação entre processos)
+DEFINE FIELD IF NOT EXISTS config_version ON TABLE egress_policy TYPE option<int> DEFAULT 1;
 
 -- 5. Índices para performance
 DEFINE INDEX IF NOT EXISTS idx_system_state_operation_id ON TABLE system_state FIELDS operation_id;

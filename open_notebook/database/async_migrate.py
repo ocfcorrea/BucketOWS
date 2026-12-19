@@ -131,6 +131,16 @@ _VERIFY_39_TABLES: Dict[str, Tuple[str, ...]] = {
         "started_at",
         "finished_at",
         "last_error",
+        # FINAL-01: fencing/geração da verificação de integridade e lock singleflight
+        "owner_run_id",
+        "run_id",
+        "fence",
+        "generation",
+        "expires_at",
+        "acquired_at",
+    ),
+    "egress_policy": (
+        "config_version",
     ),
     "processing_job": (
         "operation_revision",

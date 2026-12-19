@@ -10,7 +10,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -69,6 +69,10 @@ def redact_sensitive(data: Any) -> Any:
             return masked[:512] + "...[truncated]"
         return masked
     return data
+
+
+class VerificationInProgressError(RuntimeError):
+    """Outra verificação integral da cadeia já está em andamento (singleflight)."""
 
 
 class AuditEvent(BaseModel):
@@ -271,7 +275,12 @@ class AuditLogger:
         return None
 
     def _supports_hash_v2(self) -> bool:
-        """Verifica se o schema atual suporta hash v2 (migration 39+)."""
+        """Verifica se o schema atual suporta hash v2 (migration 39+).
+
+        Fail-closed (FINAL-01 / V08): depois de uma instalação estar em schema 39+,
+        uma falha de leitura NUNCA pode rebaixar silenciosamente novos eventos para o
+        formato v1 (enfraquecendo a cobertura de ``actor_username``/``published_at``).
+        """
         if self._backend is None:
             return False
         try:
@@ -282,31 +291,91 @@ class AuditLogger:
                 schema_version = rows[0].get("schema_version")
                 if isinstance(schema_version, int):
                     return schema_version >= 39
-        except Exception:
-            pass
-        return False
-
-    def _persist_manual_verification(self, result: Dict[str, Any], run_id: Optional[str] = None) -> bool:
-        if self._backend is None:
-            return False
+        except Exception as exc:
+            raise RuntimeError(
+                "Não foi possível confirmar a versão de schema para o hash de auditoria "
+                "(fail-closed)."
+            ) from exc
+        # Linha de manutenção ausente: consulta a última migration aplicada.
         try:
-            from uuid import uuid4
-            run_id = run_id or f"run_{uuid4().hex}"
-            generation = int(time.time() * 1000)
-            self._backend.query(
-                "UPSERT system_state:audit_verification SET key = 'audit_verification', "
-                "state = $state, details = $details, updated_at = time::now(), "
-                "version = (version ?? 0) + 1, run_id = $run_id, generation = $generation;",
+            rows = self._backend.query(
+                "SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1;"
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Não foi possível confirmar a versão de schema para o hash de auditoria "
+                "(fail-closed)."
+            ) from exc
+        if rows:
+            raw = rows[0]
+            if isinstance(raw, dict):
+                raw = raw.get("version")
+            if isinstance(raw, int):
+                return raw >= 39
+        raise RuntimeError(
+            "Estado de schema inexistente/indeterminado para emissão de hash de auditoria "
+            "(fail-closed)."
+        )
+
+    def _persist_manual_verification(
+        self,
+        result: Dict[str, Any],
+        run_id: str,
+        fence: int,
+    ) -> Tuple[bool, Optional[int]]:
+        """Persiste evidência de verificação com CAS por fencing (singleflight).
+
+        A escrita só é confirmada se o lock persistido ainda pertencer a este ``run_id``
+        com o mesmo ``fence`` (obtido na aquisição). Um dono obsoleto não sobrescreve
+        evidência mais recente, mesmo que continue executando após perder o lease.
+
+        Returns:
+            (persisted, generation) — generation é a geração persistente atribuída
+            atomicamente na transação quando persistiu; ``None`` caso contrário.
+        """
+        if self._backend is None:
+            return False, None
+        from open_notebook.database.state_store import SurrealTransactionError
+
+        tx_sql = """
+BEGIN TRANSACTION;
+LET $lock = (SELECT owner_run_id, fence FROM system_state:verification_lock LIMIT 1);
+IF array::len($lock) == 0
+   OR $lock[0].owner_run_id != $run_id
+   OR ($lock[0].fence ?? -1) != $fence
+{ THROW "VERIFICATION_FENCE_LOST"; };
+LET $prev = (SELECT VALUE generation FROM system_state:audit_verification LIMIT 1);
+LET $gen = (($prev[0] ?? 0) + 1);
+UPSERT system_state:audit_verification SET key = 'audit_verification',
+    state = $state,
+    details = $details,
+    updated_at = time::now(),
+    version = (version ?? 0) + 1,
+    run_id = $run_id,
+    generation = $gen,
+    fence = $fence;
+COMMIT TRANSACTION;
+RETURN {persisted: true, generation: $gen};
+"""
+        try:
+            tx_result = self._backend.run_transaction(
+                tx_sql,
                 {
                     "state": "valid" if result.get("valid") else "compromised",
                     "details": result,
                     "run_id": run_id,
-                    "generation": generation,
+                    "fence": int(fence),
                 },
             )
-            return True
+        except SurrealTransactionError as exc:
+            if exc.has_marker("VERIFICATION_FENCE_LOST"):
+                return False, None
+            return False, None
         except Exception:
-            return False
+            return False, None
+        payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+        generation = payload.get("generation")
+        return True, (int(generation) if isinstance(generation, int) else None)
 
     def get_chain_verification(self, *, max_age_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Resultado histórico da última verificação MANUAL da cadeia (com horário)."""
@@ -325,63 +394,84 @@ class AuditLogger:
                 return None
         return {k: v for k, v in cached.items() if k != "checked_monotonic"}
 
-    def _acquire_verification_lock(self, timeout: float = 30.0) -> Optional[str]:
-        """Adquire lock distribuído para verificação singleflight.
-        
+    #: TTL do lease de verificação singleflight (renovável por execução longa não é necessário
+    #: porque a verificação é local e limitada pelo tamanho da cadeia; expirado permite takeover
+    #: com fencing monotônico que impede efeitos do dono anterior).
+    VERIFICATION_LOCK_TTL_SECONDS = 120
+
+    def _acquire_verification_lock(
+        self, run_id: str, *, ttl_seconds: Optional[int] = None
+    ) -> Optional[int]:
+        """Adquire o lease de verificação singleflight com fencing monotônico persistente.
+
+        O ``fence`` é incrementado atomicamente a cada nova aquisição (inclusive em takeover
+        após expiração) e é a autoridade de fencing que protege a persistência da evidência.
+        Um dono anterior que continue executando após expirar perde o direito de persistir
+        e de liberar o lock do novo dono.
+
         Returns:
-            run_id if lock acquired, None if timeout or another verification in progress.
+            fence (int >= 1) quando adquirido; ``None`` se outro dono ativo detém o lease
+            ou em falha de leitura/escrita (fail-closed: não executa verificação mutante).
         """
         if self._backend is None:
             return None
-        run_id = f"verify_{uuid4().hex}"
+        ttl = int(ttl_seconds or self.VERIFICATION_LOCK_TTL_SECONDS)
+        ttl_sql = f"{ttl}s"
+        tx_sql = f"""
+BEGIN TRANSACTION;
+LET $cur = (SELECT owner_run_id, fence, expires_at FROM system_state:verification_lock LIMIT 1);
+LET $stale = (array::len($cur) == 0 OR $cur[0].expires_at == NONE OR $cur[0].expires_at <= time::now());
+LET $next_fence = (IF $stale THEN (($cur[0].fence ?? 0) + 1) ELSE ($cur[0].fence ?? 0) END);
+IF $stale {{
+    UPSERT system_state:verification_lock SET key = 'verification_lock',
+        owner_run_id = $run_id,
+        fence = $next_fence,
+        expires_at = time::now() + {ttl_sql},
+        acquired_at = time::now();
+}};
+COMMIT TRANSACTION;
+RETURN {{acquired: $stale, fence: $next_fence}};
+"""
         try:
-            # Tenta adquirir lock com CAS na system_state
-            result = self._backend.query(
-                """
-                BEGIN TRANSACTION;
-                LET $lock = (SELECT run_id, expires_at FROM system_state:verification_lock LIMIT 1);
-                IF ($lock[0].run_id == NONE OR $lock[0].expires_at < time::now()) {
-                    UPSERT system_state:verification_lock SET key = 'verification_lock', run_id = $run_id, expires_at = time::now() + 5m;
-                    COMMIT TRANSACTION;
-                    RETURN {acquired: true, run_id: $run_id};
-                } ELSE {
-                    COMMIT TRANSACTION;
-                    RETURN {acquired: false, run_id: $lock[0].run_id};
-                };
-                """,
-                {"run_id": run_id}
-            )
-            if result and isinstance(result[0], dict) and result[0].get("acquired"):
-                return run_id
+            result = self._backend.run_transaction(tx_sql, {"run_id": run_id})
         except Exception:
-            pass
+            return None
+        payload = result[0] if result and isinstance(result[0], dict) else {}
+        if payload.get("acquired"):
+            fence = payload.get("fence")
+            if isinstance(fence, int) and fence > 0:
+                return fence
         return None
 
-    def _release_verification_lock(self, run_id: str) -> bool:
-        """Libera o lock de verificação (CAS para evitar race conditions)."""
+    def _release_verification_lock(self, run_id: str, fence: int) -> bool:
+        """Libera o lease somente se ainda pertencer a (run_id, fence).
+
+        Um dono obsoleto (fence/owner divergente) nunca libera o lock de um novo dono.
+        """
         if self._backend is None:
             return False
+        # Preserva a linha e o fencing monotônico: a liberação apenas zera o proprietário
+        # e a expiração. Assim um novo dono sempre recebe fence maior e um dono antigo
+        # nunca coincide com (owner_run_id, fence) de uma aquisição futura.
+        tx_sql = """
+BEGIN TRANSACTION;
+LET $cur = (SELECT owner_run_id, fence FROM system_state:verification_lock LIMIT 1);
+LET $mine = (array::len($cur) == 1 AND $cur[0].owner_run_id == $run_id AND ($cur[0].fence ?? -1) == $fence);
+IF $mine {
+    UPDATE system_state:verification_lock SET owner_run_id = NONE, expires_at = NONE,
+        acquired_at = NONE, updated_at = time::now();
+};
+COMMIT TRANSACTION;
+RETURN {released: $mine};
+"""
         try:
-            result = self._backend.query(
-                """
-                BEGIN TRANSACTION;
-                LET $lock = (SELECT run_id FROM system_state:verification_lock LIMIT 1);
-                IF ($lock[0].run_id == $run_id) {
-                    DELETE system_state:verification_lock;
-                    COMMIT TRANSACTION;
-                    RETURN {released: true};
-                } ELSE {
-                    COMMIT TRANSACTION;
-                    RETURN {released: false};
-                };
-                """,
-                {"run_id": run_id}
+            result = self._backend.run_transaction(
+                tx_sql, {"run_id": run_id, "fence": int(fence)}
             )
-            if result and isinstance(result[0], dict) and result[0].get("released"):
-                return True
         except Exception:
-            pass
-        return False
+            return False
+        payload = result[0] if result and isinstance(result[0], dict) else {}
+        return bool(payload.get("released"))
 
     def verify_chain_full(
         self,
@@ -395,77 +485,109 @@ class AuditLogger:
         ``persist_manual=True`` preserva o resultado como última verificação manual (memória +
         ``system_state:audit_verification`` persistente); chamadas automáticas/operacionais usam
         ``persist_manual=False`` e nunca substituem a evidência manual histórica.
+
+        Com backend persistente, ``persist_manual=True`` exige adquirir o lease singleflight
+        (levantando ``VerificationInProgressError`` se outra execução está ativa) e só persiste
+        a evidência se o fencing do lease ainda pertencer a esta execução. Se a persistência
+        falhar, ``valid`` reflete apenas a verificação criptográfica local e ``persisted=False``
+        — a integridade atual NÃO é declarada comprovada.
         """
         from uuid import uuid4
-        run_id = f"run_{uuid4().hex}"
-        generation = int(time.time() * 1000)
 
-        started = time.perf_counter()
-        events = events_override if events_override is not None else self.events
-        expected_prev = "GENESIS"
-        valid = True
-        checked_count = 0
-        last_seq = 0
-        last_event_id: Optional[str] = None
-        tail_hash = "GENESIS"
-        failure_reason: Optional[str] = None
-        failure_seq: Optional[int] = None
-        failure_event_id: Optional[str] = None
-        for index, event in enumerate(events, start=1):
-            checked_count += 1
-            if int(event.seq) != index:
-                valid = False
-                failure_reason = "sequence_gap_or_duplicate"
-                failure_seq = int(event.seq)
-                failure_event_id = event.id
-                break
-            if event.previous_hash != expected_prev:
-                valid = False
-                failure_reason = "previous_hash_mismatch"
-                failure_seq = int(event.seq)
-                failure_event_id = event.id
-                break
-            if event.event_hash != event.compute_hash():
-                valid = False
-                failure_reason = "event_hash_mismatch"
-                failure_seq = int(event.seq)
-                failure_event_id = event.id
-                break
-            expected_prev = event.event_hash
-            last_seq = int(event.seq)
-            last_event_id = event.id
-            tail_hash = event.event_hash
-        checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
-        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        generation = int(time.time() * 1000)
         run_id = f"run_{uuid4().hex}"
-        result: Dict[str, Any] = {
-            "valid": valid,
-            "run_id": run_id,
-            "generation": generation,
-            "checked_at": checked_at,
-            "events_checked": checked_count,
-            "events_total": len(events),
-            "duration_ms": duration_ms,
-            "scope": "full_chain",
-            "last_seq": last_seq,
-            "last_event_id": last_event_id,
-            "tail_hash": tail_hash,
-            "failure_reason": failure_reason,
-            "failure_seq": failure_seq,
-            "failure_event_id": failure_event_id,
-            "actor_id": actor_id,
-        }
-        if persist_manual and events_override is None:
-            persisted = self._persist_manual_verification(result, run_id)
-            result["persisted"] = persisted
-            with self._lock:
-                self._manual_verification_loaded = True
-                self._chain_verification = {
-                    **result,
-                    "checked_monotonic": time.monotonic(),
-                }
-        return result
+        fence: Optional[int] = None
+        if persist_manual and events_override is None and self._backend is not None:
+            fence = self._acquire_verification_lock(run_id)
+            if fence is None:
+                raise VerificationInProgressError(
+                    "Outra verificação integral da cadeia de auditoria está em andamento."
+                )
+
+        try:
+            started = time.perf_counter()
+            events = events_override if events_override is not None else self.events
+            expected_prev = "GENESIS"
+            valid = True
+            checked_count = 0
+            last_seq = 0
+            last_event_id: Optional[str] = None
+            tail_hash = "GENESIS"
+            failure_reason: Optional[str] = None
+            failure_seq: Optional[int] = None
+            failure_event_id: Optional[str] = None
+            for index, event in enumerate(events, start=1):
+                checked_count += 1
+                if int(event.seq) != index:
+                    valid = False
+                    failure_reason = "sequence_gap_or_duplicate"
+                    failure_seq = int(event.seq)
+                    failure_event_id = event.id
+                    break
+                if event.previous_hash != expected_prev:
+                    valid = False
+                    failure_reason = "previous_hash_mismatch"
+                    failure_seq = int(event.seq)
+                    failure_event_id = event.id
+                    break
+                if event.event_hash != event.compute_hash():
+                    valid = False
+                    failure_reason = "event_hash_mismatch"
+                    failure_seq = int(event.seq)
+                    failure_event_id = event.id
+                    break
+                expected_prev = event.event_hash
+                last_seq = int(event.seq)
+                last_event_id = event.id
+                tail_hash = event.event_hash
+            checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            result: Dict[str, Any] = {
+                "valid": valid,
+                "run_id": run_id,
+                "checked_at": checked_at,
+                "events_checked": checked_count,
+                "events_total": len(events),
+                "duration_ms": duration_ms,
+                "scope": "full_chain",
+                "last_seq": last_seq,
+                "last_event_id": last_event_id,
+                "tail_hash": tail_hash,
+                "failure_reason": failure_reason,
+                "failure_seq": failure_seq,
+                "failure_event_id": failure_event_id,
+                "actor_id": actor_id,
+            }
+            if persist_manual and events_override is None:
+                if self._backend is not None:
+                    assert fence is not None
+                    persisted, generation = self._persist_manual_verification(
+                        result, run_id, fence
+                    )
+                    result["persisted"] = persisted
+                    result["generation"] = generation
+                    if persisted:
+                        with self._lock:
+                            self._manual_verification_loaded = True
+                            self._chain_verification = {
+                                **result,
+                                "checked_monotonic": time.monotonic(),
+                            }
+                    else:
+                        # Evidência NÃO persistida (fence perdido ou falha de banco): não pode
+                        # substituir a evidência autoritativa em memória nem declarar integridade.
+                        result["evidence_state"] = "not_persisted"
+                else:
+                    # Backend em memória: a própria instância é o armazenamento de evidência.
+                    with self._lock:
+                        self._manual_verification_loaded = True
+                        self._chain_verification = {
+                            **result,
+                            "checked_monotonic": time.monotonic(),
+                        }
+            return result
+        finally:
+            if fence is not None:
+                self._release_verification_lock(run_id, fence)
 
     def current_chain_tail(self) -> Dict[str, Any]:
         """Lê a cauda atual da cadeia pública sem rehash completo."""
@@ -748,22 +870,35 @@ class AuditLogger:
     def _outbox_row_to_event_fields(row: Dict[str, Any]) -> Dict[str, Any]:
         """Normaliza os campos tipados da linha da outbox (com fallback ao legado ``payload``)."""
         legacy: Dict[str, Any] = {}
+        has_legacy_payload = False
         raw_payload = row.get("payload")
         if isinstance(raw_payload, str) and raw_payload.strip():
             try:
                 parsed = json.loads(raw_payload)
                 if isinstance(parsed, dict):
                     legacy = parsed
+                    has_legacy_payload = True
             except Exception:
                 raise ValueError("Payload legado da outbox é JSON inválido.")
         elif isinstance(raw_payload, dict):
             legacy = raw_payload
+            has_legacy_payload = True
         corr_id = row.get("correlation_id") or legacy.get("correlation_id") or str(row.get("id") or "").split(":", 1)[-1]
         action = row.get("action") or legacy.get("action")
         resource_type = row.get("resource_type") or legacy.get("resource_type")
-        raw_outcome = row.get("outcome") or legacy.get("outcome") or "success"
+        # Fail-closed (FINAL-01 / V10): outcome ausente ou inválido nunca é normalizado para
+        # "success". O registro fica pendente com erro explícito e recuperável (backoff/retry).
+        # Em linhas legadas (payload JSON), o payload é a autoridade do significado original:
+        # a migration 37 preencheu placeholders tipados ('success') que não podem sobrescrever
+        # um outcome legado denied/failure nem presumir sucesso quando ausente.
+        if has_legacy_payload:
+            raw_outcome = legacy.get("outcome")
+        else:
+            raw_outcome = row.get("outcome")
         if raw_outcome not in ("success", "denied", "failure"):
-            raw_outcome = "success"
+            raise ValueError(
+                "Evento de outbox inválido: outcome ausente ou fora de success/denied/failure."
+            )
         if not corr_id or not action or not resource_type:
             raise ValueError("Evento de outbox inválido: campos obrigatórios ausentes (correlation_id/action/resource_type).")
         occurred_dt = (
@@ -1452,11 +1587,20 @@ RETURN {status: $result_status};
             )
             params.update(outbox_params)
             outbox_extra = where_outbox.replace(" WHERE ", "", 1) if where_outbox else ""
-            outbox_where = (
-                f" WHERE processed_at = NONE AND {outbox_extra}"
-                if outbox_extra
-                else " WHERE processed_at = NONE"
-            )
+            if outbox_extra:
+                # Classificação conservadora (AUD-30): linhas legadas (payload JSON) podem ter
+                # placeholders tipados da migration 37 (''/'success') e pertencer ao escopo
+                # filtrado por campos que só existem no payload; contam como pendência relevante.
+                legacy_suspect = (
+                    "(action = NONE OR action = '' OR resource_type = NONE "
+                    "OR resource_type = '' OR outcome = NONE OR outcome = '' "
+                    "OR payload != NONE)"
+                )
+                outbox_where = (
+                    f" WHERE processed_at = NONE AND (({outbox_extra}) OR {legacy_suspect})"
+                )
+            else:
+                outbox_where = " WHERE processed_at = NONE"
             order_sql = "ASC" if order == "asc" else "DESC"
             params["lim"] = max_events
             sql = f"""
@@ -1507,6 +1651,7 @@ RETURN {{events: $events, total_rows: $total_rows, tail_rows: $tail_rows, pendin
             reason = "truncated_by_limit"
         elif pending_in_scope > 0:
             reason = "pending_outbox_in_scope"
+        hash_versions = sorted({int(getattr(e, "hash_version", 1) or 1) for e in events})
         return {
             "events": events,
             "total_matched": total,
@@ -1522,6 +1667,7 @@ RETURN {{events: $events, total_rows: $total_rows, tail_rows: $tail_rows, pendin
                 "boundary_seq": boundary_seq,
                 "boundary_event_id": boundary_event_id,
                 "boundary_tail_hash": boundary_tail_hash,
+                "hash_versions": hash_versions,
                 "outbox_pending_in_scope": pending_in_scope,
                 "outbox_pending_total": pending_total,
             },
