@@ -506,19 +506,23 @@ async def health_live():
 @app.get("/health/ready")
 async def health_ready(request: Request):
     bound = getattr(request.app.state, "runtime", None)
+    from open_notebook.availability import not_ready_payload, public_readiness_payload
+
     try:
         from api.v1.runtime import get_runtime
 
         rt_ready = bound if bound is not None else get_runtime()
-        payload = rt_ready.readiness_status()
-    except Exception as exc:
-        payload = {
-            "status": "not_ready",
-            "ready": False,
-            "liveness": "alive",
-            "reason": f"Runtime indisponível: {type(exc).__name__}.",
-        }
+        bounded = getattr(rt_ready, "readiness_status_bounded", None)
+        if callable(bounded):
+            payload = await bounded()
+        else:
+            payload = rt_ready.readiness_status()
+    except Exception:
+        payload = not_ready_payload(
+            "readiness_error", "Runtime indisponível para verificação."
+        )
+    public_payload = public_readiness_payload(payload)
     return JSONResponse(
-        status_code=200 if payload.get("ready") else 503,
-        content=payload,
+        status_code=200 if public_payload.get("ready") else 503,
+        content=public_payload,
     )

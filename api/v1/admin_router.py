@@ -156,6 +156,7 @@ class EmergencyToggleRequest(BaseModel):
     maintenance_mode: Optional[bool] = None
     uploads_blocked: Optional[bool] = None
     external_ai_kill_switch: Optional[bool] = None
+    reason: Optional[str] = Field(default=None, max_length=300)
 
 
 @router.get("/users")
@@ -1563,6 +1564,19 @@ async def security_center(
         egress_policy_available = False
         external_ai_enabled = False
         emergency_kill_switch = True
+    try:
+        bounded = getattr(rt, "readiness_status_bounded", None)
+        readiness = await bounded() if callable(bounded) else rt.readiness_status()
+    except Exception:
+        readiness = {
+            "ready": False,
+            "mutations_allowed": False,
+            "maintenance_state": "unavailable",
+            "migration_state": "unavailable",
+            "reason": "Estado operacional indisponível.",
+        }
+    maintenance_state = str(readiness.get("maintenance_state") or "unknown")
+    migration_state = str(readiness.get("migration_state") or "unknown")
     return {
         "auth_mode": rt.auth.google_settings.mode.value,
         "public_registration": False,
@@ -1577,7 +1591,13 @@ async def security_center(
         "external_ai_enabled": external_ai_enabled,
         "emergency_kill_switch": emergency_kill_switch,
         "uploads_blocked": rt.uploads_blocked,
-        "maintenance_mode": rt.maintenance_mode,
+        "maintenance_mode": (maintenance_state != "normal") or rt.maintenance_mode,
+        "legacy_maintenance_mode": rt.maintenance_mode,
+        "maintenance_state": maintenance_state,
+        "migration_state": migration_state,
+        "operational_ready": bool(readiness.get("ready")),
+        "mutations_allowed": bool(readiness.get("mutations_allowed")),
+        "readiness_reason": readiness.get("reason"),
         "audit_chain_valid": chain_integrity == "intact",
         "audit_chain_status": chain_integrity,
         "audit_integrity_state": audit_integrity["state"],
@@ -1604,7 +1624,35 @@ async def emergency_controls(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     require_permission(rt, actor, PermissionCatalog.SYSTEM_MAINTENANCE_EXECUTE)
+    reason = (payload.reason or "security_center_emergency").strip() or "security_center_emergency"
+    maintenance_state = "normal"
     if payload.maintenance_mode is not None:
+        if rt.backend is not None:
+            from open_notebook.database.maintenance import (
+                MaintenanceError,
+                enter_full_maintenance,
+                leave_maintenance,
+            )
+
+            try:
+                if payload.maintenance_mode:
+                    st = await asyncio.to_thread(
+                        enter_full_maintenance,
+                        rt.backend,
+                        reason=reason,
+                        timeout_seconds=float(
+                            os.environ.get("EMERGENCY_MAINTENANCE_TIMEOUT_SECONDS", "5")
+                        ),
+                    )
+                else:
+                    st = await asyncio.to_thread(
+                        leave_maintenance, rt.backend, reason=reason
+                    )
+                maintenance_state = str(st.get("maintenance_state") or "unknown")
+            except MaintenanceError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
         rt.set_system_flag(maintenance_mode=payload.maintenance_mode)
     if payload.uploads_blocked is not None:
         rt.set_system_flag(uploads_blocked=payload.uploads_blocked)
@@ -1613,15 +1661,28 @@ async def emergency_controls(
             rt,
             {"emergency_kill_switch": bool(payload.external_ai_kill_switch)},
         )
+    if payload.maintenance_mode is None and rt.backend is not None:
+        try:
+            st_read = await asyncio.to_thread(
+                __import__(
+                    "open_notebook.database.maintenance",
+                    fromlist=["read_system_state"],
+                ).read_system_state,
+                rt.backend,
+            )
+            maintenance_state = str(st_read.get("maintenance_state") or "normal")
+        except Exception:
+            maintenance_state = "unknown"
     rt.audit.record(
         action="security.emergency.toggle",
         resource_type="system",
         outcome="success",
         actor_id=actor.actor_id,
-        details=payload.model_dump(exclude_none=True),
+        details={**payload.model_dump(exclude_none=True), "reason": reason},
     )
     return {
-        "maintenance_mode": rt.maintenance_mode,
+        "maintenance_mode": (maintenance_state != "normal") or rt.maintenance_mode,
+        "maintenance_state": maintenance_state,
         "uploads_blocked": rt.uploads_blocked,
         "external_ai_kill_switch": rt.egress_guard.config.emergency_kill_switch,
     }
@@ -1834,6 +1895,12 @@ async def system_health(
     import asyncio
 
     from open_notebook.admin_health import build_health_report
+    from open_notebook.availability import (
+        ExecutorDeadlineExceeded,
+        ExecutorSaturatedError,
+        not_ready_payload,
+        run_bounded,
+    )
 
     report = await build_health_report(rt)
     components = report["components"]
@@ -1849,21 +1916,23 @@ async def system_health(
     counts: Optional[Dict[str, int]] = None
     counts_error: Optional[str] = None
     try:
-        counts = await asyncio.wait_for(
-            asyncio.to_thread(rt.queue.count_jobs_by_status), timeout=3.0
+        counts = await run_bounded(
+            "ops", rt.queue.count_jobs_by_status, timeout=3.0
         )
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, ExecutorDeadlineExceeded):
         counts_error = "Timeout ao agregar a fila de jobs."
+    except ExecutorSaturatedError:
+        counts_error = "Executor de diagnósticos saturado."
     except Exception as exc:
         counts_error = f"Indisponível ({type(exc).__name__})."
     libraries_count: Optional[int] = None
     documents_count: Optional[int] = None
     try:
-        libraries_count = await asyncio.wait_for(
-            asyncio.to_thread(lambda: len(rt.library.libraries)), timeout=3.0
+        libraries_count = await run_bounded(
+            "ops", lambda: len(rt.library.libraries), timeout=3.0
         )
-        documents_count = await asyncio.wait_for(
-            asyncio.to_thread(lambda: len(rt.library.documents)), timeout=3.0
+        documents_count = await run_bounded(
+            "ops", lambda: len(rt.library.documents), timeout=3.0
         )
     except Exception:
         libraries_count = None
@@ -1872,13 +1941,15 @@ async def system_health(
     audit_outbox: Optional[Dict[str, Any]] = None
     audit_outbox_error: Optional[str] = None
     try:
-        audit_integrity = await asyncio.wait_for(
-            asyncio.to_thread(rt.audit.integrity_report), timeout=3.0
+        audit_integrity = await run_bounded(
+            "ops", rt.audit.integrity_report, timeout=3.0
         )
         raw_outbox = audit_integrity.get("outbox")
         audit_outbox = raw_outbox if isinstance(raw_outbox, dict) else None
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, ExecutorDeadlineExceeded):
         audit_outbox_error = "Timeout ao consultar indicadores da outbox de auditoria."
+    except ExecutorSaturatedError:
+        audit_outbox_error = "Executor de diagnósticos saturado."
     except Exception as exc:
         audit_outbox_error = f"Indisponível ({type(exc).__name__})."
     outbox_available = audit_outbox is not None and audit_outbox.get("available") is True
@@ -1896,7 +1967,16 @@ async def system_health(
         if isinstance(audit_integrity, dict)
         else ("unavailable" if audit_outbox_error else "verification_required")
     )
-    readiness = await asyncio.to_thread(rt.readiness_status)
+    bounded_readiness = getattr(rt, "readiness_status_bounded", None)
+    if callable(bounded_readiness):
+        readiness = await bounded_readiness()
+    else:
+        try:
+            readiness = await run_bounded("ops", rt.readiness_status, timeout=3.0)
+        except Exception:
+            readiness = not_ready_payload(
+                "readiness_error", "Não foi possível verificar prontidão."
+            )
     return {
         "status": report["status"],
         "checked_at": report["checked_at"],

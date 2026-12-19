@@ -17,9 +17,15 @@ from open_notebook.database.state_store import (
     PersistentModelList,
     PersistentModelMap,
     SurrealBackend,
+    SurrealTransactionError,
+    to_record_id,
 )
 from open_notebook.security.audit import AuditLogger
 from open_notebook.vault.library import DeletionTombstone, LibraryService
+
+
+class BackupNotQuiescedError(RuntimeError):
+    """Backup consistente recusado: quiescência efetiva não comprovada."""
 
 
 class BackupManifest(BaseModel):
@@ -30,13 +36,17 @@ class BackupManifest(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     app_version: str = "1.0.0-bucketows"
-    schema_version: int = 36
+    schema_version: int = 39
     key_id: str = "k1"
     database_dump_sha256: str
     file_hashes: Dict[str, str] = Field(default_factory=dict)
     document_count: int = 0
     user_count: int = 0
     encrypted: bool = True
+    consistent: bool = False
+    quiesce_coordinated: bool = False
+    quiesce_fencing_token: Optional[int] = None
+    restore_epoch: int = 1
     manifest_sha256: str = ""
 
     @property
@@ -56,6 +66,9 @@ class RestoreExecution(BaseModel):
     sessions_invalidated: int = 0
     tombstones_reapplied: int = 0
     integrity_ok: bool = False
+    restore_epoch: int = 1
+    previous_restore_epoch: Optional[int] = None
+    maintenance_state: str = "normal"
     executed_by: str
     executed_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -90,6 +103,52 @@ class BackupService:
         )
         self.last_tested_restore_at: Optional[datetime] = None
 
+    def _verified_quiesce_state(self) -> Dict[str, object]:
+        """Confirma trava de backup ativa + ausência de writers/jobs ativos."""
+        if self.backend is None:
+            return {"verified": True, "fencing_token": None, "restore_epoch": 1}
+        row = self.backend.get_by_id("backup_lock:singleton", table="backup_lock")
+        if not row:
+            raise BackupNotQuiescedError(
+                "Backup consistente requer trava de quiesce ativa (backup_lock ausente)."
+            )
+        state = str(row.get("lock_state") or "released")
+        expires_raw = row.get("expires_at")
+        if state not in ("active", "pending") or not expires_raw:
+            raise BackupNotQuiescedError(
+                "Backup consistente requer quiesce ativo e não expirado."
+            )
+        expires = (
+            expires_raw
+            if isinstance(expires_raw, datetime)
+            else datetime.fromisoformat(str(expires_raw).replace("Z", "+00:00"))
+        )
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+        if expires <= datetime.now(timezone.utc):
+            raise BackupNotQuiescedError("Trava de quiesce expirada; backup recusado.")
+        running = self.backend.query(
+            "SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;"
+        )
+        running_count = int(running[0].get("total") or 0) if running and isinstance(running[0], dict) else 0
+        if running_count > 0:
+            raise BackupNotQuiescedError(
+                f"Backup recusado: {running_count} job(s) em execução durante a janela de quiesce."
+            )
+        runtime = self.backend.get_by_id("system_state:runtime", table="system_state")
+        if not runtime:
+            raise BackupNotQuiescedError(
+                "Backup recusado: autoridade operacional runtime ausente (fail-closed)."
+            )
+        try:
+            return {
+                "verified": True,
+                "fencing_token": int(row.get("fencing_token") or 0),
+                "restore_epoch": int(runtime.get("restore_epoch") or 1),
+            }
+        except (TypeError, ValueError) as exc:
+            raise BackupNotQuiescedError("Metadados de quiesce/runtime inválidos.") from exc
+
     def create_consistent_manifest(
         self,
         *,
@@ -102,11 +161,24 @@ class BackupService:
             self.library_service.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
             file_hashes[fobj.storage_key] = fobj.sha256
 
+        quiesce = self._verified_quiesce_state() if self.backend is not None else {
+            "verified": True,
+            "fencing_token": None,
+            "restore_epoch": 1,
+        }
+        if not quiesce.get("verified"):
+            raise BackupNotQuiescedError("Quiescência não comprovada; manifesto não será consistente.")
+        raw_fence = quiesce.get("fencing_token")
+        raw_epoch = quiesce.get("restore_epoch")
         manifest = BackupManifest(
             database_dump_sha256=db_sha,
             file_hashes=file_hashes,
             document_count=len(self.library_service.documents),
             user_count=len(self.auth_service.users),
+            consistent=bool(quiesce.get("verified")),
+            quiesce_coordinated=bool(quiesce.get("verified")),
+            quiesce_fencing_token=int(raw_fence) if isinstance(raw_fence, int) else None,
+            restore_epoch=int(raw_epoch) if isinstance(raw_epoch, int) else 1,
         )
         manifest.snapshot_id = manifest.backup_id
         manifest.manifest_sha256 = manifest.compute_manifest_hash()
@@ -117,7 +189,12 @@ class BackupService:
             resource_id=manifest.backup_id,
             outcome="success",
             actor_id=actor_id,
-            details={"files": len(file_hashes), "docs": manifest.document_count},
+            details={
+                "files": len(file_hashes),
+                "docs": manifest.document_count,
+                "consistent": manifest.consistent,
+                "quiesce_coordinated": manifest.quiesce_coordinated,
+            },
         )
         return manifest
 
@@ -155,21 +232,79 @@ class BackupService:
             self.restores.append(exec_rec)
             raise ValueError("Falha na verificação de integridade do manifesto de backup.")
 
-        # Invalida todas as sessões restauradas para evitar reutilização pós-rollback
-        invalidated = 0
-        for uid in list(self.auth_service.users.keys()):
-            invalidated += self.auth_service.revoke_all_user_sessions(
-                uid, reason="backup_restore", actor_id=actor_id
-            )
-
-        # Reaplica exclusões definitivas registradas após o snapshot
-        reapplied = 0
-        for tomb in tombstones:
-            if tomb.target_type == "document" and tomb.target_id in self.library_service.documents:
-                self.library_service.documents.pop(tomb.target_id, None)
-                reapplied += 1
-
         now = datetime.now(timezone.utc)
+        restore_epoch = 1
+        previous_epoch: Optional[int] = None
+        maintenance_state = "normal"
+        invalidated = 0
+        reapplied = 0
+        if self.backend is not None:
+            operation_id = f"restore:{uuid4().hex[:12]}"
+            tomb_ids = [
+                to_record_id("document", tomb.target_id)
+                for tomb in tombstones
+                if tomb.target_type == "document"
+            ]
+            delete_stmt = (
+                "LET $removed_docs = (DELETE FROM document WHERE id IN $tomb_ids RETURN BEFORE);"
+                if tomb_ids
+                else "LET $removed_docs = [];"
+            )
+            tx_sql = f"""
+BEGIN TRANSACTION;
+LET $rt = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
+IF array::len($rt) != 1 {{ THROW "RESTORE_AUTHORITY_UNAVAILABLE"; }};
+LET $prev_epoch = ($rt[0].restore_epoch ?? 1);
+LET $new_epoch = $prev_epoch + 1;
+{delete_stmt}
+UPSERT system_state:runtime SET key = 'runtime', state = 'normal',
+    restore_epoch = $new_epoch,
+    operation_revision = (($rt[0].operation_revision ?? 0) + 1),
+    version = (version ?? 0) + 1,
+    updated_at = time::now();
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'maintenance',
+    details = {{ reason: 'restore_validation_required', operation_id: $op_id, operation_type: 'restore',
+                 previous_restore_epoch: $prev_epoch, restore_epoch: $new_epoch }},
+    updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:policy SET key = 'policy', state = 'normal',
+    version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_setting:permission_epoch SET key = 'permission_epoch',
+    int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();
+LET $revoked = (UPDATE user_session SET revoked = true, revoked_reason = 'backup_restore'
+    WHERE revoked = false RETURN BEFORE);
+COMMIT TRANSACTION;
+RETURN {{restore_epoch: $new_epoch, previous_restore_epoch: $prev_epoch,
+         revoked_sessions: array::len($revoked), tombstones_reapplied: array::len($removed_docs)}};
+"""
+            try:
+                result = self.backend.run_transaction(
+                    tx_sql,
+                    {"op_id": operation_id, "tomb_ids": tomb_ids},
+                )
+            except SurrealTransactionError as exc:
+                raise BackupNotQuiescedError(
+                    f"Falha na transação de endurecimento pós-restore: {exc}"
+                ) from exc
+            payload = result[0] if result and isinstance(result[0], dict) else {}
+            restore_epoch = int(payload.get("restore_epoch") or 1)
+            prev_raw = payload.get("previous_restore_epoch")
+            previous_epoch = int(prev_raw) if isinstance(prev_raw, int) else None
+            invalidated = int(payload.get("revoked_sessions") or 0)
+            reapplied = int(payload.get("tombstones_reapplied") or 0)
+            maintenance_state = "maintenance"
+        else:
+            # Memória: preserva o contrato de invalidação/reaplicação sem banco persistente.
+            for uid in list(self.auth_service.users.keys()):
+                invalidated += self.auth_service.revoke_all_user_sessions(
+                    uid, reason="backup_restore", actor_id=actor_id
+                )
+            previous_epoch = restore_epoch
+            restore_epoch += 1
+            for tomb in tombstones:
+                if tomb.target_type == "document" and tomb.target_id in self.library_service.documents:
+                    self.library_service.documents.pop(tomb.target_id, None)
+                    reapplied += 1
+
         if isolated_test:
             self.last_tested_restore_at = now
         exec_rec = RestoreExecution(
@@ -178,6 +313,9 @@ class BackupService:
             sessions_invalidated=invalidated,
             tombstones_reapplied=reapplied,
             integrity_ok=True,
+            restore_epoch=restore_epoch,
+            previous_restore_epoch=previous_epoch,
+            maintenance_state=maintenance_state,
             executed_by=actor_id,
             executed_at=now,
         )
@@ -215,6 +353,7 @@ class BackupService:
         latest_attempt_failed = False
         repository_available: Optional[bool] = None
         unverified_legacy_count = 0
+        unquiesced_manifest_count = 0
         confirmed_snapshot_count = 0
         integrity_verified_count = 0
 
@@ -248,10 +387,14 @@ class BackupService:
                     dt = _parse_stamp(stamp_str)
                     consistent = bool(data.get("consistent"))
                     raw_confirmed = data.get("restic_snapshot_confirmed")
-                    # FIX-05 (fail-closed): manifesto antigo sem `restic_snapshot_confirmed` explícito
-                    # NÃO é tratado como confirmado até verificação real pelo serviço de backup.
+                    raw_quiesce = data.get("quiesce_coordinated")
+                    quiesce_ok = raw_quiesce is not False
+                    # FIX-05/FINAL-02 (fail-closed): manifesto sem confirmação Restic explícita
+                    # ou com quiesce_coordinated=false não é classificado como consistente.
                     unverified_legacy = raw_confirmed is None
-                    snapshot_confirmed = consistent and (raw_confirmed is True)
+                    if raw_quiesce is False:
+                        unquiesced_manifest_count += 1
+                    snapshot_confirmed = consistent and quiesce_ok and (raw_confirmed is True)
                     integrity_verified = snapshot_confirmed and bool(data.get("integrity_verified"))
                     restore_tested = snapshot_confirmed and bool(data.get("restore_tested"))
                     if unverified_legacy:
@@ -299,6 +442,8 @@ class BackupService:
                             "integrity_verified": integrity_verified,
                             "restore_tested": restore_tested,
                             "quiesce_coordinated": bool(data.get("quiesce_coordinated")),
+                            "consistency_guaranteed": snapshot_confirmed,
+                            "unquiesced": raw_quiesce is False,
                             "vault_originals_count": int(data.get("vault_originals_count") or 0),
                         }
                     )
@@ -321,6 +466,7 @@ class BackupService:
             "confirmed_snapshot_count": confirmed_snapshot_count,
             "integrity_verified_count": integrity_verified_count,
             "unverified_legacy_count": unverified_legacy_count,
+            "unquiesced_manifest_count": unquiesced_manifest_count,
             "latest_disk_manifest": disk_manifests[-1] if disk_manifests else None,
             "latest_backup_at": latest_confirmed_ts.isoformat() if latest_confirmed_ts else None,
             "latest_snapshot_confirmed_at": (

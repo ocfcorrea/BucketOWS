@@ -27,11 +27,51 @@ BACKUP_FAIL_ON_BUSY="${BACKUP_FAIL_ON_BUSY:-true}"
 RAND_SUFFIX="$(head -c 4 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' || printf '%08x' "$$")"
 HOLDER_ID="${BACKUP_LOCK_HOLDER:-bucketows-backup-${STAMP}-$$-${RAND_SUFFIX}}"
 QUIESCE_HELD="false"
+QUIESCE_VERIFIED="false"
+QUIESCE_LOCK_CONFIRMED="false"
 OWNER_TOKEN=""
 FENCING_TOKEN=""
 QUIESCE_RENEW_PID=""
 QUIESCE_LOST_FILE="$STAGING/.quiesce_lost"
 STATUS_RECORDED_FAILURE="false"
+
+# Normaliza a saída JSON de `surreal sql --json` (v2.7: [[linhas], ...]) para as linhas
+# do primeiro statement; respostas inesperadas/erros viram falha jq (fail-closed).
+JQ_SQL_ROWS='
+  if (type != "array" or length == 0) then error("resposta SurrealDB inesperada")
+  else
+    .[0] as $first |
+    if ($first | type) == "string" then error($first)
+    elif ($first | type) == "object" and ($first | has("result")) then
+      if ($first | has("status")) and ($first.status != "OK") then error($first.result // "erro SurrealDB")
+      elif (($first.result | type) == "array") then $first.result
+      else error("resultado SurrealDB inválido")
+      end
+    elif ($first | type) == "array" then $first
+    else error("formato SurrealDB inválido")
+    end
+  end
+'
+JQ_LOCK_OWNER='
+  | if length > 0 then
+      .[0] as $lock |
+      if (($lock.lock_state // "") == "active" or ($lock.lock_state // "") == "pending") and (($lock.holder // "") == $holder) and (($lock.fencing_token // -1) == $fence) then "true" else error("trava divergente") end
+    else error("lock ausente") end
+'
+JQ_RUNTIME_ROW='
+  | if length == 1 and (.[0] | type) == "object" and (.[0] | has("restore_epoch")) and (.[0] | has("operation_revision")) then .[0] else error("runtime ausente") end
+'
+
+run_surreal_sql() {
+  local query="$1"
+  printf '%s\n' "$query" | surreal sql \
+    --conn "$SURREAL_HTTP_URL" \
+    --user "$SURREAL_USER" \
+    --pass "$SURREAL_PASSWORD" \
+    --ns "$SURREAL_NAMESPACE" \
+    --db "$SURREAL_DATABASE" \
+    --json 2>/dev/null
+}
 
 write_status() {
   local stage="$1"
@@ -92,6 +132,17 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
       exit 1
     fi
     QUIESCE_HELD="true"
+    # Confirma no banco que a trava pertence a este holder/fencing token antes do snapshot.
+    if ! LOCK_CONFIRM_JSON="$(run_surreal_sql "SELECT lock_state, holder, fencing_token FROM backup_lock:singleton;")"; then
+      echo "ERRO CRÍTICO: Falha ao confirmar backup_lock no SurrealDB; snapshot abortado." >&2
+      exit 1
+    fi
+    LOCK_CONFIRM_OK="$(printf '%s' "$LOCK_CONFIRM_JSON" | jq -er --arg holder "$HOLDER_ID" --argjson fence "$FENCING_TOKEN" "$JQ_SQL_ROWS $JQ_LOCK_OWNER" 2>/dev/null || echo "false")"
+    if [[ "$LOCK_CONFIRM_OK" != "true" ]]; then
+      echo "ERRO CRÍTICO: backup_lock não confirmada para holder/fencing token (fail-closed)." >&2
+      exit 1
+    fi
+    QUIESCE_LOCK_CONFIRMED="true"
     (
       trap 'exit 0' TERM INT
       while true; do
@@ -122,17 +173,6 @@ elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
   exit 1
 fi
 
-run_surreal_sql() {
-  local query="$1"
-  printf '%s\n' "$query" | surreal sql \
-    --conn "$SURREAL_HTTP_URL" \
-    --user "$SURREAL_USER" \
-    --pass "$SURREAL_PASSWORD" \
-    --ns "$SURREAL_NAMESPACE" \
-    --db "$SURREAL_DATABASE" \
-    --json 2>/dev/null
-}
-
 # 2. Aguarda tarefas ativas encerrarem gravações antes do export (sem mascarar falhas de consulta)
 WAIT_ELAPSED=0
 while true; do
@@ -144,23 +184,7 @@ while true; do
     echo "ERRO CRÍTICO: Falha ao consultar processing_job no SurrealDB; backup abortado por segurança." >&2
     exit 1
   fi
-  if ! ACTIVE_JOBS="$(printf '%s' "$ACTIVE_JSON" | jq -er '
-    if (type != "array" or length == 0) then error("resposta SurrealDB inesperada")
-    else
-      .[0] as $first |
-      if ($first | type) == "string" then error($first)
-      elif ($first | type) == "object" and ($first | has("result")) then
-        if ($first | has("status")) and ($first.status != "OK") then error($first.result // "erro SurrealDB")
-        else ($first.result | if (length == 0) then 0 else (.[0].total // error("campo total ausente")) end)
-        end
-      elif ($first | type) == "array" then
-        if ($first | length) == 0 then 0
-        else ($first[0].total // error("campo total ausente"))
-        end
-      else error("formato SurrealDB inválido")
-      end
-    end
-  ')"; then
+  if ! ACTIVE_JOBS="$(printf '%s' "$ACTIVE_JSON" | jq -er "$JQ_SQL_ROWS | if length == 0 then 0 else (.[0].total // error(\"campo total ausente\")) end" 2>/dev/null)"; then
     echo "ERRO CRÍTICO: Não foi possível interpretar contagem de tarefas ativas no SurrealDB; resposta='${ACTIVE_JSON}'. Backup abortado." >&2
     exit 1
   fi
@@ -172,7 +196,7 @@ while true; do
     break
   fi
   if [[ "$WAIT_ELAPSED" -ge "$BACKUP_QUIESCE_WAIT_SECONDS" ]]; then
-    if [[ "$BACKUP_FAIL_ON_BUSY" == "true" ]]; then
+    if [[ "$BACKUP_FAIL_ON_BUSY" == "true" || "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
       echo "ERRO CRÍTICO: Existem ${ACTIVE_JOBS} tarefa(s) em execução após ${BACKUP_QUIESCE_WAIT_SECONDS}s; snapshot abortado por segurança." >&2
       exit 1
     fi
@@ -181,6 +205,30 @@ while true; do
   sleep 1
   WAIT_ELAPSED=$((WAIT_ELAPSED + 1))
 done
+
+# 2.1. Quiescência efetiva só é declarada se a trava foi confirmada e não restam jobs ativos.
+if [[ "$QUIESCE_LOCK_CONFIRMED" == "true" && "$ACTIVE_JOBS" == "0" && ! -f "$QUIESCE_LOST_FILE" ]]; then
+  QUIESCE_VERIFIED="true"
+fi
+if [[ "$QUIESCE_VERIFIED" != "true" && "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
+  echo "ERRO CRÍTICO: Quiescência efetiva não comprovada (holder/fence/jobs); backup abortado." >&2
+  exit 1
+fi
+if ! RUNTIME_JSON="$(run_surreal_sql "SELECT operation_revision, restore_epoch FROM system_state:runtime;")"; then
+  echo "ERRO CRÍTICO: Falha ao consultar system_state:runtime; backup abortado." >&2
+  exit 1
+fi
+RUNTIME_ROW_JSON="$(printf '%s' "$RUNTIME_JSON" | jq -er "$JQ_SQL_ROWS $JQ_RUNTIME_ROW" 2>/dev/null || true)"
+if [[ -z "$RUNTIME_ROW_JSON" ]]; then
+  echo "ERRO CRÍTICO: Autoridade operacional system_state:runtime ausente/inválida; backup abortado." >&2
+  exit 1
+fi
+RESTORE_EPOCH="$(printf '%s' "$RUNTIME_ROW_JSON" | jq -er '.restore_epoch | if type == "number" and . >= 1 then floor else error("restore_epoch inválido") end' 2>/dev/null || true)"
+OPERATION_REVISION="$(printf '%s' "$RUNTIME_ROW_JSON" | jq -er '.operation_revision | if type == "number" and . >= 0 then floor else error("operation_revision inválido") end' 2>/dev/null || true)"
+if [[ ! "$RESTORE_EPOCH" =~ ^[0-9]+$ || ! "$OPERATION_REVISION" =~ ^[0-9]+$ ]]; then
+  echo "ERRO CRÍTICO: Metadados de autoridade runtime inválidos; backup abortado." >&2
+  exit 1
+fi
 
 # 3. Exporta banco SurrealDB
 echo "[BucketOWS Backup] Exportando banco SurrealDB (${SURREAL_NAMESPACE}/${SURREAL_DATABASE})..."
@@ -276,6 +324,17 @@ if [[ -f "$QUIESCE_LOST_FILE" ]]; then
   echo "ERRO CRÍTICO: Trava de quiesce expirou ou foi perdida antes da geração do manifesto." >&2
   exit 1
 fi
+if [[ "$QUIESCE_VERIFIED" == "true" ]]; then
+  if ! LOCK_RECHECK_JSON="$(run_surreal_sql "SELECT lock_state, holder, fencing_token FROM backup_lock:singleton;")"; then
+    echo "ERRO CRÍTICO: Falha ao reconfirmar backup_lock antes do manifesto." >&2
+    exit 1
+  fi
+  LOCK_RECHECK_OK="$(printf '%s' "$LOCK_RECHECK_JSON" | jq -er --arg holder "$HOLDER_ID" --argjson fence "$FENCING_TOKEN" "$JQ_SQL_ROWS $JQ_LOCK_OWNER" 2>/dev/null || echo "false")"
+  if [[ "$LOCK_RECHECK_OK" != "true" ]]; then
+    echo "ERRO CRÍTICO: Trava de quiesce não pertence mais a este backup; manifesto consistente recusado." >&2
+    exit 1
+  fi
+fi
 
 VAULT_COUNT="$(jq 'length' "$FILE_HASHES_FILE")"
 
@@ -285,7 +344,11 @@ jq -n \
   --arg db "$SURREAL_DATABASE" \
   --arg db_sha "$DB_SHA256" \
   --arg quiesce "$QUIESCE_HELD" \
+  --arg quiesce_verified "$QUIESCE_VERIFIED" \
   --arg holder "$HOLDER_ID" \
+  --argjson fence "${FENCING_TOKEN:-0}" \
+  --argjson restore_epoch "${RESTORE_EPOCH:-1}" \
+  --argjson operation_revision "${OPERATION_REVISION:-0}" \
   --argjson vcount "$VAULT_COUNT" \
   --argjson hashes "$(cat "$FILE_HASHES_FILE")" \
   --argjson counts "$COUNTS_RAW" \
@@ -294,13 +357,17 @@ jq -n \
     app: "BucketOWS",
     schema_version: ($counts.schema_version // 0),
     stage: "manifest_created",
-    consistent: true,
+    consistent: ($quiesce_verified == "true"),
     restic_snapshot_confirmed: false,
     restic_snapshot_id: null,
     integrity_verified: false,
     restore_tested: false,
-    quiesce_coordinated: ($quiesce == "true"),
-    quiesce_holder: (if $quiesce == "true" then $holder else null end),
+    quiesce_coordinated: ($quiesce_verified == "true"),
+    quiesce_verified: ($quiesce_verified == "true"),
+    quiesce_holder: (if $quiesce_verified == "true" then $holder else null end),
+    quiesce_fencing_token: (if $quiesce_verified == "true" then $fence else null end),
+    restore_epoch: $restore_epoch,
+    operation_revision: $operation_revision,
     surreal_namespace: $ns,
     surreal_database: $db,
     database_dump_sha256: $db_sha,
@@ -361,6 +428,11 @@ release_quiesce
 # Publica manifesto operacional somente após confirmação efetiva do snapshot Restic
 jq --arg sid "$SNAPSHOT_ID" '. + {restic_snapshot_confirmed: true, restic_snapshot_id: $sid, stage: "snapshot_confirmed"}' "$STAGED_MANIFEST" > "${MANIFEST}.tmp"
 mv "${MANIFEST}.tmp" "$MANIFEST"
+if [[ "$QUIESCE_VERIFIED" != "true" ]]; then
+  echo "ERRO CRÍTICO: Snapshot Restic capturado sem quiescência efetiva comprovada; classificado como NÃO consistente e falho." >&2
+  write_status "unquiesced_snapshot" "failed"
+  exit 1
+fi
 write_status "snapshot_confirmed" "success"
 
 echo "[BucketOWS Backup] Validando integridade imediata do repositório Restic..."

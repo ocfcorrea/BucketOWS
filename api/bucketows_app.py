@@ -21,6 +21,11 @@ from api.v1.runtime import (
     set_runtime,
 )
 from api.validation_errors import install_safe_validation_handler
+from open_notebook.availability import (
+    not_ready_payload,
+    public_readiness_payload,
+    run_bounded,
+)
 from open_notebook.security.crypto import hash_token
 from open_notebook.security.headers import (
     CSRFProtectionMiddleware,
@@ -101,17 +106,21 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Token de coordenação de backup inválido ou ausente."},
             )
 
-        # Guard de manutenção/migração aplica-se inclusive a rotas públicas mutantes
-        # (bootstrap/recovery), exceto login/logout; GET/HEAD permanecem disponíveis para leitura.
+        # Guard de manutenção/migração e quiesce de backup aplica-se inclusive a rotas
+        # públicas mutantes (bootstrap/recovery), exceto login/logout; GET/HEAD ficam livres.
+        # Leituras de estado rodam em executor limitado para não bloquear o event loop.
         if (
             path.startswith("/api/")
             and method not in ("GET", "HEAD", "OPTIONS")
             and path not in _MAINTENANCE_SAFE_PATHS
         ):
+            rt_for_guard: Optional[BucketOWSRuntime] = None
             try:
                 rt_for_guard = self._runtime_for(request)
                 allowed_mutations = (
-                    rt_for_guard.mutations_allowed()
+                    await run_bounded(
+                        "ops", rt_for_guard.mutations_allowed, timeout=1.5
+                    )
                     if rt_for_guard.backend is not None
                     else True
                 )
@@ -129,6 +138,25 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
                     },
                     headers={"Retry-After": "5"},
                 )
+            if rt_for_guard is not None:
+                try:
+                    backup_active = await run_bounded(
+                        "ops", rt_for_guard.is_backup_quiesce_active, timeout=1.0
+                    )
+                except Exception:
+                    backup_active = True
+                if backup_active:
+                    return JSONResponse(
+                        status_code=503,
+                        content={
+                            "detail": (
+                                "Janela de backup consistente (quiesce) ativa: novas mutações "
+                                "temporariamente bloqueadas."
+                            ),
+                            "code": "BACKUP_QUIESCE_ACTIVE",
+                        },
+                        headers={"Retry-After": "5"},
+                    )
 
         if method == "OPTIONS" or path in PUBLIC_V1_PATHS:
             return await call_next(request)
@@ -226,17 +254,19 @@ def create_bucketows_app(
         rt_bound = bound if bound is not None else runtime
         try:
             rt_ready = rt_bound if rt_bound is not None else get_runtime()
-            payload = rt_ready.readiness_status()
-        except Exception as exc:
-            payload = {
-                "status": "not_ready",
-                "ready": False,
-                "liveness": "alive",
-                "reason": f"Runtime indisponível: {type(exc).__name__}.",
-            }
+            bounded = getattr(rt_ready, "readiness_status_bounded", None)
+            if callable(bounded):
+                payload = await bounded()
+            else:
+                payload = rt_ready.readiness_status()
+        except Exception:
+            payload = not_ready_payload(
+                "readiness_error", "Runtime indisponível para verificação."
+            )
+        public_payload = public_readiness_payload(payload)
         return JSONResponse(
-            status_code=200 if payload.get("ready") else 503,
-            content=payload,
+            status_code=200 if public_payload.get("ready") else 503,
+            content=public_payload,
         )
 
     return application
