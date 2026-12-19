@@ -9,32 +9,28 @@ Eventos e barreiras são usados em vez de sleeps para sincronização determiní
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List
 
 import pytest
 
 from open_notebook.auth.rbac import (
     PolicyDecisionPoint,
-    PolicyRevisionConflictError,
-    _canonical_user_id,
     build_default_roles,
 )
-from open_notebook.database import async_migrate
 from open_notebook.database.async_migrate import (
     ATOMIC_MIGRATION_MIN_VERSION,
     MAX_SUPPORTED_SCHEMA_VERSION,
     MIN_SUPPORTED_SCHEMA_VERSION,
     _atomic_up_sql,
-    _mark_recovery_sql,
-    _premark_sql,
     _sql_string,
     get_latest_version,
 )
 from open_notebook.database.maintenance import DowngradeBlockedError
-from open_notebook.database.state_store import SurrealTransactionError, to_record_id, _canonical_user_id
+from open_notebook.database.state_store import (
+    _canonical_user_id,
+    to_record_id,
+)
 
 P = __import__("open_notebook.auth.models", fromlist=["PermissionCatalog"]).PermissionCatalog
 
@@ -294,7 +290,6 @@ def test_p05_downgrade_outcome_inequivocable():
 def test_p05_published_37_and_38_intact():
     """As migrations 37 e 38 publicadas não podem ser alteradas silenciosamente."""
     base = Path("open_notebook/database/migrations")
-    up37 = (base / "37.surrealql").read_text(encoding="utf-8")
     down37 = (base / "37_down.surrealql").read_text(encoding="utf-8")
     up38 = (base / "38.surrealql").read_text(encoding="utf-8")
     down38 = (base / "38_down.surrealql").read_text(encoding="utf-8")

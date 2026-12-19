@@ -716,7 +716,7 @@ class AuditLogger:
 BEGIN TRANSACTION;
 LET $claim = (UPDATE $obrid SET lock_owner = $owner, locked_until = $until WHERE processed_at = NONE AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) AND (locked_until = NONE OR locked_until <= time::now()) RETURN AFTER);
 LET $claim_len = array::len($claim);
-IF $claim_len != 1 { THROW "OUTBOX_NOT_CLAIMED"; };
+IF $claim_len == 0 { THROW "OUTBOX_NOT_CLAIMED"; };
 LET $existing = (SELECT id, published_at, timestamp_utc FROM audit_event WHERE correlation_id = $cid LIMIT 1);
 LET $dedup = array::len($existing) > 0;
 LET $tail = (SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1);

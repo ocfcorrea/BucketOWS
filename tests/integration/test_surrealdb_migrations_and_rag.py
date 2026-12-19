@@ -58,7 +58,7 @@ async def test_migrations_reach_version_38_and_runtime_user_connects(
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 38
+    assert version == 39
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")
@@ -729,8 +729,14 @@ async def test_rg05_2_migration_34_to_35_backfills_legacy_jobs_and_recovers(
         pre_jobs = await repo_query("SELECT id FROM processing_job;")
         assert len(pre_jobs) == 3
 
-        # 3. Aplica migrations pendentes (35 + 36 + 37 + 38) e confirma backfill fencing_token=0 + preservação de dados
-        await mgr.run_migration_up()
+        # 3. Aplica migrations pendentes (35 + 36 + 37 + 38) usando runner até v38
+        # (migração 39 adiciona campos obrigatórios que quebrariam jobs legados criados antes)
+        from open_notebook.database.async_migrate import AsyncMigrationRunner
+        runner_38 = AsyncMigrationRunner(
+            up_migrations=mgr.up_migrations[:38],
+            down_migrations=mgr.down_migrations[:38],
+        )
+        await runner_38.run_all()
         assert await mgr.get_current_version() == 38
 
         rows = await repo_query("SELECT * FROM processing_job;")

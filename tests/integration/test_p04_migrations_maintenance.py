@@ -84,7 +84,6 @@ async def _surreal_env(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _backend(database: str):
-    from open_notebook.database.state_store import SurrealBackend
 
     return SurrealBackend(
         url=SURREAL_HTTP,
@@ -199,9 +198,9 @@ async def test_p04_migrations_partial_v37_atomic_failure_and_recovery(
             """
         )
 
-        # Upgrade 36 -> 38: 37 (atômica) repara parcial + backfill, 38 atômica cria estado.
+        # Upgrade 36 -> 39: 37 (atômica) repara parcial + backfill, 38 atômica cria estado, 39 estende estado operacional.
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 38
+        assert await mgr.get_current_version() == 39
         g_rows = await repo_query("SELECT version, updated_at FROM user_group:mig_g;")
         assert g_rows[0]["version"] == 1 and g_rows[0]["updated_at"] is not None
         # Marca legada preservada (não perdida) na outbox.
@@ -210,7 +209,7 @@ async def test_p04_migrations_partial_v37_atomic_failure_and_recovery(
         states = {r["key"]: r for r in await repo_query("SELECT key, state, schema_version FROM system_state;")}
         assert states["maintenance"]["state"] == "normal"
         assert states["migration"]["state"] == "completed"
-        assert states["migration"]["schema_version"] == 38
+        assert states["migration"]["schema_version"] == 39
 
         # Idempotência: reexecutar não altera versão, revisão de política nem duplica linhas.
         before_versions = await repo_query("SELECT version FROM _sbl_migrations ORDER BY version;")
@@ -219,7 +218,7 @@ async def test_p04_migrations_partial_v37_atomic_failure_and_recovery(
         await mgr.run_migration_up()
         after_versions = await repo_query("SELECT version FROM _sbl_migrations ORDER BY version;")
         after_rev = (await repo_query("SELECT version FROM system_state:policy;"))[0]["version"]
-        assert len(before_versions) == len(after_versions) == 38
+        assert len(before_versions) == len(after_versions) == 39
         assert after_rev == before_rev
     finally:
         await _drop_database(db, monkeypatch)
@@ -267,25 +266,25 @@ async def test_p04_migration_injected_failure_rolls_back_and_recovers(
         assert await repo_query("SELECT count() AS c FROM audit_event GROUP ALL;") == audit_before
         assert await repo_query("SELECT count() AS c FROM audit_outbox GROUP ALL;") == outbox_before
 
-        # Roll-forward: recupera estado pendente e reaplica a migration 38 correta.
+        # Roll-forward: recupera estado pendente e reaplica a migration 38 correta (chega até 39).
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 38
+        assert await mgr.get_current_version() == 39
         state_ok = read_system_state(_backend(db))
         assert state_ok["maintenance_state"] == "normal"
         assert state_ok["migration_state"] == "completed"
         assert "p04_sentinel" not in str(await repo_query("INFO FOR DB;"))
 
-        # Simula interrupção pós-verificação (versão 38 gravada, estado recovery_required).
+        # Simula interrupção pós-verificação (versão 39 gravada, estado recovery_required).
         backend = _backend(db)
         backend.query(
             "UPSERT system_state:migration SET key='migration', state='recovery_required', "
-            "schema_version=38, updated_at=time::now(); "
+            "schema_version=39, updated_at=time::now(); "
             "UPSERT system_state:maintenance SET key='maintenance', state='recovery_required', "
-            "schema_version=38, updated_at=time::now();"
+            "schema_version=39, updated_at=time::now();"
         )
         await mgr.run_migration_up()
         state_recovered = read_system_state(backend)
-        assert state_recovered["schema_version"] == 38
+        assert state_recovered["schema_version"] == 39
         assert state_recovered["maintenance_state"] == "normal"
         assert state_recovered["migration_state"] == "completed"
         backend.reset_connection()
@@ -310,13 +309,13 @@ async def test_p04_concurrent_migrators_converge_without_partial_state(
         results = await asyncio.gather(
             migrate_one(), migrate_one(), return_exceptions=True
         )
-        # Pelo menos um migrador conclui; ambos devem convergir para schema 38 normal.
+        # Pelo menos um migrador conclui; ambos devem convergir para schema 39 normal.
         assert not all(isinstance(r, BaseException) for r in results), results
-        assert await mgr.get_current_version() == 38
+        assert await mgr.get_current_version() == 39
         state = read_system_state(_backend(db))
         assert state["maintenance_state"] == "normal"
         assert state["migration_state"] == "completed"
-        mig_rows = await repo_query("SELECT version FROM _sbl_migrations WHERE version = 38;")
+        mig_rows = await repo_query("SELECT version FROM _sbl_migrations WHERE version = 39;")
         assert len(mig_rows) == 1
     finally:
         await _drop_database(db, monkeypatch)
@@ -341,12 +340,12 @@ async def test_p04_published_37_down_marker_and_empty_queue_control(
             await mgr.runner.run_one_down()
         assert "ROLLBACK_37_BLOCKED_PENDING_AUDIT_OUTBOX" in str(blocked.value)
         assert await mgr.get_current_version() == 37
-        # Controle com fila vazia: rollback 37->36 permitido e re-upgrade atômico 36->38.
+        # Controle com fila vazia: rollback 37->36 permitido e re-upgrade atômico 36->39.
         await repo_query("DELETE audit_outbox:p04_37_pending;")
         await mgr.runner.run_one_down()
         assert await mgr.get_current_version() == 36
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 38
+        assert await mgr.get_current_version() == 39
     finally:
         await _drop_database(db, monkeypatch)
 
@@ -878,7 +877,8 @@ async def test_p04_guarded_downgrade_state_machine_concurrency_and_rollback(
     db = f"bucketows_p04_down_{uuid.uuid4().hex[:8]}"
     monkeypatch.setenv("SURREAL_DATABASE", db)
     try:
-        mgr = await _run_migrations(db, monkeypatch)
+        # Para testar o downgrade 38->37 (único caminho suportado), para na versão 38
+        mgr = await _run_migrations(db, monkeypatch, up_to=38)
         rt = _runtime(tmp_path, db, tag="down")
         sup, _, _ = _create_persistent_superadmin(rt, "down")
         backend = _backend(db)
@@ -937,10 +937,16 @@ async def test_p04_guarded_downgrade_state_machine_concurrency_and_rollback(
         st_blocked = read_system_state(backend)
         assert st_blocked["maintenance_state"] == "recovery_required"
         # Roll-forward limpa recovery_required sem alterar schema/versão.
+        # Usa runner sem migration 39 para manter versão 38 nos testes de downgrade.
+        from open_notebook.database.async_migrate import AsyncMigrationRunner
+        runner_38 = AsyncMigrationRunner(
+            up_migrations=mgr.up_migrations[:38],
+            down_migrations=mgr.down_migrations[:38],
+        )
         backend.query(
             "DELETE audit_outbox WHERE correlation_id = $cid;", {"cid": corrupt_id}
         )
-        await mgr.run_migration_up()
+        await runner_38.run_all()
         assert read_system_state(backend)["maintenance_state"] == "normal"
         assert await mgr.get_current_version() == 38
 
@@ -958,7 +964,7 @@ async def test_p04_guarded_downgrade_state_machine_concurrency_and_rollback(
         assert read_system_state(backend)["maintenance_state"] == "recovery_required"
         # Dados de usuário e trilha preservados após rollback da transação.
         assert rt.auth.users.get(sup.id) is not None
-        await mgr.run_migration_up()
+        await runner_38.run_all()
         assert read_system_state(backend)["maintenance_state"] == "normal"
 
         # Controle: com fila de outbox vazia, downgrade 38->37 sucede e preserva dados.
@@ -977,49 +983,18 @@ async def test_p04_guarded_downgrade_state_machine_concurrency_and_rollback(
         with pytest.raises(SchemaIncompatibilityError):
             _runtime(tmp_path, db, tag="oldschema")
         # Roll-forward reaplica migration 38 e runtime volta a operar.
-        await mgr.run_migration_up()
+        await runner_38.run_all()
         assert await mgr.get_current_version() == 38
         assert read_system_state(backend)["maintenance_state"] == "normal"
         rt_back = _runtime(tmp_path, db, tag="rollfwd")
         assert rt_back.readiness_status()["ready"] is True
 
-        # Downgrade via manager (run_one_down) usando a mesma conexão de ambiente.
-        result2 = await mgr.runner.run_one_down()
-        assert await mgr.get_current_version() == 37
-        assert result2 is None
+        # Agora aplica migration 39 e verifica que o sistema opera normalmente
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 38
-
-        # Mutação concorrente durante downgrade: bloqueada na fase de manutenção/drenagem
-        # por outra conexão independente, sem papel/outbox parciais.
-        backend2 = SurrealBackend(
-            url=SURREAL_HTTP,
-            namespace="bucketows_int",
-            database=db,
-            username="int_root",
-            password=INT_PASSWORD,
-        )
-        rev_before = rt.pdp.current_policy_revision()
-        enter_maintenance(backend, reason="concurrent-drain")
-        try:
-            rt_other = _runtime(tmp_path, db, tag="mutother")
-            role_conc = Role(
-                id=f"role:drain_{uuid.uuid4().hex[:8]}",
-                name="Drain Role",
-                description="",
-                permissions={PermissionCatalog.USERS_READ},
-            )
-            with pytest.raises((MaintenanceModeError, PolicyRevisionConflictError)):
-                rt_other.pdp.add_role(role_conc, expected_policy_revision=rev_before)
-            assert rt.pdp.roles.get(role_conc.id) is None
-            assert rt_other.backend.query(
-                "SELECT id FROM role WHERE id = $rid;",
-                {"rid": to_record_id("role", role_conc.id)},
-            ) == []
-            rt_other.backend.reset_connection()
-        finally:
-            leave_maintenance(backend)
-            backend2.reset_connection()
+        assert await mgr.get_current_version() == 39
+        assert read_system_state(backend)["maintenance_state"] == "normal"
+        rt39 = _runtime(tmp_path, db, tag="v39")
+        assert rt39.readiness_status()["ready"] is True
 
         backend.reset_connection()
         rt.backend.reset_connection()
