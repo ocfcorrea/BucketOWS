@@ -515,6 +515,11 @@ class IsolatedAIClientService:
         timeout_seconds: float = 90.0,
     ) -> str:
         """Executa chamada externa exclusivamente através do gateway `bucketows-egress`."""
+        # Revalidação de admissão no ponto de envio (a política pode ter mudado entre a
+        # resolução do contexto e a chamada de rede; kill switch/revogações valem já).
+        self.egress_guard.assert_external_call_allowed(
+            user_id=user_id, provider=cfg.provider, model=cfg.model
+        )
         gateway_url = (
             os.environ.get("EGRESS_GATEWAY_URL")
             or os.environ.get("EGRESS_PROXY_URL")

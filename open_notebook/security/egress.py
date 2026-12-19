@@ -121,6 +121,8 @@ class EgressPolicyConfig(BaseModel):
     require_explicit_approval: bool = True
     dlp_mode: Literal["block", "alert", "require_approval", "mask"] = "block"
     emergency_kill_switch: bool = False
+    # Versão persistente incrementada atomicamente a cada gravação administrativa.
+    config_version: int = 1
 
 
 class EgressRequestContext(BaseModel):
@@ -164,10 +166,81 @@ class EgressPolicyGuard:
     def load_from_backend(self) -> EgressPolicyConfig:
         if self.backend is None:
             return self.config
-        row = self.backend.get_by_id("egress_policy:singleton")
-        if row:
-            self.config = EgressPolicyConfig.model_validate(row)
-        return self.config
+        return self.resolve_effective_config(allow_unconfigured=True)
+
+    def resolve_effective_config(
+        self, *, allow_unconfigured: bool = False
+    ) -> EgressPolicyConfig:
+        """Relê a política persistida antes de cada admissão de novo efeito externo.
+
+        - Sem backend (runtime em memória): usa a configuração local.
+        - Backend presente com linha persistida: a linha do banco é autoridade
+          (outro processo pode ter ativado o kill switch ou revogado autorização).
+        - Backend presente sem linha persistida: ``allow_unconfigured=True`` é permitido
+          apenas para leitura/edição administrativa inicial; na admissão de chamadas
+          externas (padrão) o estado não configurado é fail-closed.
+        - Falha de leitura ou linha corrompida: fail-closed (EgressPolicyViolation).
+        """
+        if self.backend is None:
+            return self.config
+        try:
+            row = self.backend.get_by_id("egress_policy:singleton")
+        except Exception as exc:
+            raise EgressPolicyViolation(
+                "Política de comunicação externa indisponível no banco; envio bloqueado (fail-closed)."
+            ) from exc
+        if not row:
+            if allow_unconfigured:
+                return self.config
+            raise EgressPolicyViolation(
+                "Política de comunicação externa não configurada no banco; envio bloqueado (fail-closed)."
+            )
+        raw = dict(row)
+        # Linhas anteriores à migration 39 não possuem config_version persistida.
+        if raw.get("config_version") is None:
+            raw.pop("config_version", None)
+        try:
+            persisted = EgressPolicyConfig.model_validate(raw)
+        except Exception as exc:
+            raise EgressPolicyViolation(
+                "Política persistida de comunicação externa inválida; envio bloqueado (fail-closed)."
+            ) from exc
+        self.config = persisted
+        return persisted
+
+    def assert_external_call_allowed(
+        self, *, user_id: str, provider: str, model: str
+    ) -> EgressPolicyConfig:
+        """Revalida a política persistida imediatamente antes de uma chamada externa.
+
+        Fecha a janela entre a resolução do contexto e o envio: kill switch, desligamento
+        global, provedor/modelo/usuário revogados por outro processo bloqueiam a chamada.
+        """
+        provider_norm = provider.strip().lower()
+        config = self.resolve_effective_config()
+        if provider_norm in self.LOCAL_PROVIDERS:
+            return config
+        if config.emergency_kill_switch:
+            raise EgressPolicyViolation(
+                "Comunicação externa bloqueada pelo modo de emergência administrativo."
+            )
+        if not config.allow_external_ai:
+            raise EgressPolicyViolation(
+                "Envio para provedores externos está desabilitado na política global."
+            )
+        if provider_norm not in {p.lower() for p in config.authorized_providers}:
+            raise EgressPolicyViolation(
+                f"Provedor externo '{provider}' não está autorizado."
+            )
+        if model not in config.authorized_models:
+            raise EgressPolicyViolation(
+                f"Modelo '{model}' não está autorizado para envio externo."
+            )
+        if user_id not in config.authorized_user_ids:
+            raise EgressPolicyViolation(
+                "Usuário não possui autorização para comunicação externa de IA."
+            )
+        return config
 
     def save_to_backend(self) -> None:
         if self.backend is None:
@@ -185,10 +258,32 @@ class EgressPolicyGuard:
             "authorized_library_ids",
         ):
             payload[set_field] = sorted(str(x) for x in payload.get(set_field, []))
-        self.backend.query(
-            "UPSERT egress_policy:singleton CONTENT $data;",
-            {"data": payload},
-        )
+        # Versão persistente atribuída atomicamente na transação (nunca confia em valor do cliente).
+        tx_sql = """
+BEGIN TRANSACTION;
+LET $cur = (SELECT VALUE config_version FROM egress_policy:singleton LIMIT 1);
+LET $next = (($cur[0] ?? 0) + 1);
+UPSERT egress_policy:singleton CONTENT $data;
+UPDATE egress_policy:singleton SET config_version = $next;
+COMMIT TRANSACTION;
+RETURN {config_version: $next};
+"""
+        try:
+            result = self.backend.run_transaction(tx_sql, {"data": payload})
+        except EgressPolicyViolation:
+            raise
+        except Exception as exc:
+            raise EgressPolicyViolation(
+                "Falha ao persistir a política de comunicação externa; alteração não confirmada (fail-closed)."
+            ) from exc
+        assigned = None
+        if result and isinstance(result[0], dict):
+            assigned = result[0].get("config_version")
+        if not isinstance(assigned, int):
+            raise EgressPolicyViolation(
+                "Resposta inválida ao persistir a política de comunicação externa (fail-closed)."
+            )
+        self.config.config_version = assigned
 
     def evaluate(self, ctx: EgressRequestContext) -> DLPResult:
         provider_norm = ctx.provider.strip().lower()
@@ -198,30 +293,34 @@ class EgressPolicyGuard:
         if is_local:
             return DLPResult(redacted_text=ctx.payload_text)
 
-        if self.config.emergency_kill_switch:
+        # Revalida a política persistida no ponto de admissão de cada novo efeito externo
+        # (kill switch e revogações feitas por outro processo valem imediatamente).
+        config = self.resolve_effective_config()
+
+        if config.emergency_kill_switch:
             raise EgressPolicyViolation(
                 "Comunicação externa bloqueada pelo modo de emergência administrativo."
             )
 
-        if not self.config.allow_external_ai:
+        if not config.allow_external_ai:
             raise EgressPolicyViolation(
                 "Envio para provedores externos está desabilitado na política global."
             )
 
         # 1. Provedor autorizado
-        if provider_norm not in {p.lower() for p in self.config.authorized_providers}:
+        if provider_norm not in {p.lower() for p in config.authorized_providers}:
             raise EgressPolicyViolation(
                 f"Provedor externo '{ctx.provider}' não está autorizado."
             )
 
         # 2. Modelo autorizado
-        if ctx.model not in self.config.authorized_models:
+        if ctx.model not in config.authorized_models:
             raise EgressPolicyViolation(
                 f"Modelo '{ctx.model}' não está autorizado para envio externo."
             )
 
         # 3. Usuário autorizado
-        if ctx.user_id not in self.config.authorized_user_ids:
+        if ctx.user_id not in config.authorized_user_ids:
             raise EgressPolicyViolation(
                 "Usuário não possui autorização para comunicação externa de IA."
             )
@@ -232,9 +331,9 @@ class EgressPolicyGuard:
                 "A política de privacidade dos recursos selecionados proíbe envio externo."
             )
 
-        if ctx.library_ids and self.config.authorized_library_ids:
+        if ctx.library_ids and config.authorized_library_ids:
             unauthorized_libs = [
-                lib for lib in ctx.library_ids if lib not in self.config.authorized_library_ids
+                lib for lib in ctx.library_ids if lib not in config.authorized_library_ids
             ]
             if unauthorized_libs:
                 raise EgressPolicyViolation(
@@ -247,18 +346,18 @@ class EgressPolicyGuard:
             raise EgressPolicyViolation(
                 "Conteúdo com classificação RESTRITA nunca pode ser enviado a provedores externos."
             )
-        if effective_class not in self.config.allowed_classifications:
+        if effective_class not in config.allowed_classifications:
             raise EgressPolicyViolation(
                 f"Classificação '{effective_class.value}' não autorizada para envio externo."
             )
 
         # 6. Política de confirmação
-        if self.config.require_explicit_approval and not ctx.user_approved_transfer:
+        if config.require_explicit_approval and not ctx.user_approved_transfer:
             raise EgressPolicyViolation(
                 f"Confirmação explícita exigida antes de enviar trechos ao provedor '{ctx.provider}'."
             )
 
-        dlp_result = self.dlp.scan(ctx.payload_text, mode=self.config.dlp_mode)
+        dlp_result = self.dlp.scan(ctx.payload_text, mode=config.dlp_mode)
         if dlp_result.blocked:
             cats = ", ".join(sorted({f.category for f in dlp_result.findings}))
             raise EgressPolicyViolation(
