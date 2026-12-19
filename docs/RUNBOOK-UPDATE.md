@@ -45,8 +45,9 @@
    (campo raiz `pending_count`) e executar `/api/v1/admin/audit/chain-verify`; não avançar com pendências,
    falhas de publicação ou cadeia comprometida. Antes de trocar imagem ou iniciar migration, aguarde também
    requisições/jobs já em voo terminarem; o middleware bloqueia mutações `/api/` em `draining`/`maintenance`/
-   `migrating`/`validating`/`recovery_required` (exceto login/logout) e a trava `backup_lock` ativa pausa
-   admissões, claims e publicação da outbox.
+   `migrating`/`validating`/`recovery_required` e, durante `backup_lock` ativa, pausa **todo** `/api/`
+   (inclusive GET/login/logout; health e rotas internas de backup preservados) para não atravessar a
+   fronteira do snapshot; admissões, claims e publicação da outbox ficam pausados.
 9. **Preparar a nova imagem (Coolify isolado):** atualizar somente a referência de imagem/commit da aplicação
    em stack/projeto isolado de homologação quando aplicável; **não** usar o botão/modo `new`, não recriar volumes
    e não alterar variáveis de ambiente/segredos existentes.
@@ -55,7 +56,11 @@
     DDL (`system_state:runtime`, `operation_revision`/`restore_epoch`/`pause_reason`, normalização de outbox,
     evidência de restore), backfills, índices, marcador `_sbl_migrations:39` e estado operacional na **mesma
     transação**; a pré-marca persistente `migrating` e a bump de `system_state:runtime.operation_revision`
-    fazem parte da fronteira. Falha injetada/rede deixa `recovery_required` e exige roll-forward explícito.
+    fazem parte da fronteira. A operação adquire lease/fencing em `system_state:migration.details`:
+    takeover com lease vigente é recusado; operação abandonada (lease expirado ou `recovery_required`) é
+    recuperada por roll-forward com nova fence e owner antigo perde autoridade (`MIGRATION_FENCE_LOST`).
+    Falha injetada/rede deixa `recovery_required` e exige roll-forward explícito; upgrades reais de
+    v36/v37/v38 para schema 39 fazem backfill dos campos novos antes dos índices e da finalização.
 11. **Confirmar schema e estado:** repetir `... maintenance status` e verificar `schema_version = 39`,
     `maintenance_state = maintenance` (ou `migrating`/`validating` apenas durante a transição),
     `migration_state = completed` (ou `validating` até finalizar), `restore_epoch` monotônico e ausência de
@@ -86,13 +91,15 @@
     isolado/novo, executar `bucketows-restore <snapshot> <dir> --apply-to-clean-stack` com
     `BUCKETOWS_RESTORE_ALLOW_IMPORT=true` e `BUCKETOWS_RESTORE_DESTINATION_STOPPED=true` (além de credenciais do
     destino; nomes `bucketows` de produção exigem confirmação administrativa explícita). O dump importado recebe
-    `restore_epoch` estritamente maior que o snapshot e que o destino anterior, `operation_revision` incrementado,
-    estado `maintenance` com `reason=restore_validation_required`, revogação de sessões restauradas, liberação de
+    `restore_epoch` estritamente maior que o snapshot e que o destino anterior, `operation_revision`
+    estritamente maior que o do snapshot e que o do destino anterior, estado `maintenance` com
+    `reason=restore_validation_required`, revogação de sessões restauradas, liberação de
     `backup_lock`/flag de quiesce, bump de `permission_epoch` e remoção de documentos presentes em
     `deletion_tombstone`. Jobs/outbox de epoch antigo permanecem preservados, porém não são reivindicados nem
     publicados automaticamente (erro explícito `JOB_RESTORE_EPOCH_MISMATCH`/`OUTBOX_RESTORE_EPOCH_MISMATCH`);
-    reinicie todos os processos, valide schema/cadeia/outbox/readiness em leitura, trate pendências antigas de
-    forma explícita e só então execute `leave`.
+    reinicie todos os processos, valide schema/cadeia/outbox/readiness em leitura, reconcilie explicitamente
+    apenas os IDs aprovados (`python -m open_notebook.cli.maintenance reconcile-restored --jobs ... --outbox ...`
+    com estado `normal`) e só então execute `leave` para liberar usuários.
 19. **Downgrade e imagens históricas:** o downgrade automático `39 -> 38` não é suportado (use roll-forward ou
     restauração de backup compatível). O suporte histórico permanece apenas `38 -> 37` pelo transicionador
     guardado (`python -m open_notebook.cli.maintenance downgrade --from 38 --to 37`, com outbox vazia/cadeia
