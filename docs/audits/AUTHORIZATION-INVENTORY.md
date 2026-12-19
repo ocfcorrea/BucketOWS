@@ -244,3 +244,14 @@ Este documento cataloga todos os caminhos protegidos do sistema, identificando p
 4. **B04.5**: Garantir `LAST_SUPERADMIN` guard em todas as mutações; epoch bump atômico.
 5. **B04.6**: Invalidação de cache RAG por `permission_epoch`; revalidação SSE por chunk.
 6. **B04.7**: Configuração egress versionada; reload periódico; kill switch consistente.
+
+---
+
+## 18. Fechamento FINAL-01 (correções consolidadas)
+
+- `_authorize_with_revision()` é fail-closed para recurso inválido (não converte objeto arbitrário em `None`/avaliação global).
+- Consumo de token de recuperação é vinculado à `policy revision` capturada e, em persistência, atualiza token, senha e revogação de sessões na mesma transação; `change_password()` também é atômico para credencial/sessões.
+- Bootstrap persistente é uma única transação (claim single-use + usuário + credencial + identidade + papel de superadmin + política/epoch), com rollback integral em falha.
+- Egress passou a usar `egress_policy:singleton` versionado (`config_version` atômico), revalidação a cada admissão de chamada externa, fail-closed para linha ausente/inválida/erro de leitura, kill switch cross-process e revalidação no ponto de envio.
+- RAG manteve a implementação de cache por epoch/geração com revalidação live e ganhou regressões para cache obsoleto, epoch novo, montagem de contexto e histórico redigido após revogação.
+- Detalhes, evidências e critérios F01-01..F01-10: `docs/audits/FINAL-01-REPORT.md`; backlog não bloqueante: `docs/audits/FINAL-01-BACKLOG.md`.
