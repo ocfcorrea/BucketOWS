@@ -1291,7 +1291,9 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             assert any(c["name"] == "OpenAI Gate Criptografada" for c in creds_list)
             audit_payload = r_client.get("/api/v1/admin/audit").json()
             assert len(audit_payload["events"]) >= 3
-            chain_resp = r_client.get("/api/v1/admin/audit/chain-verify")
+            chain_resp = r_client.post(
+                "/api/v1/admin/audit/chain-verify", headers=_csrf(r_client), json={}
+            )
             assert chain_resp.status_code == 200
             chain_data = chain_resp.json()
             assert chain_data["valid"] is True
