@@ -1,0 +1,80 @@
+-- Migration 39: estado operacional extendido, fencing, operation_revision, restore_epoch,
+-- hash versionado, normalização de outbox legada, evidence de verificação.
+-- FULL-SYSTEM-AUDIT-01-P0.5-B
+
+-- 1. Campos adicionais em system_state para controle operacional persistente
+DEFINE FIELD IF NOT EXISTS operation_id ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS operation_type ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS lease_until ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS heartbeat_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS operation_revision ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE system_state TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS target_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS from_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS owner ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS started_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS finished_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS last_error ON TABLE system_state TYPE option<string>;
+
+-- 2. Campos adicionais em processing_job para fencing e restore
+DEFINE FIELD IF NOT EXISTS operation_revision ON TABLE processing_job TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE processing_job TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS pause_reason ON TABLE processing_job TYPE option<string>;
+
+-- 3. Campos adicionais em audit_outbox para normalização e fencing
+-- operation_revision e restore_epoch são obrigatórios para CAS/fencing (P0.5-B07)
+-- normalization_version e normalization_error são opcionais (P0.5-B06 futuro)
+DEFINE FIELD IF NOT EXISTS operation_revision ON TABLE audit_outbox TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE audit_outbox TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS normalization_version ON TABLE audit_outbox TYPE option<int> DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS normalization_error ON TABLE audit_outbox TYPE option<string>;
+
+-- 4. Hash versionado em audit_event (opcional para compatibilidade v1, P0.5-B06)
+DEFINE FIELD IF NOT EXISTS hash_version ON TABLE audit_event TYPE option<int> DEFAULT 1;
+
+-- 5. Índices para performance
+DEFINE INDEX IF NOT EXISTS idx_system_state_operation_id ON TABLE system_state FIELDS operation_id;
+DEFINE INDEX IF NOT EXISTS idx_system_state_operation_type ON TABLE system_state FIELDS operation_type;
+DEFINE INDEX IF NOT EXISTS idx_processing_job_operation_revision ON TABLE processing_job FIELDS operation_revision;
+DEFINE INDEX IF NOT EXISTS idx_processing_job_restore_epoch ON TABLE processing_job FIELDS restore_epoch;
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_operation_revision ON TABLE audit_outbox FIELDS operation_revision;
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_restore_epoch ON TABLE audit_outbox FIELDS restore_epoch;
+DEFINE INDEX IF NOT EXISTS idx_audit_outbox_normalization ON TABLE audit_outbox FIELDS normalization_version;
+DEFINE INDEX IF NOT EXISTS idx_audit_event_hash_version ON TABLE audit_event FIELDS hash_version;
+
+-- 6. Backfill para registros existentes
+UPDATE system_state SET operation_revision = 0 WHERE operation_revision IS NONE;
+UPDATE system_state SET restore_epoch = 1 WHERE restore_epoch IS NONE;
+UPDATE system_state SET fencing_token = 0 WHERE fencing_token IS NONE;
+UPDATE system_state SET operation_id = NONE WHERE operation_id IS NONE;
+UPDATE system_state SET operation_type = NONE WHERE operation_type IS NONE;
+UPDATE system_state SET lease_until = NONE WHERE lease_until IS NONE;
+UPDATE system_state SET heartbeat_at = NONE WHERE heartbeat_at IS NONE;
+UPDATE system_state SET target_version = NONE WHERE target_version IS NONE;
+UPDATE system_state SET from_version = NONE WHERE from_version IS NONE;
+UPDATE system_state SET owner = NONE WHERE owner IS NONE;
+UPDATE system_state SET started_at = NONE WHERE started_at IS NONE;
+UPDATE system_state SET finished_at = NONE WHERE finished_at IS NONE;
+UPDATE system_state SET last_error = NONE WHERE last_error IS NONE;
+
+UPDATE processing_job SET operation_revision = 0 WHERE operation_revision IS NONE;
+UPDATE processing_job SET restore_epoch = 1 WHERE restore_epoch IS NONE;
+UPDATE processing_job SET pause_reason = NONE WHERE pause_reason IS NONE;
+
+UPDATE audit_outbox SET operation_revision = 0 WHERE operation_revision IS NONE;
+UPDATE audit_outbox SET restore_epoch = 1 WHERE restore_epoch IS NONE;
+UPDATE audit_outbox SET normalization_version = 0 WHERE normalization_version IS NONE;
+UPDATE audit_outbox SET normalization_error = NONE WHERE normalization_error IS NONE;
+
+UPDATE audit_event SET hash_version = 1 WHERE hash_version IS NONE;
+
+-- 7. Tornar campos obrigatórios após backfill (apenas campos críticos para CAS/fencing)
+-- normalization_version, normalization_error, hash_version permanecem opcionais para compatibilidade v1
+DEFINE FIELD OVERWRITE operation_revision ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD OVERWRITE restore_epoch ON TABLE system_state TYPE int DEFAULT 1;
+DEFINE FIELD OVERWRITE fencing_token ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD OVERWRITE operation_revision ON TABLE processing_job TYPE int DEFAULT 0;
+DEFINE FIELD OVERWRITE restore_epoch ON TABLE processing_job TYPE int DEFAULT 1;
+DEFINE FIELD OVERWRITE operation_revision ON TABLE audit_outbox TYPE int DEFAULT 0;
+DEFINE FIELD OVERWRITE restore_epoch ON TABLE audit_outbox TYPE int DEFAULT 1;

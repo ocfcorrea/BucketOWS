@@ -1,0 +1,10 @@
+-- Migration 39 Down: rollback dos campos adicionados na P0.5
+-- FULL-SYSTEM-AUDIT-01-P0.5-B
+
+-- Downgrade suportado apenas via roll-forward ou restore verificado.
+-- Não implementamos downgrade automático 39->38 devido à complexidade
+-- dos novos campos (operation_revision, restore_epoch, hash_version, etc.)
+-- que não podem ser removidos sem perda de informação operacional.
+
+-- Apenas bloqueamos o downgrade automático para esta versão.
+THROW "Downgrade 39->38 não suportado automaticamente. Use roll-forward ou restore verificado.";
