@@ -206,23 +206,45 @@ class ProcessingQueue:
         )
 
     @staticmethod
+    def _runtime_authority_sql() -> str:
+        """Lê a autoridade runtime com compatibilidade efetiva para schema 38.
+
+        Em schema >= 39 a linha ``system_state:runtime`` é obrigatória (fail-closed).
+        Em schema 38, que não possui essa linha, usa os valores sintetizados equivalentes
+        a ``read_system_state`` (revisão 0 / epoch 1), sem exigir DDL posterior.
+        """
+        return """
+LET $schema_v = ((SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1)[0] ?? 0);
+LET $rt_rows = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+IF array::len($rt_rows) > 1 OR (array::len($rt_rows) == 0 AND $schema_v >= 39) {
+    THROW "QUEUE_AUTHORITY_UNAVAILABLE";
+};
+LET $rt = IF array::len($rt_rows) == 1 THEN $rt_rows
+    ELSE [{ operation_revision: 0, restore_epoch: 1 }] END;
+"""
+
+    @staticmethod
     def _authority_gate_sql(job_expr: str) -> str:
         """Fragmento SQL transacional de autoridade operacional (normal|draining-finish)."""
-        return f"""
-LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+        return (
+            ProcessingQueue._runtime_authority_sql()
+            + f"""
 LET $mt = (SELECT state, details FROM system_state:maintenance LIMIT 1);
-LET $schema_v = ((SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1)[0] ?? 0);
 IF array::len($rt) != 1 OR array::len($mt) != 1 {{ THROW "QUEUE_AUTHORITY_UNAVAILABLE"; }};
 IF (({job_expr}.restore_epoch ?? 1) != ($rt[0].restore_epoch ?? 1)) {{ THROW "JOB_RESTORE_EPOCH_MISMATCH"; }};
+LET $drain_deadline = ($mt[0].details.drain_deadline_at ?? NONE);
+LET $drain_in_time = IF $drain_deadline == NONE OR $drain_deadline == ''
+    THEN false
+    ELSE type::datetime($drain_deadline) >= time::now() END;
 LET $maint_ok = IF ($mt[0].state ?? 'unknown') == 'normal' THEN
     (($schema_v < 39) OR (({job_expr}.operation_revision ?? 0) == ($rt[0].operation_revision ?? 0)))
   ELSE IF ($mt[0].state ?? 'unknown') == 'draining' THEN
     ((($schema_v < 39) OR (({job_expr}.operation_revision ?? 0) < ($rt[0].operation_revision ?? 0)))
-      AND (($mt[0].details.drain_deadline_at ?? '') != '')
-      AND (($mt[0].details.drain_deadline_at ?? '') >= $now_iso))
+      AND $drain_in_time)
   ELSE false END;
 IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
 """
+        )
 
     def _handle_authority_marker(self, exc: SurrealTransactionError) -> None:
         if exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE"):
@@ -274,9 +296,10 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         if self.backend is not None:
             rid = to_record_id("processing_job", job.id)
             data = _prepare_payload("processing_job", job.model_dump(mode="python"))
-            tx_sql = """
-BEGIN TRANSACTION;
-LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+            tx_sql = (
+                "BEGIN TRANSACTION;\n"
+                + self._runtime_authority_sql()
+                + """
 LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
 LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
 IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "QUEUE_AUTHORITY_UNAVAILABLE"; };
@@ -291,10 +314,13 @@ UPDATE $rid SET
     operation_revision = ($rt[0].operation_revision ?? 0),
     restore_epoch = ($rt[0].restore_epoch ?? 1),
     updated_at = $now;
-UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+IF array::len($rt_rows) == 1 {
+    UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+};
 COMMIT TRANSACTION;
 RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($rt[0].restore_epoch ?? 1)};
 """
+            )
             result: Any = None
             for attempt in range(6):
                 try:
@@ -377,9 +403,10 @@ RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($r
                     """,
                     {"epoch": current_epoch},
                 )
-            claim_sql = """
-BEGIN TRANSACTION;
-LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+            claim_sql = (
+                "BEGIN TRANSACTION;\n"
+                + self._runtime_authority_sql()
+                + """
 LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
 LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
 IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "CLAIM_STATE_UNAVAILABLE"; };
@@ -408,10 +435,13 @@ LET $updated = (UPDATE $rid SET
     AND (restore_epoch ?? 1) = ($rt[0].restore_epoch ?? 1)
   RETURN AFTER);
 IF array::len($updated) != 1 { THROW "JOB_CLAIM_CONFLICT"; };
-UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+IF array::len($rt_rows) == 1 {
+    UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+};
 COMMIT TRANSACTION;
 RETURN {job: $updated[0]};
 """
+            )
             for row in rows:
                 jid = str(row.get("id", ""))
                 if not jid:
@@ -435,6 +465,7 @@ RETURN {job: $updated[0]};
                             or exc.has_marker("CLAIM_BLOCKED_BACKUP")
                             or exc.has_marker("CLAIM_EPOCH_MISMATCH")
                             or exc.has_marker("CLAIM_STATE_UNAVAILABLE")
+                            or exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE")
                         ):
                             return None
                         if exc.has_marker("JOB_CLAIM_CONFLICT") or exc.has_marker(
@@ -1218,9 +1249,10 @@ RETURN {job: $updated[0]};
                 pending_recovery = [{"id": "unknown"}]
             if not pending_recovery:
                 return 0
-            sql = f"""
-BEGIN TRANSACTION;
-LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+            sql = (
+                "BEGIN TRANSACTION;\n"
+                + self._runtime_authority_sql()
+                + f"""
 LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
 IF array::len($rt) != 1 OR array::len($mt) != 1 {{ THROW "QUEUE_AUTHORITY_UNAVAILABLE"; }};
 IF ($mt[0].state ?? 'unknown') != 'normal' {{ THROW "QUEUE_RECOVERY_DEFERRED"; }};
@@ -1236,10 +1268,13 @@ LET $updated = (UPDATE processing_job SET
     AND (restore_epoch ?? 1) = ($rt[0].restore_epoch ?? 1)
     AND {lease_clause}
   RETURN AFTER);
-UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+IF array::len($rt_rows) == 1 {{
+    UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+}};
 COMMIT TRANSACTION;
 RETURN {{recovered: array::len($updated)}};
 """
+            )
             result: Any = None
             for attempt in range(6):
                 try:

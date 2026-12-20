@@ -37,6 +37,17 @@ class MaintenanceStateConflict(MaintenanceError):
 class DowngradeBlockedError(MaintenanceError):
     """Downgrade recusado por pendências de outbox, cadeia ou estado inválido."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        outcome: str = "rejected",
+        observed_version: Optional[int] = None,
+    ) -> None:
+        super().__init__(message)
+        self.outcome = outcome
+        self.observed_version = observed_version
+
 
 class SchemaIncompatibilityError(RuntimeError):
     """Schema persistido incompatível com o runtime atual."""
@@ -422,8 +433,18 @@ def _running_jobs_count(backend: SurrealBackend) -> int:
     return 0
 
 
-def _interrupt_jobs_past_drain_deadline(backend: SurrealBackend) -> int:
+def _interrupt_jobs_past_drain_deadline(
+    backend: SurrealBackend,
+    *,
+    expected_operation_id: str,
+    expected_fence: int,
+    expected_operation_revision: int,
+) -> int:
     """Interrompe jobs que ultrapassaram o deadline de draining sem publicar resultados.
+
+    A interrupção só é confirmada se a MESMA drenagem ainda detiver estado ``draining``,
+    fence, operation_id e revisão runtime observados; um ``leave``/nova transição
+    concorrente invalida a drenagem antiga e nenhum job é alterado.
 
     Jobs ainda dentro de max_attempts voltam a ``pending`` com ``pause_reason`` explícito
     (não são reivindicáveis durante manutenção); os que esgotaram tentativas vão a ``error``.
@@ -432,7 +453,14 @@ def _interrupt_jobs_past_drain_deadline(backend: SurrealBackend) -> int:
     now = datetime.now(timezone.utc)
     sql = """
 BEGIN TRANSACTION;
+LET $mt = (SELECT state, version, details FROM system_state:maintenance LIMIT 1);
 LET $rt = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
+IF array::len($mt) != 1 OR array::len($rt) != 1 { THROW "DRAIN_AUTHORITY_UNAVAILABLE"; };
+IF ($mt[0].state ?? 'unknown') != 'draining'
+   OR (($mt[0].version ?? -1) != $expected_fence)
+   OR (($mt[0].details.operation_id ?? '') != $expected_op_id)
+   OR (($rt[0].operation_revision ?? -1) != $expected_op_rev)
+{ THROW "DRAIN_AUTHORITY_LOST"; };
 LET $updated = (UPDATE processing_job SET
     status = IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
     error_message = 'drain_deadline_exceeded',
@@ -447,7 +475,28 @@ UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time:
 COMMIT TRANSACTION;
 RETURN {interrupted: array::len($updated)};
 """
-    result = _run_tx_with_conflict_retry(backend, sql, {"now": now})
+    try:
+        result = _run_tx_with_conflict_retry(
+            backend,
+            sql,
+            {
+                "now": now,
+                "expected_op_id": str(expected_operation_id or ""),
+                "expected_fence": int(expected_fence),
+                "expected_op_rev": int(expected_operation_revision),
+            },
+        )
+    except SurrealTransactionError as exc:
+        if exc.has_marker("DRAIN_AUTHORITY_LOST"):
+            raise MaintenanceStateConflict(
+                "Drenagem obsoleta: estado/fence/revisão mudou antes da interrupção; "
+                "nenhum job foi alterado."
+            ) from exc
+        if exc.has_marker("DRAIN_AUTHORITY_UNAVAILABLE"):
+            raise MaintenanceStateConflict(
+                "Autoridade operacional indisponível para interromper a drenagem."
+            ) from exc
+        raise
     payload = result[0] if result and isinstance(result[0], dict) else {}
     try:
         return int(payload.get("interrupted") or 0)
@@ -469,13 +518,21 @@ def enter_full_maintenance(
     """
     started = time.monotonic()
     deadline_monotonic = started + max(0.0, float(timeout_seconds))
-    enter_maintenance(backend, reason=reason, timeout_seconds=timeout_seconds)
+    drain_state = enter_maintenance(backend, reason=reason, timeout_seconds=timeout_seconds)
+    drain_operation_id = str(drain_state.get("operation_id") or "")
+    drain_fence = int(drain_state.get("fencing_token") or 0)
+    drain_operation_revision = int(drain_state.get("operation_revision") or 0)
     while True:
         running = _running_jobs_count(backend)
         if running == 0:
             break
         if time.monotonic() >= deadline_monotonic:
-            _interrupt_jobs_past_drain_deadline(backend)
+            _interrupt_jobs_past_drain_deadline(
+                backend,
+                expected_operation_id=drain_operation_id,
+                expected_fence=drain_fence,
+                expected_operation_revision=drain_operation_revision,
+            )
             if _running_jobs_count(backend) != 0:
                 raise DowngradeBlockedError(
                     "Draining não comprovado: jobs em execução persistem após o deadline."
@@ -566,6 +623,8 @@ def reconcile_restored_intents(
     outbox_ids: Sequence[str] = (),
     reason: str = "reconcile_restored_intents",
     actor_id: str = "system:maintenance",
+    expected_restore_epoch: Optional[int] = None,
+    expected_operation_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Reconciliação explícita e controlada de intenções de epoch histórico.
 
@@ -599,6 +658,14 @@ def reconcile_restored_intents(
         )
     epoch = int(state.get("restore_epoch") or 1)
     current_revision = int(state.get("operation_revision") or 0)
+    if expected_restore_epoch is not None and int(expected_restore_epoch) != epoch:
+        raise MaintenanceStateConflict(
+            "Restauração/epoch mudou desde a inspeção; reavalie os candidatos antes de reconciliar."
+        )
+    if expected_operation_revision is not None and int(expected_operation_revision) != current_revision:
+        raise MaintenanceStateConflict(
+            "Revisão operacional mudou desde a inspeção; reavalie os candidatos antes de reconciliar."
+        )
     new_revision = current_revision + 1
 
     job_rids = [to_record_id("processing_job", jid) for jid in normalized_jobs]
@@ -628,14 +695,25 @@ def reconcile_restored_intents(
         "BEGIN TRANSACTION;",
         "LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);",
         "LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);",
+        "LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);",
         'IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "RECONCILE_AUTHORITY_UNAVAILABLE"; };',
         "IF ($mt[0].state ?? 'unknown') != 'normal' { THROW \"RECONCILE_REQUIRES_NORMAL\"; };",
+        "IF array::len($bl) == 1 AND (($bl[0].lock_state ?? 'released') IN ['active', 'pending']) "
+        "AND ($bl[0].expires_at ?? NONE) != NONE AND $bl[0].expires_at > time::now() "
+        '{ THROW "RECONCILE_BACKUP_ACTIVE"; };',
         "LET $epoch = ($rt[0].restore_epoch ?? 1);",
         "IF $epoch != $expected_epoch { THROW \"RECONCILE_EPOCH_CHANGED\"; };",
+        "IF (($rt[0].operation_revision ?? 0) != $expected_revision) "
+        '{ THROW "RECONCILE_REVISION_CHANGED"; };',
         "LET $new_rev = (($rt[0].operation_revision ?? 0) + 1);",
         "UPSERT system_state:runtime SET key = 'runtime', state = 'normal', "
         "operation_revision = $new_rev, restore_epoch = $epoch, "
         "version = (version ?? 0) + 1, updated_at = time::now();",
+        # Preserva explicitamente a autoridade dos claims atuais na mesma transação:
+        # jobs running do epoch atual migram para a nova operation_revision sem perder lease/claim.
+        "UPDATE processing_job SET operation_revision = $new_rev, updated_at = $now "
+        "WHERE status = 'running' AND (restore_epoch ?? 1) = $epoch "
+        "AND (operation_revision ?? 0) != $new_rev;",
     ]
     params: Dict[str, Any] = {
         "expected_epoch": epoch,
@@ -701,6 +779,14 @@ def reconcile_restored_intents(
         if exc.has_marker("RECONCILE_EPOCH_CHANGED"):
             raise MaintenanceStateConflict(
                 "restore_epoch alterado concorrentemente; reavalie candidatos e tente novamente."
+            ) from exc
+        if exc.has_marker("RECONCILE_REVISION_CHANGED"):
+            raise MaintenanceStateConflict(
+                "operation_revision alterada concorrentemente; reavalie a seleção e tente novamente."
+            ) from exc
+        if exc.has_marker("RECONCILE_BACKUP_ACTIVE"):
+            raise MaintenanceStateConflict(
+                "Backup/quiesce ativo: reconciliação explícita bloqueada durante a janela de snapshot."
             ) from exc
         if exc.has_marker("RECONCILE_JOB_NOT_ELIGIBLE"):
             raise MaintenanceStateConflict(
@@ -814,6 +900,21 @@ RETURN {{ status: 'downgraded', target_version: {target_version} }};
         raise DowngradeBlockedError(f"Falha na transação de downgrade: {exc}") from exc
 
 
+def _classify_downgrade_version(
+    backend: SurrealBackend, current_version: int, target_version: int
+) -> tuple[str, Optional[int]]:
+    """Relê a versão real para distinguir commit, rollback e resultado indeterminado."""
+    try:
+        actual_version = _latest_version(backend)
+    except Exception:
+        return "indeterminate", None
+    if actual_version == target_version:
+        return "committed", actual_version
+    if actual_version == current_version:
+        return "aborted", actual_version
+    return "indeterminate", actual_version
+
+
 def perform_guarded_schema_downgrade(
     backend: SurrealBackend,
     *,
@@ -826,12 +927,23 @@ def perform_guarded_schema_downgrade(
     if current_version != 38 or target_version != 37:
         raise DowngradeBlockedError(
             "Downgrade suportado apenas 38 -> 37. Para versões anteriores use roll-forward ou "
-            "restauração explícita de backup compatível."
+            "restauração explícita de backup compatível.",
+            outcome="rejected",
         )
     actual_version = _latest_version(backend)
     if actual_version != current_version:
+        if actual_version == target_version:
+            raise DowngradeBlockedError(
+                "Downgrade já confirmado como COMMITADO (versão real igual ao alvo); "
+                "não repetir a operação.",
+                outcome="committed",
+                observed_version=actual_version,
+            )
+        outcome = "aborted" if actual_version == current_version else "indeterminate"
         raise DowngradeBlockedError(
-            f"Versão real {actual_version} diverge da esperada {current_version}."
+            f"Versão real {actual_version} diverge da esperada {current_version}.",
+            outcome=outcome,
+            observed_version=actual_version,
         )
     state = read_system_state(backend)
     compat = evaluate_compatibility(state)
@@ -842,7 +954,9 @@ def perform_guarded_schema_downgrade(
             f"Downgrade exige manutenção controlada; estado atual: {state['maintenance_state']}."
         )
     try:
-        enter_maintenance(backend, reason=f"downgrade_{current_version}_to_{target_version}")
+        enter_maintenance(
+            backend, reason=f"downgrade_{current_version}_to_{target_version}"
+        )
         drain_outbox_for_maintenance(backend, timeout_seconds=timeout_seconds)
         verify_chain_for_maintenance(backend)
         state = read_system_state(backend)
@@ -859,29 +973,74 @@ def perform_guarded_schema_downgrade(
             down_sql=down_sql,
         )
     except DowngradeBlockedError as exc:
-        _mark_recovery(backend, str(exc))
-        raise
+        outcome, observed = _classify_downgrade_version(
+            backend, current_version, target_version
+        )
+        if outcome != "committed":
+            _mark_recovery(backend, str(exc))
+        raise DowngradeBlockedError(
+            str(exc), outcome=outcome, observed_version=observed
+        ) from exc
     except MaintenanceStateConflict:
         raise
     except Exception as exc:
-        _mark_recovery(backend, f"downgrade_failed: {exc}")
-        raise DowngradeBlockedError(f"Falha durante downgrade: {exc}") from exc
+        outcome, observed = _classify_downgrade_version(
+            backend, current_version, target_version
+        )
+        if outcome == "committed":
+            raise DowngradeBlockedError(
+                "Downgrade confirmado como COMMITADO apesar da falha de resposta; "
+                f"NÃO repetir nem reverter cegamente: {exc}",
+                outcome="committed",
+                observed_version=observed,
+            ) from exc
+        if outcome == "aborted":
+            _mark_recovery(backend, f"downgrade_failed: {exc}")
+            raise DowngradeBlockedError(
+                f"Falha durante downgrade (transação abortada): {exc}",
+                outcome="aborted",
+                observed_version=observed,
+            ) from exc
+        _mark_recovery(backend, f"downgrade_indeterminate: {exc}")
+        raise DowngradeBlockedError(
+            f"Resultado de downgrade indeterminado; reavalie a versão real antes de qualquer "
+            f"retentativa: {exc}",
+            outcome="indeterminate",
+            observed_version=observed,
+        ) from exc
 
     downgraded_version = _latest_version(backend)
     if downgraded_version != target_version:
+        outcome = "aborted" if downgraded_version == current_version else "indeterminate"
         raise DowngradeBlockedError(
-            f"Downgrade confirmou versão inesperada {downgraded_version} (esperado {target_version})."
+            f"Downgrade confirmou versão inesperada {downgraded_version} (esperado {target_version}).",
+            outcome=outcome,
+            observed_version=downgraded_version,
         )
-    # Verificação pós-downgrade (v37): campos essenciais devem continuar existindo.
+    # Verificação pós-commit (v37): campos essenciais devem continuar existindo.
+    post_error: Optional[str] = None
     try:
         user_group_fields = backend.query("INFO FOR TABLE user_group;")
         audit_fields = backend.query("INFO FOR TABLE audit_outbox;")
         if not user_group_fields or not audit_fields:
-            raise DowngradeBlockedError("Invariantes pós-downgrade ausentes.")
-    except DowngradeBlockedError:
-        raise
+            post_error = "Invariantes pós-downgrade ausentes."
     except Exception as exc:
-        raise DowngradeBlockedError(f"Falha na verificação pós-downgrade: {exc}") from exc
+        post_error = f"Falha na verificação pós-downgrade: {exc}"
+    if post_error is not None:
+        outcome, observed = _classify_downgrade_version(
+            backend, current_version, target_version
+        )
+        if outcome == "committed":
+            raise DowngradeBlockedError(
+                f"{post_error} (downgrade COMMITADO; NÃO repetir)",
+                outcome="committed",
+                observed_version=observed,
+            )
+        raise DowngradeBlockedError(
+            f"{post_error} (resultado {outcome}; reavalie a versão real)",
+            outcome=outcome,
+            observed_version=observed,
+        )
     return {
         "downgraded": True,
         "from_version": current_version,
