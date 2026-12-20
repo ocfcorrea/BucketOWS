@@ -220,6 +220,16 @@ export default function AdminAuditPage() {
       // e exige POST com CSRF; GET de /chain-verify apenas consulta a evidência disponível.
       const resp = await apiClient.post<ChainVerifyResponse>('/v1/admin/audit/chain-verify', {})
       const incoming = resp.data
+      // Resultado local com evidência NÃO persistida (ex.: fencing perdido/falha de
+      // gravação) não pode virar última verificação manual nem sucesso durável.
+      if (incoming.persisted === false) {
+        const detail = incoming.valid
+          ? 'A varredura local terminou sem detectar falha, mas a evidência NÃO foi persistida (persisted=false); o resultado não substitui a última evidência autoritativa.'
+          : 'A varredura local detectou possível comprometimento, porém a evidência NÃO foi persistida (persisted=false); reexecute a verificação e investigue a falha de persistência/fencing.'
+        setError(detail)
+        setInfo(null)
+        return
+      }
       const previousManual = latestVerificationRef.current
       const accepted = isNewerChainVerification(incoming, previousManual)
       if (accepted) {
