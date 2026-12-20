@@ -293,7 +293,12 @@ if ! FILE_OBJECT_ROWS="$(printf '%s' "$FILE_OBJECTS_JSON" | jq -er '
     elif ($first | type) == "array" then $first
     else error("formato inválido em file_object")
     end
-    | (.[]? | select(type == "object") | "\(.storage_key // "")\t\(.sha256 // "")"), ""
+    | if length > 0 and any(.[]; (type != "object")
+        or ((.storage_key | type) != "string") or ((.storage_key | length) == 0)
+        or ((.sha256 | type) != "string") or ((.sha256 | length) == 0))
+      then error("linha malformada em file_object")
+      else (.[] | "\(.storage_key)\t\(.sha256)"), ""
+      end
   end
 ')"; then
   echo "ERRO CRÍTICO: Falha ao interpretar resposta de file_object; resposta='${FILE_OBJECTS_JSON}'." >&2
@@ -306,8 +311,8 @@ while IFS=$'\t' read -r key expected_sha; do
     echo "ERRO CRÍTICO: Arquivo '${key}' referenciado em file_object está ausente do Vault durante backup." >&2
     exit 1
   fi
-  if [[ -n "$expected_sha" && "$actual_sha" != "$expected_sha" ]]; then
-    echo "ERRO CRÍTICO: SHA-256 divergente para '${key}' (esperado=${expected_sha}, obtido=${actual_sha})." >&2
+  if [[ -z "$expected_sha" || "$actual_sha" != "$expected_sha" ]]; then
+    echo "ERRO CRÍTICO: SHA-256 ausente/divergente para '${key}' (esperado=${expected_sha:-<vazio>}, obtido=${actual_sha})." >&2
     exit 1
   fi
 done <<< "$FILE_OBJECT_ROWS"

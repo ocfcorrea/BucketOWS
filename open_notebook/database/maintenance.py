@@ -453,13 +453,18 @@ def _interrupt_jobs_past_drain_deadline(
     now = datetime.now(timezone.utc)
     sql = """
 BEGIN TRANSACTION;
+LET $schema_v = ((SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1)[0] ?? 0);
 LET $mt = (SELECT state, version, details FROM system_state:maintenance LIMIT 1);
-LET $rt = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
-IF array::len($mt) != 1 OR array::len($rt) != 1 { THROW "DRAIN_AUTHORITY_UNAVAILABLE"; };
+LET $rt_rows = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
+IF array::len($mt) != 1 { THROW "DRAIN_AUTHORITY_UNAVAILABLE"; };
+IF $schema_v >= 39 AND (array::len($rt_rows) != 1 OR ($rt_rows[0].operation_revision ?? NONE) == NONE) {
+    THROW "DRAIN_AUTHORITY_UNAVAILABLE";
+};
+LET $observed_op_rev = IF $schema_v < 39 THEN 0 ELSE ($rt_rows[0].operation_revision ?? -1) END;
 IF ($mt[0].state ?? 'unknown') != 'draining'
    OR (($mt[0].version ?? -1) != $expected_fence)
    OR (($mt[0].details.operation_id ?? '') != $expected_op_id)
-   OR (($rt[0].operation_revision ?? -1) != $expected_op_rev)
+   OR $observed_op_rev != $expected_op_rev
 { THROW "DRAIN_AUTHORITY_LOST"; };
 LET $updated = (UPDATE processing_job SET
     status = IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
@@ -471,7 +476,9 @@ LET $updated = (UPDATE processing_job SET
     updated_at = $now
   WHERE status = 'running'
   RETURN AFTER);
-UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+IF array::len($rt_rows) == 1 {
+    UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+};
 COMMIT TRANSACTION;
 RETURN {interrupted: array::len($updated)};
 """
@@ -709,10 +716,11 @@ def reconcile_restored_intents(
         "UPSERT system_state:runtime SET key = 'runtime', state = 'normal', "
         "operation_revision = $new_rev, restore_epoch = $epoch, "
         "version = (version ?? 0) + 1, updated_at = time::now();",
-        # Preserva explicitamente a autoridade dos claims atuais na mesma transação:
-        # jobs running do epoch atual migram para a nova operation_revision sem perder lease/claim.
+        # Preserva explicitamente a autoridade somente dos claims que ainda tinham a
+        # revisão vigente na inspeção; claims já invalidados permanecem sem autoridade.
         "UPDATE processing_job SET operation_revision = $new_rev, updated_at = $now "
         "WHERE status = 'running' AND (restore_epoch ?? 1) = $epoch "
+        "AND (operation_revision ?? 0) = $expected_revision "
         "AND (operation_revision ?? 0) != $new_rev;",
     ]
     params: Dict[str, Any] = {

@@ -77,6 +77,14 @@ class QueueAuthorityUnavailableError(RuntimeError):
     """Estado operacional de autoridade ausente/inválido (fail-closed)."""
 
 
+class JobAdmissionIndeterminateError(RuntimeError):
+    """Admissão sem confirmação confiável (ex.: resposta perdida após possível commit).
+
+    O chamador não pode tratar este erro como rejeição definitiva nem apagar o
+    documento/versão/arquivo; a reconciliação idempotente decide o estado posterior.
+    """
+
+
 class GPUConcurrencyController:
     """Controlador de acesso exclusivo à GPU NVIDIA T1000 (4 GB VRAM) entre processos do BucketOWS.
 
@@ -265,6 +273,106 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         existing_id = self.idempotency_index.get(idempotency_key)
         return self.jobs.get(existing_id) if existing_id else None
 
+    def has_job_for_upload(
+        self,
+        *,
+        document_id: str,
+        document_version_id: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> bool:
+        """Verifica se já existe intenção de processamento para o upload informado."""
+        if self.backend is not None:
+            clauses = ["document_id = $doc"]
+            params: Dict[str, Any] = {"doc": document_id}
+            if document_version_id:
+                clauses.append("document_version_id = $ver")
+                params["ver"] = document_version_id
+            if idempotency_key:
+                clauses.append("idempotency_key = $idem")
+                params["idem"] = idempotency_key
+            rows = self.backend.query(
+                f"SELECT id FROM processing_job WHERE {' OR '.join(clauses)} LIMIT 1;",
+                params,
+            )
+            return bool(rows)
+        with self._mem_lock:
+            for job in self.jobs.values():
+                if job.document_id == document_id:
+                    return True
+                if document_version_id and job.document_version_id == document_version_id:
+                    return True
+                if idempotency_key and job.idempotency_key == idempotency_key:
+                    return True
+        return False
+
+    def reconcile_upload_admission(
+        self,
+        *,
+        job_type: str,
+        document_id: str,
+        document_version_id: Optional[str],
+        actor_id: str,
+        idempotency_key: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> ProcessingJob:
+        """Reconciliação idempotente de upload cuja admissão teve resultado indeterminado.
+
+        Retorna o job já persistido para o upload (inclusive por idempotência ou
+        documento/versão) ou executa a admissão atômica normal quando nenhum job existe.
+        """
+        if self.backend is not None:
+            existing = self._find_by_idempotency(idempotency_key)
+            if existing is not None and existing.status not in (
+                JobStatus.ERROR,
+                JobStatus.CANCELLED,
+            ):
+                return existing
+            clauses = ["document_id = $doc"]
+            params: Dict[str, Any] = {"doc": document_id}
+            if document_version_id:
+                clauses.append("document_version_id = $ver")
+                params["ver"] = document_version_id
+            if idempotency_key:
+                clauses.append("idempotency_key = $idem")
+                params["idem"] = idempotency_key
+            rows = self.backend.query(
+                f"SELECT * FROM processing_job WHERE {' OR '.join(clauses)} LIMIT 5;",
+                params,
+            )
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    candidate = ProcessingJob.model_validate(row)
+                except Exception:
+                    continue
+                if candidate.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
+                    return candidate
+        else:
+            with self._mem_lock:
+                existing = self._find_by_idempotency(idempotency_key)
+                if existing is not None and existing.status not in (
+                    JobStatus.ERROR,
+                    JobStatus.CANCELLED,
+                ):
+                    return existing
+                for candidate in list(self.jobs.values()):
+                    if candidate.document_id != document_id and (
+                        not document_version_id
+                        or candidate.document_version_id != document_version_id
+                    ):
+                        continue
+                    if candidate.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
+                        return candidate
+        return self.enqueue(
+            job_type=job_type,
+            document_id=document_id,
+            document_version_id=document_version_id,
+            actor_id=actor_id,
+            idempotency_key=idempotency_key,
+            payload=payload,
+        )
+
     def enqueue(
         self,
         *,
@@ -276,7 +384,12 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         document_version_id: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
     ) -> ProcessingJob:
-        existing = self._find_by_idempotency(idempotency_key)
+        try:
+            existing = self._find_by_idempotency(idempotency_key)
+        except Exception as exc:
+            raise JobAdmissionIndeterminateError(
+                "Falha ao verificar admissão idempotente; resultado indeterminado."
+            ) from exc
         if existing is not None:
             if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                 return existing
@@ -322,11 +435,13 @@ RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($r
 """
             )
             result: Any = None
+            transaction_completed = False
             for attempt in range(6):
                 try:
                     result = self.backend.run_transaction(
                         tx_sql, {"rid": rid, "data": data, "now": datetime.now(timezone.utc)}
                     )
+                    transaction_completed = True
                     break
                 except SurrealTransactionError as exc:
                     if exc.has_marker("ADMISSION_BLOCKED_MAINTENANCE"):
@@ -346,12 +461,27 @@ RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($r
                     ):
                         time.sleep(0.01 * (attempt + 1))
                         continue
-                    raise
+                    raise JobAdmissionIndeterminateError(
+                        "Admissão de job não confirmada; resultado indeterminado."
+                    ) from exc
+                except Exception as exc:
+                    raise JobAdmissionIndeterminateError(
+                        "Falha de comunicação durante admissão de job; resultado indeterminado."
+                    ) from exc
+            if not transaction_completed:
+                raise JobAdmissionIndeterminateError(
+                    "Conflito concorrente persistente: admissão de job não confirmada."
+                )
             payload_result = result[0] if result and isinstance(result[0], dict) else {}
-            stored = self.jobs.get(job.id)
+            try:
+                stored = self.jobs.get(job.id)
+            except Exception as exc:
+                raise JobAdmissionIndeterminateError(
+                    "Falha ao confirmar job após admissão; resultado indeterminado."
+                ) from exc
             if stored is None:
-                raise QueueAuthorityUnavailableError(
-                    "Job não confirmado após transação de admissão."
+                raise JobAdmissionIndeterminateError(
+                    "Job não confirmado após transação de admissão; resultado indeterminado."
                 )
             if isinstance(payload_result.get("operation_revision"), int):
                 stored.operation_revision = int(payload_result["operation_revision"])

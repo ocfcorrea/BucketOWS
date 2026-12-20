@@ -391,6 +391,7 @@ async def _run_upload(
 
     from open_notebook.processing.queue import (
         JobAdmissionBlockedError,
+        JobAdmissionIndeterminateError,
         QueueAuthorityUnavailableError,
     )
 
@@ -398,29 +399,36 @@ async def _run_upload(
     if doc.status.value == "queued" and verdict.status.value == "approved":
         media_formats = {"mp3", "wav", "ogg", "flac", "aac", "m4a", "mp4", "mkv", "webm", "avi", "mov"}
         jtype = "transcribe_media" if doc.format.lower() in media_formats else "ingest_document"
+        idempotency_key = f"{jtype}:{doc.id}:{doc.current_version_id or 'v1'}"
         try:
             job = rt.queue.enqueue(
                 job_type=jtype,
                 document_id=doc.id,
                 document_version_id=doc.current_version_id,
                 actor_id=actor.actor_id,
-                idempotency_key=f"{jtype}:{doc.id}:{doc.current_version_id or 'v1'}",
+                idempotency_key=idempotency_key,
                 payload={"library_id": library_id, "format": doc.format},
             )
         except (JobAdmissionBlockedError, QueueAuthorityUnavailableError) as exc:
+            # Rejeição definitiva: só compensa se a transação atômica confirmar que
+            # nenhum job correspondente foi persistido (coordenação com a admissão).
             try:
                 rt.library.rollback_uploaded_document(
                     document_id=doc.id,
                     version_id=doc.current_version_id,
                     restored_document=None,
+                    processing_queue=rt.queue,
+                    idempotency_key=idempotency_key,
                 )
             except Exception as rollback_exc:
                 raise HTTPException(
                     status_code=503,
                     detail=(
-                        "Admissão de processamento bloqueada e a compensação do upload "
-                        "falhou; documento deve ser reconciliado antes de nova tentativa."
+                        "Admissão rejeitada, mas a compensação não pôde ser confirmada "
+                        "(job correspondente existente ou falha de verificação atômica); "
+                        "documento e versão preservados para reconciliação idempotente."
                     ),
+                    headers={"Retry-After": "5"},
                 ) from rollback_exc
             raise HTTPException(
                 status_code=503,
@@ -430,16 +438,26 @@ async def _run_upload(
                 ),
                 headers={"Retry-After": "5"},
             ) from exc
-        except Exception:
-            try:
-                rt.library.rollback_uploaded_document(
-                    document_id=doc.id,
-                    version_id=doc.current_version_id,
-                    restored_document=None,
-                )
-            except Exception:
-                pass
-            raise
+        except JobAdmissionIndeterminateError as exc:
+            # Resultado indeterminado (possível commit): preservar dados para reconciliação.
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Admissão de processamento em estado indeterminado; documento e versão "
+                    "preservados para reconciliação idempotente."
+                ),
+                headers={"Retry-After": "5"},
+            ) from exc
+        except Exception as exc:
+            # Sem confirmação da admissão não é seguro excluir documento/versão/arquivo.
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Falha ao confirmar a admissão do processamento; documento e versão "
+                    "preservados para reconciliação idempotente."
+                ),
+                headers={"Retry-After": "5"},
+            ) from exc
 
     return {
         "document": doc.model_dump(mode="json"),

@@ -1654,11 +1654,13 @@ async def emergency_controls(
     if payload.uploads_blocked is not None:
         rt.set_system_flag(uploads_blocked=payload.uploads_blocked)
     saved_egress = None
+    egress_state = "not_requested"
     if payload.external_ai_kill_switch is not None:
         saved_egress = await _apply_egress_policy_update(
             rt,
             {"emergency_kill_switch": bool(payload.external_ai_kill_switch)},
         )
+        egress_state = "confirmed"
     if payload.maintenance_mode is None and rt.backend is not None:
         try:
             st_read = await asyncio.to_thread(
@@ -1671,6 +1673,23 @@ async def emergency_controls(
             maintenance_state = str(st_read.get("maintenance_state") or "normal")
         except Exception:
             maintenance_state = "unknown"
+    if saved_egress is not None:
+        external_ai_kill_switch: Optional[bool] = saved_egress.emergency_kill_switch
+    elif payload.external_ai_kill_switch is None:
+        # A confirmação de manutenção/uploads não pode depender da leitura de egress.
+        # Em indisponibilidade, não apresente cache local como valor confirmado.
+        try:
+            effective_egress = await asyncio.to_thread(
+                rt.egress_guard.resolve_effective_config,
+                allow_unconfigured=True,
+            )
+            external_ai_kill_switch = effective_egress.emergency_kill_switch
+            egress_state = "confirmed"
+        except EgressPolicyViolation:
+            external_ai_kill_switch = None
+            egress_state = "unavailable"
+    else:
+        external_ai_kill_switch = None
     rt.audit.record(
         action="security.emergency.toggle",
         resource_type="system",
@@ -1682,16 +1701,9 @@ async def emergency_controls(
         "maintenance_mode": (maintenance_state != "normal") or rt.maintenance_mode,
         "maintenance_state": maintenance_state,
         "uploads_blocked": rt.uploads_blocked,
-        "external_ai_kill_switch": (
-            saved_egress.emergency_kill_switch
-            if saved_egress is not None
-            else (
-                await asyncio.to_thread(
-                    rt.egress_guard.resolve_effective_config,
-                    allow_unconfigured=True,
-                )
-            ).emergency_kill_switch
-        ),
+        "external_ai_kill_switch": external_ai_kill_switch,
+        "egress_policy_available": egress_state != "unavailable",
+        "egress_state": egress_state,
     }
 
 

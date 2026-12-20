@@ -503,18 +503,36 @@ class LibraryService:
         version_id: Optional[str] = None,
         file_object_id: Optional[str] = None,
         restored_document: Optional[Document] = None,
+        processing_queue: Optional[Any] = None,
+        idempotency_key: Optional[str] = None,
     ) -> None:
-        """Compensa upload persistido quando a admissão do processamento é rejeitada.
+        """Compensa upload persistido somente quando não existe job de processamento.
 
         Remove a versão/documento recém-gravados (ou restaura o documento anterior) e
-        devolve a reserva de ``file_object`` na mesma transação persistente, evitando
-        documento ``queued`` órfão sem intenção de processamento.
+        devolve a reserva de ``file_object`` na mesma transação persistente. A ausência
+        de job correspondente é verificada dentro da própria transação (coordenada com
+        a admissão): se o job existir, nada é apagado e a reconciliação fica pendente.
         """
         version = self.versions.get(version_id) if version_id else None
         resolved_file_id = file_object_id or (
             getattr(version, "file_object_id", None) if version is not None else None
         )
         if self.backend is None:
+            has_job = False
+            checker = getattr(processing_queue, "has_job_for_upload", None)
+            if callable(checker):
+                has_job = bool(
+                    checker(
+                        document_id=document_id,
+                        document_version_id=version_id,
+                        idempotency_key=idempotency_key,
+                    )
+                )
+            if has_job:
+                raise VaultIntegrityError(
+                    "Compensação recusada: existe job de processamento para o upload; "
+                    "documento, versão e arquivo foram preservados."
+                )
             if version_id and version is not None:
                 self.versions.pop(version_id, None)
             if restored_document is not None:
@@ -532,8 +550,18 @@ class LibraryService:
 
         params: Dict[str, Any] = {
             "drid": to_record_id("document", document_id),
+            "doc_id": document_id,
+            "ver_id": version_id or "",
+            "idem": idempotency_key or "",
         }
-        lines: List[str] = ["BEGIN TRANSACTION;"]
+        lines: List[str] = [
+            "BEGIN TRANSACTION;",
+            "LET $existing_jobs = (SELECT id FROM processing_job "
+            "WHERE document_id = $doc_id "
+            "OR ($ver_id != '' AND document_version_id = $ver_id) "
+            "OR ($idem != '' AND idempotency_key = $idem) LIMIT 1);",
+            'IF array::len($existing_jobs) > 0 { THROW "UPLOAD_COMPENSATION_JOB_EXISTS"; };',
+        ]
         if version_id:
             params["vrid"] = to_record_id("document_version", version_id)
             lines.append("LET $removed_v = (DELETE $vrid RETURN BEFORE);")
@@ -569,6 +597,11 @@ class LibraryService:
         try:
             self.backend.run_transaction("\n".join(lines), params)
         except SurrealTransactionError as exc:
+            if exc.has_marker("UPLOAD_COMPENSATION_JOB_EXISTS"):
+                raise VaultIntegrityError(
+                    "Compensação recusada: existe job de processamento para o upload; "
+                    "documento, versão e arquivo foram preservados."
+                ) from exc
             raise VaultIntegrityError(
                 f"Falha ao compensar upload do documento '{document_id}': {exc}"
             ) from exc

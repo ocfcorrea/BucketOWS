@@ -282,15 +282,24 @@ class AuditLogger:
             return None
         try:
             rows = self._backend.query(
-                "SELECT details FROM system_state:audit_verification LIMIT 1;"
+                "SELECT * FROM system_state:audit_verification LIMIT 1;"
             )
         except Exception:
             return None
         if not rows or not isinstance(rows[0], dict):
             return None
-        details = rows[0].get("details")
+        row = rows[0]
+        details = row.get("details")
         if isinstance(details, dict) and "valid" in details:
-            return details
+            loaded = dict(details)
+            if row.get("run_id") and not loaded.get("run_id"):
+                loaded["run_id"] = row.get("run_id")
+            generation = row.get("generation")
+            if isinstance(generation, int):
+                loaded["generation"] = generation
+            # Evidência carregada do registro persistido identifica a execução gravada.
+            loaded["persisted"] = True
+            return loaded
         return None
 
     def _supports_hash_v2(self) -> bool:
