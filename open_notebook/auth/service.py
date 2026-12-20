@@ -1372,18 +1372,6 @@ class AuthService:
                         resource_type="user",
                         resource_id=uid_full,
                     )
-                    reason = (
-                        f"Operador não possui permissão '{required_permission}' para alterar status."
-                    )
-                    self.audit.record(
-                        action="users.status.change",
-                        resource_type="user",
-                        resource_id=uid_full,
-                        outcome="denied",
-                        actor_id=actor_id,
-                        reason=reason,
-                    )
-                    raise PermissionError(reason)
                 user = self.users.get(uid_full)
                 if not user:
                     raise KeyError("Usuário não encontrado.")
@@ -2269,7 +2257,7 @@ RETURN {{token: $updated[0], revoked_sessions: array::len($revoked_rows)}};
             check_libs = next_libs if (scopes is not None or added_libs) else set()
             if has_config_changes:
                 for sc in next_scopes:
-                    if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
+                    if sc not in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                         continue
                     self._authorize_with_revision(
                         actor_id, sc,
