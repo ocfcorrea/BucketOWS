@@ -43,14 +43,19 @@
    outbox em `draining` e só então promove para `maintenance`; se a drenagem não for comprovada, permanece em
    `draining`/falha explícita e não libera mutações.
 8. **Drenar outbox e verificar cadeia:** confirmar `outbox pending_count == 0` em `/api/v1/admin/audit/outbox`
-   (campo raiz `pending_count`) e executar `/api/v1/admin/audit/chain-verify`; não avançar com pendências,
-   falhas de publicação ou cadeia comprometida. A verificação `POST /api/v1/admin/audit/chain-verify` exige
-   autenticação, CSRF e `audit.export`; ela é a única verificação autorizada permitida durante a manutenção
-   (junto a login/logout), sem reabrir mutações gerais. Antes de trocar imagem ou iniciar migration, aguarde
-   também requisições/jobs já em voo terminarem; o middleware bloqueia mutações `/api/` em `draining`/
-   `maintenance`/`migrating`/`validating`/`recovery_required` e, durante `backup_lock` ativa, pausa **todo**
-   `/api/` (inclusive GET/login/logout/`chain-verify`; health e rotas internas de backup preservados) para não
-   atravessar a fronteira do snapshot; admissões, claims e publicação da outbox ficam pausados.
+   (campo raiz `pending_count`) e executar `POST /api/v1/admin/audit/chain-verify`; não avançar com pendências,
+   falhas de publicação ou cadeia comprometida. Exija na resposta da execução solicitada: `valid=true`,
+   `persisted=true`, `run_id` não vazio (identificação da execução persistida; `generation` inteiro ≥ 1),
+   `outbox.available=true` com `pending_count=0` e `chain_status=intact`; confirme também via
+   `GET /api/v1/admin/audit/chain-verify` que `last_manual_verification.run_id`/`generation` correspondem ao
+   `POST` atual. `persisted=false` é apenas diagnóstico e não libera o avanço; uma verificação anterior não
+   substitui a evidência durável exigida para a operação atual. A verificação `POST` exige autenticação, CSRF e
+   `audit.export`; ela é a única verificação autorizada permitida durante a manutenção (junto a login/logout),
+   sem reabrir mutações gerais. Antes de trocar imagem ou iniciar migration, aguarde também requisições/jobs já
+   em voo terminarem; o middleware bloqueia mutações `/api/` em `draining`/`maintenance`/`migrating`/
+   `validating`/`recovery_required` e, durante `backup_lock` ativa, pausa **todo** `/api/` (inclusive
+   GET/login/logout/`chain-verify`; health e rotas internas de backup preservados) para não atravessar a
+   fronteira do snapshot; admissões, claims e publicação da outbox ficam pausados.
 9. **Preparar a nova imagem (Coolify isolado):** atualizar somente a referência de imagem/commit da aplicação
    em stack/projeto isolado de homologação quando aplicável; **não** usar o botão/modo `new`, não recriar volumes
    e não alterar variáveis de ambiente/segredos existentes.
@@ -59,8 +64,10 @@
     DDL (`system_state:runtime`, `operation_revision`/`restore_epoch`/`pause_reason`, normalização de outbox,
     evidência de restore), backfills, índices, marcador `_sbl_migrations:39` e estado operacional na **mesma
     transação**; a migration `40` adiciona de forma aditiva os campos `consistent`, `quiesce_coordinated`,
-    `quiesce_fencing_token` e `restore_epoch` em `backup_record` (`SCHEMAFULL`) sem alterar a migration 39
-    publicada, marcando `_sbl_migrations:40`. A pré-marca persistente `migrating` e a bump de
+    `quiesce_fencing_token` e `restore_epoch` em `backup_record` (`SCHEMAFULL`), com backfill dos campos
+    obrigatórios em um único `UPDATE` preservando valores existentes (correção explícita de compatibilidade
+    CR28-01; schema final idêntico em bancos novos, já migrados e recuperados de interrupção), sem alterar a
+    migration 39 publicada, marcando `_sbl_migrations:40`. A pré-marca persistente `migrating` e a bump de
     `system_state:runtime.operation_revision` fazem parte da fronteira. A operação adquire lease/fencing em
     `system_state:migration.details` com owner estável entre retries da mesma migration: takeover com lease
     vigente é recusado; operação abandonada (lease expirado ou `recovery_required`) é recuperada por
@@ -83,9 +90,13 @@
 14. **Validar funcionalidades críticas:** login/step-up, RBAC (papéis/grupos/último superadmin), upload e
     quarentena/ClamAV, indexação/worker/transcriber, busca RAG/chat, `GET /api/config` (`dbStatus=online`).
 15. **Validar auditoria e outbox:** confirmar `/api/v1/admin/audit` (pendências em `outbox.pending_count`) e
-    `/api/v1/admin/audit/outbox` (pendências em `pending_count` na raiz, reconciler ativo), executar verificação
-    manual da cadeia (`/api/v1/admin/audit/chain-verify`) e confirmar estado `intact` com outbox vazia (ou
-    `intact_with_pending` apenas enquanto houver pendência real, nunca declarando `intact` sem evidência atual).
+    `/api/v1/admin/audit/outbox` (pendências em `pending_count` na raiz, reconciler ativo), executar
+    `POST /api/v1/admin/audit/chain-verify` e exigir na resposta da execução atual `valid=true`, `persisted=true`,
+    `run_id`/`generation` persistidos, `outbox.available=true`/`pending_count=0` e `chain_status=intact`; confirmar
+    que o `GET /api/v1/admin/audit/chain-verify` (e o registro persistido em `system_state:audit_verification`)
+    identifica o mesmo `run_id`/`generation`. `persisted=false` é diagnóstico sem valor de passagem e uma
+    verificação anterior não substitui a evidência exigida para a operação atual; nunca declarar `intact` sem
+    evidência durável atual e sem pendências incompatíveis na outbox.
 16. **Sair da manutenção:** executar `uv run python -m open_notebook.cli.maintenance leave` e confirmar
     `maintenance_state=normal`, incremento de `operation_revision`, `mutations_allowed=true` e nova checagem de
     readiness; somente então liberar usuários. Em `recovery_required`/`migrating`/`validating`, `leave` é
@@ -107,7 +118,9 @@
     `restore_epoch`/`operation_revision`/`system_state:runtime`) e faz parsing estruturado fail-closed das
     respostas do CLI SurrealDB. Jobs/outbox de epoch antigo permanecem preservados, porém não são reivindicados
     nem publicados automaticamente (erro explícito `JOB_RESTORE_EPOCH_MISMATCH`/`OUTBOX_RESTORE_EPOCH_MISMATCH`);
-    reinicie todos os processos e valide schema/cadeia/outbox/readiness em leitura. Em seguida execute `leave`
+    reinicie todos os processos e valide schema/cadeia/outbox/readiness em leitura (a verificação da cadeia
+    deve ser um `POST /api/v1/admin/audit/chain-verify` com `valid=true`, `persisted=true`, `run_id`/`generation`
+    persistidos, `outbox.pending_count=0` e `chain_status=intact` da execução atual). Em seguida execute `leave`
     mantendo o acesso dos usuários controlado, liste os candidatos com
     `python -m open_notebook.cli.maintenance reconcile-restored` (sem IDs, dry-run) e reconcilie explicitamente
     apenas os IDs aprovados com `--jobs ... --outbox ... --expected-epoch <epoch> --expected-operation-revision
