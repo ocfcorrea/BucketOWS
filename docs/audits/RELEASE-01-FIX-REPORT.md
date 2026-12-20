@@ -5,6 +5,7 @@
 > **Data:** 2026-12-20
 > **Branch local:** `fix/release-01-coderabbit-blockers`
 > **Base obrigatória:** `origin/main` em `e72545a96e83efc274f72679684b76d82ebef23b`
+> **Commits locais preparados (sem push):** `2d5650d` (auth/RBAC), `bcc9e3e` (egress), `2135dfc` (migration 40/backup-restore/fila/manutenção), `b64857c` (upload/disponibilidade/auditoria), `6c01f9d` (frontend), `778d3f8` (testes), `8adeda4` (documentação) + commit documental deste registro
 > **Schema:** `40` (`MIN_SUPPORTED_SCHEMA_VERSION=38`, `MAX_SUPPORTED_SCHEMA_VERSION=40`; migrations 1–39 preservadas, 40 adicionada)
 > **Escopo:** correção dos defeitos confirmados dos Grupos A–F, regressões, documentação e evidências locais. **Não** executa `git push`, PR, comentários/resolução remota, CodeRabbit, merge, deploy, CI remota nem alteração de produção/segredos/volumes reais.
 
