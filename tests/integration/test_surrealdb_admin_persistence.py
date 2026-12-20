@@ -174,7 +174,7 @@ async def test_admin_persistence_clean_install_migrations_schema_and_bootstrap(
     try:
         mgr = await _run_migrations(db, monkeypatch)
         version = await mgr.get_current_version()
-        assert version == 39
+        assert version == 40
         _scenario("01", f"instalação limpa aplicou migrations até v{version}")
 
         # Schema user_group: version/updated_at existem e são gravados por padrão.
@@ -246,8 +246,8 @@ async def test_admin_persistence_upgrade_v36_to_v37_preserves_data_and_drains_le
             """
         )
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 39
-        _scenario("02", "upgrade legado v36 -> v39 aplicado atomicamente")
+        assert await mgr.get_current_version() == 40
+        _scenario("02", "upgrade legado v36 -> v40 aplicado atomicamente")
 
         # Dados e segredos preservados exatamente.
         token_rows = await repo_query("SELECT token_hash, prefix FROM api_token:leg_tok;")

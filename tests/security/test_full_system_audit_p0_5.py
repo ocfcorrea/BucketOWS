@@ -26,7 +26,6 @@ from open_notebook.database.async_migrate import (
     _sql_string,
     get_latest_version,
 )
-from open_notebook.database.maintenance import DowngradeBlockedError
 from open_notebook.database.state_store import (
     _canonical_user_id,
     to_record_id,
@@ -106,10 +105,10 @@ def test_p05_atomic_up_sql_uses_validating_state():
     # Não há finalização prematura para completed/normal
 
 
-def test_p05_max_supported_schema_is_39_after_migration_39():
-    """Após a migration 39 ser implementada, MAX_SUPPORTED_SCHEMA_VERSION == 39."""
+def test_p05_max_supported_schema_is_40_after_migration_40():
+    """Migrations 39 e 40 aditivas: MAX_SUPPORTED_SCHEMA_VERSION == 40, mínimo 38."""
     assert MIN_SUPPORTED_SCHEMA_VERSION == 38
-    assert MAX_SUPPORTED_SCHEMA_VERSION == 39
+    assert MAX_SUPPORTED_SCHEMA_VERSION == 40
     assert ATOMIC_MIGRATION_MIN_VERSION == 37
 
 
@@ -122,13 +121,8 @@ def _runtime_rt_with_pdp(pdp: PolicyDecisionPoint):
     return SimpleNamespace(pdp=pdp, library=None)
 
 
-def test_p05_is_privileged_account_ignores_system_allow_rule():
-    """SEC002: regra `allow` em `system` confere permissão efetiva, mas
-    `is_privileged_account` / `get_system_permissions` projetam apenas papéis, tratando
-    a conta como não privilegiada e permitindo recuperação sem Superadmin.
-
-    Após a correção, a hierarquia deve consumir a decisão efetiva do PDP (papéis + regras).
-    """
+def test_p05_is_privileged_account_projects_effective_system_rule():
+    """SEC002: regra `allow` em `system` deve entrar na projeção efetiva e na hierarquia."""
     roles = build_default_roles()
     pdp = PolicyDecisionPoint(backend=None)
     # Insere papéis padrão no PDP em memória
@@ -150,14 +144,10 @@ def test_p05_is_privileged_account_ignores_system_allow_rule():
     )
     pdp.rules.append(rule)
 
-    # PDP efetivo deve conceder a permissão
+    # PDP efetivo concede a permissão e a projeção/hierarquia também deve reconhecê-la.
     assert pdp.evaluate(target_id, P.USERS_RESET_PASSWORD).allowed is True
-
-    # Mas a projeção de papéis (hierarquia) NÃO enxerga a regra → trata como não privilegiado
-    assert pdp.get_system_permissions(target_id) == set()
-    assert pdp.is_privileged_account(target_id) is False
-
-    # Após a correção: is_privileged_account deve ser True (conta efetivamente privilegiada).
+    assert P.USERS_RESET_PASSWORD in pdp.get_system_permissions(target_id)
+    assert pdp.is_privileged_account(target_id) is True
 
 
 # ======================================================================================
@@ -188,16 +178,23 @@ def test_p05_sql_string_limit_preserves_delimiter():
 # ======================================================================================
 
 
-def test_p05_future_schema_version_rejected_before_index():
-    """EXP017: com schema 40, o runner tenta acessar índice inválido na lista de down migrations
-    → IndexError antes de `perform_guarded_schema_downgrade` recusar.
-    
-    Após a correção, a versão é validada ANTES de acessar a lista de down migrations;
-    versões futuras não suportadas são recusadas com mensagem clara.
-    """
-    # MAX_SUPPORTED_SCHEMA_VERSION == 39 → 40 é futuro e não suportado
-    assert MAX_SUPPORTED_SCHEMA_VERSION == 39
-    assert 40 > MAX_SUPPORTED_SCHEMA_VERSION
+def test_p05_future_schema_version_rejected_before_index(monkeypatch):
+    """Versão futura (41 > MAX=40) é recusada antes de acessar a lista/DB de down migrations."""
+    import asyncio
+
+    from open_notebook.database import async_migrate as am
+    from open_notebook.database.async_migrate import (
+        AsyncMigrationRunner,
+        MigrationStateError,
+    )
+
+    async def _future_version() -> int:
+        return 41
+
+    monkeypatch.setattr(am, "get_latest_version", _future_version)
+    runner = AsyncMigrationRunner(up_migrations=[], down_migrations=[])
+    with pytest.raises(MigrationStateError, match="acima do máximo suportado"):
+        asyncio.run(runner.run_one_down())
 
 
 # ======================================================================================
@@ -205,20 +202,40 @@ def test_p05_future_schema_version_rejected_before_index():
 # ======================================================================================
 
 
-def test_p05_policy_revision_captured_after_pdp_is_defect():
-    """SEC009/SEC010: `POST /admin/users` e `POST /admin/tokens` fazem PDP → leitura da
-    revisão → transação. Se a permissão for revogada entre PDP e captura, a transação
-    aceita a revisão que JÁ contêm a revogação e confirma uma decisão antiga.
+def test_p05_policy_revision_stale_decision_is_rejected():
+    """Captura da revisão antes do PDP + guarda transacional rejeitam decisão obsoleta."""
+    from open_notebook.auth.models import Role
+    from open_notebook.auth.rbac import (
+        PolicyDecisionPoint,
+        PolicyRevisionConflictError,
+    )
+    from open_notebook.database.state_store import SurrealTransactionError
 
-    Este teste documenta a ordem incorreta no HEAD base; após a correção a revisão é
-    capturada ANTES do primeiro PDP e revalidada no commit.
-    """
-    from open_notebook.auth.rbac import PolicyDecisionPoint
-
-    # _append_policy_guard é método de instância do PDP
     pdp = PolicyDecisionPoint(backend=None)
-    assert hasattr(pdp, "_append_policy_guard")
-    assert callable(pdp._append_policy_guard)
+    observed = {"current": 7, "committed": False}
+
+    class _StaleRevisionBackend:
+        def run_transaction(self, sql: str, params: dict) -> list:
+            assert "POLICY_REVISION_CONFLICT" in sql
+            if params.get("expected_policy_revision") != observed["current"]:
+                raise SurrealTransactionError(["POLICY_REVISION_CONFLICT"])
+            observed["committed"] = True
+            return [{"status": "ok"}]
+
+    pdp._backend = _StaleRevisionBackend()  # type: ignore[assignment]
+    stale_role = Role(
+        id="role:p05_stale",
+        name="Papel obsoleto",
+        description="",
+        permissions={P.USERS_READ},
+    )
+    with pytest.raises(PolicyRevisionConflictError):
+        pdp.add_role(stale_role, expected_policy_revision=observed["current"] - 1)
+    assert observed["committed"] is False
+    assert pdp.roles.get(stale_role.id) is None
+    # A mesma revisão realmente observada é aceita e confirma o commit.
+    pdp.add_role(stale_role, expected_policy_revision=observed["current"])
+    assert observed["committed"] is True
 
 
 # ======================================================================================
@@ -227,22 +244,97 @@ def test_p05_policy_revision_captured_after_pdp_is_defect():
 
 
 def test_p05_verify_chain_persists_with_run_id_and_generation():
-    """SEC007: a evidência de verificação precisa de `run_id`/geração CAS para que uma
-    verificação válida antiga não sobrescreva um resultado `compromised` mais recente.
-
-    Após a correção, `verify_chain_full` grava `verification_run_id` e usa CAS;
-    escritas atrasadas de execuções antigas são rejeitadas.
-    """
+    """SEC007: evidência recente comprometida não é sobrescrita por escrita obsoleta."""
+    from open_notebook.database.state_store import SurrealTransactionError
     from open_notebook.security.audit import AuditLogger
 
-    audit = AuditLogger(backend=None)
-    # Sem backend, não há persistência; o teste documenta que o campo run_id deve existir
-    # no resultado após a correção.
-    result = audit.verify_chain_full(actor_id="user:manual")
-    assert result["valid"] is True
-    assert result["events_checked"] == 0
-    assert result["tail_hash"] == "GENESIS"
-    # Após a correção: "verification_run_id" deve estar presente e ser imutável por geração.
+    class _FakeAuditBackend:
+        def __init__(self) -> None:
+            self.lock: dict | None = None
+            self.verification: dict | None = None
+            self.generation = 0
+
+        def list_table(self, table: str, order_by: str | None = None) -> list:
+            assert table == "audit_event"
+            return []
+
+        def run_transaction(self, sql: str, params: dict) -> list:
+            if "verification_lock" in sql and "RETURN {acquired" in sql:
+                if self.lock is None or self.lock.get("expired"):
+                    previous = int(self.lock.get("fence", 0)) if self.lock else 0
+                    fence = previous + 1
+                    self.lock = {
+                        "owner_run_id": params["run_id"],
+                        "fence": fence,
+                        "expired": False,
+                    }
+                    return [{"acquired": True, "fence": fence}]
+                return [{"acquired": False, "fence": self.lock["fence"]}]
+            if "VERIFICATION_FENCE_LOST" in sql:
+                mine = (
+                    self.lock is not None
+                    and self.lock.get("owner_run_id") == params.get("run_id")
+                    and self.lock.get("fence") == params.get("fence")
+                )
+                if not mine:
+                    raise SurrealTransactionError(["VERIFICATION_FENCE_LOST"])
+                self.generation += 1
+                self.verification = {
+                    "state": params["state"],
+                    "details": params["details"],
+                    "run_id": params["run_id"],
+                    "fence": params["fence"],
+                    "generation": self.generation,
+                }
+                return [{"persisted": True, "generation": self.generation}]
+            if "RETURN {released" in sql:
+                mine = (
+                    self.lock is not None
+                    and self.lock.get("owner_run_id") == params.get("run_id")
+                    and self.lock.get("fence") == params.get("fence")
+                )
+                if not mine:
+                    return [{"released": False}]
+                fence = int(self.lock["fence"])
+                self.lock = {"owner_run_id": None, "fence": fence, "expired": True}
+                return [{"released": True}]
+            raise AssertionError(f"transação inesperada: {sql[:120]}")
+
+    backend = _FakeAuditBackend()
+    audit = AuditLogger(backend=backend)  # type: ignore[arg-type]
+    first = audit.verify_chain_full(actor_id="user:manual")
+    assert first["valid"] is True and first["persisted"] is True
+    assert first["run_id"] and isinstance(first["generation"], int)
+    old_run = first["run_id"]
+    old_fence = int(backend.verification["fence"])  # type: ignore[index]
+
+    # Lease expira; novo dono adquire fence monotônico e persiste estado comprometido.
+    assert backend.lock is not None
+    backend.lock["expired"] = True
+    new_fence = audit._acquire_verification_lock("run_new_owner")
+    assert isinstance(new_fence, int) and new_fence > old_fence
+    persisted_new, gen_new = audit._persist_manual_verification(
+        {
+            "valid": False,
+            "last_seq": 1,
+            "tail_hash": "compromised",
+            "checked_at": "2026-06-01T12:00:00.000000+00:00",
+        },
+        "run_new_owner",
+        new_fence,
+    )
+    assert persisted_new is True and isinstance(gen_new, int)
+    # Dono antigo (run/fence obsoletos) não sobrescreve a evidência recente.
+    persisted_old, gen_old = audit._persist_manual_verification(
+        {"valid": True, "last_seq": 1, "tail_hash": "hash-antigo"},
+        old_run,
+        old_fence,
+    )
+    assert persisted_old is False and gen_old is None
+    assert backend.verification is not None
+    assert backend.verification["state"] == "compromised"
+    assert backend.verification["run_id"] == "run_new_owner"
+    assert backend.verification["fence"] == new_fence
 
 
 # ======================================================================================
@@ -250,20 +342,44 @@ def test_p05_verify_chain_persists_with_run_id_and_generation():
 # ======================================================================================
 
 
-def test_p05_leave_validates_origin_state_same_transaction():
-    """EXP003-app: `leave` leu `draining`, outro processo confirmou `migrating`, e o
-    `leave` tardio gravou `normal`. A transição deve validar origem + fence na mesma
-    transação que grava o destino.
+def test_p05_leave_validates_origin_state_same_transaction(monkeypatch):
+    """EXP003-app: `leave` obsoleto não altera estado nem revisão de política."""
+    import open_notebook.database.maintenance as m
+    from open_notebook.database.maintenance import MaintenanceStateConflict
+    from open_notebook.database.state_store import SurrealTransactionError
 
-    Após a correção, `leave_maintenance` usa CAS por `expected_state`/`expected_version`
-    + `operation_id`; origem inválida retorna 409 sem bump de política.
-    """
-    from open_notebook.database.maintenance import _enter_transition_with_fence
+    shared = {
+        "schema_version": 40,
+        "maintenance_state": "draining",
+        "migration_state": "completed",
+        "fencing_token": 4,
+        "policy_revision": 11,
+    }
+    observed_sql: dict[str, str] = {}
 
-    # Documenta que `_enter_transition_with_fence` valida estado+fence com CAS;
-    # apenas rejeita `recovery_required` sem owner/fence no HEAD base.
-    # A correção adiciona owner/fence obrigatórios.
-    assert callable(_enter_transition_with_fence)
+    monkeypatch.setattr(m, "read_system_state", lambda _b: dict(shared))
+
+    def _stale_commit(_backend, sql, _params=None, **_kwargs):
+        observed_sql["sql"] = sql
+        # Outro processo confirmou `migrating`/fence 5 antes do commit do leave antigo.
+        shared["maintenance_state"] = "migrating"
+        shared["fencing_token"] = 5
+        shared["policy_revision"] = 12
+        raise SurrealTransactionError(["MAINTENANCE_STATE_CONFLICT"])
+
+    monkeypatch.setattr(m, "_run_tx_with_conflict_retry", _stale_commit)
+    with pytest.raises(MaintenanceStateConflict):
+        m.leave_maintenance(object())  # type: ignore[arg-type]
+    sql = observed_sql["sql"]
+    assert "current_state != 'draining'" in sql
+    assert "current_fence != 4" in sql
+    assert shared == {
+        "schema_version": 40,
+        "maintenance_state": "migrating",
+        "migration_state": "completed",
+        "fencing_token": 5,
+        "policy_revision": 12,
+    }
 
 
 # ======================================================================================
@@ -271,15 +387,56 @@ def test_p05_leave_validates_origin_state_same_transaction():
 # ======================================================================================
 
 
-def test_p05_downgrade_outcome_inequivocable():
-    """EXP014: se `INFO FOR TABLE` falha após o COMMIT do downgrade, o chamador recebe
-    erro, mas o banco já está em v37 com `system_state` removida. Uma repetição cega
-    encontra versão diferente da esperada.
+def test_p05_downgrade_outcome_inequivocable(monkeypatch):
+    """Falha pós-commit é classificada como `committed` e não convida a retry cego."""
+    from types import SimpleNamespace
 
-    Após a correção, o resultado é classificado (`committed`/`aborted`/`indeterminate`)
-    por releitura da versão real antes de permitir retry.
-    """
-    assert callable(DowngradeBlockedError)
+    import open_notebook.database.maintenance as m
+    from open_notebook.database.maintenance import (
+        DowngradeBlockedError,
+        perform_guarded_schema_downgrade,
+    )
+
+    version = {"value": 38}
+    state = {
+        "schema_version": 38,
+        "maintenance_state": "normal",
+        "migration_state": "completed",
+        "fencing_token": 2,
+        "policy_revision": 5,
+    }
+    monkeypatch.setattr(m, "_latest_version", lambda _b: version["value"])
+    monkeypatch.setattr(m, "read_system_state", lambda _b: dict(state))
+    monkeypatch.setattr(m, "enter_maintenance", lambda *_a, **_k: dict(state))
+    monkeypatch.setattr(m, "drain_outbox_for_maintenance", lambda *_a, **_k: {})
+    monkeypatch.setattr(m, "verify_chain_for_maintenance", lambda _b: {"valid": True})
+    monkeypatch.setattr(m, "_enter_transition_with_fence", lambda *_a, **_k: dict(state))
+
+    def _commit_downgrade(*_args: object, **_kwargs: object) -> None:
+        version["value"] = 37
+
+    monkeypatch.setattr(m, "_atomic_downgrade", _commit_downgrade)
+    backend = SimpleNamespace(
+        query=lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("INFO pós-commit falhou"))
+    )
+    with pytest.raises(DowngradeBlockedError) as exc:
+        perform_guarded_schema_downgrade(
+            backend,  # type: ignore[arg-type]
+            current_version=38,
+            target_version=37,
+            down_sql="",
+        )
+    assert exc.value.outcome == "committed"
+    assert "commitado" in str(exc.value).lower()
+    # Retentativa cega reconhece o commit em vez de tentar reexecutar o downgrade.
+    with pytest.raises(DowngradeBlockedError) as retry_exc:
+        perform_guarded_schema_downgrade(
+            backend,  # type: ignore[arg-type]
+            current_version=38,
+            target_version=37,
+            down_sql="",
+        )
+    assert retry_exc.value.outcome == "committed"
 
 
 # ======================================================================================

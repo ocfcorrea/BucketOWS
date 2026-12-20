@@ -200,7 +200,7 @@ async def test_p04_migrations_partial_v37_atomic_failure_and_recovery(
 
         # Upgrade 36 -> 39: 37 (atômica) repara parcial + backfill, 38 atômica cria estado, 39 estende estado operacional.
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 39
+        assert await mgr.get_current_version() == 40
         g_rows = await repo_query("SELECT version, updated_at FROM user_group:mig_g;")
         assert g_rows[0]["version"] == 1 and g_rows[0]["updated_at"] is not None
         # Marca legada preservada (não perdida) na outbox.
@@ -209,7 +209,7 @@ async def test_p04_migrations_partial_v37_atomic_failure_and_recovery(
         states = {r["key"]: r for r in await repo_query("SELECT key, state, schema_version FROM system_state;")}
         assert states["maintenance"]["state"] == "normal"
         assert states["migration"]["state"] == "completed"
-        assert states["migration"]["schema_version"] == 39
+        assert states["migration"]["schema_version"] == 40
 
         # Idempotência: reexecutar não altera versão, revisão de política nem duplica linhas.
         before_versions = await repo_query("SELECT version FROM _sbl_migrations ORDER BY version;")
@@ -218,7 +218,7 @@ async def test_p04_migrations_partial_v37_atomic_failure_and_recovery(
         await mgr.run_migration_up()
         after_versions = await repo_query("SELECT version FROM _sbl_migrations ORDER BY version;")
         after_rev = (await repo_query("SELECT version FROM system_state:policy;"))[0]["version"]
-        assert len(before_versions) == len(after_versions) == 39
+        assert len(before_versions) == len(after_versions) == 40
         assert after_rev == before_rev
     finally:
         await _drop_database(db, monkeypatch)
@@ -261,32 +261,36 @@ async def test_p04_migration_injected_failure_rolls_back_and_recovers(
         state = read_system_state(_backend(db))
         assert state["maintenance_state"] == "recovery_required"
         assert state["migration_state"] == "recovery_required"
+        mig_failed = _backend(db).get_by_id("system_state:migration", table="system_state")
+        assert mig_failed and "P04_INJECTED_MIGRATION_FAILURE" in str(mig_failed.get("last_error") or "")
         # Dados/outbox/auditoria intactos (nenhum efeito parcial).
         assert len(await repo_query("SELECT id FROM user_group:keep_g;")) == 1
         assert await repo_query("SELECT count() AS c FROM audit_event GROUP ALL;") == audit_before
         assert await repo_query("SELECT count() AS c FROM audit_outbox GROUP ALL;") == outbox_before
 
-        # Roll-forward: recupera estado pendente e reaplica a migration 38 correta (chega até 39).
+        # Roll-forward: recupera estado pendente e reaplica a migration 38 correta (chega até 40).
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 39
+        assert await mgr.get_current_version() == 40
         state_ok = read_system_state(_backend(db))
         assert state_ok["maintenance_state"] == "normal"
         assert state_ok["migration_state"] == "completed"
         assert "p04_sentinel" not in str(await repo_query("INFO FOR DB;"))
 
-        # Simula interrupção pós-verificação (versão 39 gravada, estado recovery_required).
+        # Simula interrupção pós-verificação (versão 40 gravada, estado recovery_required).
         backend = _backend(db)
         backend.query(
             "UPSERT system_state:migration SET key='migration', state='recovery_required', "
-            "schema_version=39, updated_at=time::now(); "
+            "schema_version=40, updated_at=time::now(); "
             "UPSERT system_state:maintenance SET key='maintenance', state='recovery_required', "
-            "schema_version=39, updated_at=time::now();"
+            "schema_version=40, updated_at=time::now();"
         )
         await mgr.run_migration_up()
         state_recovered = read_system_state(backend)
-        assert state_recovered["schema_version"] == 39
+        assert state_recovered["schema_version"] == 40
         assert state_recovered["maintenance_state"] == "normal"
         assert state_recovered["migration_state"] == "completed"
+        mig_recovered = backend.get_by_id("system_state:migration", table="system_state")
+        assert mig_recovered and str(mig_recovered.get("owner") or "").startswith("migrator:")
         backend.reset_connection()
     finally:
         await _drop_database(db, monkeypatch)
@@ -309,9 +313,9 @@ async def test_p04_concurrent_migrators_converge_without_partial_state(
         results = await asyncio.gather(
             migrate_one(), migrate_one(), return_exceptions=True
         )
-        # Pelo menos um migrador conclui; ambos devem convergir para schema 39 normal.
+        # Pelo menos um migrador conclui; ambos devem convergir para schema 40 normal.
         assert not all(isinstance(r, BaseException) for r in results), results
-        assert await mgr.get_current_version() == 39
+        assert await mgr.get_current_version() == 40
         state = read_system_state(_backend(db))
         assert state["maintenance_state"] == "normal"
         assert state["migration_state"] == "completed"
@@ -345,7 +349,7 @@ async def test_p04_published_37_down_marker_and_empty_queue_control(
         await mgr.runner.run_one_down()
         assert await mgr.get_current_version() == 36
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 39
+        assert await mgr.get_current_version() == 40
     finally:
         await _drop_database(db, monkeypatch)
 
@@ -989,9 +993,9 @@ async def test_p04_guarded_downgrade_state_machine_concurrency_and_rollback(
         rt_back = _runtime(tmp_path, db, tag="rollfwd")
         assert rt_back.readiness_status()["ready"] is True
 
-        # Agora aplica migration 39 e verifica que o sistema opera normalmente
+        # Agora aplica migration 40 e verifica que o sistema opera normalmente
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 39
+        assert await mgr.get_current_version() == 40
         assert read_system_state(backend)["maintenance_state"] == "normal"
         rt39 = _runtime(tmp_path, db, tag="v39")
         assert rt39.readiness_status()["ready"] is True

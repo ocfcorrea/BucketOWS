@@ -413,7 +413,7 @@ async def test_final02_integration_backup_consistency_quiesce_blocks_writes_and_
         assert manifest.quiesce_coordinated is True
         assert manifest.quiesce_fencing_token == lease.fencing_token
         assert manifest.restore_epoch == 1
-        assert manifest.schema_version == 39
+        assert manifest.schema_version == 40
         assert manifest.manifest_sha256 == manifest.compute_manifest_hash()
 
         # Job running durante a janela torna a consistência não comprovada.
