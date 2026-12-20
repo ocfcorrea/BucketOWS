@@ -1251,22 +1251,14 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             ],
         )
         assert rest_exec.returncode == 0, rest_exec.stderr
-        # Reinicia todos os serviços que gravam (e o web) após a importação/endurecimento.
+        # 3. Inicia apenas web/API; workers/transcriber permanecem parados até o leave.
         restarted = _compose(
             proj_rest,
             rest_env,
-            [
-                "up",
-                "-d",
-                "--wait",
-                "bucketows-web",
-                "bucketows-api",
-                "bucketows-worker",
-                "bucketows-transcriber",
-            ],
+            ["up", "-d", "--wait", "bucketows-web", "bucketows-api"],
             check=False,
         )
-        assert restarted.returncode == 0, f"Falha ao reiniciar writers pós-restore:\n{restarted.stderr}"
+        assert restarted.returncode == 0, f"Falha ao reiniciar web/API pós-restore:\n{restarted.stderr}"
         deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
             try:
@@ -1276,7 +1268,7 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
                 pass
             time.sleep(1.0)
 
-        # Restore mantém manutenção obrigatória até validação/liberação autorizada explícita.
+        # 4. Restore mantém manutenção obrigatória: readiness deve responder 503.
         def _readiness_rest() -> tuple[int, dict]:
             ready_exec = _compose(
                 proj_rest,
@@ -1306,6 +1298,63 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
         ready_code, ready_body = _readiness_rest()
         assert ready_code == 503, (ready_code, ready_body)
         assert ready_body.get("ready") is False
+
+        # 5. Valida o estado restaurado ainda em manutenção (somente leitura + chain-verify autorizado).
+        rest_url = "http://127.0.0.1:24200"
+        with httpx.Client(base_url=rest_url, timeout=30.0) as r_client:
+            # Sessão antiga (capturada antes do backup) DEVE estar invalidada após restauração
+            r_client.cookies.set("bucketows_session", pre_backup_session_cookie)
+            stale_chk = r_client.get("/api/v1/libraries")
+            assert stale_chk.status_code == 401
+
+            # Login com senha restaurada funciona (rota segura durante manutenção)
+            r_client.cookies.clear()
+            assert r_client.post("/api/v1/auth/login", json={"username": admin_user, "password": admin_pass}).status_code == 200
+
+            restored_docs = r_client.get("/api/v1/documents").json()
+            restored_doc_ids = {d["id"] for d in restored_docs}
+            assert doc1_id in restored_doc_ids
+            assert doc2_id in restored_doc_ids
+            assert audio_doc_id in restored_doc_ids
+            assert purged_doc_id not in restored_doc_ids
+            assert post_doc_id not in restored_doc_ids
+
+            # Download e validação SHA-256 dos arquivos restaurados
+            dl1 = r_client.get(f"/api/v1/documents/{doc1_id}/download")
+            assert dl1.status_code == 200
+            assert hashlib.sha256(dl1.content).hexdigest() == hashlib.sha256(pdf1_bytes).hexdigest()
+
+            # Conversa, transcrição e credencial criptografada restauradas
+            sess_msgs = r_client.get(f"/api/v1/chats/{chat_id}/messages").json()
+            assert len(sess_msgs) >= 2
+            assert r_client.get(f"/api/v1/transcripts/{audio_doc_id}").status_code == 200
+            creds_list = r_client.get("/api/v1/admin/providers/credentials").json()
+            assert any(c["name"] == "OpenAI Gate Criptografada" for c in creds_list)
+            audit_payload = r_client.get("/api/v1/admin/audit").json()
+            assert len(audit_payload["events"]) >= 3
+
+            # CR28-06: evidência durável da execução solicitada (não apenas estado agregado anterior).
+            chain_resp = r_client.post(
+                "/api/v1/admin/audit/chain-verify", headers=_csrf(r_client), json={}
+            )
+            assert chain_resp.status_code == 200, chain_resp.text
+            chain_data = chain_resp.json()
+            assert chain_data["valid"] is True
+            assert chain_data["persisted"] is True
+            assert isinstance(chain_data.get("run_id"), str) and chain_data["run_id"].startswith("run_")
+            assert isinstance(chain_data.get("generation"), int) and chain_data["generation"] >= 1
+            assert chain_data["outbox"]["available"] is True
+            assert chain_data["outbox"]["pending_count"] == 0
+            assert chain_data["chain_status"] == "intact"
+            chain_read = r_client.get("/api/v1/admin/audit/chain-verify")
+            assert chain_read.status_code == 200, chain_read.text
+            read_data = chain_read.json()
+            last_verification = read_data.get("last_manual_verification") or {}
+            assert last_verification.get("run_id") == chain_data["run_id"]
+            assert last_verification.get("persisted") is True
+            assert last_verification.get("generation") == chain_data["generation"]
+
+        # 6. Libera a manutenção somente após a validação anterior.
         leave_restored = _compose(
             proj_rest,
             rest_env,
@@ -1328,57 +1377,41 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
                 f"Readiness não retornou 200 após leave explícito pós-restore: {last_ready}"
             )
 
-        # Valida tudo na nova stack restaurada (http://127.0.0.1:24200)
-        rest_url = "http://127.0.0.1:24200"
+        # 7. Só então inicia workers e transcriber (construtores exigem estado normal).
+        workers_up = _compose(
+            proj_rest,
+            rest_env,
+            ["up", "-d", "--wait", "bucketows-worker", "bucketows-transcriber"],
+            check=False,
+        )
+        assert workers_up.returncode == 0, f"Falha ao iniciar workers pós-leave:\n{workers_up.stderr}"
+        for svc in ("bucketows-worker", "bucketows-transcriber"):
+            cid = _compose(proj_rest, rest_env, ["ps", "-q", svc]).stdout.strip()
+            assert cid, f"Serviço {svc} não encontrado após leave"
+            health = _run(["docker", "inspect", "-f", "{{.State.Health.Status}}", cid]).stdout.strip()
+            assert health == "healthy", f"{svc} health={health}"
+
+        # 8. Readiness 200 e processamento funcional após liberação da manutenção.
         with httpx.Client(base_url=rest_url, timeout=30.0) as r_client:
-            # Sessão antiga (capturada antes do backup) DEVE estar invalidada após restauração
-            r_client.cookies.set("bucketows_session", pre_backup_session_cookie)
-            stale_chk = r_client.get("/api/v1/libraries")
-            assert stale_chk.status_code == 401
-
-            # Login com senha restaurada funciona
-            r_client.cookies.clear()
             assert r_client.post("/api/v1/auth/login", json={"username": admin_user, "password": admin_pass}).status_code == 200
-
-            restored_docs = r_client.get("/api/v1/documents").json()
-            restored_doc_ids = {d["id"] for d in restored_docs}
-            assert doc1_id in restored_doc_ids
-            assert doc2_id in restored_doc_ids
-            assert audio_doc_id in restored_doc_ids
-            assert purged_doc_id not in restored_doc_ids
-            assert post_doc_id not in restored_doc_ids
-
-            # Download e validação SHA-256 dos arquivos restaurados
-            dl1 = r_client.get(f"/api/v1/documents/{doc1_id}/download")
-            assert dl1.status_code == 200
-            assert hashlib.sha256(dl1.content).hexdigest() == hashlib.sha256(pdf1_bytes).hexdigest()
-
-            # Conversa e mensagens restauradas
-            sess_msgs = r_client.get(f"/api/v1/chats/{chat_id}/messages").json()
-            assert len(sess_msgs) >= 2
-
-            # Transcrição restaurada e pesquisa funcional pós-restauração
-            assert r_client.get(f"/api/v1/transcripts/{audio_doc_id}").status_code == 200
             r_tr_search = r_client.post(
                 "/api/v1/search",
                 json={"query": "auditoria", "library_ids": [lib_a]},
                 headers=_csrf(r_client),
             )
+            assert r_tr_search.status_code == 200, r_tr_search.text
             assert any(h["document_id"] == audio_doc_id for h in r_tr_search.json()["hits"])
 
-            # Credencial criptografada restaurada e auditoria presente
-            creds_list = r_client.get("/api/v1/admin/providers/credentials").json()
-            assert any(c["name"] == "OpenAI Gate Criptografada" for c in creds_list)
-            audit_payload = r_client.get("/api/v1/admin/audit").json()
-            assert len(audit_payload["events"]) >= 3
-            chain_resp = r_client.post(
-                "/api/v1/admin/audit/chain-verify", headers=_csrf(r_client), json={}
+            new_pdf = _make_pdf("Processamento funcional apos restauracao com worker ativo e auditoria.")
+            up_new = r_client.post(
+                "/api/v1/documents/upload",
+                data={"library_id": lib_a, "title": "Documento Processado Pos Restore"},
+                files={"file": ("pos_restore_funcional.pdf", new_pdf, "application/pdf")},
+                headers=_csrf(r_client),
             )
-            assert chain_resp.status_code == 200
-            chain_data = chain_resp.json()
-            assert chain_data["valid"] is True
-            assert chain_data["outbox"]["pending_count"] == 0
-            assert chain_data["chain_status"] == "intact"
+            assert up_new.status_code == 201, up_new.text
+            new_doc_id = up_new.json()["document"]["id"]
+            _wait_doc_ready(r_client, new_doc_id, timeout=120.0)
 
             # Isolamento entre usuários e revogação preservados após restauração
             with httpx.Client(base_url=rest_url, timeout=30.0) as ru2:

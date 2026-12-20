@@ -249,8 +249,17 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
         assert chain_before.status_code == 200
         chain_before_data = chain_before.json()
         assert chain_before_data["valid"] is True
+        assert chain_before_data["persisted"] is True
+        assert isinstance(chain_before_data.get("run_id"), str) and chain_before_data["run_id"].startswith("run_")
+        assert isinstance(chain_before_data.get("generation"), int) and chain_before_data["generation"] >= 1
+        assert chain_before_data["outbox"]["available"] is True
         assert chain_before_data["outbox"]["pending_count"] == 0
         assert chain_before_data["chain_status"] == "intact"
+        chain_before_read = admin.get("/api/v1/admin/audit/chain-verify").json()
+        before_last = chain_before_read.get("last_manual_verification") or {}
+        assert before_last.get("run_id") == chain_before_data["run_id"]
+        assert before_last.get("persisted") is True
+        assert before_last.get("generation") == chain_before_data["generation"]
 
     # 15-16. Recria os containers de aplicação preservando volumes (simula redeploy/reinício total)
     subprocess.run(
@@ -324,8 +333,17 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
         assert chain_after.status_code == 200
         chain_after_data = chain_after.json()
         assert chain_after_data["valid"] is True
+        assert chain_after_data["persisted"] is True
+        assert isinstance(chain_after_data.get("run_id"), str) and chain_after_data["run_id"].startswith("run_")
+        assert isinstance(chain_after_data.get("generation"), int) and chain_after_data["generation"] >= 1
+        assert chain_after_data["outbox"]["available"] is True
         assert chain_after_data["outbox"]["pending_count"] == 0
         assert chain_after_data["chain_status"] == "intact"
+        chain_after_read = admin_after.get("/api/v1/admin/audit/chain-verify").json()
+        after_last = chain_after_read.get("last_manual_verification") or {}
+        assert after_last.get("run_id") == chain_after_data["run_id"]
+        assert after_last.get("persisted") is True
+        assert after_last.get("generation") == chain_after_data["generation"]
 
     # 21. Segundo usuário sem acesso à biblioteca privada continua bloqueado pós-reinício
     with httpx.Client(base_url=BASE_URL, timeout=15.0) as reader:
