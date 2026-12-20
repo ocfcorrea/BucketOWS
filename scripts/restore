@@ -65,6 +65,100 @@ else
   TARGET_DIR="$CANON_TARGET"
 fi
 
+JQ_RUNTIME_IDENTITY='
+  if (type != "array" or length != 1) then error("resposta SurrealDB vazia ou malformada")
+  else .[0] as $first |
+    if ($first | type) == "string" then error($first)
+    elif ($first | type) == "object" and ($first | has("result")) then
+      if (($first | has("status")) and ($first.status != "OK")) then
+        error($first.result // "erro SurrealDB")
+      elif (($first.result | type) != "array") then
+        error("result nulo/inválido")
+      else $first.result end
+    elif ($first | type) == "array" then $first
+    else error("formato inválido") end |
+    if length == 0 then {restore_epoch: 0, operation_revision: 0}
+    elif length == 1 and (.[0] | type) == "object" then
+      .[0] as $row |
+      if (($row | has("restore_epoch")) and ($row | has("operation_revision"))
+          and (($row.restore_epoch | type) == "number")
+          and (($row.operation_revision | type) == "number")
+          and ($row.restore_epoch == ($row.restore_epoch | floor))
+          and ($row.restore_epoch >= 0)
+          and ($row.operation_revision == ($row.operation_revision | floor))
+          and ($row.operation_revision >= 0))
+      then {restore_epoch: ($row.restore_epoch | floor), operation_revision: ($row.operation_revision | floor)}
+      else error("identidade temporal inválida na linha") end
+    else error("resposta com múltiplas linhas ou formato inesperado") end
+  end
+'
+JQ_RUNTIME_IDENTITY_PRESENT='
+  if (type != "array" or length != 1) then error("resposta SurrealDB vazia ou malformada")
+  else .[0] as $first |
+    if ($first | type) == "string" then error($first)
+    elif ($first | type) == "object" and ($first | has("result")) then
+      if (($first | has("status")) and ($first.status != "OK")) then
+        error($first.result // "erro SurrealDB")
+      elif (($first.result | type) != "array") then
+        error("result nulo/inválido")
+      else $first.result end
+    elif ($first | type) == "array" then $first
+    else error("formato inválido") end |
+    if length == 1 and (.[0] | type) == "object" then
+      .[0] as $row |
+      if (($row | has("restore_epoch")) and ($row | has("operation_revision"))
+          and (($row.restore_epoch | type) == "number")
+          and (($row.operation_revision | type) == "number")
+          and ($row.restore_epoch == ($row.restore_epoch | floor))
+          and ($row.restore_epoch >= 0)
+          and ($row.operation_revision == ($row.operation_revision | floor))
+          and ($row.operation_revision >= 0))
+      then {restore_epoch: ($row.restore_epoch | floor), operation_revision: ($row.operation_revision | floor)}
+      else error("identidade temporal inválida na linha") end
+    else error("linha system_state:runtime ausente ou malformada") end
+  end
+'
+JQ_RESTORE_TX_RESULT='
+  if (type != "array" or length == 0) then error("resposta da transação vazia")
+  elif any(.[]; type == "string") then error(.[] | select(type == "string"))
+  elif any(.[]; (type == "object") and (has("status")) and (.status != "OK")) then
+    error("status não OK na transação de endurecimento")
+  else
+    [ .[] | select((type == "object")
+        and has("new_restore_epoch")
+        and has("new_operation_revision")) ] as $returns |
+    if ($returns | length) != 1 then error("transação sem retorno estruturado único de identidade")
+    else $returns[0] as $last |
+      if (($last.new_restore_epoch | type) == "number")
+         and (($last.new_operation_revision | type) == "number")
+         and ($last.new_restore_epoch == ($last.new_restore_epoch | floor))
+         and ($last.new_operation_revision == ($last.new_operation_revision | floor))
+         and ($last.new_restore_epoch >= 0)
+         and ($last.new_operation_revision >= 0)
+      then {
+        new_restore_epoch: ($last.new_restore_epoch | floor),
+        new_operation_revision: ($last.new_operation_revision | floor)
+      }
+      else error("transação sem retorno estruturado de identidade") end
+    end
+  end
+'
+JQ_MAINTENANCE_ROW='
+  if (type != "array" or length != 1) then error("resposta SurrealDB vazia ou malformada")
+  else .[0] as $first |
+    if ($first | type) == "string" then error($first)
+    elif ($first | type) == "object" and ($first | has("result")) then
+      if (($first | has("status")) and ($first.status != "OK")) then
+        error($first.result // "erro SurrealDB")
+      elif (($first.result | type) != "array") then error("result nulo/inválido")
+      else $first.result end
+    elif ($first | type) == "array" then $first
+    else error("formato inválido") end |
+    if length == 1 and (.[0] | type) == "object" then .[0]
+    else error("linha system_state:maintenance ausente ou malformada") end
+  end
+'
+
 echo "[BucketOWS Restore] Restaurando snapshot '${SNAPSHOT_ID}' em ambiente isolado: ${TARGET_DIR}"
 restic restore --target "$TARGET_DIR" -- "$SNAPSHOT_ID"
 
@@ -167,28 +261,85 @@ if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
 
   # Lê epochs/revisões existentes no destino (se houver) para garantir identidade temporal
   # estritamente nova e operation_revision monotônica mesmo restaurando snapshot antigo.
-  # Saída de `surreal sql --json` v2.7: [[valor]]; erros/formatos inesperados são fail-closed.
-  PREV_TARGET_RUNTIME_JSON="$(printf "SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1;\n" | surreal sql \
+  # Resposta ausente/malformada é fail-closed; somente resultado JSON explícito com
+  # zero linhas (ausência real de registro) equivale a epoch/revisão zero.
+  if ! PREV_TARGET_RUNTIME_JSON="$(printf "SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1;\n" | surreal sql \
     --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" \
-    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"
-  PREV_TARGET_ROW="$(printf '%s' "$PREV_TARGET_RUNTIME_JSON" | jq -c '
-      if (type == "array" and length > 0) then
-        .[0] as $first |
-        (if ($first | type) == "object" and ($first | has("result")) then
-           (if ($first | has("status")) and ($first.status != "OK") then error("erro SurrealDB") else $first.result end)
-         elif ($first | type) == "array" then $first
-         else error("formato inválido") end) as $rows |
-        (if ($rows | length) > 0 and ($rows[0] | type) == "object" then $rows[0] else {} end)
-      else {} end
-    ' 2>/dev/null || echo "invalid")"
-  if [[ "$PREV_TARGET_ROW" == "invalid" ]]; then
-    echo "ERRO CRÍTICO: Não foi possível ler restore_epoch/operation_revision do banco destino antes da restauração." >&2
+    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Falha ao consultar identidade temporal do destino antes da restauração." >&2
     exit 1
   fi
-  PREV_TARGET_EPOCH="$(printf '%s' "$PREV_TARGET_ROW" | jq -r '(.restore_epoch // 0) | if type == "number" then floor else "0" end' 2>/dev/null || echo "0")"
-  PREV_TARGET_OP_REVISION="$(printf '%s' "$PREV_TARGET_ROW" | jq -r '(.operation_revision // 0) | if type == "number" then floor else "0" end' 2>/dev/null || echo "0")"
-  if [[ ! "$PREV_TARGET_EPOCH" =~ ^[0-9]+$ ]]; then PREV_TARGET_EPOCH=0; fi
-  if [[ ! "$PREV_TARGET_OP_REVISION" =~ ^[0-9]+$ ]]; then PREV_TARGET_OP_REVISION=0; fi
+  if ! PREV_TARGET_ROW="$(printf '%s' "$PREV_TARGET_RUNTIME_JSON" | jq -ce "$JQ_RUNTIME_IDENTITY" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Resposta ausente/inválida ao ler restore_epoch/operation_revision do destino antes da restauração." >&2
+    exit 1
+  fi
+  PREV_TARGET_EPOCH="$(printf '%s' "$PREV_TARGET_ROW" | jq -er '.restore_epoch' 2>/dev/null || true)"
+  PREV_TARGET_OP_REVISION="$(printf '%s' "$PREV_TARGET_ROW" | jq -er '.operation_revision' 2>/dev/null || true)"
+  if [[ ! "$PREV_TARGET_EPOCH" =~ ^[0-9]+$ || ! "$PREV_TARGET_OP_REVISION" =~ ^[0-9]+$ ]]; then
+    echo "ERRO CRÍTICO: Identidade temporal inválida no destino antes da restauração." >&2
+    exit 1
+  fi
+
+  # Preserva o marco anterior à recriação destrutiva (inclusive entre tentativas
+  # interrompidas após REMOVE DATABASE/import antes do endurecimento).
+  TARGET_IDENTITY_KEY="$(printf '%s\n%s\n%s' "$SURREAL_HTTP_URL" "$SURREAL_NAMESPACE" "$SURREAL_DATABASE" | sha256sum | awk '{print $1}')"
+  RESTORE_STATE_DIR="${CANON_STAGING_ROOT}/.bucketows-restore-state"
+  RESTORE_HIGHWATER_FILE="${RESTORE_STATE_DIR}/${TARGET_IDENTITY_KEY}.json"
+  MARKER_EPOCH=0
+  MARKER_OP_REVISION=0
+  if [[ -L "$RESTORE_STATE_DIR" ]]; then
+    echo "ERRO CRÍTICO: Diretório de estado de restore não pode ser link simbólico." >&2
+    exit 1
+  fi
+  if [[ -e "$RESTORE_HIGHWATER_FILE" || -L "$RESTORE_HIGHWATER_FILE" ]]; then
+    if [[ -L "$RESTORE_HIGHWATER_FILE" || ! -f "$RESTORE_HIGHWATER_FILE" ]]; then
+      echo "ERRO CRÍTICO: Marco persistente de identidade temporal inválido (${RESTORE_HIGHWATER_FILE})." >&2
+      exit 1
+    fi
+    if ! MARKER_ROW="$(jq -ce '
+      if (type == "object")
+         and has("restore_epoch") and has("operation_revision")
+         and ((.restore_epoch | type) == "number") and ((.operation_revision | type) == "number")
+         and (.restore_epoch == (.restore_epoch | floor)) and (.restore_epoch >= 0)
+         and (.operation_revision == (.operation_revision | floor)) and (.operation_revision >= 0)
+      then {restore_epoch:(.restore_epoch|floor), operation_revision:(.operation_revision|floor)}
+      else error("marco inválido") end
+    ' "$RESTORE_HIGHWATER_FILE" 2>/dev/null)"; then
+      echo "ERRO CRÍTICO: Marco persistente de identidade temporal corrompido; restauração abortada antes de qualquer alteração." >&2
+      exit 1
+    fi
+    MARKER_EPOCH="$(printf '%s' "$MARKER_ROW" | jq -er '.restore_epoch')"
+    MARKER_OP_REVISION="$(printf '%s' "$MARKER_ROW" | jq -er '.operation_revision')"
+  fi
+  BASE_PREV_EPOCH="$PREV_TARGET_EPOCH"
+  if (( MARKER_EPOCH > BASE_PREV_EPOCH )); then BASE_PREV_EPOCH="$MARKER_EPOCH"; fi
+  BASE_PREV_OP_REVISION="$PREV_TARGET_OP_REVISION"
+  if (( MARKER_OP_REVISION > BASE_PREV_OP_REVISION )); then BASE_PREV_OP_REVISION="$MARKER_OP_REVISION"; fi
+
+  if [[ ( -e "$RESTORE_STATE_DIR" && ! -d "$RESTORE_STATE_DIR" ) ]]; then
+    echo "ERRO CRÍTICO: Caminho de estado de restore inválido (${RESTORE_STATE_DIR})." >&2
+    exit 1
+  fi
+  mkdir -p "$RESTORE_STATE_DIR" || {
+    echo "ERRO CRÍTICO: Não foi possível criar diretório de estado de restore." >&2
+    exit 1
+  }
+  HIGHWATER_TMP="$(mktemp "${RESTORE_STATE_DIR}/.restore-highwater-XXXXXX")" || {
+    echo "ERRO CRÍTICO: Não foi possível reservar marco persistente de identidade temporal." >&2
+    exit 1
+  }
+  if ! jq -n --argjson ep "$BASE_PREV_EPOCH" --argjson op "$BASE_PREV_OP_REVISION" \
+       --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg snap "$SNAPSHOT_ID" \
+       '{restore_epoch:$ep, operation_revision:$op, snapshot_id:$snap, updated_at:$ts}' > "$HIGHWATER_TMP"; then
+    rm -f "$HIGHWATER_TMP"
+    echo "ERRO CRÍTICO: Falha ao preparar marco persistente de identidade temporal." >&2
+    exit 1
+  fi
+  if ! mv "$HIGHWATER_TMP" "$RESTORE_HIGHWATER_FILE"; then
+    rm -f "$HIGHWATER_TMP"
+    echo "ERRO CRÍTICO: Falha ao persistir marco anterior à recriação do banco." >&2
+    exit 1
+  fi
 
   echo "[BucketOWS Restore] Preparando arquivos do Vault no destino isolado antes da troca do banco..."
   if [[ -n "$VAULT_SRC_DIR" ]]; then
@@ -221,6 +372,123 @@ if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
     --db "$SURREAL_DATABASE" \
     "$CLEAN_DUMP"
 
+  # Schema/backfill aditivo para snapshots históricos (schema 30+): o hardening e a
+  # autoridade runtime exigem campos/tabelas que só existiam em migrations posteriores
+  # (ex.: schema 38 não possui restore_epoch/operation_revision em system_state:runtime).
+  PREP_SCHEMA_SQL="$(cat <<'SQL'
+DEFINE TABLE IF NOT EXISTS system_state SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS key ON TABLE system_state TYPE string;
+DEFINE FIELD IF NOT EXISTS state ON TABLE system_state TYPE string DEFAULT 'normal';
+DEFINE FIELD IF NOT EXISTS schema_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS version ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS value ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS details ON TABLE system_state FLEXIBLE TYPE option<object>;
+DEFINE FIELD IF NOT EXISTS last_error ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS target_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS from_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS owner ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS started_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS finished_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE system_state TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS created_at ON TABLE system_state TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS operation_id ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS operation_type ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS lease_until ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS heartbeat_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS operation_revision ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE system_state TYPE int DEFAULT 1;
+UPDATE system_state SET operation_revision = 0, restore_epoch = 1, fencing_token = 0 WHERE operation_revision IS NONE OR restore_epoch IS NONE OR fencing_token IS NONE;
+LET $p_exists = array::len((SELECT id FROM system_state:policy));
+IF $p_exists == 0 { CREATE system_state:policy SET key = 'policy', state = 'normal', version = 0, updated_at = time::now(); };
+LET $m_exists = array::len((SELECT id FROM system_state:maintenance));
+IF $m_exists == 0 { CREATE system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = 0, version = 0, updated_at = time::now(); };
+LET $g_exists = array::len((SELECT id FROM system_state:migration));
+IF $g_exists == 0 { CREATE system_state:migration SET key = 'migration', state = 'idle', schema_version = 0, version = 0, updated_at = time::now(); };
+LET $r_exists = array::len((SELECT id FROM system_state:runtime));
+IF $r_exists == 0 { CREATE system_state:runtime SET key = 'runtime', state = 'normal', schema_version = 0, operation_revision = 0, restore_epoch = 1, version = 0, created_at = time::now(), updated_at = time::now(); };
+DEFINE TABLE IF NOT EXISTS system_setting SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS key ON TABLE system_setting TYPE string;
+DEFINE FIELD IF NOT EXISTS bool_value ON TABLE system_setting TYPE option<bool>;
+DEFINE FIELD IF NOT EXISTS int_value ON TABLE system_setting TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS version ON TABLE system_setting TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE system_setting TYPE datetime DEFAULT time::now();
+DEFINE TABLE IF NOT EXISTS backup_lock SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS holder ON TABLE backup_lock TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS owner_token ON TABLE backup_lock TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE backup_lock TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS lock_state ON TABLE backup_lock TYPE string DEFAULT 'released';
+DEFINE FIELD IF NOT EXISTS version ON TABLE backup_lock TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS acquired_at ON TABLE backup_lock TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS expires_at ON TABLE backup_lock TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE backup_lock TYPE datetime DEFAULT time::now();
+DEFINE TABLE IF NOT EXISTS system_flag SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS maintenance_mode ON TABLE system_flag TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS uploads_blocked ON TABLE system_flag TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS permission_epoch ON TABLE system_flag TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS backup_quiesce_until ON TABLE system_flag TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS backup_quiesce_holder ON TABLE system_flag TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS updated_at ON TABLE system_flag TYPE datetime DEFAULT time::now();
+DEFINE TABLE IF NOT EXISTS deletion_tombstone SCHEMAFULL;
+DEFINE FIELD IF NOT EXISTS target_type ON TABLE deletion_tombstone TYPE string;
+DEFINE FIELD IF NOT EXISTS target_id ON TABLE deletion_tombstone TYPE string;
+DEFINE FIELD IF NOT EXISTS deleted_by ON TABLE deletion_tombstone TYPE string;
+DEFINE FIELD IF NOT EXISTS deleted_at ON TABLE deletion_tombstone TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS reason ON TABLE deletion_tombstone TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS revoked ON TABLE user_session TYPE bool DEFAULT false;
+DEFINE FIELD IF NOT EXISTS revoked_reason ON TABLE user_session TYPE option<string>;
+SQL
+)"
+  PREP_SCHEMA_LINE="$(printf '%s' "$PREP_SCHEMA_SQL" | tr '\n' ' ')"
+  if ! PREP_SCHEMA_OUTPUT="$(printf '%s\n' "$PREP_SCHEMA_LINE" | surreal sql \
+    --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" \
+    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Falha ao preparar schema/backfill histórico antes do endurecimento pós-restauração." >&2
+    exit 1
+  fi
+  if ! printf '%s' "$PREP_SCHEMA_OUTPUT" | jq -e '
+      type == "array" and length > 0
+      and all(.[]; type != "string"
+        and ((type != "object") or ((has("status") | not) or (.status == "OK"))))
+    ' >/dev/null 2>&1; then
+    echo "ERRO CRÍTICO: Preparação de schema/backfill histórico retornou erro ou resposta inválida." >&2
+    exit 1
+  fi
+
+  if ! SNAPSHOT_RUNTIME_JSON="$(printf "SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1;\n" | surreal sql \
+    --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" \
+    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Falha ao ler identidade temporal do snapshot importado." >&2
+    exit 1
+  fi
+  if ! SNAPSHOT_RUNTIME_ROW="$(printf '%s' "$SNAPSHOT_RUNTIME_JSON" | jq -ce "$JQ_RUNTIME_IDENTITY_PRESENT" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Identidade temporal do snapshot importado ausente ou inválida após preparação de schema." >&2
+    exit 1
+  fi
+  SNAPSHOT_EPOCH="$(printf '%s' "$SNAPSHOT_RUNTIME_ROW" | jq -er '.restore_epoch')"
+  SNAPSHOT_OP_REVISION="$(printf '%s' "$SNAPSHOT_RUNTIME_ROW" | jq -er '.operation_revision')"
+  CANDIDATE_EPOCH="$SNAPSHOT_EPOCH"
+  if (( BASE_PREV_EPOCH > CANDIDATE_EPOCH )); then CANDIDATE_EPOCH="$BASE_PREV_EPOCH"; fi
+  CANDIDATE_EPOCH=$((CANDIDATE_EPOCH + 1))
+  CANDIDATE_OP_REVISION="$SNAPSHOT_OP_REVISION"
+  if (( BASE_PREV_OP_REVISION > CANDIDATE_OP_REVISION )); then CANDIDATE_OP_REVISION="$BASE_PREV_OP_REVISION"; fi
+  CANDIDATE_OP_REVISION=$((CANDIDATE_OP_REVISION + 1))
+
+  # Reserva o candidato no marco persistente antes do COMMIT do endurecimento: se o
+  # processo cair depois do commit/import, a próxima tentativa ainda avança acima dele.
+  HIGHWATER_TMP="$(mktemp "${RESTORE_STATE_DIR}/.restore-highwater-XXXXXX")" || {
+    echo "ERRO CRÍTICO: Não foi possível atualizar marco persistente de identidade temporal." >&2
+    exit 1
+  }
+  if ! jq -n --argjson ep "$CANDIDATE_EPOCH" --argjson op "$CANDIDATE_OP_REVISION" \
+       --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg snap "$SNAPSHOT_ID" \
+       '{restore_epoch:$ep, operation_revision:$op, snapshot_id:$snap, updated_at:$ts, state:"reserved"}' > "$HIGHWATER_TMP" \
+     || ! mv "$HIGHWATER_TMP" "$RESTORE_HIGHWATER_FILE"; then
+    rm -f "$HIGHWATER_TMP"
+    echo "ERRO CRÍTICO: Falha ao reservar candidato de identidade temporal antes do endurecimento." >&2
+    exit 1
+  fi
+
   # Pós-restauração segura/atômica: nova linha temporal (restore_epoch > snapshot e > destino
   # anterior), operation_revision incrementada, manutenção obrigatória até validação/leave,
   # sessões/epochs de cache invalidados, trava de quiesce do dump liberada e tombstones reaplicados.
@@ -230,6 +498,7 @@ BEGIN TRANSACTION;
 LET $prev_target_epoch = __PREV_TARGET_EPOCH__;
 LET $prev_target_op = __PREV_TARGET_OP_REV__;
 LET $rt = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
+IF array::len($rt) != 1 { THROW "RESTORE_SNAPSHOT_RUNTIME_MISSING"; };
 LET $snapshot_epoch = ($rt[0].restore_epoch ?? 1);
 LET $snapshot_op = ($rt[0].operation_revision ?? 0);
 LET $new_epoch = IF $snapshot_epoch >= $prev_target_epoch THEN ($snapshot_epoch + 1) ELSE ($prev_target_epoch + 1) END;
@@ -246,59 +515,88 @@ COMMIT TRANSACTION;
 RETURN { new_restore_epoch: $new_epoch, new_operation_revision: $new_op };
 SQL
 )"
-  RESTORE_TX_SQL="${RESTORE_TX_SQL//__PREV_TARGET_EPOCH__/$PREV_TARGET_EPOCH}"
-  RESTORE_TX_SQL="${RESTORE_TX_SQL//__PREV_TARGET_OP_REV__/$PREV_TARGET_OP_REVISION}"
+  RESTORE_TX_SQL="${RESTORE_TX_SQL//__PREV_TARGET_EPOCH__/$BASE_PREV_EPOCH}"
+  RESTORE_TX_SQL="${RESTORE_TX_SQL//__PREV_TARGET_OP_REV__/$BASE_PREV_OP_REVISION}"
   RESTORE_TX_SQL="$(printf '%s' "$RESTORE_TX_SQL" | tr '\n' ' ')"
-  if ! printf '%s\n' "$RESTORE_TX_SQL" | surreal sql \
+  if ! RESTORE_TX_OUTPUT="$(printf '%s\n' "$RESTORE_TX_SQL" | surreal sql \
     --conn "$SURREAL_HTTP_URL" \
     --user "$SURREAL_USER" \
     --pass "$SURREAL_PASSWORD" \
     --ns "$SURREAL_NAMESPACE" \
-    --db "$SURREAL_DATABASE" >/dev/null; then
+    --db "$SURREAL_DATABASE" \
+    --json 2>/dev/null)"; then
     echo "ERRO CRÍTICO: Falha no endurecimento transacional pós-restauração (restore_epoch/manutenção/invalidação)." >&2
     exit 1
   fi
-  POST_RUNTIME_JSON="$(printf "SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1;\n" | surreal sql \
+  if ! RESTORE_TX_RESULT="$(printf '%s' "$RESTORE_TX_OUTPUT" | jq -ce "$JQ_RESTORE_TX_RESULT" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Transação de endurecimento não retornou identidade temporal válida (resposta sistêmica/erro)." >&2
+    exit 1
+  fi
+  NEW_RESTORE_EPOCH="$(printf '%s' "$RESTORE_TX_RESULT" | jq -er '.new_restore_epoch' 2>/dev/null || true)"
+  NEW_OPERATION_REVISION="$(printf '%s' "$RESTORE_TX_RESULT" | jq -er '.new_operation_revision' 2>/dev/null || true)"
+  if [[ ! "$NEW_RESTORE_EPOCH" =~ ^[0-9]+$ ]] || [[ ! "$NEW_OPERATION_REVISION" =~ ^[0-9]+$ ]]; then
+    echo "ERRO CRÍTICO: Identidade temporal inválida no retorno da transação de endurecimento." >&2
+    exit 1
+  fi
+  if (( NEW_RESTORE_EPOCH != CANDIDATE_EPOCH )) || (( NEW_OPERATION_REVISION != CANDIDATE_OP_REVISION )); then
+    echo "ERRO CRÍTICO: Identidade confirmada pela transação (epoch=${NEW_RESTORE_EPOCH}, revisão=${NEW_OPERATION_REVISION}) diverge da esperada (epoch=${CANDIDATE_EPOCH}, revisão=${CANDIDATE_OP_REVISION})." >&2
+    exit 1
+  fi
+  if (( NEW_RESTORE_EPOCH <= SNAPSHOT_EPOCH )) || (( NEW_RESTORE_EPOCH <= BASE_PREV_EPOCH )); then
+    echo "ERRO CRÍTICO: Nova identidade temporal (restore_epoch=${NEW_RESTORE_EPOCH}) não supera snapshot (${SNAPSHOT_EPOCH}) e destino anterior (${BASE_PREV_EPOCH})." >&2
+    exit 1
+  fi
+  if (( NEW_OPERATION_REVISION <= SNAPSHOT_OP_REVISION )) || (( NEW_OPERATION_REVISION <= BASE_PREV_OP_REVISION )); then
+    echo "ERRO CRÍTICO: Nova operation_revision (${NEW_OPERATION_REVISION}) não supera snapshot (${SNAPSHOT_OP_REVISION}) e destino anterior (${BASE_PREV_OP_REVISION})." >&2
+    exit 1
+  fi
+  if ! POST_RUNTIME_JSON="$(printf "SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1;\n" | surreal sql \
     --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" \
-    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"
-  POST_RUNTIME_ROW="$(printf '%s' "$POST_RUNTIME_JSON" | jq -c '
-      if (type == "array" and length > 0) then
-        .[0] as $first |
-        (if ($first | type) == "object" and ($first | has("result")) then
-           (if ($first | has("status")) and ($first.status != "OK") then error("erro SurrealDB") else $first.result end)
-         elif ($first | type) == "array" then $first
-         else error("formato inválido") end) as $rows |
-        (if ($rows | length) > 0 and ($rows[0] | type) == "object" then $rows[0] else {} end)
-      else {} end
-    ' 2>/dev/null || echo "invalid")"
-  if [[ "$POST_RUNTIME_ROW" == "invalid" ]]; then
-    echo "ERRO CRÍTICO: Pós-restauração não confirmou linha system_state:runtime." >&2
+    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Falha ao reler identidade temporal pós-restauração." >&2
     exit 1
   fi
-  NEW_RESTORE_EPOCH="$(printf '%s' "$POST_RUNTIME_ROW" | jq -r '(.restore_epoch // 0) | if type == "number" then floor else "0" end' 2>/dev/null || echo "0")"
-  NEW_OPERATION_REVISION="$(printf '%s' "$POST_RUNTIME_ROW" | jq -r '(.operation_revision // 0) | if type == "number" then floor else "0" end' 2>/dev/null || echo "0")"
-  if [[ ! "$NEW_RESTORE_EPOCH" =~ ^[0-9]+$ ]] || (( NEW_RESTORE_EPOCH <= PREV_TARGET_EPOCH )); then
-    echo "ERRO CRÍTICO: Nova identidade temporal (restore_epoch=${NEW_RESTORE_EPOCH}) não confirmada acima da anterior (${PREV_TARGET_EPOCH})." >&2
+  if ! POST_RUNTIME_ROW="$(printf '%s' "$POST_RUNTIME_JSON" | jq -ce "$JQ_RUNTIME_IDENTITY_PRESENT" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Pós-restauração não confirmou linha system_state:runtime válida." >&2
     exit 1
   fi
-  if [[ ! "$NEW_OPERATION_REVISION" =~ ^[0-9]+$ ]] || (( NEW_OPERATION_REVISION <= PREV_TARGET_OP_REVISION )); then
-    echo "ERRO CRÍTICO: Nova operation_revision (${NEW_OPERATION_REVISION}) não confirmada acima da anterior (${PREV_TARGET_OP_REVISION})." >&2
+  CONFIRMED_EPOCH="$(printf '%s' "$POST_RUNTIME_ROW" | jq -er '.restore_epoch')"
+  CONFIRMED_OPERATION_REVISION="$(printf '%s' "$POST_RUNTIME_ROW" | jq -er '.operation_revision')"
+  if [[ "$CONFIRMED_EPOCH" != "$NEW_RESTORE_EPOCH" || "$CONFIRMED_OPERATION_REVISION" != "$NEW_OPERATION_REVISION" ]]; then
+    echo "ERRO CRÍTICO: Releitura pós-restauração diverge da identidade confirmada pela transação." >&2
     exit 1
   fi
-  POST_MAINT_STATE="$(printf "SELECT state FROM system_state:maintenance LIMIT 1;\n" | surreal sql \
+  if ! POST_MAINT_JSON="$(printf "SELECT state, details FROM system_state:maintenance LIMIT 1;\n" | surreal sql \
     --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" \
-    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null | jq -r '
-      if (type == "array" and length > 0) then
-        .[0] as $first |
-        (if ($first | type) == "object" and ($first | has("result")) then
-           (if ($first | has("status")) and ($first.status != "OK") then error("erro SurrealDB") else $first.result end)
-         elif ($first | type) == "array" then $first
-         else error("formato inválido") end) as $rows |
-        (if ($rows | length) > 0 and ($rows[0] | type) == "object" then ($rows[0].state // "") else "" end)
-      else "" end
-    ' 2>/dev/null || echo "")"
-  if [[ "$POST_MAINT_STATE" != "maintenance" ]]; then
-    echo "ERRO CRÍTICO: Pós-restauração não confirmou estado 'maintenance' (obtido: '${POST_MAINT_STATE}')." >&2
+    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Falha ao reler estado de manutenção pós-restauração." >&2
+    exit 1
+  fi
+  if ! POST_MAINT_ROW="$(printf '%s' "$POST_MAINT_JSON" | jq -ce "$JQ_MAINTENANCE_ROW" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Pós-restauração não retornou linha system_state:maintenance válida." >&2
+    exit 1
+  fi
+  if ! printf '%s' "$POST_MAINT_ROW" | jq -e --argjson ep "$NEW_RESTORE_EPOCH" --argjson op "$NEW_OPERATION_REVISION" '
+      (.state == "maintenance")
+      and ((.details | type) == "object")
+      and (.details.reason == "restore_validation_required")
+      and (.details.restore_epoch == $ep)
+      and (.details.operation_revision == $op)
+    ' >/dev/null 2>&1; then
+    echo "ERRO CRÍTICO: Pós-restauração não registrou estado 'maintenance' com a identidade recém-criada (${NEW_RESTORE_EPOCH}/${NEW_OPERATION_REVISION})." >&2
+    exit 1
+  fi
+  # Confirma o marco persistente com a identidade efetivamente validada.
+  HIGHWATER_TMP="$(mktemp "${RESTORE_STATE_DIR}/.restore-highwater-XXXXXX")" || {
+    echo "ERRO CRÍTICO: Não foi possível confirmar marco persistente de identidade temporal." >&2
+    exit 1
+  }
+  if ! jq -n --argjson ep "$NEW_RESTORE_EPOCH" --argjson op "$NEW_OPERATION_REVISION" \
+       --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" --arg snap "$SNAPSHOT_ID" \
+       '{restore_epoch:$ep, operation_revision:$op, snapshot_id:$snap, updated_at:$ts, state:"confirmed"}' > "$HIGHWATER_TMP" \
+     || ! mv "$HIGHWATER_TMP" "$RESTORE_HIGHWATER_FILE"; then
+    rm -f "$HIGHWATER_TMP"
+    echo "ERRO CRÍTICO: Falha ao confirmar marco persistente de identidade temporal pós-restauração." >&2
     exit 1
   fi
 

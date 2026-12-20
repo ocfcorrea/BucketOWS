@@ -440,11 +440,13 @@ async def test_final01_integration_auth_bootstrap_recovery_and_password_atomicit
         backend.query(
             "UPDATE system_state:maintenance SET state = 'maintenance' WHERE key = 'maintenance';"
         )
-        with pytest.raises(Exception):
+        from open_notebook.auth.service import BootstrapUnavailableError
+
+        with pytest.raises(BootstrapUnavailableError, match="manutenção"):
             rt.auth.bootstrap_superadmin(
                 username="blocked.sup",
                 full_name="Bloqueado",
-                password="FraseBootstrapBloqueado2026!",
+                password="FraseSeguraBootstrap2026!",
             )
         assert not backend.query(
             "SELECT * FROM user WHERE username = 'blocked.sup';"
@@ -459,9 +461,11 @@ async def test_final01_integration_auth_bootstrap_recovery_and_password_atomicit
         # 1.1) Falha injetada DEPOIS de claim+usuário+credencial+identidade+papel mas
         #      antes do COMMIT reverte todos os efeitos (nenhum lockout/registro parcial).
         orig_exec_tx = rt.auth.pdp._execute_policy_transaction
+        injected = {"hit": False}
 
         def _inject_failure(sql: str, params: Any) -> Any:
             if "boot_rid" in params:
+                injected["hit"] = True
                 sql = sql.replace(
                     "COMMIT TRANSACTION;",
                     'THROW "FINAL01_INJECTED_BOOTSTRAP_FAILURE"; COMMIT TRANSACTION;',
@@ -469,15 +473,18 @@ async def test_final01_integration_auth_bootstrap_recovery_and_password_atomicit
             return orig_exec_tx(sql, params)
 
         rt.auth.pdp._execute_policy_transaction = _inject_failure  # type: ignore[method-assign]
+        from open_notebook.database.state_store import SurrealTransactionError
+
         try:
-            with pytest.raises(Exception):
+            with pytest.raises(SurrealTransactionError):
                 rt.auth.bootstrap_superadmin(
                     username="inject.sup",
                     full_name="Injetado",
-                    password="FraseBootstrapInjetado2026!",
+                    password="FraseSeguraInject2026!",
                 )
         finally:
             rt.auth.pdp._execute_policy_transaction = orig_exec_tx  # type: ignore[method-assign]
+        assert injected["hit"] is True
         assert not backend.query("SELECT * FROM user WHERE username = 'inject.sup';")
         assert not backend.query("SELECT * FROM role_assignment;")
         assert not backend.query(

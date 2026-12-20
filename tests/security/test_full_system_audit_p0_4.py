@@ -66,7 +66,7 @@ def _login(client: TestClient, username: str, password: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 def test_rg_p04_01_38_schema_constants_and_published_37_intact():
     assert MIN_SUPPORTED_SCHEMA_VERSION == 38
-    assert MAX_SUPPORTED_SCHEMA_VERSION == 39
+    assert MAX_SUPPORTED_SCHEMA_VERSION == 40
     base = Path("open_notebook/database/migrations")
     up38 = (base / "38.surrealql").read_text(encoding="utf-8")
     down38 = (base / "38_down.surrealql").read_text(encoding="utf-8")

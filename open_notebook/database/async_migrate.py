@@ -32,7 +32,7 @@ NON_REVERSIBLE_MIGRATIONS: FrozenSet[int] = frozenset({35})
 # P0.4: versões suportadas pelo runtime atual e início da fronteira transacional.
 ATOMIC_MIGRATION_MIN_VERSION = 37
 MIN_SUPPORTED_SCHEMA_VERSION = 38
-MAX_SUPPORTED_SCHEMA_VERSION = 39  # P0.5: migration 39 adicionada
+MAX_SUPPORTED_SCHEMA_VERSION = 40  # migration 40 adiciona campos de persistência do backup_record
 
 
 class IrreversibleMigrationError(RuntimeError):
@@ -165,6 +165,14 @@ _VERIFY_39_TABLES: Dict[str, Tuple[str, ...]] = {
         "hash_version",
     ),
 }
+_VERIFY_40_TABLES: Dict[str, Tuple[str, ...]] = {
+    "backup_record": (
+        "consistent",
+        "quiesce_coordinated",
+        "quiesce_fencing_token",
+        "restore_epoch",
+    ),
+}
 
 
 async def _raw_values(connection: Any, sql: str, params: Optional[Dict[str, Any]] = None) -> List[Any]:
@@ -268,6 +276,8 @@ async def _info_fields(connection: Any, table: str) -> Dict[str, Any]:
 async def _verify_schema(connection: Any, version: int) -> bool:
     """Confirma invariantes estruturais mínimas antes de considerar a versão aplicada."""
     try:
+        if version > MAX_SUPPORTED_SCHEMA_VERSION:
+            return False
         if version == 37:
             for table, required in _VERIFY_37_TABLES.items():
                 fields = await _info_fields(connection, table)
@@ -303,11 +313,18 @@ async def _verify_schema(connection: Any, version: int) -> bool:
                 "RETURN fn::bucketows_active_superadmin_ids_after_group('user_group:none', [], true);",
             )
             return True
-        if version == 39:
+        if version >= 39:
             for table, required in _VERIFY_39_TABLES.items():
                 fields = await _info_fields(connection, table)
                 if not fields or any(name not in fields for name in required):
                     return False
+            if version >= 40:
+                for table, required in _VERIFY_40_TABLES.items():
+                    fields = await _info_fields(connection, table)
+                    if not fields or any(name not in fields for name in required):
+                        return False
+            elif version != 39:
+                return False
             states = await _query_rows(connection, "SELECT * FROM system_state;")
             by_key = {str(row.get("key")): row for row in states}
             if not {"policy", "maintenance", "migration", "runtime"} <= set(by_key):
@@ -327,7 +344,7 @@ async def _verify_schema(connection: Any, version: int) -> bool:
                 "RETURN fn::bucketows_active_superadmin_ids_after_group('user_group:none', [], true);",
             )
             return True
-        return True
+        return False
     except Exception:
         return False
 
@@ -383,14 +400,75 @@ def _extract_premark_fence(values: List[Any]) -> int:
     raise MigrationStateError("Pré-marca de migration não retornou fencing token válido.")
 
 
-def _claim_recovery_sql(owner: str, fence: int) -> str:
+def _let_recovery_lease_param(raw: Any) -> Tuple[bool, Any]:
+    """Normaliza o lease observado para parâmetro comparável na transação de claim."""
+    if raw is None:
+        return False, None
+    try:
+        if isinstance(raw, datetime):
+            dt = raw
+        else:
+            text = str(raw).strip()
+            if not text or text.upper() == "NONE":
+                return False, None
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return True, dt.astimezone(timezone.utc)
+    except Exception:
+        # Valor inválido não pode coincidir silenciosamente com outro estado; mantém original.
+        return True, raw
+
+
+def _claim_recovery_sql(
+    owner: str,
+    fence: int,
+    *,
+    expected_owner: str = "",
+    expected_lease: Any = None,
+    expected_lease_present: bool = False,
+    expected_mig_state: str = "",
+    expected_maint_state: str = "",
+    expected_mig_version: int = 0,
+    expected_maint_version: int = 0,
+) -> str:
+    """Claim transacional de recuperação vinculado ao estado observado.
+
+    Valida owner/fence/lease/estado/versões dentro da MESMA transação de escrita e
+    calcula o próximo fence a partir do estado confirmado. O parâmetro ``owner`` é
+    enviado explicitamente por ``$owner`` (nunca fica ausente na execução).
+    """
     return f"""
 BEGIN TRANSACTION;
+LET $mig = (SELECT owner, state, details, version FROM system_state:migration LIMIT 1);
+LET $mt = (SELECT state, version FROM system_state:maintenance LIMIT 1);
+IF array::len($mig) != 1 OR array::len($mt) != 1 {{ THROW "MIGRATION_RECOVERY_STATE_MISSING"; }};
+LET $mig_details = ($mig[0].details ?? {{}});
+LET $observed_lease = ($mig_details.lease_until ?? NONE);
+LET $lease_matches = IF $observed_lease == NONE THEN ($expected_lease_present == false)
+    ELSE ($expected_lease_present == true
+      AND time::format($observed_lease, '%Y-%m-%dT%H:%M:%S%.6fZ')
+          == time::format($expected_lease, '%Y-%m-%dT%H:%M:%S%.6fZ')) END;
+IF ($mig[0].state ?? '') != $expected_mig_state
+   OR ($mt[0].state ?? '') != $expected_maint_state
+   OR (($mig[0].version ?? 0) != $expected_mig_version)
+   OR (($mt[0].version ?? 0) != $expected_maint_version)
+   OR (($mig[0].owner ?? '') != $expected_owner)
+   OR (($mig_details.fencing_token ?? 0) != $expected_fence)
+   OR $lease_matches != true
+{{ THROW "MIGRATION_RECOVERY_AUTHORITY_CHANGED"; }};
+IF ($mig[0].state ?? '') IN ['migrating', 'validating']
+   OR ($mt[0].state ?? '') IN ['migrating', 'validating'] {{
+    IF $observed_lease != NONE AND $observed_lease > time::now() {{
+        THROW "MIGRATION_OPERATION_ACTIVE";
+    }};
+}};
+LET $next_fence = (($mig_details.fencing_token ?? 0) + 1);
 UPSERT system_state:migration SET key = 'migration', owner = $owner,
-    details = {{ operation_id: $owner, fencing_token: {int(fence)}, lease_until: NONE, heartbeat_at: NONE }},
+    details = {{ operation_id: $owner, fencing_token: $next_fence, lease_until: NONE, heartbeat_at: NONE }},
     updated_at = time::now(), version = (version ?? 0) + 1;
 COMMIT TRANSACTION;
-RETURN {{ status: 'claimed', fence: {int(fence)} }};
+RETURN {{ status: 'claimed', owner: $owner, fence: $next_fence }};
 """
 
 
@@ -482,10 +560,13 @@ RETURN {{ status: 'recovery_required' }};
 
 
 async def _mark_recovery(connection: Any, expected_current: int, target_version: int, error: str) -> None:
+    safe_error = str(error)[:500]
     for attempt in range(4):
         try:
             await _raw_values(
-                connection, _mark_recovery_sql(expected_current, target_version, error)
+                connection,
+                _mark_recovery_sql(expected_current, target_version, error),
+                {"error": safe_error},
             )
             return
         except Exception:
@@ -521,6 +602,7 @@ async def _recover_pending_state(
     ):
         return
     mig_row = states.get("migration") or {}
+    maint_row = states.get("maintenance") or {}
     mig_details = _details_dict(mig_row.get("details"))
     lease_is_currently_active = (
         maint_state in ("migrating", "validating") or mig_state in ("migrating", "validating")
@@ -531,8 +613,55 @@ async def _recover_pending_state(
             "do lease da operação proprietária."
         )
     recovery_owner = _owner_tag()
-    next_fence = int(mig_details.get("fencing_token") or 0) + 1
-    await _raw_values(connection, _claim_recovery_sql(recovery_owner, next_fence))
+    expected_owner = str(mig_row.get("owner") or "")
+    expected_fence = int(mig_details.get("fencing_token") or 0)
+    expected_lease_present, expected_lease = _let_recovery_lease_param(
+        mig_details.get("lease_until")
+    )
+    claim_params = {
+        "owner": recovery_owner,
+        "expected_owner": expected_owner,
+        "expected_fence": expected_fence,
+        "expected_lease_present": expected_lease_present,
+        "expected_lease": expected_lease,
+        "expected_mig_state": mig_state,
+        "expected_maint_state": maint_state,
+        "expected_mig_version": int(mig_row.get("version") or 0),
+        "expected_maint_version": int(maint_row.get("version") or 0),
+    }
+    try:
+        await _raw_values(
+            connection,
+            _claim_recovery_sql(
+                recovery_owner,
+                expected_fence,
+                expected_owner=expected_owner,
+                expected_lease=expected_lease,
+                expected_lease_present=expected_lease_present,
+                expected_mig_state=mig_state,
+                expected_maint_state=maint_state,
+                expected_mig_version=claim_params["expected_mig_version"],
+                expected_maint_version=claim_params["expected_maint_version"],
+            ),
+            claim_params,
+        )
+    except Exception as exc:
+        msg = str(exc)
+        if "MIGRATION_OPERATION_ACTIVE" in msg:
+            raise MigrationStateError(
+                "Operação de migração ativa com lease vigente; takeover recusado até expiração "
+                "do lease da operação proprietária."
+            ) from exc
+        if "MIGRATION_RECOVERY_AUTHORITY_CHANGED" in msg:
+            raise MigrationStateError(
+                "Estado de autoridade da migration mudou antes do claim de recuperação; "
+                "claim recusado sem sobrescrever o migrador concorrente."
+            ) from exc
+        if "MIGRATION_RECOVERY_STATE_MISSING" in msg:
+            raise MigrationStateError(
+                "Estado persistente de migration/manutenção ausente durante recuperação."
+            ) from exc
+        raise
     current = await _get_version_conn(connection)
     latest_available = len(up_migrations)
     logger.warning(
@@ -631,6 +760,9 @@ class AsyncMigrationRunner:
         migration = self.up_migrations[version - 1]
         async with db_connection() as connection:
             await _ensure_control_schema(connection)
+            # Identidade estável da MESMA chamada entre retentativas de conflito; não pode
+            # colidir com outro migrador enquanto a pré-marca confirmada mantém o lease.
+            owner = _owner_tag()
             for attempt in range(6):
                 current = await _get_version_conn(connection)
                 if current >= version:
@@ -642,7 +774,6 @@ class AsyncMigrationRunner:
                 if version - 1 >= ATOMIC_MIGRATION_MIN_VERSION:
                     if not await _verify_schema(connection, version - 1):
                         await _repair_version(connection, self.up_migrations[version - 2], version - 1)
-                owner = _owner_tag()
                 try:
                     prepared = await _raw_values(
                         connection,
@@ -764,7 +895,7 @@ class AsyncMigrationRunner:
                 "posteriores ao snapshot não serão preservadas)."
             )
 
-        if current_version >= 39:
+        if current_version >= 38:
             from open_notebook.database.maintenance import (
                 perform_guarded_schema_downgrade,
             )
@@ -783,13 +914,6 @@ class AsyncMigrationRunner:
                 backend.reset_connection()
             return
 
-        # P0.5: validar versão antes de acessar lista de down migrations
-        if current_version > MAX_SUPPORTED_SCHEMA_VERSION:
-            raise MigrationStateError(
-                f"Versão {current_version} acima do máximo suportado ({MAX_SUPPORTED_SCHEMA_VERSION}). "
-                "Downgrade não suportado para versões futuras não reconhecidas."
-            )
-
         if current_version > 0:
             logger.info(f"Rolling back migration {current_version}")
             await self.down_migrations[current_version - 1].run(bump=False, strict=(current_version >= 30))
@@ -804,11 +928,11 @@ class AsyncMigrationManager:
         """Initialize migration manager."""
         self.up_migrations = [
             AsyncMigration.from_file(f"open_notebook/database/migrations/{n}.surrealql")
-            for n in range(1, 40)
+            for n in range(1, MAX_SUPPORTED_SCHEMA_VERSION + 1)
         ]
         self.down_migrations = [
             AsyncMigration.from_file(f"open_notebook/database/migrations/{n}_down.surrealql")
-            for n in range(1, 40)
+            for n in range(1, MAX_SUPPORTED_SCHEMA_VERSION + 1)
         ]
         self.runner = AsyncMigrationRunner(
             up_migrations=self.up_migrations,

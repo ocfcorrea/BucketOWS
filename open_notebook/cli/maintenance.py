@@ -78,6 +78,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         default="",
         help="IDs de audit_outbox separados por vírgula (ex.: audit_outbox:abc).",
     )
+    p_reconcile.add_argument(
+        "--expected-epoch",
+        type=int,
+        default=None,
+        help="restore_epoch exibido pela listagem inspecionada (obrigatório ao reconciliar IDs).",
+    )
+    p_reconcile.add_argument(
+        "--expected-operation-revision",
+        type=int,
+        default=None,
+        help="operation_revision exibido pela listagem inspecionada (obrigatório ao reconciliar IDs).",
+    )
     p_reconcile.add_argument("--reason", default="reconcile_restored_intents")
     p_reconcile.add_argument("--actor-id", default="system:maintenance")
 
@@ -127,12 +139,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "reconcile-restored":
             job_ids = [item.strip() for item in args.jobs.split(",") if item.strip()]
             outbox_ids = [item.strip() for item in args.outbox.split(",") if item.strip()]
+            if (job_ids or outbox_ids) and (
+                args.expected_epoch is None or args.expected_operation_revision is None
+            ):
+                raise RuntimeError(
+                    "Reconciliação explícita exige --expected-epoch e "
+                    "--expected-operation-revision exibidos pela listagem inspecionada."
+                )
             result = reconcile_restored_intents(
                 backend,
                 job_ids=job_ids,
                 outbox_ids=outbox_ids,
                 reason=args.reason,
                 actor_id=args.actor_id,
+                expected_restore_epoch=args.expected_epoch,
+                expected_operation_revision=args.expected_operation_revision,
             )
             print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
             return 0

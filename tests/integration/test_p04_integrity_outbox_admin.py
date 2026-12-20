@@ -516,4 +516,4 @@ async def test_p04_reconciler_lifecycle_claims_backoff_concurrency_and_stop(
 
 
 if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+    raise SystemExit(pytest.main([__file__, "-v"]))

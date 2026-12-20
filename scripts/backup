@@ -283,10 +283,17 @@ if ! FILE_OBJECT_ROWS="$(printf '%s' "$FILE_OBJECTS_JSON" | jq -er '
   else
     .[0] as $first |
     if ($first | type) == "string" then error($first)
-    elif ($first | type) == "object" and ($first | has("result")) then $first.result[]? | "\(.storage_key // "")\t\(.sha256 // "")"
-    elif ($first | type) == "array" then $first[]? | "\(.storage_key // "")\t\(.sha256 // "")"
+    elif ($first | type) == "object" and ($first | has("result")) then
+      if (($first | has("status")) and ($first.status != "OK")) then
+        error($first.result // "erro SurrealDB")
+      elif (($first.result | type) != "array") then
+        error("resultado SurrealDB inválido em file_object")
+      else $first.result
+      end
+    elif ($first | type) == "array" then $first
     else error("formato inválido em file_object")
     end
+    | (.[]? | select(type == "object") | "\(.storage_key // "")\t\(.sha256 // "")"), ""
   end
 ')"; then
   echo "ERRO CRÍTICO: Falha ao interpretar resposta de file_object; resposta='${FILE_OBJECTS_JSON}'." >&2
@@ -339,6 +346,22 @@ if [[ "$QUIESCE_VERIFIED" == "true" ]]; then
   LOCK_RECHECK_OK="$(printf '%s' "$LOCK_RECHECK_JSON" | jq -er --arg holder "$HOLDER_ID" --argjson fence "$FENCING_TOKEN" "$JQ_SQL_ROWS $JQ_LOCK_OWNER" 2>/dev/null || echo "false")"
   if [[ "$LOCK_RECHECK_OK" != "true" ]]; then
     echo "ERRO CRÍTICO: Trava de quiesce não pertence mais a este backup; manifesto consistente recusado." >&2
+    exit 1
+  fi
+  # Reconciliação/transições não podem ter alterado a autoridade runtime durante o export.
+  if ! RUNTIME_RECHECK_JSON="$(run_surreal_sql "SELECT operation_revision, restore_epoch FROM system_state:runtime;")"; then
+    echo "ERRO CRÍTICO: Falha ao reconfirmar identidade runtime antes do manifesto." >&2
+    exit 1
+  fi
+  RUNTIME_RECHECK_ROW="$(printf '%s' "$RUNTIME_RECHECK_JSON" | jq -er "$JQ_SQL_ROWS $JQ_RUNTIME_ROW" 2>/dev/null || true)"
+  if [[ -z "$RUNTIME_RECHECK_ROW" ]]; then
+    echo "ERRO CRÍTICO: Autoridade runtime inválida na reconfirmação pós-export; backup abortado." >&2
+    exit 1
+  fi
+  RECHECK_RESTORE_EPOCH="$(printf '%s' "$RUNTIME_RECHECK_ROW" | jq -er '.restore_epoch | if type == "number" and . >= 1 then floor else error("restore_epoch inválido") end' 2>/dev/null || true)"
+  RECHECK_OPERATION_REVISION="$(printf '%s' "$RUNTIME_RECHECK_ROW" | jq -er '.operation_revision | if type == "number" and . >= 0 then floor else error("operation_revision inválido") end' 2>/dev/null || true)"
+  if [[ "$RECHECK_RESTORE_EPOCH" != "$RESTORE_EPOCH" || "$RECHECK_OPERATION_REVISION" != "$OPERATION_REVISION" ]]; then
+    echo "ERRO CRÍTICO: Identidade runtime mudou durante o backup (antes=${RESTORE_EPOCH}/${OPERATION_REVISION}, depois=${RECHECK_RESTORE_EPOCH}/${RECHECK_OPERATION_REVISION}); manifesto recusado." >&2
     exit 1
   fi
 fi

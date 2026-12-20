@@ -11,21 +11,25 @@ vi.mock('@/lib/api/client', () => {
   return { default: { get, post, put, patch, delete: del } }
 })
 
+const authState = vi.hoisted(() => ({
+  permissions: [
+    'system.security.read',
+    'system.health.read',
+    'users.read',
+    'roles.read',
+    'roles.create',
+    'audit.read',
+    'backup.read',
+    'ai.providers.read',
+    'system.settings.read',
+    'system.maintenance.execute',
+  ],
+}))
+
 vi.mock('@/lib/hooks/use-auth', () => ({
   useAuth: () => ({
     user: { id: 'user:1', username: 'sup', full_name: 'Super Admin', email: 'sup@example.com', mfa_enabled: false },
-    permissions: [
-      'system.security.read',
-      'system.health.read',
-      'users.read',
-      'roles.read',
-      'roles.create',
-      'audit.read',
-      'backup.read',
-      'ai.providers.read',
-      'system.settings.read',
-      'system.maintenance.execute',
-    ],
+    permissions: authState.permissions,
     logout: vi.fn(),
     isLoading: false,
   }),
@@ -55,9 +59,23 @@ function mockGets(byUrl: Record<string, any>) {
   })
 }
 
+const DEFAULT_AUTH_PERMISSIONS = [
+  'system.security.read',
+  'system.health.read',
+  'users.read',
+  'roles.read',
+  'roles.create',
+  'audit.read',
+  'backup.read',
+  'ai.providers.read',
+  'system.settings.read',
+  'system.maintenance.execute',
+]
+
 describe('páginas do console administrativo e conta (render real com API v1 mockada)', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    authState.permissions = [...DEFAULT_AUTH_PERMISSIONS]
   })
 
   it('renderiza /dashboard com dados da API e ações rápidas', async () => {
@@ -273,6 +291,44 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
     expect(screen.getByTestId('audit-verification-required')).toBeDefined()
     // Usuário só com audit.read não pode disparar POST mutante de verificação.
     expect(screen.getByRole('button', { name: 'Verificar cadeia' })).toBeDisabled()
+  })
+
+  it('não promove verificação local com persisted=false a evidência durável', async () => {
+    mockGets({
+      '/v1/admin/audit': {
+        chain_verification: null,
+        chain_status: 'verification_required',
+        integrity_state: 'verification_required',
+        total: 0,
+        limit: 50,
+        offset: 0,
+        events: [],
+        outbox: { available: true, pending_count: 0 },
+      },
+    })
+    ;(apiClient.post as any).mockResolvedValue({
+      data: {
+        valid: true,
+        persisted: false,
+        checked_at: '2026-06-01T12:00:00.000000+00:00',
+        events_checked: 2,
+        events_total: 2,
+        last_seq: 2,
+        tail_hash: 'hash-nao-persistido',
+        chain_status: 'intact',
+        integrity_state: 'intact',
+      },
+    })
+    authState.permissions = [...DEFAULT_AUTH_PERMISSIONS, 'audit.export']
+    render(<AdminAuditPage />)
+    await waitFor(() =>
+      expect(screen.getByTestId('audit-integrity-badge').textContent).toBe('Verificação necessária'),
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Verificar cadeia' }))
+    await waitFor(() => expect(screen.getByText(/NÃO foi persistida/)).toBeDefined())
+    expect(screen.getByTestId('audit-integrity-badge').textContent).toBe('Verificação necessária')
+    expect(screen.queryByTestId('audit-last-manual-verification')).toBeNull()
+    expect(screen.queryByText('Cadeia íntegra')).toBeNull()
   })
 
   it('compara verificações preservando microssegundos canônicos UTC', () => {

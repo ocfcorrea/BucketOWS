@@ -1216,6 +1216,19 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
         _compose(proj_rest, rest_env, ["exec", "-T", "bucketows-backup", "mkdir", "-p", "/backup/restic-repo"])
         _compose(proj_rest, rest_env, ["cp", f"{restic_export_dir}/.", "bucketows-backup:/backup/restic-repo/"])
 
+        # Interrompe realmente todos os writers antes de substituir o banco (não apenas a flag).
+        for writer in ("bucketows-api", "bucketows-worker", "bucketows-transcriber"):
+            stopped = _compose(proj_rest, rest_env, ["stop", writer], check=False)
+            assert stopped.returncode == 0, f"Falha ao parar {writer}: {stopped.stderr}"
+            running = _compose(
+                proj_rest,
+                rest_env,
+                ["ps", "-q", "--status", "running", writer],
+                check=False,
+            )
+            assert running.returncode == 0, running.stderr
+            assert not running.stdout.strip(), f"{writer} continuou em execução durante o restore."
+
         rest_exec = _compose(
             proj_rest,
             rest_env,
@@ -1238,9 +1251,22 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             ],
         )
         assert rest_exec.returncode == 0, rest_exec.stderr
-        _compose(proj_rest, rest_env, ["up", "-d", "--wait", "bucketows-web", "bucketows-api"])
-        # Reinicia API restaurada para validar conexão limpa pós-restauração
-        _compose(proj_rest, rest_env, ["restart", "bucketows-api"])
+        # Reinicia todos os serviços que gravam (e o web) após a importação/endurecimento.
+        restarted = _compose(
+            proj_rest,
+            rest_env,
+            [
+                "up",
+                "-d",
+                "--wait",
+                "bucketows-web",
+                "bucketows-api",
+                "bucketows-worker",
+                "bucketows-transcriber",
+            ],
+            check=False,
+        )
+        assert restarted.returncode == 0, f"Falha ao reiniciar writers pós-restore:\n{restarted.stderr}"
         deadline = time.monotonic() + 45.0
         while time.monotonic() < deadline:
             try:

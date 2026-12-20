@@ -382,7 +382,7 @@ async def test_final03_upgrade_v38_to_v39_backfills_legacy_rows_and_indexes(
         )
         mgr = AsyncMigrationManager()
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 39
+        assert await mgr.get_current_version() == 40
         st = backend.get_by_id("system_state:maintenance", table="system_state")
         assert st and st["state"] == "normal"
         outbox = backend.get_by_id("audit_outbox:upg_legacy", table="audit_outbox")
@@ -447,7 +447,7 @@ async def test_final03_migration_active_lease_refuses_takeover_and_expired_recov
             "fencing_token: 7, operation_id: 'op-ativa' };"
         )
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 39
+        assert await mgr.get_current_version() == 40
         row_done = backend.get_by_id("system_state:migration", table="system_state")
         final_state = backend.get_by_id("system_state:maintenance", table="system_state")
         assert row_done and final_state

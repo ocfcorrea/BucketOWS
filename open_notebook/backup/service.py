@@ -7,7 +7,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Literal, MutableMapping, Optional
+from typing import ClassVar, Dict, List, Literal, MutableMapping, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -36,7 +36,7 @@ class BackupManifest(BaseModel):
         default_factory=lambda: datetime.now(timezone.utc).isoformat()
     )
     app_version: str = "1.0.0-bucketows"
-    schema_version: int = 39
+    schema_version: int = 40
     key_id: str = "k1"
     database_dump_sha256: str
     file_hashes: Dict[str, str] = Field(default_factory=dict)
@@ -53,8 +53,38 @@ class BackupManifest(BaseModel):
     def id(self) -> str:
         return self.backup_id
 
-    def compute_manifest_hash(self) -> str:
-        payload = self.model_dump(exclude={"manifest_sha256", "snapshot_id", "status"})
+    #: Versão 1: payload histórico (schema <= 38) sem os campos de quiescência/epoch.
+    #: Versão 2: schema >= 39 inclui consistent/quiesce_*/restore_epoch no hash.
+    MANIFEST_HASH_LEGACY: ClassVar[int] = 1
+    MANIFEST_HASH_CURRENT: ClassVar[int] = 2
+    LEGACY_SCHEMA_MAX: ClassVar[int] = 38
+    LEGACY_EXCLUDED_FIELDS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "consistent",
+            "quiesce_coordinated",
+            "quiesce_fencing_token",
+            "restore_epoch",
+        }
+    )
+
+    def manifest_canonicalization_version(self) -> int:
+        """Mantém o payload histórico exato para manifestos anteriores ao schema 39."""
+        try:
+            schema_version = int(self.schema_version or 0)
+        except (TypeError, ValueError):
+            schema_version = 0
+        if schema_version <= self.LEGACY_SCHEMA_MAX:
+            return self.MANIFEST_HASH_LEGACY
+        return self.MANIFEST_HASH_CURRENT
+
+    def compute_manifest_hash(self, *, version: Optional[int] = None) -> str:
+        canonical_version = (
+            self.manifest_canonicalization_version() if version is None else int(version)
+        )
+        exclude = {"manifest_sha256", "snapshot_id", "status"}
+        if canonical_version == self.MANIFEST_HASH_LEGACY:
+            exclude |= set(self.LEGACY_EXCLUDED_FIELDS)
+        payload = self.model_dump(exclude=exclude)
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -199,6 +229,8 @@ class BackupService:
         return manifest
 
     def verify_manifest(self, manifest: BackupManifest, restored_root: Optional[Path] = None) -> bool:
+        # Verifica somente pela canonicalização canônica da versão do próprio manifesto,
+        # nunca recalculando hashes históricos com os campos novos do schema 39+.
         if manifest.manifest_sha256 != manifest.compute_manifest_hash():
             return False
         if restored_root is not None:

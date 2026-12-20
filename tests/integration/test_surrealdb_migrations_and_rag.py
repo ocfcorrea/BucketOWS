@@ -58,7 +58,7 @@ async def test_migrations_reach_version_38_and_runtime_user_connects(
     if await mgr.needs_migration():
         await mgr.run_migration_up()
     version = await mgr.get_current_version()
-    assert version == 39
+    assert version == 40
 
     # Validar autenticação com usuário de runtime criado pelo bootstrap
     monkeypatch.setenv("SURREAL_USER", "bucketows_app")

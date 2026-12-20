@@ -1,0 +1,5 @@
+-- Migration 40 Down: downgrade automático não suportado.
+-- Os campos de quiescência/epoch em backup_record são evidência operacional e não
+-- podem ser removidos silenciosamente; use roll-forward ou restauração verificada.
+
+THROW "Downgrade 40->39 não suportado automaticamente. Use roll-forward ou restore verificado.";

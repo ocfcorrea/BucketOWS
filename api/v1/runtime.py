@@ -28,11 +28,10 @@ from open_notebook.auth.models import (
 from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
 from open_notebook.auth.service import AuthService
 from open_notebook.availability import (
-    ExecutorDeadlineExceeded,
     ExecutorSaturatedError,
     not_ready_payload,
     readiness_timeout_seconds,
-    run_bounded,
+    submit_bounded,
 )
 from open_notebook.backup.service import BackupService
 from open_notebook.chat.service import IsolatedChatService
@@ -439,71 +438,60 @@ class BucketOWSRuntime:
             "reason": reason,
         }
 
+    def _clear_readiness_inflight(self, future: concurrent.futures.Future) -> None:
+        with self._readiness_lock:
+            if self._readiness_inflight is future:
+                self._readiness_inflight = None
+
     async def readiness_status_bounded(
         self, *, timeout: Optional[float] = None
     ) -> Dict[str, Any]:
-        """Readiness com executor limitado, deadline real e singleflight.
+        """Readiness com executor limitado, deadline por resposta e singleflight real.
 
-        Um backend lento/preso não bloqueia o event loop (liveness continua livre),
-        não acumula threads além do pool e não dispara retry storm: chamadas
-        concorrentes compartilham a mesma verificação em andamento.
+        A verificação síncrona compartilhada só é removida de ``_readiness_inflight``
+        quando o trabalho subjacente termina de fato; o timeout de cada chamada limita
+        apenas a espera da resposta, evitando trabalho duplicado enquanto o banco lento
+        ainda está em execução.
         """
         timeout_s = readiness_timeout_seconds(timeout)
+        loop = asyncio.get_running_loop()
+        created = False
         with self._readiness_lock:
             inflight = self._readiness_inflight
-            owner = inflight is None
-            if owner:
-                inflight = concurrent.futures.Future()
+            if inflight is None:
+                try:
+                    inflight = submit_bounded("readiness", self.readiness_status)
+                except ExecutorSaturatedError:
+                    return not_ready_payload(
+                        "readiness_saturated",
+                        "Capacidade de verificação de prontidão esgotada; tente novamente.",
+                    )
                 self._readiness_inflight = inflight
-        assert inflight is not None
-        if not owner:
-            try:
-                return await asyncio.wait_for(
-                    asyncio.shield(asyncio.wrap_future(inflight)), timeout=timeout_s
-                )
-            except asyncio.TimeoutError:
-                return not_ready_payload(
-                    "readiness_timeout",
-                    "Tempo limite aguardando verificação de prontidão em andamento.",
-                )
-            except Exception:
-                return not_ready_payload(
-                    "readiness_error", "Falha ao aguardar verificação de prontidão."
-                )
-        payload: Optional[Dict[str, Any]] = None
+                created = True
+        if created:
+            # Fora do lock: se o Future já tiver concluído, o callback roda na hora.
+            inflight.add_done_callback(self._clear_readiness_inflight)
         try:
-            try:
-                payload = await run_bounded(
-                    "readiness", self.readiness_status, timeout=timeout_s
-                )
-            except ExecutorDeadlineExceeded:
-                payload = not_ready_payload(
-                    "readiness_timeout",
-                    "Tempo limite excedido ao verificar prontidão (banco/dependência lenta).",
-                )
-            except ExecutorSaturatedError:
-                payload = not_ready_payload(
-                    "readiness_saturated",
-                    "Capacidade de verificação de prontidão esgotada; tente novamente.",
-                )
-            except Exception:
-                payload = not_ready_payload(
-                    "readiness_error",
-                    "Falha ao verificar prontidão do runtime.",
-                )
-            return payload
-        finally:
-            if payload is None:
-                payload = not_ready_payload(
-                    "readiness_error", "Verificação de prontidão interrompida."
-                )
-            try:
-                inflight.set_result(payload)
-            except Exception:
-                pass
-            with self._readiness_lock:
-                if self._readiness_inflight is inflight:
-                    self._readiness_inflight = None
+            result = await asyncio.wait_for(
+                asyncio.shield(asyncio.wrap_future(inflight, loop=loop)),
+                timeout=timeout_s,
+            )
+        except asyncio.TimeoutError:
+            return not_ready_payload(
+                "readiness_timeout",
+                "Tempo limite excedido ao aguardar verificação de prontidão.",
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            return not_ready_payload(
+                "readiness_error", "Falha ao verificar prontidão do runtime."
+            )
+        if not isinstance(result, dict):
+            return not_ready_payload(
+                "readiness_error", "Resposta inválida da verificação de prontidão."
+            )
+        return result
 
     def _resolve_resource_node(
         self, scope_type: ScopeType, scope_id: str

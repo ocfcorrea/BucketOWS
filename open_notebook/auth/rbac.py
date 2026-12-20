@@ -1493,7 +1493,8 @@ class PolicyDecisionPoint:
                 role = self.roles.get(assn.role_id)
                 if role and role.active and (role.permissions & PRIVILEGED_PERMISSIONS):
                     return True
-        return False
+        # Regras permitidas no sistema também tornam a conta privilegiada.
+        return bool(self.get_system_permissions(user_id) & PRIVILEGED_PERMISSIONS)
 
     def _target_has_unseen_resource_access(
         self,
@@ -1644,14 +1645,28 @@ class PolicyDecisionPoint:
         return subjects
 
     def get_system_permissions(self, user_id: str) -> Set[str]:
+        """Projeção efetiva das permissões de sistema (papéis + regras allow/deny do PDP)."""
         subjects = self._subject_ids_for_user(user_id)
-        perms: Set[str] = set()
+        candidates: Set[str] = set(P.all_permissions())
         for assn in self.assignments:
-            if assn.scope_type == ScopeType.SYSTEM and (assn.subject_type, assn.subject_id) in subjects:
+            if assn.scope_type == ScopeType.SYSTEM and (
+                assn.subject_type,
+                assn.subject_id,
+            ) in subjects:
                 role = self.roles.get(assn.role_id)
                 if role and role.active:
-                    perms |= role.permissions
-        return perms
+                    candidates.update(role.permissions)
+        for rule in self.rules:
+            if rule.scope_type == ScopeType.SYSTEM and (
+                rule.subject_type,
+                rule.subject_id,
+            ) in subjects:
+                candidates.add(rule.permission)
+        return {
+            permission
+            for permission in candidates
+            if self.evaluate(user_id, permission).allowed
+        }
 
     def is_superadmin(self, user_id: str) -> bool:
         """Semântica canônica: superadmin ATIVO (direto ou herdado de grupo ativo).

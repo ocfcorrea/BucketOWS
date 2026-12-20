@@ -496,6 +496,83 @@ class LibraryService:
                 fobj.version += 1
                 self.file_objects_by_id[fobj.id] = fobj
 
+    def rollback_uploaded_document(
+        self,
+        *,
+        document_id: str,
+        version_id: Optional[str] = None,
+        file_object_id: Optional[str] = None,
+        restored_document: Optional[Document] = None,
+    ) -> None:
+        """Compensa upload persistido quando a admissão do processamento é rejeitada.
+
+        Remove a versão/documento recém-gravados (ou restaura o documento anterior) e
+        devolve a reserva de ``file_object`` na mesma transação persistente, evitando
+        documento ``queued`` órfão sem intenção de processamento.
+        """
+        version = self.versions.get(version_id) if version_id else None
+        resolved_file_id = file_object_id or (
+            getattr(version, "file_object_id", None) if version is not None else None
+        )
+        if self.backend is None:
+            if version_id and version is not None:
+                self.versions.pop(version_id, None)
+            if restored_document is not None:
+                self.documents[restored_document.id] = restored_document
+            else:
+                self.documents.pop(document_id, None)
+            if resolved_file_id:
+                self._rollback_file_reservation(str(resolved_file_id))
+            return
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            _prepare_payload,
+            to_record_id,
+        )
+
+        params: Dict[str, Any] = {
+            "drid": to_record_id("document", document_id),
+        }
+        lines: List[str] = ["BEGIN TRANSACTION;"]
+        if version_id:
+            params["vrid"] = to_record_id("document_version", version_id)
+            lines.append("LET $removed_v = (DELETE $vrid RETURN BEFORE);")
+        else:
+            lines.append("LET $removed_v = [];")
+        if resolved_file_id:
+            params["frid"] = to_record_id("file_object", resolved_file_id)
+            lines.extend(
+                [
+                    "IF array::len($removed_v) == 1 {",
+                    "    LET $cur = (SELECT ref_count, quarantine_status FROM $frid)[0];",
+                    "    IF $cur != NONE AND $cur.quarantine_status == 'approved' AND $cur.ref_count >= 1 {",
+                    "        LET $next_ref = $cur.ref_count - 1;",
+                    "        UPDATE $frid SET",
+                    "            ref_count = $next_ref,",
+                    "            quarantine_status = IF $next_ref == 0 THEN 'pending_delete' ELSE 'approved' END,",
+                    "            delete_claim_token = IF $next_ref == 0 THEN NONE ELSE delete_claim_token END,",
+                    "            delete_claim_expires_at = IF $next_ref == 0 THEN NONE ELSE delete_claim_expires_at END,",
+                    "            version = (version ?? 1) + 1",
+                    "        WHERE ref_count == $cur.ref_count AND quarantine_status = 'approved';",
+                    "    };",
+                    "};",
+                ]
+            )
+        if restored_document is not None:
+            params["ddata"] = _prepare_payload(
+                "document", restored_document.model_dump(mode="python")
+            )
+            lines.append("UPSERT $drid CONTENT $ddata;")
+        else:
+            lines.append("DELETE $drid;")
+        lines.extend(["COMMIT TRANSACTION;", "RETURN {status: 'rolled_back'};"])
+        try:
+            self.backend.run_transaction("\n".join(lines), params)
+        except SurrealTransactionError as exc:
+            raise VaultIntegrityError(
+                f"Falha ao compensar upload do documento '{document_id}': {exc}"
+            ) from exc
+
     def _reserve_or_promote_file_object(
         self,
         *,
