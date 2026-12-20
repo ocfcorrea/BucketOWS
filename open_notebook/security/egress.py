@@ -6,6 +6,7 @@ import ipaddress
 import os
 import re
 import socket
+import threading
 from datetime import datetime, timezone
 from enum import Enum
 from typing import TYPE_CHECKING, Iterable, List, Literal, Optional, Set, Tuple
@@ -151,8 +152,10 @@ class EgressPolicyGuard:
         backend: Optional["SurrealBackend"] = None,
     ) -> None:
         self.backend = backend
+        self._config_lock = threading.RLock()
+        self._save_lock = threading.Lock()
         if config is not None:
-            self.config = config
+            self.config = config.model_copy(deep=True)
         else:
             self.config = EgressPolicyConfig(
                 allow_external_ai=(
@@ -163,10 +166,18 @@ class EgressPolicyGuard:
                 self.load_from_backend()
         self.dlp = DLPScanner()
 
+    def _local_config_snapshot(self) -> EgressPolicyConfig:
+        with self._config_lock:
+            return self.config.model_copy(deep=True)
+
     def load_from_backend(self) -> EgressPolicyConfig:
         if self.backend is None:
-            return self.config
-        return self.resolve_effective_config(allow_unconfigured=True)
+            return self._local_config_snapshot()
+        loaded = self.resolve_effective_config(allow_unconfigured=True)
+        with self._config_lock:
+            if int(loaded.config_version or 1) >= int(self.config.config_version or 1):
+                self.config = loaded.model_copy(deep=True)
+        return loaded
 
     def resolve_effective_config(
         self, *, allow_unconfigured: bool = False
@@ -182,7 +193,7 @@ class EgressPolicyGuard:
         - Falha de leitura ou linha corrompida: fail-closed (EgressPolicyViolation).
         """
         if self.backend is None:
-            return self.config
+            return self._local_config_snapshot()
         try:
             row = self.backend.get_by_id("egress_policy:singleton")
         except Exception as exc:
@@ -191,7 +202,7 @@ class EgressPolicyGuard:
             ) from exc
         if not row:
             if allow_unconfigured:
-                return self.config
+                return self._local_config_snapshot()
             raise EgressPolicyViolation(
                 "Política de comunicação externa não configurada no banco; envio bloqueado (fail-closed)."
             )
@@ -205,7 +216,11 @@ class EgressPolicyGuard:
             raise EgressPolicyViolation(
                 "Política persistida de comunicação externa inválida; envio bloqueado (fail-closed)."
             ) from exc
-        self.config = persisted
+        # Atualiza somente a cópia local de leitura se for mais nova; a persistência e a
+        # resposta administrativa usam sempre o snapshot explícito transmitido/confirmado.
+        with self._config_lock:
+            if int(persisted.config_version or 1) >= int(self.config.config_version or 1):
+                self.config = persisted.model_copy(deep=True)
         return persisted
 
     def assert_external_call_allowed(
@@ -242,24 +257,47 @@ class EgressPolicyGuard:
             )
         return config
 
-    def save_to_backend(self) -> None:
-        if self.backend is None:
-            return
-        payload = self.config.model_dump(mode="python")
-        payload["allowed_classifications"] = [
-            c.value if isinstance(c, DataClassification) else str(c)
-            for c in self.config.allowed_classifications
-        ]
-        payload["updated_at"] = datetime.now(timezone.utc)
-        for set_field in (
-            "authorized_providers",
-            "authorized_models",
-            "authorized_user_ids",
-            "authorized_library_ids",
-        ):
-            payload[set_field] = sorted(str(x) for x in payload.get(set_field, []))
-        # Versão persistente atribuída atomicamente na transação (nunca confia em valor do cliente).
-        tx_sql = """
+    def save_to_backend(
+        self, config: Optional[EgressPolicyConfig] = None
+    ) -> EgressPolicyConfig:
+        """Persiste explicitamente a política recebida e retorna o snapshot confirmado.
+
+        Nunca relê ``self.config`` durante a persistência: chamadas concorrentes de leitura
+        ou de outro PUT não podem substituir o candidato entre a composição e a gravação.
+        A versão atribuída atomicamente na transação é aplicada ao snapshot retornado e
+        somente então atualiza a cópia local. Gravações são serializadas por ``_save_lock``;
+        leituras concorrentes não ficam bloqueadas durante a transação e só atualizam o
+        cache local monotonicamente pela versão persistida.
+        """
+        with self._save_lock:
+            if config is not None:
+                candidate = config.model_copy(deep=True)
+            else:
+                with self._config_lock:
+                    candidate = self.config.model_copy(deep=True)
+            if self.backend is None:
+                with self._config_lock:
+                    current_version = int(getattr(self.config, "config_version", 1) or 1)
+                    saved = candidate.model_copy(
+                        deep=True, update={"config_version": current_version + 1}
+                    )
+                    self.config = saved.model_copy(deep=True)
+                return saved
+            payload = candidate.model_dump(mode="python")
+            payload["allowed_classifications"] = [
+                c.value if isinstance(c, DataClassification) else str(c)
+                for c in candidate.allowed_classifications
+            ]
+            payload["updated_at"] = datetime.now(timezone.utc)
+            for set_field in (
+                "authorized_providers",
+                "authorized_models",
+                "authorized_user_ids",
+                "authorized_library_ids",
+            ):
+                payload[set_field] = sorted(str(x) for x in payload.get(set_field, []))
+            # Versão persistente atribuída atomicamente na transação (nunca confia em valor do cliente).
+            tx_sql = """
 BEGIN TRANSACTION;
 LET $cur = (SELECT VALUE config_version FROM egress_policy:singleton LIMIT 1);
 LET $next = (($cur[0] ?? 0) + 1);
@@ -268,22 +306,28 @@ UPDATE egress_policy:singleton SET config_version = $next;
 COMMIT TRANSACTION;
 RETURN {config_version: $next};
 """
-        try:
-            result = self.backend.run_transaction(tx_sql, {"data": payload})
-        except EgressPolicyViolation:
-            raise
-        except Exception as exc:
-            raise EgressPolicyViolation(
-                "Falha ao persistir a política de comunicação externa; alteração não confirmada (fail-closed)."
-            ) from exc
-        assigned = None
-        if result and isinstance(result[0], dict):
-            assigned = result[0].get("config_version")
-        if not isinstance(assigned, int):
-            raise EgressPolicyViolation(
-                "Resposta inválida ao persistir a política de comunicação externa (fail-closed)."
-            )
-        self.config.config_version = assigned
+            try:
+                result = self.backend.run_transaction(tx_sql, {"data": payload})
+            except EgressPolicyViolation:
+                raise
+            except Exception as exc:
+                raise EgressPolicyViolation(
+                    "Falha ao persistir a política de comunicação externa; alteração não confirmada (fail-closed)."
+                ) from exc
+            assigned = None
+            if result and isinstance(result[0], dict):
+                assigned = result[0].get("config_version")
+            if isinstance(assigned, bool) or not isinstance(assigned, int) or assigned < 1:
+                raise EgressPolicyViolation(
+                    "Resposta inválida ao persistir a política de comunicação externa (fail-closed)."
+                )
+            saved = candidate.model_copy(deep=True, update={"config_version": assigned})
+            with self._config_lock:
+                # Um leitor concorrente pode ter carregado versão mais nova após o commit;
+                # nunca sobrescreve cache local com snapshot obsoleto.
+                if int(assigned) >= int(self.config.config_version or 1):
+                    self.config = saved.model_copy(deep=True)
+            return saved
 
     def evaluate(self, ctx: EgressRequestContext) -> DLPResult:
         provider_norm = ctx.provider.strip().lower()

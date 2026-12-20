@@ -1110,10 +1110,11 @@ async def delete_group(
 async def _apply_egress_policy_update(
     rt: BucketOWSRuntime, updates: Dict[str, Any]
 ) -> Any:
-    """Aplica alteração sobre a política efetiva e persiste com versão atômica.
+    """Aplica alteração sobre a política efetiva e persiste o snapshot candidato explícito.
 
     Recarrega a linha persistida antes de compor a alteração (não sobrescreve campos
-    alterados por outro processo) e restaura a configuração local se a persistência falhar.
+    alterados por outro processo) e devolve o snapshot efetivamente confirmado pela
+    transação; falha não altera a configuração local.
     """
     guard = rt.egress_guard
     try:
@@ -1127,15 +1128,11 @@ async def _apply_egress_policy_update(
         if field_name == "config_version":
             continue
         setattr(candidate, field_name, val)
-    previous = guard.config
-    guard.config = candidate
     try:
-        await asyncio.to_thread(guard.save_to_backend)
+        saved = await asyncio.to_thread(guard.save_to_backend, candidate)
     except EgressPolicyViolation as exc:
-        guard.config = previous
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
-        guard.config = previous
         raise HTTPException(
             status_code=503,
             detail=(
@@ -1143,7 +1140,7 @@ async def _apply_egress_policy_update(
                 f"confirmada (fail-closed): {type(exc).__name__}"
             ),
         ) from exc
-    return guard.config
+    return saved
 
 
 @router.get("/egress")
@@ -1656,8 +1653,9 @@ async def emergency_controls(
         rt.set_system_flag(maintenance_mode=payload.maintenance_mode)
     if payload.uploads_blocked is not None:
         rt.set_system_flag(uploads_blocked=payload.uploads_blocked)
+    saved_egress = None
     if payload.external_ai_kill_switch is not None:
-        await _apply_egress_policy_update(
+        saved_egress = await _apply_egress_policy_update(
             rt,
             {"emergency_kill_switch": bool(payload.external_ai_kill_switch)},
         )
@@ -1684,7 +1682,16 @@ async def emergency_controls(
         "maintenance_mode": (maintenance_state != "normal") or rt.maintenance_mode,
         "maintenance_state": maintenance_state,
         "uploads_blocked": rt.uploads_blocked,
-        "external_ai_kill_switch": rt.egress_guard.config.emergency_kill_switch,
+        "external_ai_kill_switch": (
+            saved_egress.emergency_kill_switch
+            if saved_egress is not None
+            else (
+                await asyncio.to_thread(
+                    rt.egress_guard.resolve_effective_config,
+                    allow_unconfigured=True,
+                )
+            ).emergency_kill_switch
+        ),
     }
 
 
