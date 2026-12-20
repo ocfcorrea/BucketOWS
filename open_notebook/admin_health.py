@@ -18,6 +18,12 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from open_notebook.availability import (
+    ExecutorDeadlineExceeded,
+    ExecutorSaturatedError,
+    run_bounded,
+)
+
 DEFAULT_PROBE_TIMEOUT_SECONDS = 2.5
 
 
@@ -62,9 +68,11 @@ async def probe_database(backend: Any, timeout: float = 2.0) -> Dict[str, Any]:
         return _result("disabled", source="surreal", detail="Backend persistente não configurado (modo memória/teste).")
     started = time.perf_counter()
     try:
-        ok = await asyncio.wait_for(asyncio.to_thread(backend.health_check), timeout=timeout)
-    except asyncio.TimeoutError:
+        ok = await run_bounded("health", backend.health_check, timeout=timeout)
+    except (asyncio.TimeoutError, ExecutorDeadlineExceeded):
         return _result("unavailable", source="surreal", detail=f"Timeout de {timeout:.1f}s ao consultar SurrealDB.")
+    except ExecutorSaturatedError:
+        return _result("unavailable", source="surreal", detail="Executor de sondas saturado; SurrealDB não verificado.")
     except Exception as exc:  # pragma: no cover - falha de rede/DB
         return _result("unavailable", source="surreal", detail=f"Falha ao consultar SurrealDB: {type(exc).__name__}.")
     latency = (time.perf_counter() - started) * 1000.0
@@ -141,10 +149,12 @@ async def probe_clamav(quarantine: Any, timeout: float = 3.0) -> Dict[str, Any]:
     source = f"{getattr(clam, 'host', 'clamav')}:{getattr(clam, 'port', 3310)}"
     started = time.perf_counter()
     try:
-        ok, detail = await asyncio.wait_for(asyncio.to_thread(clam.ping_and_version), timeout=timeout)
+        ok, detail = await run_bounded("health", clam.ping_and_version, timeout=timeout)
         latency = (time.perf_counter() - started) * 1000.0
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, ExecutorDeadlineExceeded):
         return _result("unavailable", source=source, detail=f"Timeout de {timeout:.1f}s ao consultar ClamAV.")
+    except ExecutorSaturatedError:
+        return _result("unavailable", source=source, detail="Executor de sondas saturado; ClamAV não verificado.")
     except Exception as exc:
         return _result("unavailable", source=source, detail=f"ClamAV indisponível: {type(exc).__name__}.")
     if ok:
@@ -154,11 +164,15 @@ async def probe_clamav(quarantine: Any, timeout: float = 3.0) -> Dict[str, Any]:
 
 async def probe_storage(storage: Any, timeout: float = 3.0) -> Dict[str, Any]:
     try:
-        report = await asyncio.wait_for(
-            asyncio.to_thread(lambda: storage.storage_report(include_logical=False)), timeout=timeout
+        report = await run_bounded(
+            "health",
+            lambda: storage.storage_report(include_logical=False),
+            timeout=timeout,
         )
-    except asyncio.TimeoutError:
+    except (asyncio.TimeoutError, ExecutorDeadlineExceeded):
         return _result("unknown", source="vault", detail=f"Timeout de {timeout:.1f}s ao medir o armazenamento.")
+    except ExecutorSaturatedError:
+        return _result("unknown", source="vault", detail="Executor de sondas saturado; armazenamento não medido.")
     except Exception as exc:
         return _result("unknown", source="vault", detail=f"Não foi possível medir o armazenamento: {type(exc).__name__}.")
     areas = report.get("areas", [])
@@ -312,10 +326,10 @@ async def build_health_report(rt: Any) -> Dict[str, Any]:
     timeout = _probe_timeout()
 
     async def workers_probe() -> Dict[str, Dict[str, Any]]:
-        return await asyncio.to_thread(probe_workers, rt)
+        return await run_bounded("health", probe_workers, rt, timeout=timeout)
 
     async def backup_probe() -> Dict[str, Any]:
-        return await asyncio.to_thread(probe_backup, rt)
+        return await run_bounded("health", probe_backup, rt, timeout=timeout)
 
     async def frontend_probe() -> Dict[str, Any]:
         return probe_frontend()

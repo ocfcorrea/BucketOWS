@@ -243,7 +243,9 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
         audit_before = admin.get("/api/v1/admin/audit").json()
         events_before = len(audit_before["events"])
         assert events_before >= 3
-        chain_before = admin.get("/api/v1/admin/audit/chain-verify")
+        chain_before = admin.post(
+            "/api/v1/admin/audit/chain-verify", headers=_csrf(admin), json={}
+        )
         assert chain_before.status_code == 200
         chain_before_data = chain_before.json()
         assert chain_before_data["valid"] is True
@@ -316,7 +318,9 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
         # 22-24. Cadeia de auditoria sobrevive íntegra (verificação explícita + outbox drenada)
         audit_after = admin_after.get("/api/v1/admin/audit").json()
         assert len(audit_after["events"]) >= events_before
-        chain_after = admin_after.get("/api/v1/admin/audit/chain-verify")
+        chain_after = admin_after.post(
+            "/api/v1/admin/audit/chain-verify", headers=_csrf(admin_after), json={}
+        )
         assert chain_after.status_code == 200
         chain_after_data = chain_after.json()
         assert chain_after_data["valid"] is True
@@ -391,6 +395,8 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
             "exec",
             "-e",
             "BUCKETOWS_RESTORE_ALLOW_IMPORT=true",
+            "-e",
+            "BUCKETOWS_RESTORE_DESTINATION_STOPPED=true",
             "-e",
             "SURREAL_DATABASE=bucketows_restore_verify",
             "-e",

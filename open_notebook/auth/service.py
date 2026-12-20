@@ -46,6 +46,7 @@ from open_notebook.auth.rbac import (
     MaintenanceModeError,
     PolicyDecisionPoint,
     PolicyRevisionConflictError,
+    ResourceNode,
 )
 from open_notebook.database.state_store import PersistentIdentityMap, PersistentModelMap
 from open_notebook.security.audit import AuditLogger
@@ -457,6 +458,57 @@ class AuthService:
             for user in self.users.values()
         )
 
+    def _authorize_with_revision(
+        self,
+        actor_id: str,
+        permission: str,
+        resource: Optional[ResourceNode] = None,
+        *,
+        token_scopes: Optional[Set[str]] = None,
+        reason: Optional[str] = None,
+        action: Optional[str] = None,
+        resource_type: Optional[str] = None,
+        resource_id: Optional[str] = None,
+    ) -> int:
+        """Autoriza capturando policy revision ANTES da avaliação e retorna a revision capturada.
+
+        Garante atomicidade: revision capturada -> autorização -> uso na transação.
+        Se a autorização falhar, registra auditoria de denied e levanta PermissionError.
+
+        Fail-closed de recurso (FINAL-01 / V03): somente ``None`` explícito significa
+        operação global de sistema. Um recurso inválido (não ``ResourceNode``) nunca é
+        convertido silenciosamente em avaliação global mais permissiva.
+        """
+        if resource is not None and not isinstance(resource, ResourceNode):
+            self.audit.record(
+                action=action or f"auth.{permission}.check",
+                resource_type=resource_type or "resource",
+                resource_id=resource_id or "invalid",
+                outcome="denied",
+                actor_id=actor_id,
+                reason="Recurso inválido na fronteira de autorização (fail-closed).",
+            )
+            raise PermissionError(
+                "Recurso inválido na fronteira de autorização; operação recusada (fail-closed)."
+            )
+        revision = self.pdp.current_policy_revision()
+        decision = self.pdp.evaluate(
+            actor_id, permission, resource, token_scopes=token_scopes
+        )
+        if not decision.allowed:
+            self.audit.record(
+                action=action or f"auth.{permission}.check",
+                resource_type=resource_type or "unknown",
+                resource_id=resource_id or "unknown",
+                outcome="denied",
+                actor_id=actor_id,
+                reason=reason or decision.reason or f"Permissão '{permission}' negada.",
+            )
+            raise PermissionError(
+                reason or decision.reason or f"Operador não possui permissão '{permission}'."
+            )
+        return revision
+
     def bootstrap_superadmin(
         self,
         *,
@@ -558,47 +610,142 @@ class AuthService:
                         "Token de inicialização (BOOTSTRAP_TOKEN) inválido ou ausente."
                     )
 
-            # Transição concorrente atômica no SurrealDB antes de criar o superadmin
+            # Valida entrada e política de senha ANTES de reivindicar o bootstrap.
+            norm_username = username.strip().lower()
+            if not norm_username or len(norm_username) < 3:
+                raise ValueError("Nome de usuário deve ter ao menos 3 caracteres.")
+            if self._find_user_by_username(norm_username) is not None:
+                raise ValueError("Nome de usuário já está em uso.")
+            self.passwords.validate_policy(
+                password,
+                username=norm_username,
+                extra_forbidden=[full_name, email or ""],
+            )
+
             if self._backend is not None:
                 from open_notebook.database.state_store import (
+                    SurrealTransactionError,
+                    _prepare_payload,
                     to_record_id,
-                    validate_single_record,
                 )
 
                 rid = to_record_id("bootstrap_state", "singleton")
-                existing = self._backend.get_by_id("bootstrap_state:singleton", table="bootstrap_state")
-                if not existing:
-                    try:
-                        self._backend.query_with_retry(
-                            """
-                            UPSERT $rid SET
-                                initialized = initialized ?? false,
-                                failed_attempts = failed_attempts ?? 0,
-                                updated_at = updated_at ?? $now
-                            RETURN AFTER;
-                            """,
-                            {"rid": rid, "now": now},
-                            retry_already_exists=True,
-                            idempotent=True,
-                        )
-                    except Exception:
-                        pass
-                claimed = self._backend.query_with_retry(
-                    """
-                    UPDATE $rid SET initialized = true, token_hash = NONE, completed_at = $now, updated_at = $now
-                    WHERE initialized = false
-                    RETURN AFTER;
-                    """,
-                    {"rid": rid, "now": now},
+                existing = self._backend.get_by_id(
+                    "bootstrap_state:singleton", table="bootstrap_state"
                 )
-                if validate_single_record(
-                    claimed,
-                    expected_id="bootstrap_state:singleton",
-                    required_fields={"initialized": True},
-                ) is None:
-                    raise BootstrapUnavailableError(
-                        "Inicialização já reivindicada concorrentemente."
+                if not existing:
+                    self._backend.query_with_retry(
+                        """
+                        UPSERT $rid SET
+                            initialized = initialized ?? false,
+                            failed_attempts = failed_attempts ?? 0,
+                            updated_at = updated_at ?? $now
+                        RETURN AFTER;
+                        """,
+                        {"rid": rid, "now": now},
+                        retry_already_exists=True,
+                        idempotent=True,
                     )
+
+                user = User(
+                    username=norm_username,
+                    full_name=full_name.strip(),
+                    email=email.strip().lower() if email else None,
+                    is_emergency_admin=True,
+                    password_changed_at=now,
+                )
+                cred = UserCredential(
+                    user_id=user.id,
+                    password_hash=self.passwords.hash_password(password),
+                )
+                ident = UserIdentity(
+                    user_id=user.id,
+                    provider=AuthProviderType.LOCAL,
+                    subject=norm_username,
+                    email_at_link=user.email,
+                    verified=True,
+                )
+                assignment = RoleAssignment(
+                    subject_type="user",
+                    subject_id=user.id,
+                    role_id="role:superadmin",
+                    scope_type=ScopeType.SYSTEM,
+                    scope_id="system",
+                    granted_by="bootstrap",
+                )
+                # Bootstrap atômico (FINAL-01 / F01-02): claim de uso único, usuário,
+                # credencial, identidade, papel de superadmin e bump de política/epoch
+                # na MESMA transação. Falha em qualquer passo reverte tudo (sem lockout).
+                stmts: List[str] = ["BEGIN TRANSACTION;"]
+                params: Dict[str, Any] = {
+                    "boot_rid": rid,
+                    "now": now,
+                    "user_id_text": user.id,
+                    "user_rid": to_record_id("user", user.id),
+                    "user_data": _prepare_payload("user", user.model_dump(mode="python")),
+                    "cred_rid": to_record_id("user_credential", cred.id),
+                    "cred_data": _prepare_payload(
+                        "user_credential", cred.model_dump(mode="python")
+                    ),
+                    "ident_rid": to_record_id("user_identity", ident.id),
+                    "ident_data": _prepare_payload(
+                        "user_identity", ident.model_dump(mode="python")
+                    ),
+                    "assign_rid": to_record_id("role_assignment", assignment.id),
+                    "assign_data": _prepare_payload(
+                        "role_assignment", assignment.model_dump(mode="python")
+                    ),
+                }
+                stmts.append(
+                    "LET $claimed = (UPDATE $boot_rid SET initialized = true, token_hash = NONE, "
+                    "failed_attempts = 0, locked_until = NONE, completed_by = $user_id_text, "
+                    "completed_at = $now, updated_at = $now WHERE initialized = false RETURN AFTER);"
+                )
+                stmts.append(
+                    'IF array::len($claimed) != 1 { THROW "BOOTSTRAP_ALREADY_CLAIMED"; };'
+                )
+                self.pdp._append_policy_guard(stmts, params, None)
+                stmts.append("UPSERT $user_rid CONTENT $user_data;")
+                stmts.append("UPSERT $cred_rid CONTENT $cred_data;")
+                stmts.append("UPSERT $ident_rid CONTENT $ident_data;")
+                stmts.append("UPSERT $assign_rid CONTENT $assign_data;")
+                stmts.append("UPDATE $user_rid SET permission_epoch += 1;")
+                stmts.extend(["COMMIT TRANSACTION;", 'RETURN {status: "ok"};'])
+                try:
+                    self.pdp._execute_policy_transaction("\n".join(stmts), params)
+                except MaintenanceModeError as exc:
+                    raise BootstrapUnavailableError(
+                        "Sistema em manutenção ou estado de política inválido; bootstrap bloqueado."
+                    ) from exc
+                except SurrealTransactionError as exc:
+                    if (
+                        exc.has_marker("BOOTSTRAP_ALREADY_CLAIMED")
+                        or exc.has_marker("read or write conflict")
+                        or exc.has_marker("can be retried")
+                    ):
+                        raise BootstrapUnavailableError(
+                            "Inicialização já reivindicada concorrentemente."
+                        ) from exc
+                    raise
+                self.bootstrap_rate_limiter.record_success("__bootstrap__", source_ip)
+                self.audit.record(
+                    action="users.create",
+                    resource_type="user",
+                    resource_id=user.id,
+                    outcome="success",
+                    actor_id=None,
+                    details={"username": user.username},
+                )
+                self.audit.record(
+                    action="auth.bootstrap_superadmin",
+                    resource_type="user",
+                    resource_id=user.id,
+                    outcome="success",
+                    actor_id=user.id,
+                    actor_username=user.username,
+                    source_ip=source_ip,
+                )
+                return user
 
             try:
                 user = self.create_user(
@@ -1216,9 +1363,15 @@ class AuthService:
                     if attempt == 0 and expected_policy_revision is not None
                     else self.pdp.current_policy_revision()
                 )
-                if required_permission and not self.pdp.evaluate(
-                    actor_id, required_permission
-                ).allowed:
+                if required_permission and not self.pdp.is_superadmin(actor_id):
+                    revision = self._authorize_with_revision(
+                        actor_id,
+                        required_permission,
+                        reason=f"Operador não possui permissão '{required_permission}' para alterar status.",
+                        action="users.status.change",
+                        resource_type="user",
+                        resource_id=uid_full,
+                    )
                     reason = (
                         f"Operador não possui permissão '{required_permission}' para alterar status."
                     )
@@ -1307,12 +1460,20 @@ class AuthService:
                 )
             user = applied_user
         else:
-            if required_permission and not self.pdp.evaluate(
-                actor_id, required_permission
-            ).allowed:
-                raise PermissionError(
-                    f"Operador não possui permissão '{required_permission}' para alterar status."
+            if required_permission and not self.pdp.is_superadmin(actor_id):
+                self._authorize_with_revision(
+                    actor_id,
+                    required_permission,
+                    reason=f"Operador não possui permissão '{required_permission}' para alterar status.",
+                    action="users.status.change",
+                    resource_type="user",
+                    resource_id=uid_full,
                 )
+            revision = (
+                int(expected_policy_revision)
+                if expected_policy_revision is not None
+                else self.pdp.current_policy_revision()
+            )
             user = self.users.get(uid_full)
             if not user:
                 raise KeyError("Usuário não encontrado.")
@@ -1395,7 +1556,60 @@ class AuthService:
             extra_forbidden=[user.full_name, user.email or ""],
         )
         now_pw = datetime.now(timezone.utc)
-        cred.password_hash = self.passwords.hash_password(new_password)
+        new_hash = self.passwords.hash_password(new_password)
+        if self._backend is not None:
+            from open_notebook.database.state_store import (
+                SurrealTransactionError,
+                to_record_id,
+            )
+
+            uid = to_record_id("user", user_id)
+            cred_rid = to_record_id("user_credential", cred.id)
+            tx_sql = """
+BEGIN TRANSACTION;
+LET $cred_updated = (UPDATE $cred_rid SET password_hash = $new_hash, updated_at = $now
+  WHERE user_id = $uid RETURN AFTER);
+IF array::len($cred_updated) != 1 { THROW "CREDENTIAL_NOT_FOUND"; };
+LET $user_updated = (UPDATE $uid SET password_changed_at = $now RETURN AFTER);
+IF array::len($user_updated) != 1 { THROW "USER_NOT_FOUND"; };
+LET $revoked_rows = (UPDATE user_session SET revoked = true, revoked_reason = 'password_changed'
+  WHERE user_id = $uid AND revoked = false RETURN BEFORE);
+COMMIT TRANSACTION;
+RETURN {revoked_sessions: array::len($revoked_rows)};
+"""
+            try:
+                result = self._backend.run_transaction(
+                    tx_sql,
+                    {"uid": uid, "cred_rid": cred_rid, "new_hash": new_hash, "now": now_pw},
+                )
+            except SurrealTransactionError as exc:
+                if exc.has_marker("USER_NOT_FOUND") or exc.has_marker("CREDENTIAL_NOT_FOUND"):
+                    raise KeyError("Usuário ou credencial não encontrada.") from exc
+                raise
+            payload = result[0] if result and isinstance(result[0], dict) else {}
+            revoked_sessions = payload.get("revoked_sessions")
+            revoked_count = (
+                int(revoked_sessions) if isinstance(revoked_sessions, int) else 0
+            )
+            self.audit.record(
+                action="users.password.change",
+                resource_type="user",
+                resource_id=user_id,
+                outcome="success",
+                actor_id=actor_id,
+                details={"admin_override": admin_override},
+            )
+            self.audit.record(
+                action="auth.sessions.revoke_all",
+                resource_type="user",
+                resource_id=user_id,
+                outcome="success",
+                actor_id=actor_id,
+                details={"revoked_count": revoked_count, "reason": "password_changed"},
+            )
+            return
+
+        cred.password_hash = new_hash
         cred.updated_at = now_pw
         self.credentials_by_user[user_id] = cred
         self.users.patch(user_id, {"password_changed_at": now_pw})
@@ -1541,6 +1755,7 @@ class AuthService:
     ) -> None:
         t_hash = hash_token(raw_token, pepper=self.session_pepper)
         now = datetime.now(timezone.utc)
+        captured_revision: Optional[int] = None
 
         with self._recovery_consume_lock:
             rec = self.recovery_tokens_by_hash.get(t_hash)
@@ -1572,10 +1787,21 @@ class AuthService:
             if rec.created_by and rec.created_by != rec.user_id:
                 creator = self.users.get(rec.created_by)
                 creator_active = bool(creator and creator.status == UserStatus.ACTIVE)
-                creator_has_reset = bool(
-                    creator_active
-                    and self.pdp.evaluate(rec.created_by, PermissionCatalog.USERS_RESET_PASSWORD).allowed
-                )
+                creator_has_reset = False
+                if creator_active:
+                    try:
+                        captured_revision = self._authorize_with_revision(
+                            rec.created_by,
+                            PermissionCatalog.USERS_RESET_PASSWORD,
+                            reason="Emissor não possui mais permissão efetiva USERS_RESET_PASSWORD.",
+                            action="auth.recovery_token.consume",
+                            resource_type="user",
+                            resource_id=rec.user_id,
+                        )
+                        creator_has_reset = True
+                    except PermissionError:
+                        creator_has_reset = False
+                        captured_revision = None
                 if not creator_active:
                     still_allowed, deny_reason = False, "Emissor do token inativo"
                 elif not creator_has_reset:
@@ -1609,27 +1835,127 @@ class AuthService:
                 extra_forbidden=[user.full_name, user.email or ""],
             )
 
-            # Consumo atômico único
+            # Consumo atômico único vinculado à policy revision capturada na autorização.
+            # Em persistência, token + senha + revogação de sessões são a MESMA transação:
+            # política alterada, token já usado ou falha de credencial revertem tudo.
             if self._backend is not None:
                 from open_notebook.database.state_store import (
+                    SurrealTransactionError,
                     _normalize_from_surreal,
                     to_record_id,
                 )
 
-                rows = self._backend.query(
-                    "UPDATE $rid SET used = true "
-                    "WHERE token_hash = $th AND used = false AND expires_at > time::now() "
-                    "RETURN AFTER;",
-                    {"rid": to_record_id("recovery_token", rec.id), "th": t_hash},
-                )
-                if not rows or not isinstance(rows[0], dict):
+                cred = self.credentials_by_user.get(rec.user_id)
+                if not cred:
+                    self.audit.record(
+                        action="auth.recovery_token.consume",
+                        resource_type="user",
+                        resource_id=rec.user_id,
+                        outcome="denied",
+                        actor_id=rec.created_by,
+                        reason="Credencial ausente para consumo do token de recuperação.",
+                    )
                     raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
-                updated_rec = RecoveryToken.model_validate(_normalize_from_surreal(rows[0]))
+                revision_guard = (
+                    'IF (($pol[0] ?? -1) != $expected_revision) '
+                    '{ THROW "POLICY_REVISION_CONFLICT"; };'
+                    if captured_revision is not None
+                    else ""
+                )
+                tx_sql = f"""
+BEGIN TRANSACTION;
+LET $pol = (SELECT VALUE version FROM system_state:policy LIMIT 1);
+{revision_guard}
+LET $updated = (UPDATE $rid SET used = true
+  WHERE token_hash = $th AND used = false AND expires_at > time::now()
+  RETURN AFTER);
+IF array::len($updated) != 1 {{ THROW "RECOVERY_TOKEN_INVALID"; }};
+LET $cred_updated = (UPDATE $cred_rid SET password_hash = $new_hash, updated_at = $now
+  WHERE user_id = $uid RETURN AFTER);
+IF array::len($cred_updated) != 1 {{ THROW "RECOVERY_CREDENTIAL_MISSING"; }};
+LET $user_updated = (UPDATE $uid SET password_changed_at = $now RETURN AFTER);
+IF array::len($user_updated) != 1 {{ THROW "RECOVERY_USER_MISSING"; }};
+LET $revoked_rows = (UPDATE user_session SET revoked = true, revoked_reason = 'password_changed'
+  WHERE user_id = $uid AND revoked = false RETURN BEFORE);
+COMMIT TRANSACTION;
+RETURN {{token: $updated[0], revoked_sessions: array::len($revoked_rows)}};
+"""
+                tx_params: Dict[str, Any] = {
+                    "rid": to_record_id("recovery_token", rec.id),
+                    "th": t_hash,
+                    "uid": to_record_id("user", rec.user_id),
+                    "cred_rid": to_record_id("user_credential", cred.id),
+                    "new_hash": self.passwords.hash_password(new_password),
+                    "now": datetime.now(timezone.utc),
+                }
+                if captured_revision is not None:
+                    tx_params["expected_revision"] = int(captured_revision)
+                try:
+                    tx_result = self._backend.run_transaction(tx_sql, tx_params)
+                except SurrealTransactionError as exc:
+                    if exc.has_marker("POLICY_REVISION_CONFLICT"):
+                        self.audit.record(
+                            action="auth.recovery_token.consume",
+                            resource_type="user",
+                            resource_id=rec.user_id,
+                            outcome="denied",
+                            actor_id=rec.created_by,
+                            reason="Política alterada durante o consumo do token de recuperação.",
+                        )
+                    raise AuthenticationFailure(
+                        "Token de recuperação inválido ou expirado."
+                    ) from exc
+                payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+                token_row = payload.get("token")
+                if not isinstance(token_row, dict):
+                    raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
+                updated_rec = RecoveryToken.model_validate(_normalize_from_surreal(token_row))
                 if not updated_rec.used:
                     raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
-            else:
-                rec.used = True
-                self.recovery_tokens_by_hash[t_hash] = rec
+                revoked_sessions = payload.get("revoked_sessions")
+                revoked_count = (
+                    int(revoked_sessions) if isinstance(revoked_sessions, int) else 0
+                )
+                self.audit.record(
+                    action="users.password.change",
+                    resource_type="user",
+                    resource_id=rec.user_id,
+                    outcome="success",
+                    actor_id=rec.user_id,
+                    details={"admin_override": True, "via": "recovery_token"},
+                )
+                self.audit.record(
+                    action="auth.sessions.revoke_all",
+                    resource_type="user",
+                    resource_id=rec.user_id,
+                    outcome="success",
+                    actor_id=rec.user_id,
+                    details={"revoked_count": revoked_count, "reason": "password_changed"},
+                )
+                self.audit.record(
+                    action="auth.recovery_token.consume",
+                    resource_type="user",
+                    resource_id=rec.user_id,
+                    outcome="success",
+                    actor_id=rec.user_id,
+                )
+                return
+
+            if (
+                captured_revision is not None
+                and self.pdp.current_policy_revision() != captured_revision
+            ):
+                self.audit.record(
+                    action="auth.recovery_token.consume",
+                    resource_type="user",
+                    resource_id=rec.user_id,
+                    outcome="denied",
+                    actor_id=rec.created_by,
+                    reason="Política alterada durante o consumo do token de recuperação.",
+                )
+                raise AuthenticationFailure("Token de recuperação inválido ou expirado.")
+            rec.used = True
+            self.recovery_tokens_by_hash[t_hash] = rec
 
         self.change_password(
             user_id=rec.user_id,
@@ -1790,24 +2116,33 @@ class AuthService:
         if not creator_is_super:
             for sc in scopes:
                 if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
-                    if not self.pdp.evaluate(created_by, sc).allowed:
-                        raise PermissionError(
-                            f"Operador não possui permissão delegável '{sc}' no sistema."
-                        )
+                    self._authorize_with_revision(
+                        created_by, sc,
+                        reason=f"Operador não possui permissão delegável '{sc}' no sistema.",
+                        action="service_account.create_token",
+                        resource_type="service_account",
+                        resource_id=f"pending:{name}",
+                    )
             for lid in clean_libs:
                 if library_service is not None:
                     node = library_service.library_node(lid)  # type: ignore[attr-defined]
-                    if not self.pdp.evaluate(created_by, PermissionCatalog.LIBRARIES_READ, node).allowed:
-                        raise PermissionError(
-                            f"Operador não possui autorização sobre a biblioteca '{lid}'."
-                        )
+                    self._authorize_with_revision(
+                        created_by, PermissionCatalog.LIBRARIES_READ, node,
+                        reason=f"Operador não possui autorização sobre a biblioteca '{lid}'.",
+                        action="service_account.create_token",
+                        resource_type="library",
+                        resource_id=lid,
+                    )
                     for sc in scopes:
                         if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                             continue
-                        if not self.pdp.evaluate(created_by, sc, node).allowed:
-                            raise PermissionError(
-                                f"Operador não possui permissão delegável '{sc}' na biblioteca '{lid}'."
-                            )
+                        self._authorize_with_revision(
+                            created_by, sc, node,
+                            reason=f"Operador não possui permissão delegável '{sc}' na biblioteca '{lid}'.",
+                            action="service_account.create_token",
+                            resource_type="library",
+                            resource_id=lid,
+                        )
 
         svc = ServiceAccount(
             name=name,
@@ -1914,37 +2249,55 @@ class AuthService:
         )
         actor_is_super = self.pdp.is_superadmin(actor_id)
         if not actor_is_super:
-            if will_deactivate and not self.pdp.evaluate(actor_id, PermissionCatalog.API_TOKENS_REVOKE).allowed:
-                raise PermissionError(
-                    "Operador não possui permissão 'api_tokens.revoke' para desativar conta de serviço."
+            if will_deactivate:
+                self._authorize_with_revision(
+                    actor_id, PermissionCatalog.API_TOKENS_REVOKE,
+                    reason="Operador não possui permissão 'api_tokens.revoke' para desativar conta de serviço.",
+                    action="service_account.deactivate",
+                    resource_type="service_account",
+                    resource_id=service_account_id,
                 )
-            if (has_config_changes or not will_deactivate) and not self.pdp.evaluate(
-                actor_id, PermissionCatalog.API_TOKENS_CREATE
-            ).allowed:
-                raise PermissionError("Operador não possui permissão para gerenciar contas de serviço.")
+            if (has_config_changes or not will_deactivate):
+                self._authorize_with_revision(
+                    actor_id, PermissionCatalog.API_TOKENS_CREATE,
+                    reason="Operador não possui permissão para gerenciar contas de serviço.",
+                    action="service_account.update",
+                    resource_type="service_account",
+                    resource_id=service_account_id,
+                )
             added_libs = next_libs - set(svc.library_ids)
             check_libs = next_libs if (scopes is not None or added_libs) else set()
             if has_config_changes:
                 for sc in next_scopes:
                     if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
-                        if not self.pdp.evaluate(actor_id, sc).allowed:
-                            raise PermissionError(
-                                f"Operador não possui permissão delegável '{sc}' no sistema."
-                            )
+                        continue
+                    self._authorize_with_revision(
+                        actor_id, sc,
+                        reason=f"Operador não possui permissão delegável '{sc}' no sistema.",
+                        action="service_account.update",
+                        resource_type="service_account",
+                        resource_id=service_account_id,
+                    )
                 for lid in check_libs:
                     if library_service is not None:
                         node = library_service.library_node(lid)  # type: ignore[attr-defined]
-                        if not self.pdp.evaluate(actor_id, PermissionCatalog.LIBRARIES_READ, node).allowed:
-                            raise PermissionError(
-                                f"Operador não possui autorização sobre a biblioteca '{lid}'."
-                            )
+                        self._authorize_with_revision(
+                            actor_id, PermissionCatalog.LIBRARIES_READ, node,
+                            reason=f"Operador não possui autorização sobre a biblioteca '{lid}'.",
+                            action="service_account.update",
+                            resource_type="library",
+                            resource_id=lid,
+                        )
                         for sc in next_scopes:
                             if sc in SERVICE_ACCOUNT_SYSTEM_ALLOWED_SCOPES:
                                 continue
-                            if not self.pdp.evaluate(actor_id, sc, node).allowed:
-                                raise PermissionError(
-                                    f"Operador não pode delegar '{sc}' na biblioteca '{lid}'."
-                                )
+                            self._authorize_with_revision(
+                                actor_id, sc, node,
+                                reason=f"Operador não pode delegar '{sc}' na biblioteca '{lid}'.",
+                                action="service_account.update",
+                                resource_type="library",
+                                resource_id=lid,
+                            )
 
         # 3. Persiste conta e tokens juntos de forma consistente (incluindo revogação quando active=False)
         updated_svc = svc.model_copy(
@@ -2040,10 +2393,14 @@ class AuthService:
         actor_id: str,
         expected_policy_revision: Optional[int] = None,
     ) -> ApiToken:
-        if not self.pdp.is_superadmin(actor_id) and not self.pdp.evaluate(
-            actor_id, PermissionCatalog.API_TOKENS_REVOKE
-        ).allowed:
-            raise PermissionError("Operador não possui permissão para revogar tokens de API.")
+        if not self.pdp.is_superadmin(actor_id):
+            self._authorize_with_revision(
+                actor_id, PermissionCatalog.API_TOKENS_REVOKE,
+                reason="Operador não possui permissão para revogar tokens de API.",
+                action="api_token.revoke",
+                resource_type="api_token",
+                resource_id=token_id,
+            )
         for tok in list(self.api_tokens_by_hash.values()):
             if tok.id == token_id:
                 revoked_tok = tok.model_copy(update={"revoked": True})
@@ -2093,10 +2450,14 @@ class AuthService:
         actor_id: str,
         expected_policy_revision: Optional[int] = None,
     ) -> int:
-        if not self.pdp.is_superadmin(actor_id) and not self.pdp.evaluate(
-            actor_id, PermissionCatalog.API_TOKENS_REVOKE
-        ).allowed:
-            raise PermissionError("Operador não possui permissão para revogar conta de serviço.")
+        if not self.pdp.is_superadmin(actor_id):
+            self._authorize_with_revision(
+                actor_id, PermissionCatalog.API_TOKENS_REVOKE,
+                reason="Operador não possui permissão para revogar conta de serviço.",
+                action="service_account.revoke",
+                resource_type="service_account",
+                resource_id=service_account_id,
+            )
         svc = self.service_accounts.get(service_account_id)
         if not svc:
             raise KeyError("Conta de serviço não encontrada.")

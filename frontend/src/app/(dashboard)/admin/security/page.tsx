@@ -26,6 +26,11 @@ interface SecurityCenterData {
   emergency_kill_switch: boolean
   uploads_blocked: boolean
   maintenance_mode: boolean
+  maintenance_state?: string
+  migration_state?: string
+  operational_ready?: boolean
+  mutations_allowed?: boolean
+  readiness_reason?: string | null
   audit_chain_valid: boolean
   audit_chain_status?: string
   audit_integrity_state?: string
@@ -157,7 +162,10 @@ export default function AdminSecurityCenterPage() {
     }
     setEmergencyExecuting(true)
     try {
-      await apiClient.post('/v1/admin/security-center/emergency', { [field]: next })
+      await apiClient.post('/v1/admin/security-center/emergency', {
+        [field]: next,
+        reason: emergencyReason.trim(),
+      })
       setInfo(`Controle emergencial atualizado (${field}=${next}) com registro em auditoria.`)
       setEmergencyReason('')
       setEmergencyConfirm(false)
@@ -228,7 +236,44 @@ export default function AdminSecurityCenterPage() {
               <div>Cadastro público: <strong>{data.public_registration ? 'Ativo' : 'Desabilitado'}</strong></div>
               <div>Usuários ativos: <strong>{data.active_users_count}</strong></div>
               <div>Sessões ativas: <strong>{data.active_sessions_count}</strong></div>
-              <div>Manutenção: <Badge variant={data.maintenance_mode ? 'destructive' : 'secondary'}>{data.maintenance_mode ? 'Ativa' : 'Desativada'}</Badge></div>
+              <div>
+                Manutenção:{' '}
+                <Badge
+                  variant={
+                    (data.maintenance_state && data.maintenance_state !== 'normal') || data.maintenance_mode
+                      ? 'destructive'
+                      : 'secondary'
+                  }
+                >
+                  {data.maintenance_state === 'draining'
+                    ? 'Drenando'
+                    : data.maintenance_state === 'maintenance'
+                      ? 'Manutenção'
+                      : data.maintenance_state === 'migrating'
+                        ? 'Migrando'
+                        : data.maintenance_state === 'validating'
+                          ? 'Validando'
+                          : data.maintenance_state === 'recovery_required'
+                            ? 'Recuperação necessária'
+                            : data.maintenance_state === 'normal'
+                              ? 'Normal'
+                              : data.maintenance_mode
+                                ? 'Ativa'
+                                : 'Desativada'}
+                </Badge>
+              </div>
+              <div>
+                Prontidão:{' '}
+                <Badge variant={data.operational_ready === true ? 'default' : data.operational_ready === false ? 'destructive' : 'secondary'}>
+                  {data.operational_ready === true ? 'Pronta' : data.operational_ready === false ? 'Não pronta' : 'Indeterminada'}
+                </Badge>
+              </div>
+              {data.migration_state && data.migration_state !== 'idle' && (
+                <div>Migração: <strong>{data.migration_state}</strong></div>
+              )}
+              {data.readiness_reason && data.operational_ready === false && (
+                <div className="text-xs text-muted-foreground">{data.readiness_reason}</div>
+              )}
             </CardContent>
           </Card>
 

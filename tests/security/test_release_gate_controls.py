@@ -251,6 +251,22 @@ def test_rg04_backup_fencing_token_network_drop_and_writes_blocked(
     client = TestClient(app)
     hdr = {"X-Backup-Coord-Token": coord_token}
 
+    # RT prepare: cria sessão autenticada ANTES da janela de quiesce (login é escritor e
+    # fica bloqueado durante o snapshot consistente); o upload durante a janela é bloqueado.
+    admin = rt.auth.bootstrap_superadmin(
+        username="admin_rg04",
+        full_name="Admin RG04",
+        password="FraseSuperSeguraAdminRG04!",
+    )
+    lib = rt.library.create_library(actor_id=admin.id, name="Cofre RG04")
+    user_client = TestClient(app)
+    login_resp = user_client.post(
+        "/api/v1/auth/login",
+        json={"username": "admin_rg04", "password": "FraseSuperSeguraAdminRG04!"},
+    )
+    assert login_resp.status_code == 200
+    csrf_tok = login_resp.json().get("csrf_token") or user_client.cookies.get("bucketows_csrf") or ""
+
     # Aquisição retorna owner_token e fencing_token monotônico
     acq1 = client.post("/api/v1/internal/backup/quiesce?ttl_seconds=60&holder=bkp-rg04-1", headers=hdr)
     assert acq1.status_code == 200
@@ -298,19 +314,6 @@ def test_rg04_backup_fencing_token_network_drop_and_writes_blocked(
     assert good_renew.status_code == 200
 
     # Enquanto backup lock está ativo, uploads via API são bloqueados (RG04-006 #15)
-    admin = rt.auth.bootstrap_superadmin(
-        username="admin_rg04",
-        full_name="Admin RG04",
-        password="FraseSuperSeguraAdminRG04!",
-    )
-    lib = rt.library.create_library(actor_id=admin.id, name="Cofre RG04")
-    user_client = TestClient(app)
-    login_resp = user_client.post(
-        "/api/v1/auth/login",
-        json={"username": "admin_rg04", "password": "FraseSuperSeguraAdminRG04!"},
-    )
-    assert login_resp.status_code == 200
-    csrf_tok = login_resp.json().get("csrf_token") or user_client.cookies.get("bucketows_csrf") or ""
     blocked_upload = user_client.post(
         "/api/v1/documents/upload",
         data={"library_id": lib.id},

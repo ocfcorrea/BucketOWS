@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import json
 import os
 import secrets
@@ -25,6 +27,13 @@ from open_notebook.auth.models import (
 )
 from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
 from open_notebook.auth.service import AuthService
+from open_notebook.availability import (
+    ExecutorDeadlineExceeded,
+    ExecutorSaturatedError,
+    not_ready_payload,
+    readiness_timeout_seconds,
+    run_bounded,
+)
 from open_notebook.backup.service import BackupService
 from open_notebook.chat.service import IsolatedChatService
 from open_notebook.database.maintenance import (
@@ -313,6 +322,8 @@ class BucketOWSRuntime:
             audit=self.audit,
             backend=self.backend,
         )
+        self._readiness_lock = threading.Lock()
+        self._readiness_inflight: Optional[concurrent.futures.Future] = None
         self._flag_lock = threading.RLock()
         self._maintenance_mode: bool = False
         self._uploads_blocked: bool = False
@@ -340,6 +351,8 @@ class BucketOWSRuntime:
         try:
             state = read_system_state(self.backend)
             compat = evaluate_compatibility(state)
+            compat["operation_revision"] = state.get("operation_revision")
+            compat["restore_epoch"] = state.get("restore_epoch")
             self._operational_state = state
             self._operational_compat = compat
             return compat
@@ -394,6 +407,17 @@ class BucketOWSRuntime:
         reason = compat.get("readiness_reason")
         if ready is False and not reason:
             reason = outbox_error or "Dependência de auditoria indisponível."
+        reason_code: Optional[str] = None
+        if not ready:
+            maint = str(compat.get("maintenance_state") or "")
+            if outbox_available is False:
+                reason_code = "outbox_unavailable"
+            elif not compat.get("schema_compatible"):
+                reason_code = "schema_incompatible"
+            elif maint and maint != "normal":
+                reason_code = f"maintenance_{maint}"
+            else:
+                reason_code = "dependency_unavailable"
         return {
             "status": "ready" if ready else "not_ready",
             "ready": ready,
@@ -406,11 +430,80 @@ class BucketOWSRuntime:
             "max_supported_schema": compat.get("max_supported_schema"),
             "maintenance_state": compat.get("maintenance_state"),
             "migration_state": compat.get("migration_state"),
+            "operation_revision": compat.get("operation_revision"),
+            "restore_epoch": compat.get("restore_epoch"),
             "outbox_available": outbox_available,
             "outbox_pending_count": outbox_pending,
             "outbox_error": outbox_error,
+            "reason_code": reason_code,
             "reason": reason,
         }
+
+    async def readiness_status_bounded(
+        self, *, timeout: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """Readiness com executor limitado, deadline real e singleflight.
+
+        Um backend lento/preso não bloqueia o event loop (liveness continua livre),
+        não acumula threads além do pool e não dispara retry storm: chamadas
+        concorrentes compartilham a mesma verificação em andamento.
+        """
+        timeout_s = readiness_timeout_seconds(timeout)
+        with self._readiness_lock:
+            inflight = self._readiness_inflight
+            owner = inflight is None
+            if owner:
+                inflight = concurrent.futures.Future()
+                self._readiness_inflight = inflight
+        assert inflight is not None
+        if not owner:
+            try:
+                return await asyncio.wait_for(
+                    asyncio.shield(asyncio.wrap_future(inflight)), timeout=timeout_s
+                )
+            except asyncio.TimeoutError:
+                return not_ready_payload(
+                    "readiness_timeout",
+                    "Tempo limite aguardando verificação de prontidão em andamento.",
+                )
+            except Exception:
+                return not_ready_payload(
+                    "readiness_error", "Falha ao aguardar verificação de prontidão."
+                )
+        payload: Optional[Dict[str, Any]] = None
+        try:
+            try:
+                payload = await run_bounded(
+                    "readiness", self.readiness_status, timeout=timeout_s
+                )
+            except ExecutorDeadlineExceeded:
+                payload = not_ready_payload(
+                    "readiness_timeout",
+                    "Tempo limite excedido ao verificar prontidão (banco/dependência lenta).",
+                )
+            except ExecutorSaturatedError:
+                payload = not_ready_payload(
+                    "readiness_saturated",
+                    "Capacidade de verificação de prontidão esgotada; tente novamente.",
+                )
+            except Exception:
+                payload = not_ready_payload(
+                    "readiness_error",
+                    "Falha ao verificar prontidão do runtime.",
+                )
+            return payload
+        finally:
+            if payload is None:
+                payload = not_ready_payload(
+                    "readiness_error", "Verificação de prontidão interrompida."
+                )
+            try:
+                inflight.set_result(payload)
+            except Exception:
+                pass
+            with self._readiness_lock:
+                if self._readiness_inflight is inflight:
+                    self._readiness_inflight = None
 
     def _resolve_resource_node(
         self, scope_type: ScopeType, scope_id: str

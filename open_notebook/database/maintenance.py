@@ -1,4 +1,4 @@
-"""Coordenação persistente de manutenção, compatibilidade de schema e downgrade seguro (P0.4).
+"""Coordenação persistente de manutenção, compatibilidade de schema e downgrade seguro (P0.4/P0.5).
 
 Todas as transições críticas usam linhas compartilhadas em ``system_state`` (política,
 manutenção e migração) para que mutações administrativas concorrentes sejam serializadas
@@ -12,14 +12,18 @@ from __future__ import annotations
 import os
 import time
 import uuid
-from datetime import datetime, timezone
-from typing import Any, Dict, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Sequence
 
 from open_notebook.database.async_migrate import (
     MAX_SUPPORTED_SCHEMA_VERSION,
     MIN_SUPPORTED_SCHEMA_VERSION,
 )
-from open_notebook.database.state_store import SurrealBackend, SurrealTransactionError
+from open_notebook.database.state_store import (
+    SurrealBackend,
+    SurrealTransactionError,
+    to_record_id,
+)
 
 
 class MaintenanceError(RuntimeError):
@@ -27,7 +31,7 @@ class MaintenanceError(RuntimeError):
 
 
 class MaintenanceStateConflict(MaintenanceError):
-    """Transição de manutenção conflicts com o estado operacional atual."""
+    """Transição de manutenção conflita com o estado operacional atual."""
 
 
 class DowngradeBlockedError(MaintenanceError):
@@ -91,8 +95,15 @@ def _latest_version(backend: SurrealBackend) -> int:
         return 0
 
 
+def _operation_id() -> str:
+    return f"op:{os.getpid()}:{uuid.uuid4().hex[:12]}"
+
+
 def read_system_state(backend: SurrealBackend) -> Dict[str, Any]:
-    """Lê versão de schema e estado operacional persistido (fail-closed em erro)."""
+    """Lê versão de schema e estado operacional persistido (fail-closed em erro).
+
+    Retorna estado sintetizado; em schema suportado exige presença real das linhas de controle.
+    """
     schema_version = _latest_version(backend)
     state_rows = backend.query("SELECT * FROM system_state;")
     by_key: Dict[str, Dict[str, Any]] = {}
@@ -100,26 +111,91 @@ def read_system_state(backend: SurrealBackend) -> Dict[str, Any]:
         if isinstance(row, dict):
             key = str(row.get("key") or str(row.get("id") or "").split(":", 1)[-1])
             by_key[key] = row
-    maintenance = by_key.get("maintenance") or {
-        "key": "maintenance",
-        "state": "normal" if schema_version < MIN_SUPPORTED_SCHEMA_VERSION else "unknown",
-        "schema_version": schema_version,
-    }
-    migration = by_key.get("migration") or {
-        "key": "migration",
-        "state": "idle",
-        "schema_version": schema_version,
-    }
-    policy = by_key.get("policy") or {"key": "policy", "version": 0}
+
+    # Fail-closed: em schema suportado, exige linhas reais de controle.
+    if schema_version >= MIN_SUPPORTED_SCHEMA_VERSION:
+        maintenance = by_key.get("maintenance")
+        migration = by_key.get("migration")
+        policy = by_key.get("policy")
+        runtime = by_key.get("runtime")
+
+        if not maintenance or not migration or not policy:
+            raise SchemaIncompatibilityError(
+                "Estado operacional persistido ausente ou incompleto em system_state."
+            )
+        if schema_version >= 39 and not runtime:
+            raise SchemaIncompatibilityError(
+                "Estado de autoridade operacional (system_state:runtime) ausente no schema 39."
+            )
+        if runtime is None:
+            runtime = {"key": "runtime", "operation_revision": 0, "restore_epoch": 1}
+
+        maint_state = str(maintenance.get("state") or "unknown")
+        mig_state = str(migration.get("state") or "unknown")
+        policy_rev = int(policy.get("version") or 0)
+
+        # Estados desconhecidos/corrompidos são fail-closed
+        valid_maint_states = {"normal", "draining", "maintenance", "migrating", "recovery_required", "validating"}
+        valid_mig_states = {"idle", "migrating", "validating", "completed", "recovery_required"}
+
+        if maint_state not in valid_maint_states:
+            raise SchemaIncompatibilityError(
+                f"Estado de manutenção inválido: {maint_state}"
+            )
+        if mig_state not in valid_mig_states:
+            raise SchemaIncompatibilityError(
+                f"Estado de migração inválido: {mig_state}"
+            )
+        try:
+            operation_revision = int(runtime.get("operation_revision") or 0)
+            restore_epoch = int(runtime.get("restore_epoch") or 1)
+        except (TypeError, ValueError) as exc:
+            raise SchemaIncompatibilityError(
+                "Estado de autoridade operacional inválido em system_state:runtime."
+            ) from exc
+    else:
+        # Schema não suportado ou novo banco
+        maintenance = by_key.get("maintenance") or {
+            "key": "maintenance",
+            "state": "normal" if schema_version < MIN_SUPPORTED_SCHEMA_VERSION else "unknown",
+            "schema_version": schema_version,
+        }
+        migration = by_key.get("migration") or {
+            "key": "migration",
+            "state": "idle",
+            "schema_version": schema_version,
+        }
+        policy = by_key.get("policy") or {"key": "policy", "version": 0}
+        runtime = by_key.get("runtime") or {
+            "key": "runtime",
+            "operation_revision": 0,
+            "restore_epoch": 1,
+        }
+        maint_state = str(maintenance.get("state") or "unknown")
+        mig_state = str(migration.get("state") or "idle")
+        policy_rev = int(policy.get("version") or 0)
+        operation_revision = int(runtime.get("operation_revision") or 0)
+        restore_epoch = int(runtime.get("restore_epoch") or 1)
+
+    details = maintenance.get("details") if isinstance(maintenance, dict) else None
+    details_dict = details if isinstance(details, dict) else {}
     return {
         "schema_version": schema_version,
         "min_supported_schema": MIN_SUPPORTED_SCHEMA_VERSION,
         "max_supported_schema": MAX_SUPPORTED_SCHEMA_VERSION,
-        "maintenance": maintenance,
-        "migration": migration,
-        "policy_revision": int(policy.get("version") or 0),
-        "maintenance_state": str(maintenance.get("state") or "unknown"),
-        "migration_state": str(migration.get("state") or "idle"),
+        "maintenance": maintenance if 'maintenance' in locals() else by_key.get("maintenance"),
+        "migration": migration if 'migration' in locals() else by_key.get("migration"),
+        "runtime": runtime,
+        "policy_revision": policy_rev,
+        "maintenance_state": maint_state,
+        "migration_state": mig_state,
+        "operation_revision": operation_revision,
+        "restore_epoch": restore_epoch,
+        "operation_id": details_dict.get("operation_id"),
+        "operation_type": details_dict.get("operation_type"),
+        "drain_deadline_at": details_dict.get("drain_deadline_at"),
+        "previous_maintenance_state": details_dict.get("previous_maintenance_state"),
+        "fencing_token": maintenance.get("version") if 'maintenance' in locals() and maintenance else None,
     }
 
 
@@ -150,7 +226,7 @@ def evaluate_compatibility(
     mutations_allowed = (
         compatible
         and maint_state == "normal"
-        and mig_state not in ("migrating", "recovery_required")
+        and mig_state not in ("migrating", "recovery_required", "validating")
     )
     read_available = compatible and maint_state != "recovery_required"
     if not compatible:
@@ -159,8 +235,8 @@ def evaluate_compatibility(
         readiness_reason = "Recuperação de migration/manutenção necessária (recovery_required)."
     elif maint_state == "draining":
         readiness_reason = "Drenagem de operações em andamento (draining)."
-    elif maint_state in ("maintenance", "migrating") or mig_state == "migrating":
-        readiness_reason = "Sistema em manutenção/migração; mutações bloqueadas."
+    elif maint_state in ("maintenance", "migrating", "validating") or mig_state in ("migrating", "validating"):
+        readiness_reason = "Sistema em manutenção/migração/validando; mutações bloqueadas."
     else:
         readiness_reason = None
     return {
@@ -185,32 +261,51 @@ def assert_schema_compatible_for_startup(
     compat = evaluate_compatibility(state)
     if not compat["schema_compatible"]:
         raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
-    # Em produção, schema 38 exige tabela de controle e estado conhecido; em ambiente de teste
-    # também falhamos fechado se o estado persistido estiver ausente/desconhecido.
-    if state.get("schema_version", 0) >= MIN_SUPPORTED_SCHEMA_VERSION:
-        if state.get("maintenance_state") not in (
-            "normal",
-            "draining",
-            "maintenance",
-            "migrating",
-            "recovery_required",
-        ):
-            raise SchemaIncompatibilityError(
-                "Estado operacional persistido ausente ou inválido em system_state:maintenance."
-            )
     return {"state": state, "compatibility": compat}
 
 
-def _enter_transition(backend: SurrealBackend, target_state: str, reason: str) -> Dict[str, Any]:
-    sql = """
+def _enter_transition_with_fence(
+    backend: SurrealBackend,
+    target_state: str,
+    reason: str,
+    expected_state: str,
+    expected_fence: int,
+    operation_id: str,
+    operation_type: str,
+    *,
+    drain_deadline_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Transição de estado com CAS por estado/fence esperados e identidade da operação.
+
+    Incrementa ``system_state:runtime.operation_revision`` na MESMA transação para que
+    claims/publicações/transições concorrentes disputem a mesma autoridade persistente.
+    """
+    deadline_field = (
+        f", drain_deadline_at: '{drain_deadline_at}'" if drain_deadline_at else ""
+    )
+    sql = f"""
 BEGIN TRANSACTION;
-LET $m = (SELECT state FROM system_state:maintenance);
+LET $m = (SELECT state, version FROM system_state:maintenance);
 LET $current_state = ($m[0].state ?? 'unknown');
-IF $current_state == 'recovery_required' { THROW "MAINTENANCE_RECOVERY_REQUIRED"; };
-UPSERT system_state:maintenance SET key = 'maintenance', state = $target_state, details = { reason: $reason }, updated_at = time::now(), version = (version ?? 0) + 1;
+LET $current_fence = ($m[0].version ?? 0);
+IF $current_state != '{expected_state}' {{ THROW "MAINTENANCE_STATE_CONFLICT"; }};
+IF $current_fence != {expected_fence} {{ THROW "FENCE_CONFLICT"; }};
+LET $op_id = '{operation_id}';
+LET $op_type = '{operation_type}';
+UPSERT system_state:maintenance SET
+    key = 'maintenance',
+    state = '{target_state}',
+    details = {{ reason: $reason, operation_id: $op_id, operation_type: $op_type, previous_maintenance_state: $current_state{deadline_field} }},
+    updated_at = time::now(),
+    version = $current_fence + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_state:runtime SET key = 'runtime', state = 'normal',
+    operation_revision = (operation_revision ?? 0) + 1,
+    restore_epoch = (restore_epoch ?? 1),
+    version = (version ?? 0) + 1,
+    updated_at = time::now();
 COMMIT TRANSACTION;
-RETURN { state: $target_state };
+RETURN {{ state: $target_state, fence: $current_fence + 1 }};
 """
     try:
         _run_tx_with_conflict_retry(
@@ -219,22 +314,59 @@ RETURN { state: $target_state };
             {"target_state": target_state, "reason": reason},
         )
     except SurrealTransactionError as exc:
-        if exc.has_marker("MAINTENANCE_RECOVERY_REQUIRED"):
+        if exc.has_marker("MAINTENANCE_STATE_CONFLICT"):
             raise MaintenanceStateConflict(
-                "Sistema está em recovery_required; execute roll-forward/recovery antes de nova transição."
+                f"Estado de manutenção incompatível: esperado '{expected_state}', encontrado conflito."
+            ) from exc
+        if exc.has_marker("FENCE_CONFLICT"):
+            raise MaintenanceStateConflict(
+                f"Fence obsoleto: esperado {expected_fence}, operação concorrente modificou o estado."
             ) from exc
         raise
     return read_system_state(backend)
 
 
+def _backup_quiesce_active(backend: SurrealBackend) -> bool:
+    try:
+        row = backend.get_by_id("backup_lock:singleton", table="backup_lock")
+    except Exception:
+        return True
+    if not row:
+        return False
+    state = str(row.get("lock_state") or "released")
+    if state not in ("active", "pending"):
+        return False
+    raw_until = row.get("expires_at")
+    if not raw_until:
+        return False
+    try:
+        until = (
+            datetime.fromisoformat(str(raw_until).replace("Z", "+00:00"))
+            if not isinstance(raw_until, datetime)
+            else raw_until
+        )
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        return until > datetime.now(timezone.utc)
+    except Exception:
+        return True
+
+
+def _drain_deadline_iso(timeout_seconds: float) -> str:
+    return (
+        datetime.now(timezone.utc) + timedelta(seconds=max(0.0, float(timeout_seconds)))
+    ).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+
+
 def _mark_recovery(backend: SurrealBackend, reason: str) -> None:
-    sql = """
+    sql = f"""
 BEGIN TRANSACTION;
-UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', schema_version = $schema_version, details = { reason: $reason }, updated_at = time::now(), last_error = $reason, version = (version ?? 0) + 1;
-UPSERT system_state:maintenance SET key = 'maintenance', state = 'recovery_required', schema_version = $schema_version, details = { reason: $reason }, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', schema_version = $schema_version, details = {{ reason: $reason }}, updated_at = time::now(), last_error = $reason, version = (version ?? 0) + 1;
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'recovery_required', schema_version = $schema_version, details = {{ reason: $reason }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_state:runtime SET key = 'runtime', operation_revision = (operation_revision ?? 0) + 1, restore_epoch = (restore_epoch ?? 1), version = (version ?? 0) + 1, updated_at = time::now();
 COMMIT TRANSACTION;
-RETURN { status: 'recovery_required' };
+RETURN {{ status: 'recovery_required' }};
 """
     try:
         version = _latest_version(backend)
@@ -242,12 +374,15 @@ RETURN { status: 'recovery_required' };
             backend, sql, {"schema_version": version, "reason": reason[:500]}
         )
     except Exception:
-        # Se a transação principal falhou porque a própria tabela foi removida/rollback,
-        # preserva a exceção original para o chamador.
         pass
 
 
-def enter_maintenance(backend: SurrealBackend, *, reason: str = "maintenance") -> Dict[str, Any]:
+def enter_maintenance(
+    backend: SurrealBackend,
+    *,
+    reason: str = "maintenance",
+    timeout_seconds: float = 60.0,
+) -> Dict[str, Any]:
     """Bloqueia novas mutações (draining) incrementando a revisão de política atomicamente."""
     state = read_system_state(backend)
     compat = evaluate_compatibility(state)
@@ -255,11 +390,69 @@ def enter_maintenance(backend: SurrealBackend, *, reason: str = "maintenance") -
         raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
     if state["maintenance_state"] in ("draining", "maintenance"):
         return state
-    if state["maintenance_state"] in ("migrating", "recovery_required"):
+    if state["maintenance_state"] in ("migrating", "recovery_required", "validating"):
         raise MaintenanceStateConflict(
             f"Estado operacional atual não permite entrar em manutenção: {state['maintenance_state']}."
         )
-    return _enter_transition(backend, "draining", reason)
+    if _backup_quiesce_active(backend):
+        raise MaintenanceStateConflict(
+            "Backup/quiesce ativo: operação de manutenção concorrente bloqueada."
+        )
+    expected_fence = int(state.get("fencing_token") or 0)
+    operation_id = _operation_id()
+    deadline_iso = _drain_deadline_iso(timeout_seconds)
+    return _enter_transition_with_fence(
+        backend,
+        "draining",
+        reason,
+        "normal",
+        expected_fence,
+        operation_id,
+        "maintenance_enter",
+        drain_deadline_at=deadline_iso,
+    )
+
+
+def _running_jobs_count(backend: SurrealBackend) -> int:
+    rows = backend.query(
+        "SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;"
+    )
+    if rows and isinstance(rows[0], dict):
+        return int(rows[0].get("total") or 0)
+    return 0
+
+
+def _interrupt_jobs_past_drain_deadline(backend: SurrealBackend) -> int:
+    """Interrompe jobs que ultrapassaram o deadline de draining sem publicar resultados.
+
+    Jobs ainda dentro de max_attempts voltam a ``pending`` com ``pause_reason`` explícito
+    (não são reivindicáveis durante manutenção); os que esgotaram tentativas vão a ``error``.
+    Claims/worker/lease são limpos para que o worker antigo não confirme publicação.
+    """
+    now = datetime.now(timezone.utc)
+    sql = """
+BEGIN TRANSACTION;
+LET $rt = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
+LET $updated = (UPDATE processing_job SET
+    status = IF attempts < max_attempts THEN 'pending' ELSE 'error' END,
+    error_message = 'drain_deadline_exceeded',
+    pause_reason = 'drain_deadline_exceeded',
+    worker_id = NONE,
+    claim_token = NONE,
+    lease_until = NONE,
+    updated_at = $now
+  WHERE status = 'running'
+  RETURN AFTER);
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN {interrupted: array::len($updated)};
+"""
+    result = _run_tx_with_conflict_retry(backend, sql, {"now": now})
+    payload = result[0] if result and isinstance(result[0], dict) else {}
+    try:
+        return int(payload.get("interrupted") or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def enter_full_maintenance(
@@ -268,10 +461,35 @@ def enter_full_maintenance(
     reason: str = "maintenance",
     timeout_seconds: float = 60.0,
 ) -> Dict[str, Any]:
-    """Transita normal -> draining -> maintenance drenando a outbox de forma verificável."""
-    enter_maintenance(backend, reason=reason)
-    drain_outbox_for_maintenance(backend, timeout_seconds=timeout_seconds)
-    return _enter_transition(backend, "maintenance", reason)
+    """Transita normal -> draining -> maintenance com finish-current limitado por deadline.
+
+    Jobs já admitidos podem concluir dentro do deadline; após expirá-lo são interrompidos
+    de forma segura (claim limpo, status pending/error, sem publicação) e a outbox é drenada
+    de forma verificável antes da barreira final de manutenção.
+    """
+    started = time.monotonic()
+    deadline_monotonic = started + max(0.0, float(timeout_seconds))
+    enter_maintenance(backend, reason=reason, timeout_seconds=timeout_seconds)
+    while True:
+        running = _running_jobs_count(backend)
+        if running == 0:
+            break
+        if time.monotonic() >= deadline_monotonic:
+            _interrupt_jobs_past_drain_deadline(backend)
+            if _running_jobs_count(backend) != 0:
+                raise DowngradeBlockedError(
+                    "Draining não comprovado: jobs em execução persistem após o deadline."
+                )
+            break
+        time.sleep(0.05)
+    remaining_timeout = max(1.0, deadline_monotonic - time.monotonic())
+    drain_outbox_for_maintenance(backend, timeout_seconds=remaining_timeout)
+    state = read_system_state(backend)
+    expected_fence = int(state.get("fencing_token") or 0)
+    operation_id = _operation_id()
+    return _enter_transition_with_fence(
+        backend, "maintenance", reason, "draining", expected_fence, operation_id, "maintenance_enter_full"
+    )
 
 
 def leave_maintenance(backend: SurrealBackend, *, reason: str = "normal") -> Dict[str, Any]:
@@ -281,16 +499,233 @@ def leave_maintenance(backend: SurrealBackend, *, reason: str = "normal") -> Dic
         raise MaintenanceStateConflict(
             "Estado recovery_required exige roll-forward/recovery antes de sair da manutenção."
         )
-    if state["maintenance_state"] == "migrating":
+    if state["maintenance_state"] in ("migrating", "validating"):
         raise MaintenanceStateConflict(
-            "Sistema em migração; conclua a migração/roll-forward antes de sair da manutenção."
+            "Sistema em migração/validando; conclua a migração/roll-forward antes de sair da manutenção."
         )
     compat = evaluate_compatibility(state)
     if not compat["schema_compatible"]:
         raise SchemaIncompatibilityError(compat["readiness_reason"] or "Schema incompatível.")
     if state["maintenance_state"] == "normal":
         return state
-    return _enter_transition(backend, "normal", reason)
+    expected_fence = int(state.get("fencing_token") or 0)
+    operation_id = _operation_id()
+    return _enter_transition_with_fence(
+        backend, "normal", reason, state["maintenance_state"], expected_fence, operation_id, "maintenance_leave"
+    )
+
+
+def list_restored_intent_candidates(backend: SurrealBackend) -> Dict[str, Any]:
+    """Lista jobs/outbox de epoch anterior que podem ser reconciliados explicitamente.
+
+    Não altera nenhuma linha. Requer schema 39+ com autoridade runtime.
+    """
+    state = read_system_state(backend)
+    if int(state["schema_version"]) < 39:
+        raise MaintenanceStateConflict(
+            "Reconciliação de intenções restauradas exige schema 39 ou superior."
+        )
+    epoch = int(state.get("restore_epoch") or 1)
+    jobs = backend.query(
+        """
+        SELECT id, status, attempts, max_attempts, restore_epoch, operation_revision,
+               pause_reason, document_id, job_type, created_at
+        FROM processing_job
+        WHERE (restore_epoch ?? 1) < $epoch
+          AND (status = 'pending' OR (status = 'error' AND attempts < max_attempts))
+        ORDER BY created_at ASC LIMIT 500;
+        """,
+        {"epoch": epoch},
+    )
+    outbox = backend.query(
+        """
+        SELECT id, correlation_id, action, resource_type, outcome, attempts,
+               restore_epoch, operation_revision, last_error, created_at
+        FROM audit_outbox
+        WHERE processed_at = NONE AND (restore_epoch ?? 1) < $epoch
+        ORDER BY created_at ASC LIMIT 500;
+        """,
+        {"epoch": epoch},
+    )
+    return {
+        "dry_run": True,
+        "current_restore_epoch": epoch,
+        "operation_revision": int(state.get("operation_revision") or 0),
+        "maintenance_state": state["maintenance_state"],
+        "eligible_job_count": len(jobs or []),
+        "eligible_outbox_count": len(outbox or []),
+        "jobs": jobs or [],
+        "outbox": outbox or [],
+    }
+
+
+def reconcile_restored_intents(
+    backend: SurrealBackend,
+    *,
+    job_ids: Sequence[str] = (),
+    outbox_ids: Sequence[str] = (),
+    reason: str = "reconcile_restored_intents",
+    actor_id: str = "system:maintenance",
+) -> Dict[str, Any]:
+    """Reconciliação explícita e controlada de intenções de epoch histórico.
+
+    Após restore, jobs/outbox antigos ficam preservados e bloqueados por epoch. Esta
+    operação (requerida apenas após validação humana e estado ``normal``) re-fenceia
+    **somente os IDs informados** para o ``restore_epoch`` atual e uma nova
+    ``operation_revision`` runtime, registra auditoria na outbox e nunca é automática.
+    Jobs ``pending`` ou ``error`` com tentativas restantes retornam a ``pending``;
+    linhas de outbox pendentes voltam a ser elegíveis à publicação normal.
+    """
+    from open_notebook.security.audit import AuditLogger
+
+    state = read_system_state(backend)
+    if int(state["schema_version"]) < 39:
+        raise MaintenanceStateConflict(
+            "Reconciliação de intenções restauradas exige schema 39 ou superior."
+        )
+    normalized_jobs = list(dict.fromkeys(str(j) for j in job_ids if str(j).strip()))
+    normalized_outbox = list(dict.fromkeys(str(o) for o in outbox_ids if str(o).strip()))
+    if not normalized_jobs and not normalized_outbox:
+        return list_restored_intent_candidates(backend)
+    clean_reason = str(reason or "reconcile_restored_intents")[:300]
+    if state["maintenance_state"] != "normal":
+        raise MaintenanceStateConflict(
+            "Reconciliação explícita exige maintenance_state=normal após validação/leave; "
+            f"estado atual: {state['maintenance_state']}."
+        )
+    if _backup_quiesce_active(backend):
+        raise MaintenanceStateConflict(
+            "Backup/quiesce ativo: reconciliação explícita bloqueada durante janela de backup."
+        )
+    epoch = int(state.get("restore_epoch") or 1)
+    current_revision = int(state.get("operation_revision") or 0)
+    new_revision = current_revision + 1
+
+    job_rids = [to_record_id("processing_job", jid) for jid in normalized_jobs]
+    outbox_rids = [to_record_id("audit_outbox", oid) for oid in normalized_outbox]
+    now = datetime.now(timezone.utc)
+    audit_outbox_id = f"reconcile-restored-{uuid.uuid4().hex}"
+    audit_sql, audit_params = AuditLogger.build_outbox_upsert(
+        outbox_id=audit_outbox_id,
+        action="restore.intents.reconcile",
+        resource_type="system",
+        resource_id="system",
+        outcome="success",
+        actor_id=actor_id,
+        reason=clean_reason,
+        details={
+            "job_count": len(job_rids),
+            "outbox_count": len(outbox_rids),
+            "job_ids": normalized_jobs,
+            "outbox_ids": normalized_outbox,
+            "restore_epoch": epoch,
+            "operation_revision": new_revision,
+        },
+        occurred_at=now,
+    )
+
+    lines: List[str] = [
+        "BEGIN TRANSACTION;",
+        "LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);",
+        "LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);",
+        'IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "RECONCILE_AUTHORITY_UNAVAILABLE"; };',
+        "IF ($mt[0].state ?? 'unknown') != 'normal' { THROW \"RECONCILE_REQUIRES_NORMAL\"; };",
+        "LET $epoch = ($rt[0].restore_epoch ?? 1);",
+        "IF $epoch != $expected_epoch { THROW \"RECONCILE_EPOCH_CHANGED\"; };",
+        "LET $new_rev = (($rt[0].operation_revision ?? 0) + 1);",
+        "UPSERT system_state:runtime SET key = 'runtime', state = 'normal', "
+        "operation_revision = $new_rev, restore_epoch = $epoch, "
+        "version = (version ?? 0) + 1, updated_at = time::now();",
+    ]
+    params: Dict[str, Any] = {
+        "expected_epoch": epoch,
+        "expected_revision": current_revision,
+        "now": now,
+        **audit_params,
+    }
+    if job_rids:
+        lines.extend(
+            [
+                "LET $eligible_jobs = (SELECT id FROM processing_job WHERE id IN $job_rids "
+                "AND (restore_epoch ?? 1) < $epoch "
+                "AND (status = 'pending' OR (status = 'error' AND attempts < max_attempts)));",
+                'IF array::len($eligible_jobs) != array::len($job_rids) { THROW "RECONCILE_JOB_NOT_ELIGIBLE"; };',
+                "LET $jobs_updated = (UPDATE processing_job SET "
+                "status = 'pending', restore_epoch = $epoch, operation_revision = $new_rev, "
+                "pause_reason = NONE, worker_id = NONE, claim_token = NONE, lease_until = NONE, "
+                "error_message = NONE, updated_at = $now "
+                "WHERE id IN $job_rids AND (restore_epoch ?? 1) < $epoch "
+                "AND (status = 'pending' OR (status = 'error' AND attempts < max_attempts)) "
+                "RETURN AFTER);",
+            ]
+        )
+        params["job_rids"] = job_rids
+    else:
+        lines.append("LET $jobs_updated = [];")
+    if outbox_rids:
+        lines.extend(
+            [
+                "LET $eligible_outbox = (SELECT id FROM audit_outbox WHERE id IN $outbox_rids "
+                "AND processed_at = NONE AND (restore_epoch ?? 1) < $epoch);",
+                'IF array::len($eligible_outbox) != array::len($outbox_rids) { THROW "RECONCILE_OUTBOX_NOT_ELIGIBLE"; };',
+                "LET $outbox_updated = (UPDATE audit_outbox SET "
+                "restore_epoch = $epoch, operation_revision = $new_rev, attempts = 0, "
+                "last_error = NONE, next_attempt_at = NONE, lock_owner = NONE, locked_until = NONE "
+                "WHERE id IN $outbox_rids AND processed_at = NONE "
+                "AND (restore_epoch ?? 1) < $epoch RETURN AFTER);",
+            ]
+        )
+        params["outbox_rids"] = outbox_rids
+    else:
+        lines.append("LET $outbox_updated = [];")
+    lines.extend(
+        [
+            audit_sql,
+            "COMMIT TRANSACTION;",
+            "RETURN {jobs: array::len($jobs_updated), outbox: array::len($outbox_updated), "
+            "restore_epoch: $epoch, operation_revision: $new_rev};",
+        ]
+    )
+    sql = "\n".join(lines)
+    try:
+        result = _run_tx_with_conflict_retry(backend, sql, params)
+    except SurrealTransactionError as exc:
+        if exc.has_marker("RECONCILE_AUTHORITY_UNAVAILABLE"):
+            raise MaintenanceStateConflict(
+                "Autoridade operacional indisponível para reconciliação."
+            ) from exc
+        if exc.has_marker("RECONCILE_REQUIRES_NORMAL"):
+            raise MaintenanceStateConflict(
+                "Reconciliação explícita exige maintenance_state=normal."
+            ) from exc
+        if exc.has_marker("RECONCILE_EPOCH_CHANGED"):
+            raise MaintenanceStateConflict(
+                "restore_epoch alterado concorrentemente; reavalie candidatos e tente novamente."
+            ) from exc
+        if exc.has_marker("RECONCILE_JOB_NOT_ELIGIBLE"):
+            raise MaintenanceStateConflict(
+                "Um ou mais jobs informados não são elegíveis (ausentes, epoch atual, status "
+                "não pendente/erro ou max_attempts esgotado); nenhuma alteração aplicada."
+            ) from exc
+        if exc.has_marker("RECONCILE_OUTBOX_NOT_ELIGIBLE"):
+            raise MaintenanceStateConflict(
+                "Uma ou mais linhas de outbox informadas não são elegíveis (ausentes, já "
+                "processadas ou epoch atual); nenhuma alteração aplicada."
+            ) from exc
+        raise
+    payload = result[0] if result and isinstance(result[0], dict) else {}
+    return {
+        "dry_run": False,
+        "jobs_reconciled": int(payload.get("jobs") or 0),
+        "outbox_reconciled": int(payload.get("outbox") or 0),
+        "restore_epoch": int(payload.get("restore_epoch") or epoch),
+        "operation_revision": int(payload.get("operation_revision") or new_revision),
+        "previous_operation_revision": current_revision,
+        "job_ids": normalized_jobs,
+        "outbox_ids": normalized_outbox,
+        "audit_outbox_correlation_id": audit_outbox_id,
+        "reason": clean_reason,
+    }
 
 
 def drain_outbox_for_maintenance(
@@ -356,8 +791,6 @@ def _atomic_downgrade(
     body = down_sql.strip()
     if not body.endswith(";"):
         body += ";"
-    # O down SQL contém suas próprias guardas (outbox/manutenção) e remoção de estruturas
-    # exclusivas da versão alvo; o marcador de versão é removido na MESMA transação.
     sql = f"""
 BEGIN TRANSACTION;
 LET $current_version = (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1);
@@ -412,15 +845,12 @@ def perform_guarded_schema_downgrade(
         enter_maintenance(backend, reason=f"downgrade_{current_version}_to_{target_version}")
         drain_outbox_for_maintenance(backend, timeout_seconds=timeout_seconds)
         verify_chain_for_maintenance(backend)
-        _run_tx_with_conflict_retry(
-            backend,
-            """
-BEGIN TRANSACTION;
-UPSERT system_state:maintenance SET key = 'maintenance', state = 'migrating', details = { reason: 'downgrade' }, updated_at = time::now(), version = (version ?? 0) + 1;
-UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
-COMMIT TRANSACTION;
-RETURN { state: 'migrating' };
-""",
+        state = read_system_state(backend)
+        expected_fence = int(state.get("fencing_token") or 0)
+        operation_id = _operation_id()
+        _enter_transition_with_fence(
+            backend, "migrating", f"downgrade_{current_version}_to_{target_version}",
+            state["maintenance_state"], expected_fence, operation_id, "downgrade"
         )
         _atomic_downgrade(
             backend,
@@ -456,6 +886,7 @@ RETURN { state: 'migrating' };
         "downgraded": True,
         "from_version": current_version,
         "to_version": target_version,
-        "completed_at": _now_iso(),
+        "completed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
         "outbox_drained": True,
     }
+

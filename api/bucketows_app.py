@@ -21,6 +21,11 @@ from api.v1.runtime import (
     set_runtime,
 )
 from api.validation_errors import install_safe_validation_handler
+from open_notebook.availability import (
+    not_ready_payload,
+    public_readiness_payload,
+    run_bounded,
+)
 from open_notebook.security.crypto import hash_token
 from open_notebook.security.headers import (
     CSRFProtectionMiddleware,
@@ -101,17 +106,17 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
                 content={"detail": "Token de coordenação de backup inválido ou ausente."},
             )
 
-        # Guard de manutenção/migração aplica-se inclusive a rotas públicas mutantes
-        # (bootstrap/recovery), exceto login/logout; GET/HEAD permanecem disponíveis para leitura.
-        if (
-            path.startswith("/api/")
-            and method not in ("GET", "HEAD", "OPTIONS")
-            and path not in _MAINTENANCE_SAFE_PATHS
-        ):
+        # Guard de manutenção/migração para mutações /api (exceto login/logout).
+        is_api_path = path.startswith("/api/")
+        is_safe_read_method = method in ("GET", "HEAD", "OPTIONS")
+        rt_for_guard: Optional[BucketOWSRuntime] = None
+        if is_api_path and not is_safe_read_method and path not in _MAINTENANCE_SAFE_PATHS:
             try:
                 rt_for_guard = self._runtime_for(request)
                 allowed_mutations = (
-                    rt_for_guard.mutations_allowed()
+                    await run_bounded(
+                        "ops", rt_for_guard.mutations_allowed, timeout=1.5
+                    )
                     if rt_for_guard.backend is not None
                     else True
                 )
@@ -126,6 +131,37 @@ class EnforceSessionGuardMiddleware(BaseHTTPMiddleware):
                             "Consulte /health/ready."
                         ),
                         "code": "MAINTENANCE_MODE",
+                    },
+                    headers={"Retry-After": "5"},
+                )
+
+        # Quiesce de backup consistente: pausa TODA a API /api/ (inclusive GET/login/logout)
+        # porque leituras autenticadas também atualizam sessão/auditoria e poderiam cruzar a
+        # fronteira do snapshot; health/liveness/readiness e rotas internas de backup seguem.
+        if is_api_path:
+            if rt_for_guard is None:
+                try:
+                    rt_for_guard = self._runtime_for(request)
+                except Exception:
+                    rt_for_guard = None
+            if rt_for_guard is None:
+                backup_active = True
+            else:
+                try:
+                    backup_active = await run_bounded(
+                        "ops", rt_for_guard.is_backup_quiesce_active, timeout=1.0
+                    )
+                except Exception:
+                    backup_active = True
+            if backup_active:
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "detail": (
+                            "Janela de backup consistente (quiesce) ativa: API temporariamente "
+                            "pausada até a conclusão do snapshot."
+                        ),
+                        "code": "BACKUP_QUIESCE_ACTIVE",
                     },
                     headers={"Retry-After": "5"},
                 )
@@ -226,17 +262,19 @@ def create_bucketows_app(
         rt_bound = bound if bound is not None else runtime
         try:
             rt_ready = rt_bound if rt_bound is not None else get_runtime()
-            payload = rt_ready.readiness_status()
-        except Exception as exc:
-            payload = {
-                "status": "not_ready",
-                "ready": False,
-                "liveness": "alive",
-                "reason": f"Runtime indisponível: {type(exc).__name__}.",
-            }
+            bounded = getattr(rt_ready, "readiness_status_bounded", None)
+            if callable(bounded):
+                payload = await bounded()
+            else:
+                payload = rt_ready.readiness_status()
+        except Exception:
+            payload = not_ready_payload(
+                "readiness_error", "Runtime indisponível para verificação."
+            )
+        public_payload = public_readiness_payload(payload)
         return JSONResponse(
-            status_code=200 if payload.get("ready") else 503,
-            content=payload,
+            status_code=200 if public_payload.get("ready") else 503,
+            content=public_payload,
         )
 
     return application

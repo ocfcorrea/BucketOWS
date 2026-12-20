@@ -216,7 +216,9 @@ export default function AdminAuditPage() {
     setError(null)
     setInfo(null)
     try {
-      const resp = await apiClient.get<ChainVerifyResponse>('/v1/admin/audit/chain-verify')
+      // Contrato GET/POST: a execução da verificação integral é mutante (persiste evidência)
+      // e exige POST com CSRF; GET de /chain-verify apenas consulta a evidência disponível.
+      const resp = await apiClient.post<ChainVerifyResponse>('/v1/admin/audit/chain-verify', {})
       const incoming = resp.data
       const previousManual = latestVerificationRef.current
       const accepted = isNewerChainVerification(incoming, previousManual)
@@ -369,7 +371,14 @@ export default function AdminAuditPage() {
               Evidência não cobre a cauda atual; execute &quot;Verificar cadeia&quot;.
             </span>
           )}
-          <Button type="button" size="sm" variant="outline" onClick={() => void verifyChain()} disabled={verifyingChain}>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void verifyChain()}
+            disabled={verifyingChain || !canExport}
+            title={!canExport ? 'Requer permissão audit.export para executar e persistir a verificação.' : undefined}
+          >
             {verifyingChain ? 'Verificando cadeia...' : 'Verificar cadeia'}
           </Button>
           <Button type="button" size="sm" variant="outline" onClick={exportPage}>

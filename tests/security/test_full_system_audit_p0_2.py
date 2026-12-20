@@ -650,11 +650,26 @@ def test_audit_endpoint_validates_time_range_and_export_limit(tmp_path: Path, mo
     # lista não declara chain_valid; retorna chain_verification (última verificação)
     listed = c.get("/api/v1/admin/audit", headers=h).json()
     assert "chain_verification" in listed and "chain_valid" not in listed
-    # verificação explícita da cadeia
-    ver = c.get("/api/v1/admin/audit/chain-verify", headers=h)
+    # GET /chain-verify é consulta sem mutação (não executa verificação integral)
+    get_before = c.get("/api/v1/admin/audit/chain-verify", headers=h)
+    assert get_before.status_code == 200
+    gb = get_before.json()
+    assert gb["read_only"] is True
+    assert gb["chain_verification"] is None
+    assert gb["integrity_state"] == "verification_required"
+    # POST /chain-verify executa e registra a evidência (mutação explícita com CSRF)
+    ver = c.post("/api/v1/admin/audit/chain-verify", headers=h, json={})
     assert ver.status_code == 200
     vj = ver.json()
     assert vj["valid"] is True and "checked_at" in vj and vj["scope"] == "full_chain"
+    assert vj["run_id"]
+    # GET passa a consultar a evidência disponível sem reexecutar
+    get_after = c.get("/api/v1/admin/audit/chain-verify", headers=h)
+    assert get_after.status_code == 200
+    ga = get_after.json()
+    assert ga["read_only"] is True
+    assert ga["chain_verification"]["valid"] is True
+    assert ga["chain_verification"]["run_id"] == vj["run_id"]
     listed2 = c.get("/api/v1/admin/audit", headers=h).json()
     assert listed2["chain_verification"]["valid"] is True
     # AUDIT_EXPORT_MAX_EVENTS inválido/zero → erro explícito (não silencioso)

@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 vi.mock('@/lib/api/client', () => {
@@ -24,6 +24,7 @@ vi.mock('@/lib/hooks/use-auth', () => ({
       'backup.read',
       'ai.providers.read',
       'system.settings.read',
+      'system.maintenance.execute',
     ],
     logout: vi.fn(),
     isLoading: false,
@@ -270,6 +271,8 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
     )
     expect(screen.queryByText('Cadeia íntegra')).toBeNull()
     expect(screen.getByTestId('audit-verification-required')).toBeDefined()
+    // Usuário só com audit.read não pode disparar POST mutante de verificação.
+    expect(screen.getByRole('button', { name: 'Verificar cadeia' })).toBeDisabled()
   })
 
   it('compara verificações preservando microssegundos canônicos UTC', () => {
@@ -362,6 +365,144 @@ describe('páginas do console administrativo e conta (render real com API v1 moc
     render(<AdminBackupPage />)
     expect(screen.getByTestId('admin-backup-page')).toBeDefined()
     await waitFor(() => expect(screen.getByText('consistente')).toBeDefined())
+  })
+
+  it('exibe readiness não pronta e motivo sem falso saudável em /admin/health', async () => {
+    mockGets({
+      '/v1/admin/system/health': {
+        status: 'healthy',
+        ready: false,
+        readiness: {
+          ready: false,
+          status: 'not_ready',
+          maintenance_state: 'draining',
+          migration_state: 'validating',
+          reason: 'Drenagem de operações em andamento (draining).',
+        },
+        libraries_count: 1,
+        documents_count: 3,
+        jobs_pending: 0,
+        disk_used_percent: 10,
+        disk_level: 'ok',
+      },
+      '/v1/admin/security-center': { audit_chain_valid: true, active_users_count: 1, active_sessions_count: 1, quarantined_documents: 0 },
+    })
+    render(<AdminHealthPage />)
+    expect(screen.getByTestId('admin-health-page')).toBeDefined()
+    await waitFor(() =>
+      expect(screen.getByTestId('health-readiness').textContent).toContain('não pronta'),
+    )
+    const alert = screen.getByRole('alert')
+    expect(alert.textContent).toContain('draining')
+    expect(alert.textContent).toContain('validating')
+    expect(alert.textContent).toContain('Drenagem de operações')
+  })
+
+  it('não exibe consistente para manifesto sem quiesce e mostra saúde degradada em /admin/backup', async () => {
+    mockGets({
+      '/v1/admin/backup/status': {
+        manifests: [
+          {
+            timestamp_utc: '2026-01-01T00:00:00Z',
+            consistent: true,
+            quiesce_coordinated: false,
+            restic_snapshot_confirmed: true,
+            integrity_verified: true,
+          },
+        ],
+        restores: [],
+        backup_quiesce_active: false,
+        operational_health: {
+          backup_stale: true,
+          repository_available: false,
+          unquiesced_manifest_count: 1,
+        },
+        last_tested_restore_at: null,
+      },
+    })
+    render(<AdminBackupPage />)
+    expect(screen.getByTestId('admin-backup-page')).toBeDefined()
+    await waitFor(() => expect(screen.getByText('não consistente')).toBeDefined())
+    const alerts = screen.getAllByRole('alert')
+    expect(alerts.some((el) => el.textContent?.includes('Saúde de backup degradada/indisponível'))).toBe(true)
+    expect(alerts.some((el) => el.textContent?.includes('sem quiesce'))).toBe(true)
+  })
+
+  it('exibe estado persistente draining/prontidão e envia reason no controle emergencial', async () => {
+    mockGets({
+      '/v1/admin/security-center': {
+        auth_mode: 'local',
+        public_registration: false,
+        active_users_count: 1,
+        active_sessions_count: 1,
+        quarantined_documents: 0,
+        external_ai_enabled: false,
+        emergency_kill_switch: false,
+        uploads_blocked: false,
+        maintenance_mode: false,
+        maintenance_state: 'draining',
+        migration_state: 'idle',
+        operational_ready: false,
+        mutations_allowed: false,
+        readiness_reason: 'Drenagem de operações em andamento (draining).',
+        audit_chain_valid: true,
+        disk: { used_percent: 10, level: 'ok' },
+        security_events: [],
+      },
+      '/v1/admin/users': [],
+      '/v1/libraries': [],
+      '/v1/documents': [],
+      '/v1/admin/permissions/catalog': { total: 0, permissions: [], categories: [] },
+    })
+    ;(apiClient.post as any).mockResolvedValue({ data: { maintenance_state: 'maintenance' } })
+    render(<AdminSecurityCenterPage />)
+    expect(screen.getByTestId('admin-security-page')).toBeDefined()
+    await waitFor(() => expect(screen.getByText('Drenando')).toBeDefined())
+    expect(screen.getByText('Não pronta')).toBeDefined()
+    expect(screen.getAllByText(/Drenagem de operações/).length).toBeGreaterThan(0)
+
+    const reason = screen.getByLabelText('Motivo do controle emergencial')
+    fireEvent.change(reason, { target: { value: 'Incidente simulado FINAL-02' } })
+    fireEvent.click(screen.getByLabelText('Confirmar impacto'))
+    fireEvent.click(screen.getByRole('button', { name: 'Ativar Modo Manutenção' }))
+    await waitFor(() => expect(apiClient.post).toHaveBeenCalled())
+    expect((apiClient.post as any).mock.calls[0][0]).toBe('/v1/admin/security-center/emergency')
+    expect((apiClient.post as any).mock.calls[0][1]).toMatchObject({
+      maintenance_mode: true,
+      reason: 'Incidente simulado FINAL-02',
+    })
+  })
+
+  it('exibe motivo/pause_reason e autoridade do job em /admin/jobs', async () => {
+    mockGets({
+      '/v1/admin/jobs/page': {
+        items: [
+          {
+            id: 'job:interrompido',
+            job_type: 'ingest_document',
+            document_id: 'document:1',
+            actor_id: 'user:1',
+            priority: 1,
+            status: 'pending',
+            progress_pct: 0,
+            attempts: 1,
+            max_attempts: 3,
+            operation_revision: 11,
+            restore_epoch: 2,
+            pause_reason: 'drain_deadline_exceeded',
+          },
+        ],
+        total: 1,
+        counts: { pending: 1 },
+        limit: 25,
+        offset: 0,
+        order: 'created_desc',
+      },
+    })
+    render(<AdminJobsPage />)
+    await waitFor(() => expect(screen.getByText('ingest_document')).toBeDefined())
+    expect(screen.getByText(/interrompido: drain_deadline_exceeded/)).toBeDefined()
+    expect(screen.getByText(/revisão operacional 11 · restore epoch 2/)).toBeDefined()
   })
 
   it('renderiza /admin/security com central e simulador', async () => {

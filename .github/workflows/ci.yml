@@ -159,10 +159,16 @@ jobs:
           SURREAL_BACKUP_USER=bucketows_backup \
           SURREAL_BACKUP_PASSWORD=int_backup_password_change \
             uv run python -m open_notebook.cli.db bootstrap
+          SURREAL_URL=ws://127.0.0.1:18000/rpc \
+          SURREAL_NAMESPACE=bucketows_int \
+          SURREAL_DATABASE=bucketows_int \
+          SURREAL_USER=int_root \
+          SURREAL_PASSWORD=int_root_password_change \
+            uv run python -m open_notebook.cli.db migrate
           APP_ENV=test \
           SURREAL_STORAGE_ENGINE=${{ matrix.engine }} \
           BUCKETOWS_REQUIRE_INTEGRATION=1 \
-            uv run pytest tests/integration/test_surrealdb_migrations_and_rag.py tests/integration/test_surrealdb_admin_persistence.py tests/integration/test_p04_migrations_maintenance.py tests/integration/test_p04_integrity_outbox_admin.py -v -s
+            uv run pytest tests/integration/ -v -s
 
       - name: Limpar container e volume temporário SurrealDB
         if: always()

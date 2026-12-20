@@ -300,7 +300,12 @@ class BucketOWSWorker:
             if not doc:
                 raise KeyError(f"Documento {job.document_id} não encontrado no banco.")
             if doc.deleted_at is not None:
-                self.queue.cancel(job.id)
+                self.queue.cancel_owned(
+                    job.id,
+                    worker_id=self.worker_id,
+                    claim_token=job.claim_token or "",
+                    fencing_token=job.fencing_token,
+                )
                 return True
 
             ver_id = job.document_version_id or doc.current_version_id

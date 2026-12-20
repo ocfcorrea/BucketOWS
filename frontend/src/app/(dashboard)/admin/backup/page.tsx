@@ -17,11 +17,23 @@ interface BackupManifest {
   schema_version?: number
 }
 
+interface OperationalHealth {
+  backup_stale?: boolean
+  confirmed_snapshot_count?: number
+  unverified_legacy_count?: number
+  unquiesced_manifest_count?: number
+  repository_available?: boolean | null
+  latest_attempt_failed?: boolean
+  latest_backup_at?: string | null
+  latest_integrity_verified_at?: string | null
+  backup_enabled?: boolean
+}
+
 interface BackupStatus {
   manifests?: BackupManifest[]
   restores?: Array<Record<string, unknown>>
   backup_quiesce_active?: boolean
-  operational_health?: Record<string, unknown>
+  operational_health?: OperationalHealth
   last_tested_restore_at?: string | null
 }
 
@@ -69,7 +81,17 @@ export default function AdminBackupPage() {
     String(b.timestamp_utc || '').localeCompare(String(a.timestamp_utc || '')),
   )
   const latest = manifests[0]
-  const health = status?.operational_health || {}
+  const health: OperationalHealth = status?.operational_health || {}
+  const latestJointConsistent =
+    !!latest &&
+    latest.consistent === true &&
+    latest.quiesce_coordinated === true &&
+    latest.restic_snapshot_confirmed === true
+  const healthUnhealthy =
+    health.repository_available === false ||
+    health.backup_stale === true ||
+    health.latest_attempt_failed === true ||
+    (health.unquiesced_manifest_count ?? 0) > 0
 
   return (
     <div className="h-full overflow-y-auto p-4 sm:p-6 space-y-6" data-testid="admin-backup-page">
@@ -94,9 +116,23 @@ export default function AdminBackupPage() {
             <CardTitle className="text-base">{latest?.timestamp_utc || '—'}</CardTitle>
           </CardHeader>
           <CardContent className="text-sm space-y-1">
-            <div>Consistente: <strong>{latest ? (latest.consistent ? 'sim' : 'não') : '—'}</strong></div>
+            <div>Consistência conjunta: <strong>{latest ? (latestJointConsistent ? 'sim' : 'não confirmada') : '—'}</strong></div>
+            <div>Consistente (manifesto): <strong>{latest ? (latest.consistent ? 'sim' : 'não') : '—'}</strong></div>
             <div>Quiesce: <strong>{latest ? (latest.quiesce_coordinated ? 'sim' : 'não') : '—'}</strong></div>
             <div>Snapshot Restic: <strong>{latest ? (latest.restic_snapshot_confirmed ? 'confirmado' : 'não') : '—'}</strong></div>
+            {healthUnhealthy && (
+              <div className="text-xs text-destructive" role="alert">
+                Saúde de backup degradada/indisponível
+                {health.repository_available === false ? ' (repositório inacessível)' : ''}
+                {health.backup_stale ? ' (vencido)' : ''}
+                {(health.unquiesced_manifest_count ?? 0) > 0 ? ` (${health.unquiesced_manifest_count} sem quiesce)` : ''}
+              </div>
+            )}
+            {(health.unverified_legacy_count ?? 0) > 0 && (
+              <div className="text-xs text-muted-foreground">
+                {health.unverified_legacy_count} manifesto(s) legado(s) sem confirmação Restic
+              </div>
+            )}
           </CardContent>
         </Card>
         <Card>
@@ -135,8 +171,20 @@ export default function AdminBackupPage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-xs">{manifest.timestamp_utc || 'sem timestamp'}</span>
                 <div className="flex gap-1.5">
-                  <Badge variant={manifest.consistent ? 'default' : 'destructive'}>
-                    {manifest.consistent ? 'consistente' : 'inconsistente'}
+                  <Badge
+                    variant={
+                      manifest.consistent &&
+                      manifest.quiesce_coordinated === true &&
+                      manifest.restic_snapshot_confirmed === true
+                        ? 'default'
+                        : 'destructive'
+                    }
+                  >
+                    {manifest.consistent &&
+                    manifest.quiesce_coordinated === true &&
+                    manifest.restic_snapshot_confirmed === true
+                      ? 'consistente'
+                      : 'não consistente'}
                   </Badge>
                   {manifest.integrity_verified && <Badge variant="outline">integridade ok</Badge>}
                 </div>

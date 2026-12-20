@@ -1225,6 +1225,8 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
                 "-e",
                 "BUCKETOWS_RESTORE_ALLOW_IMPORT=true",
                 "-e",
+                "BUCKETOWS_RESTORE_DESTINATION_STOPPED=true",
+                "-e",
                 "SURREAL_USER=root",
                 "-e",
                 "SURREAL_PASSWORD=root-gate-pass-0123456789",
@@ -1247,6 +1249,58 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             except Exception:
                 pass
             time.sleep(1.0)
+
+        # Restore mantém manutenção obrigatória até validação/liberação autorizada explícita.
+        def _readiness_rest() -> tuple[int, dict]:
+            ready_exec = _compose(
+                proj_rest,
+                rest_env,
+                [
+                    "exec",
+                    "-T",
+                    "bucketows-api",
+                    "curl",
+                    "-sS",
+                    "--max-time",
+                    "5",
+                    "-w",
+                    "%{http_code}",
+                    "http://127.0.0.1:5055/health/ready",
+                ],
+                check=False,
+            )
+            if ready_exec.returncode != 0:
+                raise AssertionError(
+                    f"Falha ao consultar readiness restaurado (rc={ready_exec.returncode}): "
+                    f"{ready_exec.stdout} {ready_exec.stderr}"
+                )
+            body = json.loads(ready_exec.stdout[:-3])
+            return int(ready_exec.stdout[-3:]), body
+
+        ready_code, ready_body = _readiness_rest()
+        assert ready_code == 503, (ready_code, ready_body)
+        assert ready_body.get("ready") is False
+        leave_restored = _compose(
+            proj_rest,
+            rest_env,
+            ["exec", "-T", "bucketows-api", "python", "-m", "open_notebook.cli.maintenance", "leave"],
+            check=False,
+        )
+        assert leave_restored.returncode == 0, leave_restored.stderr
+        deadline = time.monotonic() + 30.0
+        last_ready: tuple[int, dict] | None = None
+        while time.monotonic() < deadline:
+            try:
+                last_ready = _readiness_rest()
+                if last_ready[0] == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(1.0)
+        else:
+            raise AssertionError(
+                f"Readiness não retornou 200 após leave explícito pós-restore: {last_ready}"
+            )
 
         # Valida tudo na nova stack restaurada (http://127.0.0.1:24200)
         rest_url = "http://127.0.0.1:24200"
@@ -1291,7 +1345,9 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             assert any(c["name"] == "OpenAI Gate Criptografada" for c in creds_list)
             audit_payload = r_client.get("/api/v1/admin/audit").json()
             assert len(audit_payload["events"]) >= 3
-            chain_resp = r_client.get("/api/v1/admin/audit/chain-verify")
+            chain_resp = r_client.post(
+                "/api/v1/admin/audit/chain-verify", headers=_csrf(r_client), json={}
+            )
             assert chain_resp.status_code == 200
             chain_data = chain_resp.json()
             assert chain_data["valid"] is True

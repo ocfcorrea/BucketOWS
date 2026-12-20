@@ -38,6 +38,6 @@ flowchart TB
 
 ## Controles Operacionais P0.4
 
-- **Estado operacional persistente:** `system_state` no SurrealDB coordena `policy` (revisão de autorização), `maintenance`/`migration` (`normal`, `draining`, `maintenance`, `migrating`, `recovery_required`), `audit_verification` (evidência manual de integridade) e schema 38; migrations atômicas/recuperáveis e downgrade guardado `38 -> 37` (ver `docs/DATABASE.md` e `docs/RUNBOOK-UPDATE.md`).
+- **Estado operacional persistente:** `system_state` no SurrealDB coordena `policy` (revisão de autorização), `maintenance`/`migration` (`normal`, `draining`, `maintenance`, `migrating`, `validating`, `recovery_required`), `runtime` (`operation_revision`/`restore_epoch`), `audit_verification` (evidência manual de integridade) e schema 39; migrations atômicas/recuperáveis e downgrade histórico guardado `38 -> 37` (ver `docs/DATABASE.md` e `docs/RUNBOOK-UPDATE.md`).
 - **Auditoria e outbox:** mutações administrativas gravam outbox durável na mesma transação; reconciliação em background (`AuditOutboxReconciler`) publica com claim/lease/backoff/dedup; `/api/v1/admin/audit/chain-verify` persiste evidência manual e o estado de integridade é derivado de evidência + cauda atual + outbox (ver `docs/SECURITY.md`).
 - **Readiness e contenção:** API/workers validam compatibilidade de schema/manutenção no startup e bloqueiam mutações durante manutenção; `/health/live` e `/health/ready` são separados; `VaultStorage` restringe áreas graváveis por processo (API sem escrita em `derivatives`/`extracted`/`transcripts`/`previews`).

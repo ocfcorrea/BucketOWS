@@ -26,6 +26,10 @@ interface SecurityCenterData {
   audit_integrity?: { state?: string; last_manual_verification?: { checked_at?: string } | null } | null
   uploads_blocked?: boolean
   maintenance_mode?: boolean
+  maintenance_state?: string
+  migration_state?: string
+  operational_ready?: boolean
+  readiness_reason?: string | null
   external_ai_enabled?: boolean
   disk?: { used_percent?: number; level?: string; free_bytes?: number }
 }
@@ -37,6 +41,19 @@ interface HealthData {
   jobs_pending?: number
   disk_used_percent?: number
   disk_level?: string
+  ready?: boolean
+  readiness?: { ready?: boolean; status?: string; maintenance_state?: string }
+}
+
+const MAINTENANCE_STATE_LABEL: Record<string, string> = {
+  normal: 'Normal',
+  draining: 'Drenando',
+  maintenance: 'Manutenção',
+  migrating: 'Migrando',
+  validating: 'Validando',
+  recovery_required: 'Recuperação necessária',
+  unavailable: 'Indisponível',
+  unknown: 'Indeterminado',
 }
 
 const LINK_CARDS: Array<{
@@ -203,8 +220,22 @@ export default function AdminOverviewPage() {
             </div>
             <div className="flex justify-between">
               <span>Manutenção</span>
-              <Badge variant={security?.maintenance_mode ? 'destructive' : 'secondary'}>
-                {security?.maintenance_mode ? 'Ativa' : security?.maintenance_mode === false ? 'Desativada' : '—'}
+              <Badge
+                variant={
+                  security?.maintenance_state && security.maintenance_state !== 'normal'
+                    ? 'destructive'
+                    : security?.maintenance_mode
+                      ? 'destructive'
+                      : 'secondary'
+                }
+              >
+                {security?.maintenance_state
+                  ? MAINTENANCE_STATE_LABEL[security.maintenance_state] || security.maintenance_state
+                  : security?.maintenance_mode
+                    ? 'Ativa'
+                    : security?.maintenance_mode === false
+                      ? 'Desativada'
+                      : '—'}
               </Badge>
             </div>
             <div className="flex justify-between">
@@ -223,7 +254,35 @@ export default function AdminOverviewPage() {
           <CardContent className="space-y-2 text-sm">
             <div className="flex justify-between">
               <span>Status</span>
-              <Badge variant={health?.status === 'healthy' ? 'default' : 'secondary'}>{health?.status || '—'}</Badge>
+              <Badge
+                variant={
+                  health?.status === 'healthy' || health?.status === 'available'
+                    ? 'default'
+                    : health?.status === 'unavailable'
+                      ? 'destructive'
+                      : 'secondary'
+                }
+              >
+                {health?.status || '—'}
+              </Badge>
+            </div>
+            <div className="flex justify-between">
+              <span>Prontidão</span>
+              <Badge
+                variant={
+                  (health?.readiness?.ready ?? health?.ready) === true
+                    ? 'default'
+                    : (health?.readiness?.ready ?? health?.ready) === false
+                      ? 'destructive'
+                      : 'secondary'
+                }
+              >
+                {(health?.readiness?.ready ?? health?.ready) === true
+                  ? 'Pronta'
+                  : (health?.readiness?.ready ?? health?.ready) === false
+                    ? 'Não pronta'
+                    : 'Indeterminada'}
+              </Badge>
             </div>
             <div className="flex justify-between"><span>Bibliotecas</span><span>{health?.libraries_count ?? '—'}</span></div>
             <div className="flex justify-between"><span>Documentos</span><span>{health?.documents_count ?? '—'}</span></div>

@@ -250,11 +250,30 @@ TABLE_NOW_FIELDS: Dict[str, Tuple[str, ...]] = {
 
 
 def to_record_id(table: str, value: str) -> RecordID:
-    """Converte string `<prefix>:<id>` ou `<id>` em `RecordID(table, id)`."""
+    """Converte string `<prefix>:<id>` ou `<id>` em `RecordID(table, id)`.
+
+    Rejeita prefixos arbitrários que não correspondam à tabela esperada.
+    """
     if ":" in value:
-        _, _, suffix = value.partition(":")
+        prefix, _, suffix = value.partition(":")
+        expected_prefix = table.rstrip("s")  # user, group, etc.
+        if prefix != expected_prefix:
+            raise ValueError(f"prefixo '{prefix}' inválido para tabela '{table}'; esperado '{expected_prefix}'")
         return RecordID(table, suffix)
     return RecordID(table, value)
+
+
+def _canonical_user_id(value: str) -> str:
+    """Normaliza ID de usuário para formato canônico `user:<id>`.
+
+    Rejeita prefixos arbitrários que não sejam 'user'.
+    """
+    if ":" in value:
+        prefix, _, suffix = value.partition(":")
+        if prefix != "user":
+            raise ValueError(f"prefixo '{prefix}' inválido para usuário; esperado 'user'")
+        return f"user:{suffix}"
+    return f"user:{value}"
 
 
 def _to_surreal_value(value: Any, *, target_table: Optional[str] = None) -> Any:

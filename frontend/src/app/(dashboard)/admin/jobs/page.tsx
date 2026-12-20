@@ -22,6 +22,9 @@ interface ProcessingJobItem {
   max_attempts: number
   worker_id?: string | null
   error_message?: string | null
+  operation_revision?: number
+  restore_epoch?: number
+  pause_reason?: string | null
   created_at?: string
   updated_at?: string
   payload?: Record<string, unknown>
@@ -237,6 +240,11 @@ export default function AdminJobsPage() {
                   {job.status === 'running' && (
                     <Badge variant="outline">{Math.round(job.progress_pct || 0)}%</Badge>
                   )}
+                  {job.pause_reason && (
+                    <Badge variant="outline" title={job.pause_reason}>
+                      interrompido: {job.pause_reason}
+                    </Badge>
+                  )}
                 </div>
               </div>
               <div className="text-xs text-muted-foreground break-all">
@@ -246,6 +254,11 @@ export default function AdminJobsPage() {
                 tentativas {job.attempts}/{job.max_attempts} · worker {job.worker_id || '—'} · prioridade {job.priority}
               </div>
               {job.error_message && <div className="text-xs text-destructive">{job.error_message}</div>}
+              {(job.operation_revision != null || job.restore_epoch != null) && (
+                <div className="text-xs text-muted-foreground">
+                  revisão operacional {job.operation_revision ?? '—'} · restore epoch {job.restore_epoch ?? '—'}
+                </div>
+              )}
             </button>
           ))}
           {!loading && jobs.length === 0 && <p className="text-sm text-muted-foreground">Nenhum job encontrado.</p>}

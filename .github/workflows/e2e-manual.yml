@@ -65,6 +65,12 @@ jobs:
           SURREAL_BACKUP_USER=bucketows_backup \
           SURREAL_BACKUP_PASSWORD=int_backup_password_change \
             uv run python -m open_notebook.cli.db bootstrap
+          SURREAL_URL=ws://127.0.0.1:18000/rpc \
+          SURREAL_NAMESPACE=bucketows_int \
+          SURREAL_DATABASE=bucketows_int \
+          SURREAL_USER=int_root \
+          SURREAL_PASSWORD=int_root_password_change \
+            uv run python -m open_notebook.cli.db migrate
           APP_ENV=test \
           SURREAL_URL=ws://127.0.0.1:18000/rpc \
           SURREAL_STORAGE_ENGINE=${{ matrix.engine }} \

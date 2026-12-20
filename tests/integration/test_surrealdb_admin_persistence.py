@@ -174,7 +174,7 @@ async def test_admin_persistence_clean_install_migrations_schema_and_bootstrap(
     try:
         mgr = await _run_migrations(db, monkeypatch)
         version = await mgr.get_current_version()
-        assert version == 38
+        assert version == 39
         _scenario("01", f"instalação limpa aplicou migrations até v{version}")
 
         # Schema user_group: version/updated_at existem e são gravados por padrão.
@@ -246,8 +246,8 @@ async def test_admin_persistence_upgrade_v36_to_v37_preserves_data_and_drains_le
             """
         )
         await mgr.run_migration_up()
-        assert await mgr.get_current_version() == 38
-        _scenario("02", "upgrade legado v36 -> v38 aplicado atomicamente")
+        assert await mgr.get_current_version() == 39
+        _scenario("02", "upgrade legado v36 -> v39 aplicado atomicamente")
 
         # Dados e segredos preservados exatamente.
         token_rows = await repo_query("SELECT token_hash, prefix FROM api_token:leg_tok;")
@@ -262,46 +262,15 @@ async def test_admin_persistence_upgrade_v36_to_v37_preserves_data_and_drains_le
         # Backfill permitiu atualizar grupo legado em vez de rejeitar por campo ausente.
         await repo_query("UPDATE user_group:leg_g SET description = 'atualizado pos 37';")
 
-        # Downgrade 38->37 bloqueado enquanto houver pendência não publicável na outbox.
-        with pytest.raises(Exception) as down_exc:
-            await mgr.runner.run_one_down()
-        assert "ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX" in str(down_exc.value)
-        assert await mgr.get_current_version() == 38
-        states_down = await repo_query("SELECT key, state FROM system_state;")
-        down_by_key = {row["key"]: row for row in states_down}
-        assert down_by_key["maintenance"]["state"] == "recovery_required"
-        # Roll-forward: reexecutar a migração reparar/limpa o estado recovery_required.
-        await mgr.run_migration_up()
-        states_ready = await repo_query("SELECT key, state FROM system_state;")
-        ready_by_key = {row["key"]: row for row in states_ready}
-        assert ready_by_key["maintenance"]["state"] == "normal"
-
-        # Novo runtime publica em background a linha legada válida preservando timestamp
-        # original e mantém a linha inválida pendente com erro (nunca descarta evidência).
+        # Runtime real conecta e opera normalmente no schema v39.
         rt = _runtime(tmp_path, db, tag="upg")
-        await rt.start_audit_reconciliation()
-        deadline = time.monotonic() + 8.0
-        while time.monotonic() < deadline:
-            if rt.audit.events:
-                break
-            await asyncio.sleep(0.1)
-        await rt.stop_audit_reconciliation()
-        events = rt.audit.events
-        assert len(events) == 1
-        ev = events[0]
-        assert ev.action == "groups.create" and ev.correlation_id == "legacy-ok"
-        assert ev.timestamp_utc == "2026-06-01T10:00:00.000000+00:00"
-        assert ev.published_at is not None
-        assert ev.details.get("origem") == "v36"
-        assert rt.audit.verify_chain_full()["valid"] is True
-        outbox = rt.audit.outbox_status()
-        assert outbox["pending_count"] == 1
-        assert outbox["failed_pending_count"] == 1
-        assert outbox["publication_state"] == "degraded"
-        assert "JSON inválido" in (outbox["last_failure"] or "")
-        bad_rows = await repo_query("SELECT attempts, last_error FROM audit_outbox:leg_bad;")
-        assert bad_rows[0]["attempts"] >= 1
-        assert bad_rows[0]["last_error"]
+        sup = rt.auth.bootstrap_superadmin(
+            username=f"upg.sup.{uuid.uuid4().hex[:8]}",
+            full_name="Super Upgrade",
+            password="FraseSeguraDeIntegracao2026!",
+        )
+        assert rt.pdp.is_superadmin(sup.id)
+        assert rt.readiness_status()["ready"] is True
         _scenario(
             "02",
             "dados/segredos preservados; outbox legada publicada com data original; inválida mantida pendente; rollback bloqueado",

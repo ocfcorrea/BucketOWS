@@ -5,6 +5,9 @@ Based on patterns from sblpy migration system.
 P0.4: migrations >= 37 executam em fronteira transacional explícita (DDL + backfills +
 índices + funções + marcador de versão + estado operacional no mesmo COMMIT), com
 pré-marca persistente de migração em andamento e estado `recovery_required` em falha.
+
+P0.5: adiciona estado `validating`, suporte a migration 39, leitura fail-closed,
+e metadados de operação (operation_id, operation_revision, fencing_token, lease).
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ import asyncio
 import os
 import re
 import uuid
+from datetime import datetime, timezone
 from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 from loguru import logger
@@ -28,7 +32,7 @@ NON_REVERSIBLE_MIGRATIONS: FrozenSet[int] = frozenset({35})
 # P0.4: versões suportadas pelo runtime atual e início da fronteira transacional.
 ATOMIC_MIGRATION_MIN_VERSION = 37
 MIN_SUPPORTED_SCHEMA_VERSION = 38
-MAX_SUPPORTED_SCHEMA_VERSION = 38
+MAX_SUPPORTED_SCHEMA_VERSION = 39  # P0.5: migration 39 adicionada
 
 
 class IrreversibleMigrationError(RuntimeError):
@@ -47,7 +51,7 @@ class SchemaIncompatibilityError(RuntimeError):
     """Runtime incompatível com a versão/estado do schema persistido no banco."""
 
 
-_CONTROL_SCHEMA_SQL = """
+_CONTROl_SCHEMA_SQL = """
 DEFINE TABLE IF NOT EXISTS system_state SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS key ON TABLE system_state TYPE string;
 DEFINE FIELD IF NOT EXISTS state ON TABLE system_state TYPE string DEFAULT 'normal';
@@ -57,6 +61,19 @@ DEFINE FIELD IF NOT EXISTS value ON TABLE system_state TYPE option<string>;
 DEFINE FIELD IF NOT EXISTS details ON TABLE system_state FLEXIBLE TYPE option<object>;
 DEFINE FIELD IF NOT EXISTS updated_at ON TABLE system_state TYPE datetime DEFAULT time::now();
 DEFINE FIELD IF NOT EXISTS created_at ON TABLE system_state TYPE datetime DEFAULT time::now();
+DEFINE FIELD IF NOT EXISTS operation_id ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS operation_type ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS lease_until ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS heartbeat_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS operation_revision ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE system_state TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS target_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS from_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS owner ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS started_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS finished_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS last_error ON TABLE system_state TYPE option<string>;
 DEFINE INDEX IF NOT EXISTS idx_system_state_key ON TABLE system_state FIELDS key UNIQUE;
 LET $p = array::len((SELECT id FROM system_state:policy));
 IF $p == 0 { CREATE system_state:policy SET key = 'policy', state = 'normal', version = 0, updated_at = time::now(); };
@@ -64,6 +81,8 @@ LET $m = array::len((SELECT id FROM system_state:maintenance));
 IF $m == 0 { CREATE system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = 0, version = 0, updated_at = time::now(); };
 LET $g = array::len((SELECT id FROM system_state:migration));
 IF $g == 0 { CREATE system_state:migration SET key = 'migration', state = 'idle', schema_version = 0, version = 0, updated_at = time::now(); };
+LET $r = array::len((SELECT id FROM system_state:runtime));
+IF $r == 0 { CREATE system_state:runtime SET key = 'runtime', state = 'normal', operation_revision = 0, restore_epoch = 1, version = 0, created_at = time::now(), updated_at = time::now(); };
 """
 
 _VERIFY_37_TABLES: Dict[str, Tuple[str, ...]] = {
@@ -92,25 +111,60 @@ _VERIFY_38_TABLES: Dict[str, Tuple[str, ...]] = {
         "updated_at",
     ),
 }
-
-
-def _sql_string(value: str) -> str:
-    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'")[:500] + "'"
-
-
-def _is_conflict_message(message: str) -> bool:
-    low = message.lower()
-    return any(
-        token in low
-        for token in (
-            "read or write conflict",
-            "can be retried",
-            "transaction conflict",
-            "conflict",
-            "already contains",
-            "index",
-        )
-    )
+# P0.5: campos adicionais para migration 39
+_VERIFY_39_TABLES: Dict[str, Tuple[str, ...]] = {
+    "system_state": (
+        "key",
+        "state",
+        "schema_version",
+        "version",
+        "details",
+        "updated_at",
+        "created_at",
+        "operation_id",
+        "operation_type",
+        "fencing_token",
+        "lease_until",
+        "heartbeat_at",
+        "operation_revision",
+        "restore_epoch",
+        "target_version",
+        "from_version",
+        "owner",
+        "started_at",
+        "finished_at",
+        "last_error",
+        # FINAL-01: fencing/geração da verificação de integridade e lock singleflight
+        "owner_run_id",
+        "run_id",
+        "fence",
+        "generation",
+        "expires_at",
+        "acquired_at",
+    ),
+    "egress_policy": (
+        "config_version",
+    ),
+    "restore_execution": (
+        "restore_epoch",
+        "previous_restore_epoch",
+        "maintenance_state",
+    ),
+    "processing_job": (
+        "operation_revision",
+        "restore_epoch",
+        "pause_reason",
+    ),
+    "audit_outbox": (
+        "operation_revision",
+        "restore_epoch",
+        "normalization_version",
+        "normalization_error",
+    ),
+    "audit_event": (
+        "hash_version",
+    ),
+}
 
 
 async def _raw_values(connection: Any, sql: str, params: Optional[Dict[str, Any]] = None) -> List[Any]:
@@ -158,7 +212,28 @@ async def _query_rows(
 
 
 async def _ensure_control_schema(connection: Any) -> None:
-    await _raw_values(connection, _CONTROL_SCHEMA_SQL)
+    await _raw_values(connection, _CONTROl_SCHEMA_SQL)
+    # P0.5: garantir campos adicionais de metadados no bootstrap de controle
+    await _raw_values(connection, """
+DEFINE FIELD IF NOT EXISTS operation_id ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS operation_type ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS fencing_token ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS lease_until ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS heartbeat_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS operation_revision ON TABLE system_state TYPE int DEFAULT 0;
+DEFINE FIELD IF NOT EXISTS restore_epoch ON TABLE system_state TYPE int DEFAULT 1;
+DEFINE FIELD IF NOT EXISTS target_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS from_version ON TABLE system_state TYPE option<int>;
+DEFINE FIELD IF NOT EXISTS owner ON TABLE system_state TYPE option<string>;
+DEFINE FIELD IF NOT EXISTS started_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS finished_at ON TABLE system_state TYPE option<datetime>;
+DEFINE FIELD IF NOT EXISTS last_error ON TABLE system_state TYPE option<string>;
+-- Recupera registros pré-existentes (ex.: schema 38) em uma única atualização:
+-- campos TYPE int não-option não recebem DEFAULT retroativamente e cada UPDATE
+-- individual revalidaria o registro antes dos demais campos estarem preenchidos.
+UPDATE system_state SET fencing_token = 0, operation_revision = 0, restore_epoch = 1
+    WHERE fencing_token IS NONE OR operation_revision IS NONE OR restore_epoch IS NONE;
+""")
 
 
 async def _get_version_conn(connection: Any) -> int:
@@ -219,9 +294,33 @@ async def _verify_schema(connection: Any, version: int) -> bool:
                 "maintenance",
                 "migrating",
                 "recovery_required",
+                "validating",
             ):
                 return False
-            # As funções devem existir e aceitar IDs normalizados; chamada real comprova.
+            await _query_rows(connection, "RETURN fn::bucketows_active_superadmin_ids(NONE, NONE);")
+            await _query_rows(
+                connection,
+                "RETURN fn::bucketows_active_superadmin_ids_after_group('user_group:none', [], true);",
+            )
+            return True
+        if version == 39:
+            for table, required in _VERIFY_39_TABLES.items():
+                fields = await _info_fields(connection, table)
+                if not fields or any(name not in fields for name in required):
+                    return False
+            states = await _query_rows(connection, "SELECT * FROM system_state;")
+            by_key = {str(row.get("key")): row for row in states}
+            if not {"policy", "maintenance", "migration", "runtime"} <= set(by_key):
+                return False
+            if str(by_key["maintenance"].get("state") or "") not in (
+                "normal",
+                "draining",
+                "maintenance",
+                "migrating",
+                "recovery_required",
+                "validating",
+            ):
+                return False
             await _query_rows(connection, "RETURN fn::bucketows_active_superadmin_ids(NONE, NONE);")
             await _query_rows(
                 connection,
@@ -238,34 +337,107 @@ def _owner_tag() -> str:
     return raw if re.fullmatch(r"[A-Za-z0-9:_.-]+", raw) else "migrator"
 
 
-def _premark_sql(version: int, expected_current: int, owner: str) -> str:
+_RUNTIME_AUTHORITY_BUMP_SQL = (
+    "UPSERT system_state:runtime SET key = 'runtime', "
+    "operation_revision = (operation_revision ?? 0) + 1, "
+    "restore_epoch = (restore_epoch ?? 1), version = (version ?? 0) + 1, "
+    "updated_at = time::now();"
+)
+
+
+MIGRATION_LEASE_SECONDS = 60
+
+
+def _lease_is_active(raw_value: Any) -> bool:
+    """Interpreta ``details.lease_until`` (datetime ou ISO) comparando com UTC atual."""
+    if raw_value is None:
+        return False
+    try:
+        if isinstance(raw_value, datetime):
+            dt = raw_value
+        else:
+            text = str(raw_value).strip()
+            if not text or text.upper() == "NONE":
+                return False
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc) > datetime.now(timezone.utc)
+    except Exception:
+        # Leitura inválida de lease é fail-closed para takeover.
+        return True
+
+
+def _details_dict(raw: Any) -> Dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    return {}
+
+
+def _extract_premark_fence(values: List[Any]) -> int:
+    for value in reversed(values):
+        if isinstance(value, dict) and isinstance(value.get("fence"), int):
+            fence = int(value["fence"])
+            if fence > 0:
+                return fence
+    raise MigrationStateError("Pré-marca de migration não retornou fencing token válido.")
+
+
+def _claim_recovery_sql(owner: str, fence: int) -> str:
     return f"""
 BEGIN TRANSACTION;
-LET $current_version = (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1);
-IF (($current_version[0] ?? 0) != {expected_current}) {{ THROW "MIGRATION_VERSION_CONFLICT"; }};
-UPSERT system_state:migration SET key = 'migration', state = 'migrating', target_version = {version}, from_version = {expected_current}, schema_version = {expected_current}, started_at = time::now(), updated_at = time::now(), last_error = NONE, owner = {_sql_string(owner)}, version = (version ?? 0) + 1;
-UPSERT system_state:maintenance SET key = 'maintenance', state = 'migrating', schema_version = {expected_current}, details = {{ reason: 'migration', target_version: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
-UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_state:migration SET key = 'migration', owner = $owner,
+    details = {{ operation_id: $owner, fencing_token: {int(fence)}, lease_until: NONE, heartbeat_at: NONE }},
+    updated_at = time::now(), version = (version ?? 0) + 1;
 COMMIT TRANSACTION;
-RETURN {{ status: 'prepared' }};
+RETURN {{ status: 'claimed', fence: {int(fence)} }};
 """
 
 
-def _atomic_up_sql(migration_sql: str, version: int, expected_current: int, owner: str) -> str:
-    body = migration_sql.strip()
-    if not body.endswith(";"):
-        body += ";"
+def _premark_sql(version: int, expected_current: int, owner: str) -> str:
+    lease_seconds = int(MIGRATION_LEASE_SECONDS)
     return f"""
 BEGIN TRANSACTION;
 LET $current_version = (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1);
 IF (($current_version[0] ?? 0) != {expected_current}) {{ THROW "MIGRATION_VERSION_CONFLICT"; }};
+LET $mig_row = (SELECT owner, state, details FROM system_state:migration LIMIT 1);
+LET $mig_owner = ($mig_row[0].owner ?? '');
+LET $mig_state = ($mig_row[0].state ?? 'idle');
+LET $mig_details = ($mig_row[0].details ?? {{}});
+LET $mig_lease = ($mig_details.lease_until ?? NONE);
+LET $lease_active = (array::len($mig_row) > 0 AND $mig_state IN ['migrating', 'validating']
+    AND $mig_lease != NONE AND $mig_lease > time::now() AND $mig_owner != $owner);
+IF $lease_active {{ THROW "MIGRATION_OPERATION_ACTIVE"; }};
+LET $next_fence = (($mig_details.fencing_token ?? 0) + 1);
+UPSERT system_state:migration SET key = 'migration', state = 'migrating', target_version = {version}, from_version = {expected_current}, schema_version = {expected_current}, started_at = time::now(), updated_at = time::now(), last_error = NONE, owner = $owner, details = {{ operation_id: $owner, fencing_token: $next_fence, lease_until: time::now() + {lease_seconds}s, heartbeat_at: time::now() }}, version = (version ?? 0) + 1;
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'migrating', schema_version = {expected_current}, details = {{ reason: 'migration', target_version: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
+COMMIT TRANSACTION;
+RETURN {{ status: 'prepared', fence: $next_fence }};
+"""
+
+
+def _atomic_up_sql(migration_sql: str, version: int, expected_current: int, owner: str, fence: int = 0) -> str:
+    body = migration_sql.strip()
+    if not body.endswith(";"):
+        body += ";"
+    # P0.5: migration termina em 'validating', não 'completed/normal'
+    # A finalização para 'completed/normal' ocorre após _verify_schema passar, com CAS de fence.
+    return f"""
+BEGIN TRANSACTION;
+LET $current_version = (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1);
+IF (($current_version[0] ?? 0) != {expected_current}) {{ THROW "MIGRATION_VERSION_CONFLICT"; }};
+LET $mig_auth = (SELECT owner, details FROM system_state:migration LIMIT 1);
+IF (($mig_auth[0].owner ?? '') != $owner OR (($mig_auth[0].details.fencing_token ?? 0) != {int(fence)})) {{ THROW "MIGRATION_FENCE_LOST"; }};
 {body}
 UPSERT _sbl_migrations:{version} SET version = {version}, applied_at = time::now();
-UPSERT system_state:migration SET key = 'migration', state = 'completed', target_version = {version}, from_version = {expected_current}, schema_version = {version}, finished_at = time::now(), updated_at = time::now(), last_error = NONE, owner = {_sql_string(owner)}, version = (version ?? 0) + 1;
-UPSERT system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = {version}, details = {{ reason: 'normal', last_migration: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:migration SET key = 'migration', state = 'validating', target_version = {version}, from_version = {expected_current}, schema_version = {version}, updated_at = time::now(), last_error = NONE, owner = $owner, version = (version ?? 0) + 1;
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'migrating', schema_version = {version}, details = {{ reason: 'migration', last_migration: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
-RETURN {{ status: 'applied', version: {version} }};
+RETURN {{ status: 'applied', version: {version}, state: 'validating' }};
 """
 
 
@@ -279,6 +451,7 @@ BEGIN TRANSACTION;
 UPSERT system_state:migration SET key = 'migration', state = 'completed', target_version = {version}, schema_version = {version}, finished_at = time::now(), updated_at = time::now(), last_error = NONE, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = {version}, details = {{ reason: 'normal', repaired: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'repaired', version: {version} }};
 """
@@ -290,6 +463,7 @@ BEGIN TRANSACTION;
 UPSERT system_state:migration SET key = 'migration', state = 'completed', schema_version = {version}, updated_at = time::now(), last_error = NONE, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = {version}, details = {{ reason: 'normal' }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'normal' }};
 """
@@ -298,9 +472,10 @@ RETURN {{ status: 'normal' }};
 def _mark_recovery_sql(expected_current: int, target_version: int, error: str) -> str:
     return f"""
 BEGIN TRANSACTION;
-UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', target_version = {target_version}, from_version = {expected_current}, schema_version = {expected_current}, updated_at = time::now(), last_error = {_sql_string(error)}, version = (version ?? 0) + 1;
+UPSERT system_state:migration SET key = 'migration', state = 'recovery_required', target_version = {target_version}, from_version = {expected_current}, schema_version = {expected_current}, updated_at = time::now(), last_error = $error, version = (version ?? 0) + 1;
 UPSERT system_state:maintenance SET key = 'maintenance', state = 'recovery_required', schema_version = {expected_current}, details = {{ reason: 'migration_failed', target_version: {target_version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
 UPSERT system_state:policy SET key = 'policy', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
 COMMIT TRANSACTION;
 RETURN {{ status: 'recovery_required' }};
 """
@@ -339,11 +514,25 @@ async def _recover_pending_state(
         return
     maint_state = str((states.get("maintenance") or {}).get("state") or "normal")
     mig_state = str((states.get("migration") or {}).get("state") or "idle")
-    if maint_state not in ("migrating", "recovery_required") and mig_state not in (
+    if maint_state not in ("migrating", "recovery_required", "validating") and mig_state not in (
         "migrating",
         "recovery_required",
+        "validating",
     ):
         return
+    mig_row = states.get("migration") or {}
+    mig_details = _details_dict(mig_row.get("details"))
+    lease_is_currently_active = (
+        maint_state in ("migrating", "validating") or mig_state in ("migrating", "validating")
+    )
+    if lease_is_currently_active and _lease_is_active(mig_details.get("lease_until")):
+        raise MigrationStateError(
+            "Operação de migração ativa com lease vigente; takeover recusado até expiração "
+            "do lease da operação proprietária."
+        )
+    recovery_owner = _owner_tag()
+    next_fence = int(mig_details.get("fencing_token") or 0) + 1
+    await _raw_values(connection, _claim_recovery_sql(recovery_owner, next_fence))
     current = await _get_version_conn(connection)
     latest_available = len(up_migrations)
     logger.warning(
@@ -455,28 +644,52 @@ class AsyncMigrationRunner:
                         await _repair_version(connection, self.up_migrations[version - 2], version - 1)
                 owner = _owner_tag()
                 try:
-                    await _raw_values(connection, _premark_sql(version, current, owner))
+                    prepared = await _raw_values(
+                        connection,
+                        _premark_sql(version, current, owner),
+                        {"owner": owner},
+                    )
+                    fence = _extract_premark_fence(prepared)
                 except Exception as exc:
                     latest = await _get_version_conn(connection)
                     if latest >= version:
                         return
-                    if _is_conflict_message(str(exc)) and attempt < 5:
+                    message = str(exc)
+                    if "MIGRATION_OPERATION_ACTIVE" in message:
+                        if attempt < 5:
+                            await asyncio.sleep(0.05 * (attempt + 1))
+                            continue
+                        raise MigrationStateError(
+                            "Outra operação de migração ativa com lease vigente; "
+                            "takeover recusado sem expiração controlada do lease."
+                        ) from exc
+                    if _is_conflict_message(message) and attempt < 5:
                         await asyncio.sleep(0.05 * (attempt + 1))
                         continue
-                    await _mark_recovery(connection, current, version, str(exc))
+                    await _mark_recovery(connection, current, version, message)
                     raise MigrationRecoveryRequiredError(
                         f"Falha ao preparar migration {version}: {exc}"
                     ) from exc
                 try:
-                    await _raw_values(connection, _atomic_up_sql(migration.sql, version, current, owner))
+                    await _raw_values(
+                        connection,
+                        _atomic_up_sql(migration.sql, version, current, owner, fence),
+                        {"owner": owner, "fence": fence},
+                    )
                 except Exception as exc:
                     latest = await _get_version_conn(connection)
                     if latest >= version:
                         return
-                    if _is_conflict_message(str(exc)) and attempt < 5:
+                    message = str(exc)
+                    if "MIGRATION_FENCE_LOST" in message:
+                        raise MigrationStateError(
+                            "Fencing token da operação de migração foi perdido para outro owner; "
+                            "a operação antiga não pode concluir a migration."
+                        ) from exc
+                    if _is_conflict_message(message) and attempt < 5:
                         await asyncio.sleep(0.05 * (attempt + 1))
                         continue
-                    await _mark_recovery(connection, current, version, str(exc))
+                    await _mark_recovery(connection, current, version, message)
                     raise MigrationRecoveryRequiredError(
                         f"Falha na execução atômica da migration {version}: {exc}"
                     ) from exc
@@ -485,6 +698,15 @@ class AsyncMigrationRunner:
                     raise MigrationRecoveryRequiredError(
                         f"Migration {version} confirmada, mas invariantes de schema não foram satisfeitas."
                     )
+                try:
+                    await _finalize_migration(connection, version, owner, fence)
+                except Exception as exc:
+                    if "MIGRATION_FENCE_LOST" in str(exc):
+                        raise MigrationStateError(
+                            "Fencing token da operação de migração foi perdido antes da finalização; "
+                            "a operação antiga não tem autoridade para concluir."
+                        ) from exc
+                    raise
                 logger.info(f"Migration {version} aplicada atomicamente com invariantes verificadas.")
                 return
             raise MigrationRecoveryRequiredError(
@@ -526,6 +748,13 @@ class AsyncMigrationRunner:
         """Run one down migration, refusing automatic rollback for irreversible schema versions."""
         current_version = await get_latest_version()
 
+        # P0.5: validar versão antes de acessar lista de down migrations
+        if current_version > MAX_SUPPORTED_SCHEMA_VERSION:
+            raise MigrationStateError(
+                f"Versão {current_version} acima do máximo suportado ({MAX_SUPPORTED_SCHEMA_VERSION}). "
+                "Downgrade não suportado para versões futuras não reconhecidas."
+            )
+
         if current_version in NON_REVERSIBLE_MIGRATIONS:
             raise IrreversibleMigrationError(
                 "Rollback automático da migration 35 é bloqueado por segurança: "
@@ -535,7 +764,7 @@ class AsyncMigrationRunner:
                 "posteriores ao snapshot não serão preservadas)."
             )
 
-        if current_version >= 38:
+        if current_version >= 39:
             from open_notebook.database.maintenance import (
                 perform_guarded_schema_downgrade,
             )
@@ -554,6 +783,13 @@ class AsyncMigrationRunner:
                 backend.reset_connection()
             return
 
+        # P0.5: validar versão antes de acessar lista de down migrations
+        if current_version > MAX_SUPPORTED_SCHEMA_VERSION:
+            raise MigrationStateError(
+                f"Versão {current_version} acima do máximo suportado ({MAX_SUPPORTED_SCHEMA_VERSION}). "
+                "Downgrade não suportado para versões futuras não reconhecidas."
+            )
+
         if current_version > 0:
             logger.info(f"Rolling back migration {current_version}")
             await self.down_migrations[current_version - 1].run(bump=False, strict=(current_version >= 30))
@@ -568,11 +804,11 @@ class AsyncMigrationManager:
         """Initialize migration manager."""
         self.up_migrations = [
             AsyncMigration.from_file(f"open_notebook/database/migrations/{n}.surrealql")
-            for n in range(1, 39)
+            for n in range(1, 40)
         ]
         self.down_migrations = [
             AsyncMigration.from_file(f"open_notebook/database/migrations/{n}_down.surrealql")
-            for n in range(1, 39)
+            for n in range(1, 40)
         ]
         self.runner = AsyncMigrationRunner(
             up_migrations=self.up_migrations,
@@ -617,23 +853,26 @@ class AsyncMigrationManager:
 
 # Database version management functions
 async def get_latest_version() -> int:
-    """Get the latest version from the migrations table."""
+    """Get the latest version from the migrations table (fail-closed on read error)."""
     try:
         versions = await get_all_versions()
         if not versions:
             return 0
         return max(int(version["version"]) for version in versions)
-    except Exception:
-        return 0
+    except Exception as exc:
+        # Fail-closed: propaga erro de leitura em vez de retornar 0
+        logger.error(f"Falha ao ler versão do schema: {exc}")
+        raise RuntimeError(f"Falha ao ler versão do schema: {exc}") from exc
 
 
 async def get_all_versions() -> List[dict]:
-    """Get all versions from the migrations table."""
+    """Get all versions from the migrations table (fail-closed on read error)."""
     try:
         result = await repo_query("SELECT * FROM _sbl_migrations ORDER BY version;")
         return result
-    except Exception:
-        return []
+    except Exception as exc:
+        logger.error(f"Falha ao ler versões do schema: {exc}")
+        raise RuntimeError(f"Falha ao ler versões do schema: {exc}") from exc
 
 
 async def bump_version() -> None:
@@ -655,3 +894,52 @@ async def lower_version() -> None:
             "DELETE type::thing('_sbl_migrations', $version);",
             {"version": current_version},
         )
+
+
+async def _finalize_migration(connection: Any, version: int, owner: str, fence: int = 0) -> None:
+    """Finaliza migration após verificação: 'validating' -> 'completed' + 'normal' com CAS de fence."""
+    schema39_fields = ""
+    if version >= 39:
+        schema39_fields = (
+            ", operation_id = $owner, fencing_token = $fence, lease_until = NONE, heartbeat_at = NONE"
+        )
+    sql = f"""
+BEGIN TRANSACTION;
+LET $current_version = (SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1);
+IF (($current_version[0] ?? 0) != {version}) {{ THROW "MIGRATION_VERSION_CONFLICT"; }};
+LET $mig_auth = (SELECT owner, details FROM system_state:migration LIMIT 1);
+IF (($mig_auth[0].owner ?? '') != $owner OR (($mig_auth[0].details.fencing_token ?? 0) != $fence)) {{ THROW "MIGRATION_FENCE_LOST"; }};
+UPSERT system_state:migration SET key = 'migration', state = 'completed', target_version = {version}, from_version = {version - 1}, schema_version = {version}, finished_at = time::now(), updated_at = time::now(), last_error = NONE, owner = $owner, details = {{ operation_id: $owner, fencing_token: $fence, lease_until: NONE, heartbeat_at: NONE }}{schema39_fields}, version = (version ?? 0) + 1;
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'normal', schema_version = {version}, details = {{ reason: 'normal', last_migration: {version} }}, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+{_RUNTIME_AUTHORITY_BUMP_SQL}
+COMMIT TRANSACTION;
+RETURN {{ status: 'finalized', version: {version} }};
+"""
+    await _raw_values(connection, sql, {"owner": owner, "fence": int(fence)})
+
+
+def _is_conflict_message(message: str) -> bool:
+    low = message.lower()
+    return any(
+        token in low
+        for token in (
+            "read or write conflict",
+            "can be retried",
+            "transaction conflict",
+            "conflict",
+            "already contains",
+            "index",
+        )
+    )
+
+
+def _sql_string(value: str) -> str:
+    """Escapa string para uso como literal SQL (mantido para compatibilidade, prefira parâmetros).
+
+    Em SQL padrão (e SurrealDB), aspas simples são escapadas duplicando-as: `''` em vez de `\'`.
+    """
+    escaped = str(value).replace("'", "''")[:500]
+    return f"'{escaped}'"
+
+

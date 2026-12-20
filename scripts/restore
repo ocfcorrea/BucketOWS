@@ -137,6 +137,10 @@ if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
     echo "ERRO: Defina BUCKETOWS_RESTORE_ALLOW_IMPORT=true para aplicar importação em stack isolada." >&2
     exit 1
   fi
+  if [[ "${BUCKETOWS_RESTORE_DESTINATION_STOPPED:-false}" != "true" ]]; then
+    echo "ERRO CRÍTICO: Restauração exige destino isolado/parado (defina BUCKETOWS_RESTORE_DESTINATION_STOPPED=true após parar todos os writers antigos)." >&2
+    exit 1
+  fi
   : "${SURREAL_HTTP_URL:?Defina SURREAL_HTTP_URL}"
   : "${SURREAL_NAMESPACE:?Defina SURREAL_NAMESPACE}"
   : "${SURREAL_DATABASE:?Defina SURREAL_DATABASE}"
@@ -161,6 +165,41 @@ if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
     exit 1
   fi
 
+  # Lê epochs/revisões existentes no destino (se houver) para garantir identidade temporal
+  # estritamente nova e operation_revision monotônica mesmo restaurando snapshot antigo.
+  # Saída de `surreal sql --json` v2.7: [[valor]]; erros/formatos inesperados são fail-closed.
+  PREV_TARGET_RUNTIME_JSON="$(printf "SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1;\n" | surreal sql \
+    --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" \
+    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"
+  PREV_TARGET_ROW="$(printf '%s' "$PREV_TARGET_RUNTIME_JSON" | jq -c '
+      if (type == "array" and length > 0) then
+        .[0] as $first |
+        (if ($first | type) == "object" and ($first | has("result")) then
+           (if ($first | has("status")) and ($first.status != "OK") then error("erro SurrealDB") else $first.result end)
+         elif ($first | type) == "array" then $first
+         else error("formato inválido") end) as $rows |
+        (if ($rows | length) > 0 and ($rows[0] | type) == "object" then $rows[0] else {} end)
+      else {} end
+    ' 2>/dev/null || echo "invalid")"
+  if [[ "$PREV_TARGET_ROW" == "invalid" ]]; then
+    echo "ERRO CRÍTICO: Não foi possível ler restore_epoch/operation_revision do banco destino antes da restauração." >&2
+    exit 1
+  fi
+  PREV_TARGET_EPOCH="$(printf '%s' "$PREV_TARGET_ROW" | jq -r '(.restore_epoch // 0) | if type == "number" then floor else "0" end' 2>/dev/null || echo "0")"
+  PREV_TARGET_OP_REVISION="$(printf '%s' "$PREV_TARGET_ROW" | jq -r '(.operation_revision // 0) | if type == "number" then floor else "0" end' 2>/dev/null || echo "0")"
+  if [[ ! "$PREV_TARGET_EPOCH" =~ ^[0-9]+$ ]]; then PREV_TARGET_EPOCH=0; fi
+  if [[ ! "$PREV_TARGET_OP_REVISION" =~ ^[0-9]+$ ]]; then PREV_TARGET_OP_REVISION=0; fi
+
+  echo "[BucketOWS Restore] Preparando arquivos do Vault no destino isolado antes da troca do banco..."
+  if [[ -n "$VAULT_SRC_DIR" ]]; then
+    for subdir in originals extracted transcripts; do
+      if [[ -d "${VAULT_SRC_DIR}/${subdir}" ]]; then
+        mkdir -p "/data/vault/${subdir}"
+        cp -r "${VAULT_SRC_DIR}/${subdir}/." "/data/vault/${subdir}/"
+      fi
+    done
+  fi
+
   echo "[BucketOWS Restore] Recriando database alvo isolado ${SURREAL_NAMESPACE}/${SURREAL_DATABASE}..."
   printf "REMOVE DATABASE IF EXISTS %s; DEFINE DATABASE %s;\n" "$SURREAL_DATABASE" "$SURREAL_DATABASE" | surreal sql \
     --conn "$SURREAL_HTTP_URL" \
@@ -182,29 +221,89 @@ if [[ "$MODE" == "--apply-to-clean-stack" ]]; then
     --db "$SURREAL_DATABASE" \
     "$CLEAN_DUMP"
 
-  if [[ -n "$VAULT_SRC_DIR" ]]; then
-    for subdir in originals extracted transcripts; do
-      if [[ -d "${VAULT_SRC_DIR}/${subdir}" ]]; then
-        mkdir -p "/data/vault/${subdir}"
-        cp -r "${VAULT_SRC_DIR}/${subdir}/." "/data/vault/${subdir}/"
-      fi
-    done
+  # Pós-restauração segura/atômica: nova linha temporal (restore_epoch > snapshot e > destino
+  # anterior), operation_revision incrementada, manutenção obrigatória até validação/leave,
+  # sessões/epochs de cache invalidados, trava de quiesce do dump liberada e tombstones reaplicados.
+  # IMPORTANTE: `surreal sql` executa uma linha por vez; a transação inteira vai em UMA linha.
+  RESTORE_TX_SQL="$(cat <<'SQL'
+BEGIN TRANSACTION;
+LET $prev_target_epoch = __PREV_TARGET_EPOCH__;
+LET $prev_target_op = __PREV_TARGET_OP_REV__;
+LET $rt = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
+LET $snapshot_epoch = ($rt[0].restore_epoch ?? 1);
+LET $snapshot_op = ($rt[0].operation_revision ?? 0);
+LET $new_epoch = IF $snapshot_epoch >= $prev_target_epoch THEN ($snapshot_epoch + 1) ELSE ($prev_target_epoch + 1) END;
+LET $new_op = IF $snapshot_op >= $prev_target_op THEN ($snapshot_op + 1) ELSE ($prev_target_op + 1) END;
+UPSERT system_state:runtime SET key = 'runtime', state = 'normal', restore_epoch = $new_epoch, operation_revision = $new_op, version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_state:maintenance SET key = 'maintenance', state = 'maintenance', details = { reason: 'restore_validation_required', restore_epoch: $new_epoch, previous_snapshot_epoch: $snapshot_epoch, operation_revision: $new_op, previous_snapshot_operation_revision: $snapshot_op, previous_target_operation_revision: $prev_target_op }, updated_at = time::now(), version = (version ?? 0) + 1;
+UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_setting:permission_epoch SET key = 'permission_epoch', int_value = (int_value ?? 0) + 1, version = (version ?? 0) + 1, updated_at = time::now();
+UPDATE user_session SET revoked = true, revoked_reason = 'backup_restore' WHERE revoked = false;
+UPSERT backup_lock:singleton SET lock_state = 'released', holder = NONE, owner_token = NONE, acquired_at = NONE, expires_at = NONE, updated_at = time::now();
+UPSERT system_flag:singleton SET backup_quiesce_until = NONE, backup_quiesce_holder = NONE;
+DELETE FROM document WHERE id IN (SELECT VALUE type::record(target_id) FROM deletion_tombstone WHERE target_type = 'document' AND target_id != NONE);
+COMMIT TRANSACTION;
+RETURN { new_restore_epoch: $new_epoch, new_operation_revision: $new_op };
+SQL
+)"
+  RESTORE_TX_SQL="${RESTORE_TX_SQL//__PREV_TARGET_EPOCH__/$PREV_TARGET_EPOCH}"
+  RESTORE_TX_SQL="${RESTORE_TX_SQL//__PREV_TARGET_OP_REV__/$PREV_TARGET_OP_REVISION}"
+  RESTORE_TX_SQL="$(printf '%s' "$RESTORE_TX_SQL" | tr '\n' ' ')"
+  if ! printf '%s\n' "$RESTORE_TX_SQL" | surreal sql \
+    --conn "$SURREAL_HTTP_URL" \
+    --user "$SURREAL_USER" \
+    --pass "$SURREAL_PASSWORD" \
+    --ns "$SURREAL_NAMESPACE" \
+    --db "$SURREAL_DATABASE" >/dev/null; then
+    echo "ERRO CRÍTICO: Falha no endurecimento transacional pós-restauração (restore_epoch/manutenção/invalidação)." >&2
+    exit 1
+  fi
+  POST_RUNTIME_JSON="$(printf "SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1;\n" | surreal sql \
+    --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" \
+    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null)"
+  POST_RUNTIME_ROW="$(printf '%s' "$POST_RUNTIME_JSON" | jq -c '
+      if (type == "array" and length > 0) then
+        .[0] as $first |
+        (if ($first | type) == "object" and ($first | has("result")) then
+           (if ($first | has("status")) and ($first.status != "OK") then error("erro SurrealDB") else $first.result end)
+         elif ($first | type) == "array" then $first
+         else error("formato inválido") end) as $rows |
+        (if ($rows | length) > 0 and ($rows[0] | type) == "object" then $rows[0] else {} end)
+      else {} end
+    ' 2>/dev/null || echo "invalid")"
+  if [[ "$POST_RUNTIME_ROW" == "invalid" ]]; then
+    echo "ERRO CRÍTICO: Pós-restauração não confirmou linha system_state:runtime." >&2
+    exit 1
+  fi
+  NEW_RESTORE_EPOCH="$(printf '%s' "$POST_RUNTIME_ROW" | jq -r '(.restore_epoch // 0) | if type == "number" then floor else "0" end' 2>/dev/null || echo "0")"
+  NEW_OPERATION_REVISION="$(printf '%s' "$POST_RUNTIME_ROW" | jq -r '(.operation_revision // 0) | if type == "number" then floor else "0" end' 2>/dev/null || echo "0")"
+  if [[ ! "$NEW_RESTORE_EPOCH" =~ ^[0-9]+$ ]] || (( NEW_RESTORE_EPOCH <= PREV_TARGET_EPOCH )); then
+    echo "ERRO CRÍTICO: Nova identidade temporal (restore_epoch=${NEW_RESTORE_EPOCH}) não confirmada acima da anterior (${PREV_TARGET_EPOCH})." >&2
+    exit 1
+  fi
+  if [[ ! "$NEW_OPERATION_REVISION" =~ ^[0-9]+$ ]] || (( NEW_OPERATION_REVISION <= PREV_TARGET_OP_REVISION )); then
+    echo "ERRO CRÍTICO: Nova operation_revision (${NEW_OPERATION_REVISION}) não confirmada acima da anterior (${PREV_TARGET_OP_REVISION})." >&2
+    exit 1
+  fi
+  POST_MAINT_STATE="$(printf "SELECT state FROM system_state:maintenance LIMIT 1;\n" | surreal sql \
+    --conn "$SURREAL_HTTP_URL" --user "$SURREAL_USER" --pass "$SURREAL_PASSWORD" \
+    --ns "$SURREAL_NAMESPACE" --db "$SURREAL_DATABASE" --json 2>/dev/null | jq -r '
+      if (type == "array" and length > 0) then
+        .[0] as $first |
+        (if ($first | type) == "object" and ($first | has("result")) then
+           (if ($first | has("status")) and ($first.status != "OK") then error("erro SurrealDB") else $first.result end)
+         elif ($first | type) == "array" then $first
+         else error("formato inválido") end) as $rows |
+        (if ($rows | length) > 0 and ($rows[0] | type) == "object" then ($rows[0].state // "") else "" end)
+      else "" end
+    ' 2>/dev/null || echo "")"
+  if [[ "$POST_MAINT_STATE" != "maintenance" ]]; then
+    echo "ERRO CRÍTICO: Pós-restauração não confirmou estado 'maintenance' (obtido: '${POST_MAINT_STATE}')." >&2
+    exit 1
   fi
 
-  # Pós-restauração segura: invalida sessões anteriores, limpa lock de quiesce capturado no dump e reaplica tombstones
-  printf "%s\n" \
-    "UPDATE user_session SET revoked = true, revoked_reason = 'backup_restore' WHERE revoked = false;" \
-    "UPDATE backup_lock:singleton SET lock_state = 'released', holder = NONE, owner_token = NONE, acquired_at = NONE, expires_at = NONE;" \
-    "UPDATE system_flag:singleton SET backup_quiesce_until = NONE, backup_quiesce_holder = NONE;" \
-    "DELETE FROM document WHERE id IN (SELECT VALUE target_id FROM deletion_tombstone WHERE target_type = 'document');" | \
-    surreal sql \
-      --conn "$SURREAL_HTTP_URL" \
-      --user "$SURREAL_USER" \
-      --pass "$SURREAL_PASSWORD" \
-      --ns "$SURREAL_NAMESPACE" \
-      --db "$SURREAL_DATABASE" >/dev/null
-
-  echo "[BucketOWS Restore] Banco, arquivos e endurecimento pós-restauração aplicados na stack isolada."
+  echo "[BucketOWS Restore] Banco, arquivos e endurecimento pós-restauração aplicados em stack isolada (restore_epoch=${NEW_RESTORE_EPOCH}, operation_revision=${NEW_OPERATION_REVISION})."
+  echo "[BucketOWS Restore] Sistema restaurado permanece em manutenção: valide schema/cadeia/outbox/readiness e execute 'python -m open_notebook.cli.maintenance leave' antes de liberar usuários."
 else
   echo "[BucketOWS Restore] Arquivos validados no diretório isolado:"
   find "$TARGET_DIR" -maxdepth 5 -type f | head -n 30

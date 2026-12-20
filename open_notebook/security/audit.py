@@ -10,7 +10,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -71,8 +71,35 @@ def redact_sensitive(data: Any) -> Any:
     return data
 
 
+def _canonicalize_details(data: Any) -> Any:
+    """Remove chaves com valor None em objetos para garantir round-trip e hash estável.
+
+    O cliente SurrealDB serializa valores Python ``None`` de objetos como ``NONE`` e o
+    SCHEMAFULL retorna o objeto sem essas chaves; listas preservam ``null``.  A remoção
+    recursiva de chaves nulas em dicionários mantém o mesmo formato antes de calcular o
+    hash e depois de recarregar o evento do banco.
+    """
+    if isinstance(data, dict):
+        return {
+            str(k): _canonicalize_details(v)
+            for k, v in data.items()
+            if v is not None
+        }
+    if isinstance(data, list):
+        return [_canonicalize_details(item) for item in data]
+    return data
+
+
+class VerificationInProgressError(RuntimeError):
+    """Outra verificação integral da cadeia já está em andamento (singleflight)."""
+
+
 class AuditEvent(BaseModel):
-    """Registro de auditoria estruturado com encadeamento criptográfico SHA-256."""
+    """Registro de auditoria estruturado com encadeamento criptográfico SHA-256.
+
+    Suporta hash v1 (formato original) e hash v2 (formato estendido com actor_username,
+    published_at e hash_version para integridade aprimorada).
+    """
 
     id: str = Field(default_factory=lambda: f"audit_event:{uuid4().hex}")
     seq: int = 0
@@ -93,8 +120,21 @@ class AuditEvent(BaseModel):
     details: Dict[str, Any] = Field(default_factory=dict)
     previous_hash: str = "GENESIS"
     event_hash: str = ""
+    # Versão do algoritmo de hash: 1 = v1 (formato original), 2 = v2 (formato estendido)
+    hash_version: int = 1
 
     def compute_hash(self) -> str:
+        """Calcula o hash do evento conforme a versão configurada.
+
+        v1: formato original (compatibilidade com eventos históricos)
+        v2: formato estendido incluindo actor_username, published_at, hash_version
+        """
+        if self.hash_version == 2:
+            return self._compute_hash_v2()
+        return self._compute_hash_v1()
+
+    def _compute_hash_v1(self) -> str:
+        """Hash v1 - formato original para compatibilidade com eventos históricos."""
         try:
             dt = datetime.fromisoformat(str(self.timestamp_utc).replace("Z", "+00:00"))
             ts_canon = (
@@ -115,6 +155,49 @@ class AuditEvent(BaseModel):
             "reason": self.reason,
             "details": self.details,
             "previous_hash": self.previous_hash,
+        }
+        canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    def _compute_hash_v2(self) -> str:
+        """Hash v2 - formato estendido com campos adicionais de integridade.
+
+        Inclui: actor_username, published_at, hash_version, além dos campos v1.
+        """
+        try:
+            dt = datetime.fromisoformat(str(self.timestamp_utc).replace("Z", "+00:00"))
+            ts_canon = (
+                dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+            ).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+        except Exception:
+            ts_canon = str(self.timestamp_utc)
+
+        pub_canon = "NULL"
+        if self.published_at:
+            try:
+                dt_pub = datetime.fromisoformat(str(self.published_at).replace("Z", "+00:00"))
+                pub_canon = (
+                    dt_pub.astimezone(timezone.utc) if dt_pub.tzinfo else dt_pub.replace(tzinfo=timezone.utc)
+                ).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+            except Exception:
+                pub_canon = str(self.published_at)
+
+        payload = {
+            "id": self.id,
+            "timestamp_utc": ts_canon,
+            "published_at": pub_canon,
+            "actor_id": self.actor_id,
+            "actor_username": self.actor_username,
+            "action": self.action,
+            "resource_type": self.resource_type,
+            "resource_id": self.resource_id,
+            "outcome": self.outcome,
+            "source_ip": self.source_ip,
+            "correlation_id": self.correlation_id,
+            "reason": self.reason,
+            "details": self.details,
+            "previous_hash": self.previous_hash,
+            "hash_version": self.hash_version,
         }
         canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -210,22 +293,108 @@ class AuditLogger:
             return details
         return None
 
-    def _persist_manual_verification(self, result: Dict[str, Any]) -> bool:
+    def _supports_hash_v2(self) -> bool:
+        """Verifica se o schema atual suporta hash v2 (migration 39+).
+
+        Fail-closed (FINAL-01 / V08): depois de uma instalação estar em schema 39+,
+        uma falha de leitura NUNCA pode rebaixar silenciosamente novos eventos para o
+        formato v1 (enfraquecendo a cobertura de ``actor_username``/``published_at``).
+        """
         if self._backend is None:
             return False
         try:
-            self._backend.query(
-                "UPSERT system_state:audit_verification SET key = 'audit_verification', "
-                "state = $state, details = $details, updated_at = time::now(), "
-                "version = (version ?? 0) + 1;",
+            rows = self._backend.query(
+                "SELECT schema_version FROM system_state:maintenance LIMIT 1;"
+            )
+            if rows and isinstance(rows[0], dict):
+                schema_version = rows[0].get("schema_version")
+                if isinstance(schema_version, int):
+                    return schema_version >= 39
+        except Exception as exc:
+            raise RuntimeError(
+                "Não foi possível confirmar a versão de schema para o hash de auditoria "
+                "(fail-closed)."
+            ) from exc
+        # Linha de manutenção ausente: consulta a última migration aplicada.
+        try:
+            rows = self._backend.query(
+                "SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1;"
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "Não foi possível confirmar a versão de schema para o hash de auditoria "
+                "(fail-closed)."
+            ) from exc
+        if rows:
+            raw = rows[0]
+            if isinstance(raw, dict):
+                raw = raw.get("version")
+            if isinstance(raw, int):
+                return raw >= 39
+        raise RuntimeError(
+            "Estado de schema inexistente/indeterminado para emissão de hash de auditoria "
+            "(fail-closed)."
+        )
+
+    def _persist_manual_verification(
+        self,
+        result: Dict[str, Any],
+        run_id: str,
+        fence: int,
+    ) -> Tuple[bool, Optional[int]]:
+        """Persiste evidência de verificação com CAS por fencing (singleflight).
+
+        A escrita só é confirmada se o lock persistido ainda pertencer a este ``run_id``
+        com o mesmo ``fence`` (obtido na aquisição). Um dono obsoleto não sobrescreve
+        evidência mais recente, mesmo que continue executando após perder o lease.
+
+        Returns:
+            (persisted, generation) — generation é a geração persistente atribuída
+            atomicamente na transação quando persistiu; ``None`` caso contrário.
+        """
+        if self._backend is None:
+            return False, None
+        from open_notebook.database.state_store import SurrealTransactionError
+
+        tx_sql = """
+BEGIN TRANSACTION;
+LET $lock = (SELECT owner_run_id, fence FROM system_state:verification_lock LIMIT 1);
+IF array::len($lock) == 0
+   OR $lock[0].owner_run_id != $run_id
+   OR ($lock[0].fence ?? -1) != $fence
+{ THROW "VERIFICATION_FENCE_LOST"; };
+LET $prev = (SELECT VALUE generation FROM system_state:audit_verification LIMIT 1);
+LET $gen = (($prev[0] ?? 0) + 1);
+UPSERT system_state:audit_verification SET key = 'audit_verification',
+    state = $state,
+    details = $details,
+    updated_at = time::now(),
+    version = (version ?? 0) + 1,
+    run_id = $run_id,
+    generation = $gen,
+    fence = $fence;
+COMMIT TRANSACTION;
+RETURN {persisted: true, generation: $gen};
+"""
+        try:
+            tx_result = self._backend.run_transaction(
+                tx_sql,
                 {
                     "state": "valid" if result.get("valid") else "compromised",
                     "details": result,
+                    "run_id": run_id,
+                    "fence": int(fence),
                 },
             )
-            return True
+        except SurrealTransactionError as exc:
+            if exc.has_marker("VERIFICATION_FENCE_LOST"):
+                return False, None
+            return False, None
         except Exception:
-            return False
+            return False, None
+        payload = tx_result[0] if tx_result and isinstance(tx_result[0], dict) else {}
+        generation = payload.get("generation")
+        return True, (int(generation) if isinstance(generation, int) else None)
 
     def get_chain_verification(self, *, max_age_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
         """Resultado histórico da última verificação MANUAL da cadeia (com horário)."""
@@ -244,6 +413,85 @@ class AuditLogger:
                 return None
         return {k: v for k, v in cached.items() if k != "checked_monotonic"}
 
+    #: TTL do lease de verificação singleflight (renovável por execução longa não é necessário
+    #: porque a verificação é local e limitada pelo tamanho da cadeia; expirado permite takeover
+    #: com fencing monotônico que impede efeitos do dono anterior).
+    VERIFICATION_LOCK_TTL_SECONDS = 120
+
+    def _acquire_verification_lock(
+        self, run_id: str, *, ttl_seconds: Optional[int] = None
+    ) -> Optional[int]:
+        """Adquire o lease de verificação singleflight com fencing monotônico persistente.
+
+        O ``fence`` é incrementado atomicamente a cada nova aquisição (inclusive em takeover
+        após expiração) e é a autoridade de fencing que protege a persistência da evidência.
+        Um dono anterior que continue executando após expirar perde o direito de persistir
+        e de liberar o lock do novo dono.
+
+        Returns:
+            fence (int >= 1) quando adquirido; ``None`` se outro dono ativo detém o lease
+            ou em falha de leitura/escrita (fail-closed: não executa verificação mutante).
+        """
+        if self._backend is None:
+            return None
+        ttl = int(ttl_seconds or self.VERIFICATION_LOCK_TTL_SECONDS)
+        ttl_sql = f"{ttl}s"
+        tx_sql = f"""
+BEGIN TRANSACTION;
+LET $cur = (SELECT owner_run_id, fence, expires_at FROM system_state:verification_lock LIMIT 1);
+LET $stale = (array::len($cur) == 0 OR $cur[0].expires_at == NONE OR $cur[0].expires_at <= time::now());
+LET $next_fence = (IF $stale THEN (($cur[0].fence ?? 0) + 1) ELSE ($cur[0].fence ?? 0) END);
+IF $stale {{
+    UPSERT system_state:verification_lock SET key = 'verification_lock',
+        owner_run_id = $run_id,
+        fence = $next_fence,
+        expires_at = time::now() + {ttl_sql},
+        acquired_at = time::now();
+}};
+COMMIT TRANSACTION;
+RETURN {{acquired: $stale, fence: $next_fence}};
+"""
+        try:
+            result = self._backend.run_transaction(tx_sql, {"run_id": run_id})
+        except Exception:
+            return None
+        payload = result[0] if result and isinstance(result[0], dict) else {}
+        if payload.get("acquired"):
+            fence = payload.get("fence")
+            if isinstance(fence, int) and fence > 0:
+                return fence
+        return None
+
+    def _release_verification_lock(self, run_id: str, fence: int) -> bool:
+        """Libera o lease somente se ainda pertencer a (run_id, fence).
+
+        Um dono obsoleto (fence/owner divergente) nunca libera o lock de um novo dono.
+        """
+        if self._backend is None:
+            return False
+        # Preserva a linha e o fencing monotônico: a liberação apenas zera o proprietário
+        # e a expiração. Assim um novo dono sempre recebe fence maior e um dono antigo
+        # nunca coincide com (owner_run_id, fence) de uma aquisição futura.
+        tx_sql = """
+BEGIN TRANSACTION;
+LET $cur = (SELECT owner_run_id, fence FROM system_state:verification_lock LIMIT 1);
+LET $mine = (array::len($cur) == 1 AND $cur[0].owner_run_id == $run_id AND ($cur[0].fence ?? -1) == $fence);
+IF $mine {
+    UPDATE system_state:verification_lock SET owner_run_id = NONE, expires_at = NONE,
+        acquired_at = NONE, updated_at = time::now();
+};
+COMMIT TRANSACTION;
+RETURN {released: $mine};
+"""
+        try:
+            result = self._backend.run_transaction(
+                tx_sql, {"run_id": run_id, "fence": int(fence)}
+            )
+        except Exception:
+            return False
+        payload = result[0] if result and isinstance(result[0], dict) else {}
+        return bool(payload.get("released"))
+
     def verify_chain_full(
         self,
         *,
@@ -256,69 +504,109 @@ class AuditLogger:
         ``persist_manual=True`` preserva o resultado como última verificação manual (memória +
         ``system_state:audit_verification`` persistente); chamadas automáticas/operacionais usam
         ``persist_manual=False`` e nunca substituem a evidência manual histórica.
+
+        Com backend persistente, ``persist_manual=True`` exige adquirir o lease singleflight
+        (levantando ``VerificationInProgressError`` se outra execução está ativa) e só persiste
+        a evidência se o fencing do lease ainda pertencer a esta execução. Se a persistência
+        falhar, ``valid`` reflete apenas a verificação criptográfica local e ``persisted=False``
+        — a integridade atual NÃO é declarada comprovada.
         """
-        started = time.perf_counter()
-        events = events_override if events_override is not None else self.events
-        expected_prev = "GENESIS"
-        valid = True
-        checked_count = 0
-        last_seq = 0
-        last_event_id: Optional[str] = None
-        tail_hash = "GENESIS"
-        failure_reason: Optional[str] = None
-        failure_seq: Optional[int] = None
-        failure_event_id: Optional[str] = None
-        for index, event in enumerate(events, start=1):
-            checked_count += 1
-            if int(event.seq) != index:
-                valid = False
-                failure_reason = "sequence_gap_or_duplicate"
-                failure_seq = int(event.seq)
-                failure_event_id = event.id
-                break
-            if event.previous_hash != expected_prev:
-                valid = False
-                failure_reason = "previous_hash_mismatch"
-                failure_seq = int(event.seq)
-                failure_event_id = event.id
-                break
-            if event.event_hash != event.compute_hash():
-                valid = False
-                failure_reason = "event_hash_mismatch"
-                failure_seq = int(event.seq)
-                failure_event_id = event.id
-                break
-            expected_prev = event.event_hash
-            last_seq = int(event.seq)
-            last_event_id = event.id
-            tail_hash = event.event_hash
-        checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
-        duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
-        result: Dict[str, Any] = {
-            "valid": valid,
-            "checked_at": checked_at,
-            "events_checked": checked_count,
-            "events_total": len(events),
-            "duration_ms": duration_ms,
-            "scope": "full_chain",
-            "last_seq": last_seq,
-            "last_event_id": last_event_id,
-            "tail_hash": tail_hash,
-            "failure_reason": failure_reason,
-            "failure_seq": failure_seq,
-            "failure_event_id": failure_event_id,
-            "actor_id": actor_id,
-        }
-        if persist_manual and events_override is None:
-            persisted = self._persist_manual_verification(result)
-            result["persisted"] = persisted
-            with self._lock:
-                self._manual_verification_loaded = True
-                self._chain_verification = {
-                    **result,
-                    "checked_monotonic": time.monotonic(),
-                }
-        return result
+        from uuid import uuid4
+
+        run_id = f"run_{uuid4().hex}"
+        fence: Optional[int] = None
+        if persist_manual and events_override is None and self._backend is not None:
+            fence = self._acquire_verification_lock(run_id)
+            if fence is None:
+                raise VerificationInProgressError(
+                    "Outra verificação integral da cadeia de auditoria está em andamento."
+                )
+
+        try:
+            started = time.perf_counter()
+            events = events_override if events_override is not None else self.events
+            expected_prev = "GENESIS"
+            valid = True
+            checked_count = 0
+            last_seq = 0
+            last_event_id: Optional[str] = None
+            tail_hash = "GENESIS"
+            failure_reason: Optional[str] = None
+            failure_seq: Optional[int] = None
+            failure_event_id: Optional[str] = None
+            for index, event in enumerate(events, start=1):
+                checked_count += 1
+                if int(event.seq) != index:
+                    valid = False
+                    failure_reason = "sequence_gap_or_duplicate"
+                    failure_seq = int(event.seq)
+                    failure_event_id = event.id
+                    break
+                if event.previous_hash != expected_prev:
+                    valid = False
+                    failure_reason = "previous_hash_mismatch"
+                    failure_seq = int(event.seq)
+                    failure_event_id = event.id
+                    break
+                if event.event_hash != event.compute_hash():
+                    valid = False
+                    failure_reason = "event_hash_mismatch"
+                    failure_seq = int(event.seq)
+                    failure_event_id = event.id
+                    break
+                expected_prev = event.event_hash
+                last_seq = int(event.seq)
+                last_event_id = event.id
+                tail_hash = event.event_hash
+            checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+            duration_ms = round((time.perf_counter() - started) * 1000.0, 2)
+            result: Dict[str, Any] = {
+                "valid": valid,
+                "run_id": run_id,
+                "checked_at": checked_at,
+                "events_checked": checked_count,
+                "events_total": len(events),
+                "duration_ms": duration_ms,
+                "scope": "full_chain",
+                "last_seq": last_seq,
+                "last_event_id": last_event_id,
+                "tail_hash": tail_hash,
+                "failure_reason": failure_reason,
+                "failure_seq": failure_seq,
+                "failure_event_id": failure_event_id,
+                "actor_id": actor_id,
+            }
+            if persist_manual and events_override is None:
+                if self._backend is not None:
+                    assert fence is not None
+                    persisted, generation = self._persist_manual_verification(
+                        result, run_id, fence
+                    )
+                    result["persisted"] = persisted
+                    result["generation"] = generation
+                    if persisted:
+                        with self._lock:
+                            self._manual_verification_loaded = True
+                            self._chain_verification = {
+                                **result,
+                                "checked_monotonic": time.monotonic(),
+                            }
+                    else:
+                        # Evidência NÃO persistida (fence perdido ou falha de banco): não pode
+                        # substituir a evidência autoritativa em memória nem declarar integridade.
+                        result["evidence_state"] = "not_persisted"
+                else:
+                    # Backend em memória: a própria instância é o armazenamento de evidência.
+                    with self._lock:
+                        self._manual_verification_loaded = True
+                        self._chain_verification = {
+                            **result,
+                            "checked_monotonic": time.monotonic(),
+                        }
+            return result
+        finally:
+            if fence is not None:
+                self._release_verification_lock(run_id, fence)
 
     def current_chain_tail(self) -> Dict[str, Any]:
         """Lê a cauda atual da cadeia pública sem rehash completo."""
@@ -448,7 +736,9 @@ class AuditLogger:
         occurred_at: Optional[Any] = None,
     ) -> AuditEvent:
         safe_details = redact_sensitive(details or {})
-        clean_details = safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        clean_details = _canonicalize_details(
+            safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        )
         corr_id = correlation_id or uuid4().hex
         ts_now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
         if timestamp_utc:
@@ -476,6 +766,7 @@ class AuditLogger:
                 )
                 prev_hash = str(tail[0]["event_hash"]) if tail else "GENESIS"
                 next_seq = int(tail[0]["seq"]) + 1 if tail else 1
+                hash_version = 2 if self._supports_hash_v2() else 1
                 event = AuditEvent(
                     seq=next_seq,
                     timestamp_utc=occurred_ts,
@@ -491,6 +782,7 @@ class AuditLogger:
                     reason=reason,
                     details=clean_details,
                     previous_hash=prev_hash,
+                    hash_version=hash_version,
                 )
                 event.event_hash = event.compute_hash()
                 rid = RecordID.parse(event.id)
@@ -518,6 +810,7 @@ class AuditLogger:
         with self._lock:
             prev_hash = self._events[-1].event_hash if self._events else "GENESIS"
             next_seq = len(self._events) + 1
+            hash_version = 2 if self._supports_hash_v2() else 1
             event = AuditEvent(
                 seq=next_seq,
                 timestamp_utc=occurred_ts,
@@ -533,6 +826,7 @@ class AuditLogger:
                 reason=reason,
                 details=clean_details,
                 previous_hash=prev_hash,
+                hash_version=hash_version,
             )
             event.event_hash = event.compute_hash()
             self._events.append(event)
@@ -561,7 +855,9 @@ class AuditLogger:
         from open_notebook.database.state_store import _coerce_datetime, to_record_id
 
         safe_details = redact_sensitive(details or {})
-        clean_details = safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        clean_details = _canonicalize_details(
+            safe_details if isinstance(safe_details, dict) else {"value": safe_details}
+        )
         occurred = _coerce_datetime(occurred_at) if occurred_at is not None else datetime.now(timezone.utc)
         if not isinstance(occurred, datetime):
             occurred = datetime.now(timezone.utc)
@@ -589,7 +885,10 @@ class AuditLogger:
             "payload": None,
         }
         return (
-            "UPSERT $outbox_rid CONTENT $outbox_data;",
+            "UPSERT $outbox_rid CONTENT $outbox_data; "
+            "UPDATE $outbox_rid SET "
+            "restore_epoch = ((SELECT VALUE restore_epoch FROM system_state:runtime LIMIT 1)[0] ?? 1), "
+            "operation_revision = ((SELECT VALUE operation_revision FROM system_state:runtime LIMIT 1)[0] ?? 0);",
             {"outbox_rid": to_record_id("audit_outbox", outbox_id), "outbox_data": row},
         )
 
@@ -597,22 +896,35 @@ class AuditLogger:
     def _outbox_row_to_event_fields(row: Dict[str, Any]) -> Dict[str, Any]:
         """Normaliza os campos tipados da linha da outbox (com fallback ao legado ``payload``)."""
         legacy: Dict[str, Any] = {}
+        has_legacy_payload = False
         raw_payload = row.get("payload")
         if isinstance(raw_payload, str) and raw_payload.strip():
             try:
                 parsed = json.loads(raw_payload)
                 if isinstance(parsed, dict):
                     legacy = parsed
+                    has_legacy_payload = True
             except Exception:
                 raise ValueError("Payload legado da outbox é JSON inválido.")
         elif isinstance(raw_payload, dict):
             legacy = raw_payload
+            has_legacy_payload = True
         corr_id = row.get("correlation_id") or legacy.get("correlation_id") or str(row.get("id") or "").split(":", 1)[-1]
         action = row.get("action") or legacy.get("action")
         resource_type = row.get("resource_type") or legacy.get("resource_type")
-        raw_outcome = row.get("outcome") or legacy.get("outcome") or "success"
+        # Fail-closed (FINAL-01 / V10): outcome ausente ou inválido nunca é normalizado para
+        # "success". O registro fica pendente com erro explícito e recuperável (backoff/retry).
+        # Em linhas legadas (payload JSON), o payload é a autoridade do significado original:
+        # a migration 37 preencheu placeholders tipados ('success') que não podem sobrescrever
+        # um outcome legado denied/failure nem presumir sucesso quando ausente.
+        if has_legacy_payload:
+            raw_outcome = legacy.get("outcome")
+        else:
+            raw_outcome = row.get("outcome")
         if raw_outcome not in ("success", "denied", "failure"):
-            raw_outcome = "success"
+            raise ValueError(
+                "Evento de outbox inválido: outcome ausente ou fora de success/denied/failure."
+            )
         if not corr_id or not action or not resource_type:
             raise ValueError("Evento de outbox inválido: campos obrigatórios ausentes (correlation_id/action/resource_type).")
         occurred_dt = (
@@ -622,9 +934,15 @@ class AuditLogger:
         )
         if occurred_dt.tzinfo is None:
             occurred_dt = occurred_dt.replace(tzinfo=timezone.utc)
-        details_val = row.get("details")
-        if not isinstance(details_val, dict):
-            details_val = legacy.get("details") if isinstance(legacy.get("details"), dict) else {}
+        details_val = _canonicalize_details(
+            row.get("details")
+            if isinstance(row.get("details"), dict)
+            else (
+                legacy.get("details")
+                if isinstance(legacy.get("details"), dict)
+                else {}
+            )
+        )
         return {
             "correlation_id": str(corr_id),
             "timestamp_utc": occurred_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
@@ -638,6 +956,36 @@ class AuditLogger:
             "reason": row.get("reason") if row.get("reason") is not None else legacy.get("reason"),
             "details": details_val,
         }
+
+    def _backup_quiesce_blocks_publication(self) -> bool:
+        """Durante quiesce de backup a publicação automática da outbox é pausada."""
+        if self._backend is None or not hasattr(self._backend, "get_by_id"):
+            return False
+        try:
+            row = self._backend.get_by_id("backup_lock:singleton", table="backup_lock")
+        except Exception:
+            return True
+        if not row:
+            return False
+        state = str(row.get("lock_state") or "released")
+        if state not in ("active", "pending"):
+            return False
+        raw_until = row.get("expires_at")
+        if not raw_until:
+            return False
+        try:
+            until: Optional[datetime]
+            if isinstance(raw_until, datetime):
+                until = raw_until
+            else:
+                until = parse_utc_datetime(raw_until)
+            if until is None:
+                return True
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=timezone.utc)
+        except Exception:
+            return True
+        return until > datetime.now(timezone.utc)
 
     def _mark_outbox_failure(self, outbox_rid: Any, row: Dict[str, Any], error: str) -> None:
         if self._backend is None:
@@ -692,6 +1040,7 @@ class AuditLogger:
                 expected_prev = str(tail[0]["event_hash"]) if tail else "GENESIS"
                 now = datetime.now(timezone.utc)
                 published_at = now.strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
+                hash_version = 2 if self._supports_hash_v2() else 1
                 event = AuditEvent(
                     seq=expected_seq + 1,
                     timestamp_utc=fields["timestamp_utc"],
@@ -707,6 +1056,7 @@ class AuditLogger:
                     reason=fields["reason"],
                     details=fields["details"],
                     previous_hash=expected_prev,
+                    hash_version=hash_version,
                 )
                 event.event_hash = event.compute_hash()
                 event_data = _prepare_payload("audit_event", event.model_dump(mode="python"))
@@ -714,9 +1064,24 @@ class AuditLogger:
                 lease_until = now + timedelta(seconds=60)
                 sql = """
 BEGIN TRANSACTION;
+LET $rt = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+LET $ob = (SELECT operation_revision, restore_epoch FROM $obrid LIMIT 1);
+LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+IF array::len($rt) != 1 OR array::len($ob) != 1 { THROW "OUTBOX_AUTHORITY_UNAVAILABLE"; };
+IF (($ob[0].restore_epoch ?? 1) != ($rt[0].restore_epoch ?? 1)) { THROW "OUTBOX_RESTORE_EPOCH_MISMATCH"; };
+IF array::len($bl) == 1
+   AND (($bl[0].lock_state ?? 'released') IN ['active', 'pending'])
+   AND ($bl[0].expires_at ?? NONE) != NONE
+   AND $bl[0].expires_at > time::now()
+{ THROW "OUTBOX_BACKUP_QUIESCE"; };
+LET $maint_state = ($mt[0].state ?? 'unknown');
+LET $op_ok = ($maint_state IN ['normal', 'draining'])
+  AND (($ob[0].operation_revision ?? 0) <= ($rt[0].operation_revision ?? 0));
+IF $op_ok != true { THROW "OUTBOX_OPERATION_AUTHORITY_LOST"; };
 LET $claim = (UPDATE $obrid SET lock_owner = $owner, locked_until = $until WHERE processed_at = NONE AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) AND (locked_until = NONE OR locked_until <= time::now()) RETURN AFTER);
 LET $claim_len = array::len($claim);
-IF $claim_len != 1 { THROW "OUTBOX_NOT_CLAIMED"; };
+IF $claim_len == 0 { THROW "OUTBOX_NOT_CLAIMED"; };
 LET $existing = (SELECT id, published_at, timestamp_utc FROM audit_event WHERE correlation_id = $cid LIMIT 1);
 LET $dedup = array::len($existing) > 0;
 LET $tail = (SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1);
@@ -729,6 +1094,7 @@ IF $dedup == true {
     CREATE $event_rid CONTENT $event_data;
     UPDATE $obrid SET correlation_id = $cid, processed_at = time::now(), published_at = $published_at, event_id = $event_rid, lock_owner = NONE, locked_until = NONE, last_error = NONE, next_attempt_at = NONE;
 };
+UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
 LET $result_status = IF $dedup == true THEN "dedup" ELSE "published" END;
 COMMIT TRANSACTION;
 RETURN {status: $result_status};
@@ -753,8 +1119,20 @@ RETURN {status: $result_status};
             except SurrealTransactionError as exc:
                 if exc.has_marker("OUTBOX_NOT_CLAIMED"):
                     return "not_claimed"
-                if exc.has_marker("OUTBOX_CHAIN_CONFLICT"):
-                    continue
+                lower_msg = str(exc).lower()
+                retryable_conflict = (
+                    exc.has_marker("OUTBOX_CHAIN_CONFLICT")
+                    or "read or write conflict" in lower_msg
+                    or "can be retried" in lower_msg
+                )
+                if retryable_conflict:
+                    if _attempt < 3:
+                        # Conflito otimista/colisão de cauda: relê a cauda e tenta novamente
+                        # com jitter curto antes de classificar falha definitiva.
+                        time.sleep(0.004 * (_attempt + 1) + (uuid4().int % 4000) / 1_000_000)
+                        continue
+                    self._mark_outbox_failure(outbox_rid, row, str(exc))
+                    return "failed"
                 self._mark_outbox_failure(outbox_rid, row, str(exc))
                 return "failed"
             except Exception as exc:
@@ -780,44 +1158,84 @@ RETURN {status: $result_status};
         """
         if self._backend is None:
             return 0
-        owner = owner or f"{os.getpid()}:{uuid4().hex[:8]}"
-        self._outbox_last_reconciliation_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
-        self._outbox_last_reconciliation_error = None
-        try:
-            rows = self._backend.query(
-                "SELECT * FROM audit_outbox WHERE processed_at = NONE "
-                "AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) "
-                "AND (locked_until = NONE OR locked_until <= time::now()) "
-                "ORDER BY created_at ASC LIMIT $lim;",
-                {"lim": max(1, int(limit))},
-            )
-        except Exception as exc:
-            self._outbox_last_reconciliation_error = f"leitura outbox: {type(exc).__name__}: {exc}"[:400]
+        if self._backup_quiesce_blocks_publication():
             return 0
-        processed = 0
-        failed = False
-        for row in rows or []:
-            if stop_requested is not None and stop_requested():
-                break
-            if not isinstance(row, dict):
-                continue
-            try:
-                status = self._publish_outbox_row(row, owner)
-                if status in ("published", "dedup"):
-                    processed += 1
-                elif status == "not_claimed":
-                    # Outra instância reivindicou/excluiu a linha: não é falha de publicação.
-                    continue
-                else:
-                    failed = True
-            except Exception as exc:
-                failed = True
-                self._outbox_last_reconciliation_error = f"{type(exc).__name__}: {exc}"[:400]
-        if processed:
-            self._outbox_last_published_at = self._outbox_last_reconciliation_at
-        if not failed:
+        owner = owner or f"{os.getpid()}:{uuid4().hex[:8]}"
+        # Serializa a publicação da outbox entre processos/reconciliadores. SurrealDB
+        # não garante aborto confiável de transações sobrepostas em todos os engines
+        # (ex.: memory); sem a trava dois reconciladores poderiam contar a mesma linha
+        # como publicada ou disputar a cauda da cadeia. A trava reutiliza a tabela de
+        # leases com fencing monotônico; conflito significa que outro reconciliador já
+        # está drenando e este ciclo apenas coopera (retorna 0).
+        from open_notebook.database.state_store import (
+            DistributedLeaseLock,
+            DistributedLockConflictError,
+        )
+
+        lock_holder = f"audit-outbox:{owner}"
+        lease_lock = DistributedLeaseLock(
+            backend=self._backend,
+            table="backup_lock",
+            record_key="outbox_drain",
+            holder_field="holder",
+            storage_engine=getattr(self._backend, "storage_engine", None),
+        )
+        try:
+            lease = lease_lock.acquire(holder=lock_holder, ttl_seconds=120)
+        except DistributedLockConflictError:
+            return 0
+        except Exception as exc:
+            self._outbox_last_reconciliation_error = (
+                f"lock outbox: {type(exc).__name__}: {exc}"[:400]
+            )
+            return 0
+        try:
+            self._outbox_last_reconciliation_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00")
             self._outbox_last_reconciliation_error = None
-        return processed
+            try:
+                rows = self._backend.query(
+                    "SELECT * FROM audit_outbox WHERE processed_at = NONE "
+                    "AND (next_attempt_at = NONE OR next_attempt_at <= time::now()) "
+                    "AND (locked_until = NONE OR locked_until <= time::now()) "
+                    "ORDER BY created_at ASC LIMIT $lim;",
+                    {"lim": max(1, int(limit))},
+                )
+            except Exception as exc:
+                self._outbox_last_reconciliation_error = f"leitura outbox: {type(exc).__name__}: {exc}"[:400]
+                return 0
+            processed = 0
+            failed = False
+            for row in rows or []:
+                if stop_requested is not None and stop_requested():
+                    break
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    status = self._publish_outbox_row(row, owner)
+                    if status in ("published", "dedup"):
+                        processed += 1
+                    elif status == "not_claimed":
+                        # Outra instância reivindicou/excluiu a linha: não é falha de publicação.
+                        continue
+                    else:
+                        failed = True
+                except Exception as exc:
+                    failed = True
+                    self._outbox_last_reconciliation_error = f"{type(exc).__name__}: {exc}"[:400]
+            if processed:
+                self._outbox_last_published_at = self._outbox_last_reconciliation_at
+            if not failed:
+                self._outbox_last_reconciliation_error = None
+            return processed
+        finally:
+            try:
+                lease_lock.release(
+                    holder=lock_holder,
+                    owner_token=lease.owner_token,
+                    fencing_token=lease.fencing_token,
+                )
+            except Exception:
+                pass
 
     def outbox_status(self) -> Dict[str, Any]:
         """Indicadores de publicação da outbox (pendentes, falhas, última reconciliação)."""
@@ -1299,11 +1717,20 @@ RETURN {status: $result_status};
             )
             params.update(outbox_params)
             outbox_extra = where_outbox.replace(" WHERE ", "", 1) if where_outbox else ""
-            outbox_where = (
-                f" WHERE processed_at = NONE AND {outbox_extra}"
-                if outbox_extra
-                else " WHERE processed_at = NONE"
-            )
+            if outbox_extra:
+                # Classificação conservadora (AUD-30): linhas legadas (payload JSON) podem ter
+                # placeholders tipados da migration 37 (''/'success') e pertencer ao escopo
+                # filtrado por campos que só existem no payload; contam como pendência relevante.
+                legacy_suspect = (
+                    "(action = NONE OR action = '' OR resource_type = NONE "
+                    "OR resource_type = '' OR outcome = NONE OR outcome = '' "
+                    "OR payload != NONE)"
+                )
+                outbox_where = (
+                    f" WHERE processed_at = NONE AND (({outbox_extra}) OR {legacy_suspect})"
+                )
+            else:
+                outbox_where = " WHERE processed_at = NONE"
             order_sql = "ASC" if order == "asc" else "DESC"
             params["lim"] = max_events
             sql = f"""
@@ -1354,6 +1781,7 @@ RETURN {{events: $events, total_rows: $total_rows, tail_rows: $tail_rows, pendin
             reason = "truncated_by_limit"
         elif pending_in_scope > 0:
             reason = "pending_outbox_in_scope"
+        hash_versions = sorted({int(getattr(e, "hash_version", 1) or 1) for e in events})
         return {
             "events": events,
             "total_matched": total,
@@ -1369,6 +1797,7 @@ RETURN {{events: $events, total_rows: $total_rows, tail_rows: $tail_rows, pendin
                 "boundary_seq": boundary_seq,
                 "boundary_event_id": boundary_event_id,
                 "boundary_tail_hash": boundary_tail_hash,
+                "hash_versions": hash_versions,
                 "outbox_pending_in_scope": pending_in_scope,
                 "outbox_pending_total": pending_total,
             },
