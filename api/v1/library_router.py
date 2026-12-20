@@ -389,18 +389,57 @@ async def _run_upload(
             except Exception:
                 pass
 
+    from open_notebook.processing.queue import (
+        JobAdmissionBlockedError,
+        QueueAuthorityUnavailableError,
+    )
+
     job = None
     if doc.status.value == "queued" and verdict.status.value == "approved":
         media_formats = {"mp3", "wav", "ogg", "flac", "aac", "m4a", "mp4", "mkv", "webm", "avi", "mov"}
         jtype = "transcribe_media" if doc.format.lower() in media_formats else "ingest_document"
-        job = rt.queue.enqueue(
-            job_type=jtype,
-            document_id=doc.id,
-            document_version_id=doc.current_version_id,
-            actor_id=actor.actor_id,
-            idempotency_key=f"{jtype}:{doc.id}:{doc.current_version_id or 'v1'}",
-            payload={"library_id": library_id, "format": doc.format},
-        )
+        try:
+            job = rt.queue.enqueue(
+                job_type=jtype,
+                document_id=doc.id,
+                document_version_id=doc.current_version_id,
+                actor_id=actor.actor_id,
+                idempotency_key=f"{jtype}:{doc.id}:{doc.current_version_id or 'v1'}",
+                payload={"library_id": library_id, "format": doc.format},
+            )
+        except (JobAdmissionBlockedError, QueueAuthorityUnavailableError) as exc:
+            try:
+                rt.library.rollback_uploaded_document(
+                    document_id=doc.id,
+                    version_id=doc.current_version_id,
+                    restored_document=None,
+                )
+            except Exception as rollback_exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail=(
+                        "Admissão de processamento bloqueada e a compensação do upload "
+                        "falhou; documento deve ser reconciliado antes de nova tentativa."
+                    ),
+                ) from rollback_exc
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Upload não admitido: sistema em manutenção/backup ou autoridade "
+                    "operacional indisponível; nenhum documento órfão foi mantido."
+                ),
+                headers={"Retry-After": "5"},
+            ) from exc
+        except Exception:
+            try:
+                rt.library.rollback_uploaded_document(
+                    document_id=doc.id,
+                    version_id=doc.current_version_id,
+                    restored_document=None,
+                )
+            except Exception:
+                pass
+            raise
 
     return {
         "document": doc.model_dump(mode="json"),

@@ -8,6 +8,7 @@ para que liveness e o event loop nunca sejam bloqueados por I/O síncrono lento.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import os
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -61,6 +62,51 @@ def _get_pool(name: str) -> Tuple[ThreadPoolExecutor, threading.BoundedSemaphore
         return pool, semaphore
 
 
+def submit_bounded(
+    pool_name: str,
+    func: Callable[..., Any],
+    *args: Any,
+    **kwargs: Any,
+) -> concurrent.futures.Future:
+    """Submete trabalho a pool limitado e devolve o Future concorrente.
+
+    O slot do semáforo é adquirido antes da submissão e devolvido exatamente uma vez:
+    - no ``finally`` do trabalho que realmente inicia; ou
+    - no callback de término do Future quando o trabalho é cancelado antes de iniciar.
+
+    Assim timeouts/cancelamentos do chamador nunca vazam capacidade do pool.
+    """
+    pool, semaphore = _get_pool(pool_name)
+    if not semaphore.acquire(blocking=False):
+        raise ExecutorSaturatedError(
+            f"Executor '{pool_name}' saturado; operação bloqueante rejeitada (fail-closed)."
+        )
+    release_lock = threading.Lock()
+    released = False
+
+    def _release_once() -> None:
+        nonlocal released
+        with release_lock:
+            if released:
+                return
+            released = True
+        semaphore.release()
+
+    def _wrapped() -> Any:
+        try:
+            return func(*args, **kwargs)
+        finally:
+            _release_once()
+
+    try:
+        future = pool.submit(_wrapped)
+    except BaseException:
+        _release_once()
+        raise
+    future.add_done_callback(lambda _f: _release_once())
+    return future
+
+
 async def run_bounded(
     pool_name: str,
     func: Callable[..., Any],
@@ -69,20 +115,9 @@ async def run_bounded(
     **kwargs: Any,
 ) -> Any:
     """Executa bloqueio em pool limitado com prazo real e rejeição por saturação."""
-    pool, semaphore = _get_pool(pool_name)
-    if not semaphore.acquire(blocking=False):
-        raise ExecutorSaturatedError(
-            f"Executor '{pool_name}' saturado; operação bloqueante rejeitada (fail-closed)."
-        )
-
-    def _wrapped() -> Any:
-        try:
-            return func(*args, **kwargs)
-        finally:
-            semaphore.release()
-
     loop = asyncio.get_running_loop()
-    future = loop.run_in_executor(pool, _wrapped)
+    concurrent_future = submit_bounded(pool_name, func, *args, **kwargs)
+    future = asyncio.wrap_future(concurrent_future, loop=loop)
     if timeout is None:
         return await future
     effective_timeout = max(0.05, float(timeout))

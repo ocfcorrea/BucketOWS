@@ -70,6 +70,9 @@ _MAINTENANCE_SAFE_PATHS = frozenset(
     {
         "/api/v1/auth/login",
         "/api/v1/auth/logout",
+        # Verificação integral autorizada (audit.export + CSRF + auth) é necessária
+        # dentro da barreira de manutenção/antes do leave, sem reabrir mutações gerais.
+        "/api/v1/admin/audit/chain-verify",
     }
 )
 
