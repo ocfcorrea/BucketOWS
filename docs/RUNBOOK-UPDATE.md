@@ -30,7 +30,11 @@
    (`uv run python -m open_notebook.cli.maintenance status` no ambiente da API) e registrar versão do schema.
    O runtime atual aceita a faixa mínima/máxima declarada (`38..40`) e exige a linha persistente
    `system_state:runtime` (ou compatibilidade sintetizada apenas nos gates de fila em schema 38); o alvo
-   desta atualização é o schema `40`.
+   desta atualização é o schema `40`. Em **origem schema 38** (inclusive snapshot restaurado), a validação
+   anterior ao upgrade é compatível com a versão existente e **não** exige campos introduzidos pela migration
+   `39` (`system_state:runtime`, `operation_revision`/`restore_epoch`, `verification_lock`/`audit_verification`);
+   a garantia completa de evidência durável é obtida **após o upgrade para schema 40 e antes de liberar
+   usuários**, e evidência anterior/não persistida (`persisted=false`) não equivale à nova verificação.
 7. **Entrar em manutenção (drenagem com deadline):** executar
    `uv run python -m open_notebook.cli.maintenance enter --reason "atualizacao"`.
    O estado transita `normal -> draining` na mesma transação que incrementa `operation_revision` em
@@ -42,17 +46,23 @@
    worker/claim/lease limpos, sem publicação). `enter_full_maintenance` aguarda os jobs em execução, drena a
    outbox em `draining` e só então promove para `maintenance`; se a drenagem não for comprovada, permanece em
    `draining`/falha explícita e não libera mutações.
-8. **Drenar outbox e verificar cadeia:** confirmar `outbox pending_count == 0` em `/api/v1/admin/audit/outbox`
-   (campo raiz `pending_count`) e executar `POST /api/v1/admin/audit/chain-verify`; não avançar com pendências,
-   falhas de publicação ou cadeia comprometida. Exija na resposta da execução solicitada: `valid=true`,
-   `persisted=true`, `run_id` não vazio (identificação da execução persistida; `generation` inteiro ≥ 1),
-   `outbox.available=true` com `pending_count=0` e `chain_status=intact`; confirme também via
-   `GET /api/v1/admin/audit/chain-verify` que `last_manual_verification.run_id`/`generation` correspondem ao
-   `POST` atual. `persisted=false` é apenas diagnóstico e não libera o avanço; uma verificação anterior não
-   substitui a evidência durável exigida para a operação atual. A verificação `POST` exige autenticação, CSRF e
-   `audit.export`; ela é a única verificação autorizada permitida durante a manutenção (junto a login/logout),
-   sem reabrir mutações gerais. Antes de trocar imagem ou iniciar migration, aguarde também requisições/jobs já
-   em voo terminarem; o middleware bloqueia mutações `/api/` em `draining`/`maintenance`/`migrating`/
+8. **Drenar outbox e verificar cadeia (upgrade normal):** no caminho de atualização normal, confirmar
+   `outbox pending_count == 0` em `/api/v1/admin/audit/outbox` (campo raiz `pending_count`) e executar
+   `POST /api/v1/admin/audit/chain-verify`; não avançar com pendências publicáveis, falhas de publicação ou
+   cadeia comprometida. Exija na resposta da execução solicitada: `valid=true`, `persisted=true`, `run_id`
+   não vazio (identificação da execução persistida; `generation` inteiro ≥ 1), `outbox.available=true` com
+   `pending_count=0` e `chain_status=intact`; confirme também via `GET /api/v1/admin/audit/chain-verify`
+   que `last_manual_verification.run_id`/`generation` e `persisted_verification_record.run_id`/`generation`
+   correspondem ao `POST` atual e conferem com leitura direta do registro persistido
+   `system_state:audit_verification` (não usar cache local como prova). `persisted=false` é apenas
+   diagnóstico e não libera o avanço; uma verificação anterior não substitui a evidência durável exigida
+   para a operação atual. No caminho de **restauração**, pendências históricas isoladas por `restore_epoch`
+   não são publicáveis antes da reconciliação: siga as fases explícitas do item 18 (pré-`leave` aceita
+   `intact_with_pending` com classificação; `pending_count=0` e `intact` são exigidos somente na validação
+   final após reconciliação). A verificação `POST` exige autenticação, CSRF e `audit.export`; ela é a única
+   verificação autorizada permitida durante a manutenção (junto a login/logout), sem reabrir mutações
+   gerais. Antes de trocar imagem ou iniciar migration, aguarde também requisições/jobs já em voo
+   terminarem; o middleware bloqueia mutações `/api/` em `draining`/`maintenance`/`migrating`/
    `validating`/`recovery_required` e, durante `backup_lock` ativa, pausa **todo** `/api/` (inclusive
    GET/login/logout/`chain-verify`; health e rotas internas de backup preservados) para não atravessar a
    fronteira do snapshot; admissões, claims e publicação da outbox ficam pausados.
@@ -89,26 +99,32 @@
     `/api/v1/admin/security-center`).
 14. **Validar funcionalidades críticas:** login/step-up, RBAC (papéis/grupos/último superadmin), upload e
     quarentena/ClamAV, indexação/worker/transcriber, busca RAG/chat, `GET /api/config` (`dbStatus=online`).
-15. **Validar auditoria e outbox:** confirmar `/api/v1/admin/audit` (pendências em `outbox.pending_count`) e
-    `/api/v1/admin/audit/outbox` (pendências em `pending_count` na raiz, reconciler ativo), executar
-    `POST /api/v1/admin/audit/chain-verify` e exigir na resposta da execução atual `valid=true`, `persisted=true`,
-    `run_id`/`generation` persistidos, `outbox.available=true`/`pending_count=0` e `chain_status=intact`; confirmar
-    que o `GET /api/v1/admin/audit/chain-verify` (e o registro persistido em `system_state:audit_verification`)
-    identifica o mesmo `run_id`/`generation`. `persisted=false` é diagnóstico sem valor de passagem e uma
-    verificação anterior não substitui a evidência exigida para a operação atual; nunca declarar `intact` sem
-    evidência durável atual e sem pendências incompatíveis na outbox.
+15. **Validar auditoria e outbox (antes do `leave`):** no upgrade normal, confirmar `/api/v1/admin/audit`
+    (pendências em `outbox.pending_count`) e `/api/v1/admin/audit/outbox` (pendências em `pending_count` na
+    raiz, reconciler ativo), executar `POST /api/v1/admin/audit/chain-verify` e exigir na resposta da execução
+    atual `valid=true`, `persisted=true`, `run_id`/`generation` persistidos, `outbox.available=true`/
+    `pending_count=0` e `chain_status=intact`; confirme que o `GET /api/v1/admin/audit/chain-verify`
+    (`last_manual_verification`/`persisted_verification_record`) e o registro persistido
+    `system_state:audit_verification` (leitura direta, sem cache local) identificam o mesmo `run_id`/
+    `generation`. `persisted=false` é diagnóstico sem valor de passagem e uma verificação anterior não
+    substitui a evidência exigida para a operação atual; nunca declarar `intact` sem evidência durável atual
+    e sem pendências incompatíveis na outbox. No caminho de restauração com pendências históricas isoladas
+    por epoch, a validação pré-`leave` é a da **Fase A** do item 18 (não exige outbox vazia); `pending_count=0`
+    e `chain_status=intact` são exigidos na **Fase D** (validação final) antes de liberar usuários.
 16. **Sair da manutenção:** executar `uv run python -m open_notebook.cli.maintenance leave` e confirmar
     `maintenance_state=normal`, incremento de `operation_revision`, `mutations_allowed=true` e nova checagem de
-    readiness; somente então liberar usuários. Em `recovery_required`/`migrating`/`validating`, `leave` é
-    recusado com conflito explícito.
+    readiness; em atualização normal, somente então liberar usuários. Em restauração, após o `leave` ainda
+    executam-se as Fases C/D do item 18 (reconciliação explícita + validação final) mantendo os usuários
+    isolados (sessões restauradas revogadas e stack de destino não exposta) até a **Fase E**. Em
+    `recovery_required`/`migrating`/`validating`, `leave` é recusado com conflito explícito.
 17. **Falha durante migration/downgrade:** manter o sistema em manutenção, não apagar volumes nem a outbox,
     coletar logs/`status` e executar `... maintenance roll-forward` para reparar/reverificar o schema e limpar
     `recovery_required`; se necessário, restaurar backup verificado em stack isolada conforme o item 18.
-18. **Restauração controlada (nova linha temporal):** com todos os writers antigos parados e destino
-    isolado/novo, executar `bucketows-restore <snapshot> <dir> --apply-to-clean-stack` com
-    `BUCKETOWS_RESTORE_ALLOW_IMPORT=true` e `BUCKETOWS_RESTORE_DESTINATION_STOPPED=true` (além de credenciais do
-    destino; nomes `bucketows` de produção exigem confirmação administrativa explícita). O dump importado recebe
-    `restore_epoch` estritamente maior que o snapshot e que o destino anterior, `operation_revision`
+18. **Restauração controlada (nova linha temporal) — fases explícitas:** com todos os writers antigos
+    parados e destino isolado/novo, executar `bucketows-restore <snapshot> <dir> --apply-to-clean-stack` com
+    `BUCKETOWS_RESTORE_ALLOW_IMPORT=true` e `BUCKETOWS_RESTORE_DESTINATION_STOPPED=true` (além de credenciais
+    do destino; nomes `bucketows` de produção exigem confirmação administrativa explícita). O dump importado
+    recebe `restore_epoch` estritamente maior que o snapshot e que o destino anterior, `operation_revision`
     estritamente maior que o do snapshot e que o do destino anterior, estado `maintenance` com
     `reason=restore_validation_required`, revogação de sessões restauradas, liberação de
     `backup_lock`/flag de quiesce, bump de `permission_epoch` e remoção de documentos presentes em
@@ -116,16 +132,53 @@
     já observado/confirmado antes da recriação destrutiva (retomada após interrupção não regride identidade),
     prepara schema/backfill operacional em snapshots históricos schema `>= 30` (inclusive schema 38 sem
     `restore_epoch`/`operation_revision`/`system_state:runtime`) e faz parsing estruturado fail-closed das
-    respostas do CLI SurrealDB. Jobs/outbox de epoch antigo permanecem preservados, porém não são reivindicados
-    nem publicados automaticamente (erro explícito `JOB_RESTORE_EPOCH_MISMATCH`/`OUTBOX_RESTORE_EPOCH_MISMATCH`);
-    reinicie todos os processos e valide schema/cadeia/outbox/readiness em leitura (a verificação da cadeia
-    deve ser um `POST /api/v1/admin/audit/chain-verify` com `valid=true`, `persisted=true`, `run_id`/`generation`
-    persistidos, `outbox.pending_count=0` e `chain_status=intact` da execução atual). Em seguida execute `leave`
-    mantendo o acesso dos usuários controlado, liste os candidatos com
-    `python -m open_notebook.cli.maintenance reconcile-restored` (sem IDs, dry-run) e reconcilie explicitamente
-    apenas os IDs aprovados com `--jobs ... --outbox ... --expected-epoch <epoch> --expected-operation-revision
-    <revisão>` (valores exibidos pela listagem; a transação exige estado `normal`, rejeita quiesce ativo/epoch
-    ou revisão divergentes e preserva claims em execução). Só libere os usuários após a reconciliação aprovada.
+    respostas do CLI SurrealDB. Jobs/outbox de epoch antigo permanecem preservados e isolados por epoch
+    (`JOB_RESTORE_EPOCH_MISMATCH`/`OUTBOX_RESTORE_EPOCH_MISMATCH`); nunca são publicados automaticamente nem
+    descartados silenciosamente. Reinicie a API/web para descartar caches em memória e mantenha
+    workers/transcriber parados (ou sem consumo) até a Fase E, quando devem ser iniciados/reiniciados
+    somente após a validação final (revalidando readiness `200` depois); mantenha os usuários isolados por
+    mecanismo verificável (sessões restauradas revogadas com `revoked_reason=backup_restore`, barreira de
+    manutenção com readiness `503`/mutações bloqueadas e stack de destino não exposta/parada) até a Fase E.
+    - **Fase A — validação pré-`leave` (compatível com a origem):** confirmar schema/estado persistido,
+      `maintenance_state=maintenance`, `restore_epoch`/`operation_revision` novos e readiness `503`. Em
+      **origem schema 38** (antes do upgrade), validar a cadeia criptograficamente de forma compatível com o
+      schema 38 **sem exigir** campos/tabelas introduzidos pela migration 39 (`system_state:runtime`,
+      `verification_lock`, `audit_verification`); não tentar declarar evidência durável nova nesse schema.
+      Aplique então o upgrade para schema 40 com a stack ainda isolada e só considere a garantia completa de
+      evidência durável após o upgrade. Em schema `>= 39/40`, executar `POST /api/v1/admin/audit/chain-verify`
+      da execução atual e exigir `valid=true`, `persisted=true`, `run_id`/`generation` confirmados diretamente
+      no registro persistido `system_state:audit_verification` (e via `GET` correspondente, não por cache
+      local). Pendências históricas isoladas por epoch **não** precisam estar publicadas nesta fase: o estado
+      esperado é `intact_with_pending` (ou `intact` se não houver pendências); nunca publicar/reivindicar
+      intenções antigas. Listar e classificar os candidatos históricos com
+      `python -m open_notebook.cli.maintenance reconcile-restored` (sem IDs, dry-run) registrando IDs, epoch
+      e revisão observados, sem exigir `outbox.pending_count=0`.
+    - **Fase B — `leave` controlado:** após a Fase A, executar `python -m open_notebook.cli.maintenance leave`
+      e confirmar `maintenance_state=normal` e incremento de `operation_revision`. O `leave` não autoriza
+      publicar intenções antigas nem liberar usuários; a reconciliação explícita é a próxima fase.
+    - **Fase C — reconciliação explícita de intenções históricas:** com estado `normal` e usuários ainda
+      isolados, **reliste** os candidatos após o `leave` (o `leave` incrementa `operation_revision`; os IDs
+      autorizados são os aprovados na Fase A) para obter `expected-epoch`/`expected-operation-revision`
+      vigentes e reconcilie **somente** os IDs aprovados por
+      `python -m open_notebook.cli.maintenance reconcile-restored --jobs ... --outbox ... --expected-epoch
+      <epoch> --expected-operation-revision <revisão>`. A transação exige estado `normal`, rejeita quiesce
+      ativo/epoch ou revisão divergentes e preserva fencing, epoch, revisão e a identidade dos eventos
+      (`occurred_at`/`correlation_id`); claims já invalidados permanecem sem autoridade. Nunca publicar
+      eventos antigos indiscriminadamente; nunca reutilizar a revisão observada antes do `leave`.
+    - **Fase D — validação final antes da liberação:** aguardar a publicação normal das intenções
+      reconciliadas e confirmar `outbox.pending_count == 0` em `/api/v1/admin/audit/outbox`; executar uma
+      **nova** verificação `POST /api/v1/admin/audit/chain-verify` (execução atual, distinta da evidência
+      pré-`leave`) com `valid=true`, `persisted=true`, `run_id`/`generation` confirmados por leitura direta do
+      registro persistido `system_state:audit_verification` e por `GET /api/v1/admin/audit/chain-verify`
+      (`last_manual_verification`/`persisted_verification_record`), `outbox.available=true`, `pending_count=0`
+      e `chain_status=intact`. Evidência anterior à restauração/upgrade, `persisted=false` ou verificação
+      pré-`leave` não substituem esta nova evidência; em origem schema 38, só esta verificação pós-upgrade
+      para schema 40 comprova a garantia completa.
+    - **Fase E — liberação aos usuários:** somente após a Fase D, expor a stack/serviços (iniciar
+      worker/transcriber quando aplicável), revalidar readiness `200` novamente após iniciar worker e
+      transcriber, confirmar sessões antigas revogadas (`401`) e login/isolamento entre usuários; só então
+      liberar o acesso. Se a reconciliação não for autorizada ou a validação final falhar, manter usuários
+      isolados e escalar sem publicar pendências antigas.
 19. **Downgrade e imagens históricas:** o downgrade automático `40 -> 39` e `39 -> 38` não é suportado (use
     roll-forward ou restauração de backup compatível); `run_one_down()` encaminha schema `>= 38` ao controlador
     guardado, que rejeita versões acima de 38 com `DowngradeBlockedError` (`outcome=rejected`) sem executar o
@@ -135,7 +188,12 @@
     marcador `ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX`), distinguindo em falhas se o resultado foi `committed`,
     `aborted` ou `indeterminate` (não repetir cegamente um downgrade já commitado). Uma imagem v37 já publicada
     não pode ser bloqueada retroativamente; o controle operacional é parar a imagem atual antes, nunca subir
-    imagem antiga diretamente sobre schema mais novo.
+    imagem antiga diretamente sobre schema mais novo. Em schema 38 histórico com metadados persistidos, a
+    drenagem usa a revisão persistida quando presente e sintetiza zero somente quando ausente; em schema
+    `39/40` a ausência de autoridade runtime é sempre fail-closed. Em upload, cuja admissão ficou
+    indeterminada, use o caminho operacional autorizado
+    `python -m open_notebook.cli.maintenance resume-upload --document-id <doc> [--version-id <versão>]`
+    (sem reupload, reutilizando a chave de idempotência original e recusando job de outra versão).
 20. **Pós-atualização e encerramento:** monitorar readiness, outbox/reconciler, workers, falhas de backup e
     alertas de storage por pelo menos um ciclo; registrar evidências (logs, status, `chain-verify`, backup,
     `verify-backup`, restore testado) e atualizar `.ai-local/status/STATUS.md`/`CHANGELOG.md` conforme política
