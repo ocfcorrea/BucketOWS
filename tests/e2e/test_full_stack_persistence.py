@@ -25,6 +25,71 @@ COMPOSE_FILE = "deploy/compose.e2e.yml"
 COMPOSE_PROJECT = "bucketows-e2e"
 
 
+def _first_dict(value: object) -> dict | None:
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list):
+        for item in value:
+            found = _first_dict(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _persisted_verification_record() -> dict | None:
+    """Lê diretamente system_state:audit_verification no SurrealDB real do E2E."""
+    ps = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "-p",
+            COMPOSE_PROJECT,
+            "-f",
+            COMPOSE_FILE,
+            "ps",
+            "-q",
+            "bucketows-e2e-db",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    container_id = ps.stdout.strip()
+    assert container_id, "Container SurrealDB do E2E não encontrado."
+    query = (
+        "SELECT state, details, run_id, generation, fence, version "
+        "FROM system_state:audit_verification LIMIT 1;\n"
+    )
+    result = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            container_id,
+            "/surreal",
+            "sql",
+            "--conn",
+            "http://127.0.0.1:8000",
+            "--user",
+            "e2e_root",
+            "--pass",
+            "e2e_root_password_change",
+            "--ns",
+            "bucketows_e2e",
+            "--db",
+            "bucketows_e2e",
+            "--json",
+        ],
+        input=query,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = json.loads(result.stdout)
+    return _first_dict(parsed)
+
+
 def _e2e_reachable() -> bool:
     try:
         with socket.create_connection((WEB_HOST, WEB_PORT), timeout=1.5):
@@ -255,11 +320,27 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
         assert chain_before_data["outbox"]["available"] is True
         assert chain_before_data["outbox"]["pending_count"] == 0
         assert chain_before_data["chain_status"] == "intact"
+        assert chain_before_data["persisted_record_verified"] is True
+        assert chain_before_data["persisted_verification_record"]["run_id"] == chain_before_data["run_id"]
+        assert (
+            chain_before_data["persisted_verification_record"]["generation"]
+            == chain_before_data["generation"]
+        )
         chain_before_read = admin.get("/api/v1/admin/audit/chain-verify").json()
         before_last = chain_before_read.get("last_manual_verification") or {}
         assert before_last.get("run_id") == chain_before_data["run_id"]
         assert before_last.get("persisted") is True
         assert before_last.get("generation") == chain_before_data["generation"]
+        assert (
+            chain_before_read.get("persisted_verification_record", {}).get("run_id")
+            == chain_before_data["run_id"]
+        )
+        before_record = _persisted_verification_record()
+        assert before_record is not None
+        assert before_record["state"] == "valid"
+        assert before_record["details"]["valid"] is True
+        assert before_record["run_id"] == chain_before_data["run_id"]
+        assert before_record["generation"] == chain_before_data["generation"]
 
     # 15-16. Recria os containers de aplicação preservando volumes (simula redeploy/reinício total)
     subprocess.run(
@@ -339,11 +420,29 @@ def test_full_stack_persistence_clamav_workers_isolation_and_backup_restore() ->
         assert chain_after_data["outbox"]["available"] is True
         assert chain_after_data["outbox"]["pending_count"] == 0
         assert chain_after_data["chain_status"] == "intact"
+        assert chain_after_data["persisted_record_verified"] is True
+        assert chain_after_data["persisted_verification_record"]["run_id"] == chain_after_data["run_id"]
+        assert (
+            chain_after_data["persisted_verification_record"]["generation"]
+            == chain_after_data["generation"]
+        )
+        assert chain_after_data["run_id"] != chain_before_data["run_id"]
+        assert chain_after_data["generation"] > chain_before_data["generation"]
         chain_after_read = admin_after.get("/api/v1/admin/audit/chain-verify").json()
         after_last = chain_after_read.get("last_manual_verification") or {}
         assert after_last.get("run_id") == chain_after_data["run_id"]
         assert after_last.get("persisted") is True
         assert after_last.get("generation") == chain_after_data["generation"]
+        assert (
+            chain_after_read.get("persisted_verification_record", {}).get("run_id")
+            == chain_after_data["run_id"]
+        )
+        after_record = _persisted_verification_record()
+        assert after_record is not None
+        assert after_record["state"] == "valid"
+        assert after_record["details"]["valid"] is True
+        assert after_record["run_id"] == chain_after_data["run_id"]
+        assert after_record["generation"] == chain_after_data["generation"]
 
     # 21. Segundo usuário sem acesso à biblioteca privada continua bloqueado pós-reinício
     with httpx.Client(base_url=BASE_URL, timeout=15.0) as reader:

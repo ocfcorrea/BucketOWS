@@ -153,6 +153,91 @@ def _make_silent_wav(seconds: float = 1.0, rate: int = 16000) -> bytes:
     return buf.getvalue()
 
 
+def _parse_json_object(text: str) -> dict:
+    start = text.find("{")
+    end = text.rfind("}")
+    assert start >= 0 and end > start, f"Saída sem JSON: {text!r}"
+    return json.loads(text[start : end + 1])
+
+
+def _persisted_verification_record_in_container(
+    db_container_id: str, db_name: str
+) -> dict | None:
+    """Lê diretamente system_state:audit_verification no container SurrealDB real."""
+    query = (
+        "SELECT state, details, run_id, generation, fence, version "
+        "FROM system_state:audit_verification LIMIT 1;\n"
+    )
+    result = subprocess.run(
+        [
+            "docker",
+            "exec",
+            "-i",
+            db_container_id,
+            "/surreal",
+            "sql",
+            "--conn",
+            "http://127.0.0.1:8000",
+            "--user",
+            "root",
+            "--pass",
+            "root-gate-pass-0123456789",
+            "--ns",
+            db_name,
+            "--db",
+            db_name,
+            "--json",
+        ],
+        input=query,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    parsed = json.loads(result.stdout)
+    if isinstance(parsed, list):
+        for item in parsed:
+            if isinstance(item, list):
+                for row in item:
+                    if isinstance(row, dict):
+                        return row
+            elif isinstance(item, dict):
+                return item
+    return None
+
+
+def _inject_historical_pending_outbox(
+    compose_fn, proj: str, env_file: pathlib.Path, outbox_id: str
+) -> None:
+    """Insere pendência histórica real na outbox antes do backup (epoch 1)."""
+    script = (
+        "from datetime import datetime, timezone; "
+        "from open_notebook.database.state_store import build_backend_from_env, to_record_id; "
+        "from open_notebook.security.audit import AuditLogger; "
+        "b = build_backend_from_env(require_for_prod=False); "
+        f"sql, params = AuditLogger.build_outbox_upsert(outbox_id={outbox_id!r}, "
+        "action='gate.restore.historical_event', resource_type='system', "
+        "resource_id='system', outcome='success', actor_id='user:gate_hist', "
+        "details={'origem': 'pre-restore'}, "
+        "occurred_at=datetime(2026, 12, 1, 10, 30, 0, tzinfo=timezone.utc)); "
+        "b.run_transaction('BEGIN TRANSACTION; ' + sql + ' COMMIT TRANSACTION;', params); "
+        "b.query(\"UPDATE $rid SET next_attempt_at = time::now() + 24h, "
+        "last_error = 'HISTORICAL_PENDING_HOLD';\", "
+        f"{{'rid': to_record_id('audit_outbox', {outbox_id!r})}}); "
+        "b.reset_connection()"
+    )
+    injected = compose_fn(
+        proj,
+        env_file,
+        ["exec", "-T", "bucketows-api", "python", "-c", script],
+        check=False,
+    )
+    assert injected.returncode == 0, (
+        f"Falha ao injetar pendência histórica na outbox:\n"
+        f"STDOUT:{injected.stdout}\nSTDERR:{injected.stderr}"
+    )
+
+
 def _wait_doc_ready(client: httpx.Client, doc_id: str, timeout: float = 120.0) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -1135,6 +1220,13 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             silent_id = up_silent.json()["document"]["id"]
             _wait_doc_ready(client, silent_id, timeout=90.0)
 
+            # RELEASE-004 / RELEASE-OPERATIONAL-CLOSURE: pendência histórica real na outbox
+            # (epoch 1) para comprovar as fases do restore sem publicá-la antes da reconciliação.
+            historical_outbox_id = f"gate-historical-outbox-{uuid.uuid4().hex[:10]}"
+            _inject_historical_pending_outbox(
+                _compose, proj_orig, orig_env, historical_outbox_id
+            )
+
             # RELEASE-004: Backup consistente coordenado
             bkp_exec = _compose(
                 proj_orig,
@@ -1301,6 +1393,8 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
 
         # 5. Valida o estado restaurado ainda em manutenção (somente leitura + chain-verify autorizado).
         rest_url = "http://127.0.0.1:24200"
+        rest_db_cid = _compose(proj_rest, rest_env, ["ps", "-q", "bucketows-db"]).stdout.strip()
+        assert rest_db_cid, "Container bucketows-db restaurado não encontrado."
         with httpx.Client(base_url=rest_url, timeout=30.0) as r_client:
             # Sessão antiga (capturada antes do backup) DEVE estar invalidada após restauração
             r_client.cookies.set("bucketows_session", pre_backup_session_cookie)
@@ -1333,63 +1427,300 @@ def test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore(
             audit_payload = r_client.get("/api/v1/admin/audit").json()
             assert len(audit_payload["events"]) >= 3
 
-            # CR28-06: evidência durável da execução solicitada (não apenas estado agregado anterior).
+            # Fase A (RELEASE-OPERATIONAL-CLOSURE): validação pré-leave com evidência durável
+            # atual; a pendência histórica real permanece isolada por epoch (sem exigir outbox vazia).
             chain_resp = r_client.post(
                 "/api/v1/admin/audit/chain-verify", headers=_csrf(r_client), json={}
             )
             assert chain_resp.status_code == 200, chain_resp.text
-            chain_data = chain_resp.json()
-            assert chain_data["valid"] is True
-            assert chain_data["persisted"] is True
-            assert isinstance(chain_data.get("run_id"), str) and chain_data["run_id"].startswith("run_")
-            assert isinstance(chain_data.get("generation"), int) and chain_data["generation"] >= 1
-            assert chain_data["outbox"]["available"] is True
-            assert chain_data["outbox"]["pending_count"] == 0
-            assert chain_data["chain_status"] == "intact"
+            pre_leave_chain = chain_resp.json()
+            assert pre_leave_chain["valid"] is True
+            assert pre_leave_chain["persisted"] is True
+            assert pre_leave_chain["persisted_record_verified"] is True
+            assert isinstance(pre_leave_chain.get("run_id"), str) and pre_leave_chain["run_id"].startswith("run_")
+            assert isinstance(pre_leave_chain.get("generation"), int) and pre_leave_chain["generation"] >= 1
+            pre_leave_run_id = pre_leave_chain["run_id"]
+            pre_leave_generation = pre_leave_chain["generation"]
+            assert pre_leave_chain["persisted_verification_record"]["run_id"] == pre_leave_run_id
+            assert pre_leave_chain["persisted_verification_record"]["generation"] == pre_leave_generation
+            assert pre_leave_chain["outbox"]["available"] is True
+            assert pre_leave_chain["outbox"]["pending_count"] >= 1
+            assert pre_leave_chain["chain_status"] == "intact_with_pending"
             chain_read = r_client.get("/api/v1/admin/audit/chain-verify")
             assert chain_read.status_code == 200, chain_read.text
-            read_data = chain_read.json()
-            last_verification = read_data.get("last_manual_verification") or {}
-            assert last_verification.get("run_id") == chain_data["run_id"]
-            assert last_verification.get("persisted") is True
-            assert last_verification.get("generation") == chain_data["generation"]
+            pre_read_data = chain_read.json()
+            pre_last_verification = pre_read_data.get("last_manual_verification") or {}
+            assert pre_last_verification.get("run_id") == pre_leave_run_id
+            assert pre_last_verification.get("persisted") is True
+            assert pre_last_verification.get("generation") == pre_leave_generation
+            assert (
+                pre_read_data.get("persisted_verification_record", {}).get("run_id")
+                == pre_leave_run_id
+            )
+            pre_persisted_record = _persisted_verification_record_in_container(
+                rest_db_cid, "bucketows_restored"
+            )
+            assert pre_persisted_record is not None
+            assert pre_persisted_record["details"]["valid"] is True
+            assert pre_persisted_record["run_id"] == pre_leave_run_id
+            assert pre_persisted_record["generation"] == pre_leave_generation
 
-        # 6. Libera a manutenção somente após a validação anterior.
-        leave_restored = _compose(
-            proj_rest,
-            rest_env,
-            ["exec", "-T", "bucketows-api", "python", "-m", "open_notebook.cli.maintenance", "leave"],
-            check=False,
-        )
-        assert leave_restored.returncode == 0, leave_restored.stderr
-        deadline = time.monotonic() + 30.0
-        last_ready: tuple[int, dict] | None = None
-        while time.monotonic() < deadline:
-            try:
-                last_ready = _readiness_rest()
-                if last_ready[0] == 200:
+            # Classificação dos candidatos históricos (dry-run, sem IDs).
+            candidates_exec = _compose(
+                proj_rest,
+                rest_env,
+                [
+                    "exec",
+                    "-T",
+                    "bucketows-api",
+                    "python",
+                    "-m",
+                    "open_notebook.cli.maintenance",
+                    "reconcile-restored",
+                ],
+                check=False,
+            )
+            assert candidates_exec.returncode == 0, candidates_exec.stderr
+            candidates = _parse_json_object(candidates_exec.stdout)
+            assert candidates["dry_run"] is True
+            assert candidates["current_restore_epoch"] >= 2
+            assert candidates["maintenance_state"] == "maintenance"
+            historical_rows = [
+                row
+                for row in candidates.get("outbox", [])
+                if row.get("correlation_id") == historical_outbox_id
+            ]
+            assert len(historical_rows) == 1, candidates
+            selected_outbox_id = str(historical_rows[0]["id"])
+            expected_epoch = int(candidates["current_restore_epoch"])
+            expected_revision = int(candidates["operation_revision"])
+
+            # Fase B: leave controlado; ainda não publica intenções antigas nem libera usuários.
+            leave_restored = _compose(
+                proj_rest,
+                rest_env,
+                [
+                    "exec",
+                    "-T",
+                    "bucketows-api",
+                    "python",
+                    "-m",
+                    "open_notebook.cli.maintenance",
+                    "leave",
+                ],
+                check=False,
+            )
+            assert leave_restored.returncode == 0, leave_restored.stderr
+            deadline = time.monotonic() + 30.0
+            last_ready: tuple[int, dict] | None = None
+            while time.monotonic() < deadline:
+                try:
+                    last_ready = _readiness_rest()
+                    if last_ready[0] == 200:
+                        break
+                except Exception:
+                    pass
+                time.sleep(1.0)
+            else:
+                raise AssertionError(
+                    f"Readiness não retornou 200 após leave explícito pós-restore: {last_ready}"
+                )
+            isolated_outbox = r_client.get("/api/v1/admin/audit/outbox")
+            assert isolated_outbox.status_code == 200, isolated_outbox.text
+            assert isolated_outbox.json()["pending_count"] >= 1
+            # O leave incrementa operation_revision: reavalie os candidatos após o leave
+            # para usar epoch/revisão vigentes (IDs autorizados permanecem os mesmos).
+            candidates_after_leave_exec = _compose(
+                proj_rest,
+                rest_env,
+                [
+                    "exec",
+                    "-T",
+                    "bucketows-api",
+                    "python",
+                    "-m",
+                    "open_notebook.cli.maintenance",
+                    "reconcile-restored",
+                ],
+                check=False,
+            )
+            assert candidates_after_leave_exec.returncode == 0, candidates_after_leave_exec.stderr
+            candidates_after_leave = _parse_json_object(candidates_after_leave_exec.stdout)
+            assert candidates_after_leave["dry_run"] is True
+            assert candidates_after_leave["maintenance_state"] == "normal"
+            assert candidates_after_leave["operation_revision"] > expected_revision
+            historical_rows_after_leave = [
+                row
+                for row in candidates_after_leave.get("outbox", [])
+                if row.get("correlation_id") == historical_outbox_id
+            ]
+            assert len(historical_rows_after_leave) == 1, candidates_after_leave
+            selected_outbox_id = str(historical_rows_after_leave[0]["id"])
+            expected_epoch = int(candidates_after_leave["current_restore_epoch"])
+            expected_revision = int(candidates_after_leave["operation_revision"])
+
+            # Fase C: reconciliação explícita somente do ID histórico autorizado.
+            reconcile_exec = _compose(
+                proj_rest,
+                rest_env,
+                [
+                    "exec",
+                    "-T",
+                    "bucketows-api",
+                    "python",
+                    "-m",
+                    "open_notebook.cli.maintenance",
+                    "reconcile-restored",
+                    "--outbox",
+                    selected_outbox_id,
+                    "--expected-epoch",
+                    str(expected_epoch),
+                    "--expected-operation-revision",
+                    str(expected_revision),
+                    "--reason",
+                    "coolify-gate-historico-autorizado",
+                ],
+                check=False,
+            )
+            assert reconcile_exec.returncode == 0, reconcile_exec.stderr
+            reconciled = _parse_json_object(reconcile_exec.stdout)
+            assert reconciled["dry_run"] is False
+            assert reconciled["outbox_reconciled"] == 1
+            assert reconciled["restore_epoch"] == expected_epoch
+            assert reconciled["operation_revision"] > expected_revision
+
+            # Fase D: aguarda publicação normal e exige outbox vazia + NOVA evidência
+            # persistida confirmada diretamente no registro (não em cache local).
+            deadline = time.monotonic() + 30.0
+            pending_after = 1
+            while time.monotonic() < deadline:
+                outbox_resp = r_client.get("/api/v1/admin/audit/outbox")
+                assert outbox_resp.status_code == 200, outbox_resp.text
+                pending_after = int(outbox_resp.json().get("pending_count") or 0)
+                if pending_after == 0:
                     break
-            except Exception:
-                pass
-            time.sleep(1.0)
-        else:
-            raise AssertionError(
-                f"Readiness não retornou 200 após leave explícito pós-restore: {last_ready}"
+                time.sleep(1.0)
+            if pending_after != 0:
+                drain_exec = _compose(
+                    proj_rest,
+                    rest_env,
+                    [
+                        "exec",
+                        "-T",
+                        "bucketows-api",
+                        "python",
+                        "-c",
+                        (
+                            "from open_notebook.database.state_store import build_backend_from_env; "
+                            "from open_notebook.security.audit import AuditLogger; "
+                            "b = build_backend_from_env(require_for_prod=False); "
+                            "a = AuditLogger(backend=b); print(a.drain_outbox()); b.reset_connection()"
+                        ),
+                    ],
+                    check=False,
+                )
+                assert drain_exec.returncode == 0, drain_exec.stderr
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    pending_after = int(
+                        r_client.get("/api/v1/admin/audit/outbox").json().get("pending_count") or 0
+                    )
+                    if pending_after == 0:
+                        break
+                    time.sleep(0.5)
+            assert pending_after == 0, "Outbox permaneceu pendente após reconciliação autorizada."
+            published_hist = r_client.get(
+                "/api/v1/admin/audit",
+                params={"action": "gate.restore.historical_event", "limit": 10},
+            ).json()
+            hist_events = [
+                ev
+                for ev in published_hist.get("events", [])
+                if ev.get("action") == "gate.restore.historical_event"
+            ]
+            assert hist_events, published_hist
+            assert any(
+                str(ev.get("correlation_id") or "") == historical_outbox_id
+                and str(ev.get("timestamp_utc") or "").startswith("2026-12-01T10:30:00")
+                for ev in hist_events
+            ), hist_events
+            reconcile_events = r_client.get(
+                "/api/v1/admin/audit",
+                params={"action": "restore.intents.reconcile", "limit": 10},
+            ).json()
+            assert any(
+                ev.get("action") == "restore.intents.reconcile"
+                for ev in reconcile_events.get("events", [])
             )
 
-        # 7. Só então inicia workers e transcriber (construtores exigem estado normal).
+            final_chain_resp = r_client.post(
+                "/api/v1/admin/audit/chain-verify", headers=_csrf(r_client), json={}
+            )
+            assert final_chain_resp.status_code == 200, final_chain_resp.text
+            final_chain = final_chain_resp.json()
+            assert final_chain["valid"] is True
+            assert final_chain["persisted"] is True
+            assert final_chain["persisted_record_verified"] is True
+            assert isinstance(final_chain.get("run_id"), str) and final_chain["run_id"].startswith("run_")
+            assert isinstance(final_chain.get("generation"), int) and final_chain["generation"] >= 1
+            assert final_chain["run_id"] != pre_leave_run_id
+            assert final_chain["generation"] > pre_leave_generation
+            assert final_chain["persisted_verification_record"]["run_id"] == final_chain["run_id"]
+            assert (
+                final_chain["persisted_verification_record"]["generation"]
+                == final_chain["generation"]
+            )
+            assert final_chain["outbox"]["available"] is True
+            assert final_chain["outbox"]["pending_count"] == 0
+            assert final_chain["chain_status"] == "intact"
+            final_read = r_client.get("/api/v1/admin/audit/chain-verify")
+            assert final_read.status_code == 200, final_read.text
+            final_read_data = final_read.json()
+            final_last = final_read_data.get("last_manual_verification") or {}
+            assert final_last.get("run_id") == final_chain["run_id"]
+            assert final_last.get("persisted") is True
+            assert final_last.get("generation") == final_chain["generation"]
+            assert (
+                final_read_data.get("persisted_verification_record", {}).get("run_id")
+                == final_chain["run_id"]
+            )
+            final_persisted_record = _persisted_verification_record_in_container(
+                rest_db_cid, "bucketows_restored"
+            )
+            assert final_persisted_record is not None
+            assert final_persisted_record["state"] == "valid"
+            assert final_persisted_record["details"]["valid"] is True
+            assert final_persisted_record["run_id"] == final_chain["run_id"]
+            assert final_persisted_record["generation"] == final_chain["generation"]
+            assert final_persisted_record["run_id"] != pre_persisted_record["run_id"]
+
+        # Fase E: só após a validação final inicia workers/transcriber e revalida readiness.
         workers_up = _compose(
             proj_rest,
             rest_env,
             ["up", "-d", "--wait", "bucketows-worker", "bucketows-transcriber"],
             check=False,
         )
-        assert workers_up.returncode == 0, f"Falha ao iniciar workers pós-leave:\n{workers_up.stderr}"
+        assert workers_up.returncode == 0, f"Falha ao iniciar workers pós-validação final:\n{workers_up.stderr}"
         for svc in ("bucketows-worker", "bucketows-transcriber"):
             cid = _compose(proj_rest, rest_env, ["ps", "-q", svc]).stdout.strip()
-            assert cid, f"Serviço {svc} não encontrado após leave"
+            assert cid, f"Serviço {svc} não encontrado após liberação"
             health = _run(["docker", "inspect", "-f", "{{.State.Health.Status}}", cid]).stdout.strip()
             assert health == "healthy", f"{svc} health={health}"
+        deadline = time.monotonic() + 30.0
+        last_ready = None
+        while time.monotonic() < deadline:
+            try:
+                last_ready = _readiness_rest()
+                if last_ready[0] == 200 and last_ready[1].get("ready") is True:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        else:
+            raise AssertionError(
+                f"Readiness não retornou 200 após iniciar worker/transcriber: {last_ready}"
+            )
 
         # 8. Readiness 200 e processamento funcional após liberação da manutenção.
         with httpx.Client(base_url=rest_url, timeout=30.0) as r_client:
