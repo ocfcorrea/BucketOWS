@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shlex
 import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Dict, Iterable, List, MutableMapping, Optional
+from typing import Any, Dict, FrozenSet, Iterable, List, MutableMapping, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -83,6 +84,54 @@ class JobAdmissionIndeterminateError(RuntimeError):
     O chamador não pode tratar este erro como rejeição definitiva nem apagar o
     documento/versão/arquivo; a reconciliação idempotente decide o estado posterior.
     """
+
+
+class JobAdmissionConflictError(RuntimeError):
+    """Chave/identidade de admissão já pertence a outro documento ou versão."""
+
+
+UPLOAD_MEDIA_FORMATS: FrozenSet[str] = frozenset(
+    {"mp3", "wav", "ogg", "flac", "aac", "m4a", "mp4", "mkv", "webm", "avi", "mov"}
+)
+
+
+def build_upload_admission_request(
+    *,
+    document_id: str,
+    document_version_id: Optional[str],
+    document_format: str,
+    library_id: str,
+    actor_id: str,
+) -> Dict[str, Any]:
+    """Monta os parâmetros determinísticos da admissão original do upload."""
+    clean_format = str(document_format or "").strip().lower()
+    job_type = "transcribe_media" if clean_format in UPLOAD_MEDIA_FORMATS else "ingest_document"
+    idempotency_key = f"{job_type}:{document_id}:{document_version_id or 'v1'}"
+    return {
+        "job_type": job_type,
+        "document_id": document_id,
+        "document_version_id": document_version_id,
+        "actor_id": actor_id,
+        "idempotency_key": idempotency_key,
+        "payload": {"library_id": library_id, "format": clean_format},
+    }
+
+
+def upload_recovery_command(
+    *, document_id: str, document_version_id: Optional[str]
+) -> str:
+    """Comando operacional autorizado que retoma a admissão sem reupload."""
+    parts = [
+        "python",
+        "-m",
+        "open_notebook.cli.maintenance",
+        "resume-upload",
+        "--document-id",
+        str(document_id),
+    ]
+    if document_version_id:
+        parts.extend(["--version-id", str(document_version_id)])
+    return " ".join(shlex.quote(part) for part in parts)
 
 
 class GPUConcurrencyController:
@@ -305,6 +354,19 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                     return True
         return False
 
+    @staticmethod
+    def _upload_job_matches(
+        job: ProcessingJob,
+        *,
+        document_id: str,
+        document_version_id: Optional[str],
+    ) -> bool:
+        if str(job.document_id) != str(document_id):
+            return False
+        if document_version_id and str(job.document_version_id or "") != str(document_version_id):
+            return False
+        return True
+
     def reconcile_upload_admission(
         self,
         *,
@@ -317,26 +379,31 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
     ) -> ProcessingJob:
         """Reconciliação idempotente de upload cuja admissão teve resultado indeterminado.
 
-        Retorna o job já persistido para o upload (inclusive por idempotência ou
-        documento/versão) ou executa a admissão atômica normal quando nenhum job existe.
+        Retorna o job já persistido para o documento/versão (inclusive por
+        idempotência) ou executa a admissão atômica normal quando nenhum job existe.
+        Um job de outra versão nunca é reutilizado quando a versão é informada.
         """
         if self.backend is not None:
             existing = self._find_by_idempotency(idempotency_key)
-            if existing is not None and existing.status not in (
-                JobStatus.ERROR,
-                JobStatus.CANCELLED,
-            ):
-                return existing
+            if existing is not None:
+                if not self._upload_job_matches(
+                    existing,
+                    document_id=document_id,
+                    document_version_id=document_version_id,
+                ):
+                    raise JobAdmissionConflictError(
+                        "Chave de idempotência existente pertence a outro documento/versão; "
+                        "retomada recusada sem reutilizar job incorreto."
+                    )
+                if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
+                    return existing
             clauses = ["document_id = $doc"]
             params: Dict[str, Any] = {"doc": document_id}
             if document_version_id:
                 clauses.append("document_version_id = $ver")
                 params["ver"] = document_version_id
-            if idempotency_key:
-                clauses.append("idempotency_key = $idem")
-                params["idem"] = idempotency_key
             rows = self.backend.query(
-                f"SELECT * FROM processing_job WHERE {' OR '.join(clauses)} LIMIT 5;",
+                f"SELECT * FROM processing_job WHERE {' AND '.join(clauses)} LIMIT 5;",
                 params,
             )
             for row in rows or []:
@@ -346,32 +413,223 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                     candidate = ProcessingJob.model_validate(row)
                 except Exception:
                     continue
+                if not self._upload_job_matches(
+                    candidate,
+                    document_id=document_id,
+                    document_version_id=document_version_id,
+                ):
+                    continue
                 if candidate.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                     return candidate
         else:
             with self._mem_lock:
                 existing = self._find_by_idempotency(idempotency_key)
-                if existing is not None and existing.status not in (
-                    JobStatus.ERROR,
-                    JobStatus.CANCELLED,
-                ):
-                    return existing
+                if existing is not None:
+                    if not self._upload_job_matches(
+                        existing,
+                        document_id=document_id,
+                        document_version_id=document_version_id,
+                    ):
+                        raise JobAdmissionConflictError(
+                            "Chave de idempotência existente pertence a outro documento/versão; "
+                            "retomada recusada sem reutilizar job incorreto."
+                        )
+                    if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
+                        return existing
                 for candidate in list(self.jobs.values()):
-                    if candidate.document_id != document_id and (
-                        not document_version_id
-                        or candidate.document_version_id != document_version_id
+                    if not self._upload_job_matches(
+                        candidate,
+                        document_id=document_id,
+                        document_version_id=document_version_id,
                     ):
                         continue
                     if candidate.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                         return candidate
-        return self.enqueue(
-            job_type=job_type,
-            document_id=document_id,
-            document_version_id=document_version_id,
-            actor_id=actor_id,
-            idempotency_key=idempotency_key,
-            payload=payload,
+        try:
+            return self.enqueue(
+                job_type=job_type,
+                document_id=document_id,
+                document_version_id=document_version_id,
+                actor_id=actor_id,
+                idempotency_key=idempotency_key,
+                payload=payload,
+            )
+        except JobAdmissionIndeterminateError:
+            # Corrida entre retomadas concorrentes: se a outra transação confirmou o
+            # job idempotente, reconcilia devolvendo o mesmo job (nunca duplica).
+            for attempt in range(4):
+                try:
+                    existing = self._find_by_idempotency(idempotency_key)
+                except Exception:
+                    existing = None
+                if existing is not None:
+                    if not self._upload_job_matches(
+                        existing,
+                        document_id=document_id,
+                        document_version_id=document_version_id,
+                    ):
+                        raise JobAdmissionConflictError(
+                            "Chave de idempotência existente pertence a outro documento/versão; "
+                            "retomada recusada sem reutilizar job incorreto."
+                        )
+                    if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
+                        return existing
+                if attempt < 3:
+                    time.sleep(0.02 * (attempt + 1))
+            raise
+
+    def resume_upload_document(
+        self,
+        *,
+        document_id: str,
+        version_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Retoma operacionalmente a admissão de um upload persistido sem reupload.
+
+        Valida documento, biblioteca, versão atual, arquivo e elegibilidade antes de
+        reutilizar a chave de idempotência original e reconciliar/admitir o job.
+        """
+        from open_notebook.vault.library import (
+            Document,
+            DocumentStatus,
+            DocumentVersion,
+            QuarantineStatus,
         )
+
+        if self.backend is None:
+            raise RuntimeError(
+                "Retomada operacional de upload exige backend SurrealDB persistente."
+            )
+        doc_token = str(document_id or "").strip()
+        if not doc_token:
+            raise ValueError("--document-id é obrigatório.")
+        try:
+            doc_rid = to_record_id("document", doc_token)
+            canonical_doc_id = str(doc_rid)
+        except ValueError as exc:
+            raise ValueError(f"document_id inválido: {exc}") from exc
+        doc_row = self.backend.get_by_id(canonical_doc_id, table="document")
+        if not doc_row:
+            raise RuntimeError(f"Documento '{doc_token}' inexistente; retomada recusada.")
+        doc = Document.model_validate(doc_row)
+        if doc.deleted_at is not None or doc.status in (
+            DocumentStatus.TRASHED,
+            DocumentStatus.PENDING_DELETE,
+            DocumentStatus.QUARANTINED,
+        ):
+            raise RuntimeError(
+                f"Documento '{canonical_doc_id}' não elegível para retomada "
+                f"(status={doc.status.value}, deleted_at={doc.deleted_at})."
+            )
+        if doc.quarantine_status != QuarantineStatus.APPROVED:
+            raise RuntimeError(
+                f"Documento '{canonical_doc_id}' não elegível: quarentena "
+                f"'{doc.quarantine_status.value}' não aprovada."
+            )
+        if doc.status not in (
+            DocumentStatus.QUEUED,
+            DocumentStatus.READY,
+            DocumentStatus.FAILED,
+            DocumentStatus.PROCESSING,
+        ):
+            raise RuntimeError(
+                f"Documento '{canonical_doc_id}' em estado não elegível para retomada: "
+                f"'{doc.status.value}'."
+            )
+        current_version_token = str(doc.current_version_id or "").strip()
+        if not current_version_token:
+            raise RuntimeError(
+                f"Documento '{canonical_doc_id}' não possui versão atual para retomada."
+            )
+        requested_version = str(version_id or "").strip() or current_version_token
+        try:
+            ver_rid = to_record_id("document_version", requested_version)
+            canonical_version_id = str(ver_rid)
+            canonical_current_version = str(
+                to_record_id("document_version", current_version_token)
+            )
+        except ValueError as exc:
+            raise ValueError(f"version_id inválido: {exc}") from exc
+        ver_row = self.backend.get_by_id(canonical_version_id, table="document_version")
+        if not ver_row:
+            raise RuntimeError(
+                f"Versão '{requested_version}' inexistente; retomada recusada."
+            )
+        version = DocumentVersion.model_validate(ver_row)
+        try:
+            version_doc_id = str(to_record_id("document", str(version.document_id)))
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Versão '{canonical_version_id}' possui documento inválido: {exc}"
+            ) from exc
+        if version_doc_id != canonical_doc_id:
+            raise RuntimeError(
+                f"Versão '{canonical_version_id}' não pertence ao documento "
+                f"'{canonical_doc_id}'."
+            )
+        if canonical_version_id != canonical_current_version:
+            raise RuntimeError(
+                f"Versão '{canonical_version_id}' não é a versão atual "
+                f"('{canonical_current_version}') do documento '{canonical_doc_id}'."
+            )
+        try:
+            library_row = self.backend.get_by_id(str(doc.library_id), table="library")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Não foi possível validar a biblioteca '{doc.library_id}' do documento: {exc}"
+            ) from exc
+        if not library_row:
+            raise RuntimeError(
+                f"Biblioteca '{doc.library_id}' do documento '{canonical_doc_id}' inexistente."
+            )
+        try:
+            file_row = self.backend.get_by_id(str(version.file_object_id), table="file_object")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Não foi possível validar o arquivo da versão '{canonical_version_id}': {exc}"
+            ) from exc
+        if not file_row:
+            raise RuntimeError(
+                f"Arquivo '{version.file_object_id}' da versão '{canonical_version_id}' inexistente."
+            )
+        try:
+            ref_count = int(file_row.get("ref_count") or 0)
+        except (TypeError, ValueError):
+            ref_count = 0
+        if str(file_row.get("quarantine_status") or "") != QuarantineStatus.APPROVED.value or ref_count < 1:
+            raise RuntimeError(
+                f"Arquivo '{version.file_object_id}' não elegível para retomada "
+                f"(ref_count={ref_count}, quarantine_status={file_row.get('quarantine_status')})."
+            )
+        spec = build_upload_admission_request(
+            document_id=canonical_doc_id,
+            document_version_id=canonical_version_id,
+            document_format=doc.format,
+            library_id=str(doc.library_id),
+            actor_id=str(version.created_by or doc.owner_id),
+        )
+        existing_before = self._find_by_idempotency(spec["idempotency_key"])
+        job = self.reconcile_upload_admission(**spec)
+        return {
+            "operation_id": spec["idempotency_key"],
+            "document_id": canonical_doc_id,
+            "document_version_id": canonical_version_id,
+            "version_id": canonical_version_id,
+            "idempotency_key": spec["idempotency_key"],
+            "job_id": job.id,
+            "job_status": job.status.value,
+            "job_type": job.job_type,
+            "actor_id": job.actor_id,
+            "restore_epoch": int(job.restore_epoch or 1),
+            "operation_revision": int(job.operation_revision or 0),
+            "reused_existing_job": bool(
+                existing_before is not None and existing_before.id == job.id
+            ),
+            "recovery_command": upload_recovery_command(
+                document_id=canonical_doc_id,
+                document_version_id=canonical_version_id,
+            ),
+        }
 
     def enqueue(
         self,

@@ -277,12 +277,19 @@ class AuditLogger:
         self._outbox_last_reconciliation_error: Optional[str] = None
         self._outbox_last_published_at: Optional[str] = None
 
-    def _load_persisted_manual_verification(self) -> Optional[Dict[str, Any]]:
+    def read_persisted_manual_verification(self) -> Optional[Dict[str, Any]]:
+        """Lê diretamente ``system_state:audit_verification`` (fonte durável, sem cache local).
+
+        Retorna a evidência persistida com metadados autoritativos do registro
+        (``run_id``/``generation``/``state``) ou ``None`` se ausente/ilegível. É
+        deliberadamente fail-closed: não usa ``_chain_verification`` em memória.
+        """
         if self._backend is None:
             return None
         try:
             rows = self._backend.query(
-                "SELECT * FROM system_state:audit_verification LIMIT 1;"
+                "SELECT state, details, run_id, generation, fence, updated_at, version "
+                "FROM system_state:audit_verification LIMIT 1;"
             )
         except Exception:
             return None
@@ -290,17 +297,28 @@ class AuditLogger:
             return None
         row = rows[0]
         details = row.get("details")
-        if isinstance(details, dict) and "valid" in details:
-            loaded = dict(details)
-            if row.get("run_id") and not loaded.get("run_id"):
-                loaded["run_id"] = row.get("run_id")
-            generation = row.get("generation")
-            if isinstance(generation, int):
-                loaded["generation"] = generation
-            # Evidência carregada do registro persistido identifica a execução gravada.
-            loaded["persisted"] = True
-            return loaded
-        return None
+        if not isinstance(details, dict) or "valid" not in details:
+            return None
+        loaded = dict(details)
+        record_run_id = row.get("run_id")
+        if record_run_id:
+            loaded["run_id"] = record_run_id
+        generation = row.get("generation")
+        if isinstance(generation, int):
+            loaded["generation"] = generation
+        loaded["persisted"] = True
+        loaded["persisted_record"] = {
+            "run_id": record_run_id,
+            "generation": generation,
+            "state": row.get("state"),
+            "fence": row.get("fence"),
+            "version": row.get("version"),
+            "updated_at": row.get("updated_at"),
+        }
+        return loaded
+
+    def _load_persisted_manual_verification(self) -> Optional[Dict[str, Any]]:
+        return self.read_persisted_manual_verification()
 
     def _supports_hash_v2(self) -> bool:
         """Verifica se o schema atual suporta hash v2 (migration 39+).
@@ -406,13 +424,25 @@ RETURN {persisted: true, generation: $gen};
         return True, (int(generation) if isinstance(generation, int) else None)
 
     def get_chain_verification(self, *, max_age_seconds: Optional[float] = None) -> Optional[Dict[str, Any]]:
-        """Resultado histórico da última verificação MANUAL da cadeia (com horário)."""
-        with self._lock:
-            if self._chain_verification is None and not self._manual_verification_loaded:
+        """Resultado histórico da última verificação MANUAL da cadeia (com horário).
+
+        Com backend persistente a fonte autoritativa é sempre o registro durável
+        ``system_state:audit_verification`` lido diretamente (nunca um cache local
+        que possa divergir após reinício/falha de persistência).
+        """
+        if self._backend is not None:
+            persisted = self.read_persisted_manual_verification()
+            with self._lock:
                 self._manual_verification_loaded = True
-                persisted = self._load_persisted_manual_verification()
-                if persisted is not None:
-                    self._chain_verification = persisted
+                self._chain_verification = (
+                    {**persisted, "checked_monotonic": time.monotonic()}
+                    if persisted is not None
+                    else None
+                )
+            if persisted is None:
+                return None
+            return persisted
+        with self._lock:
             cached = self._chain_verification
         if cached is None:
             return None
@@ -600,10 +630,28 @@ RETURN {released: $mine};
                                 **result,
                                 "checked_monotonic": time.monotonic(),
                             }
+                        # Confirma a execução atual diretamente no registro durável (não no
+                        # cache local): run_id/generation/estado precisam coincidir.
+                        persisted_read = self.read_persisted_manual_verification()
+                        meta = (
+                            persisted_read.get("persisted_record")
+                            if isinstance(persisted_read, dict)
+                            else None
+                        )
+                        result["persisted_record"] = meta
+                        result["persisted_record_verified"] = bool(
+                            isinstance(meta, dict)
+                            and meta.get("run_id") == run_id
+                            and meta.get("generation") == generation
+                            and persisted_read is not None
+                            and persisted_read.get("valid") == result.get("valid")
+                        )
                     else:
                         # Evidência NÃO persistida (fence perdido ou falha de banco): não pode
                         # substituir a evidência autoritativa em memória nem declarar integridade.
                         result["evidence_state"] = "not_persisted"
+                        result["persisted_record"] = None
+                        result["persisted_record_verified"] = False
                 else:
                     # Backend em memória: a própria instância é o armazenamento de evidência.
                     with self._lock:
@@ -694,6 +742,11 @@ RETURN {released: $mine};
             "chain_status_version": "p0.4",
             "chain_verification": verification,
             "last_manual_verification": verification,
+            "persisted_verification_record": (
+                verification.get("persisted_record")
+                if isinstance(verification, dict)
+                else None
+            ),
             "current_tail": current_tail,
             "tail_error": tail_error,
             "outbox": outbox,

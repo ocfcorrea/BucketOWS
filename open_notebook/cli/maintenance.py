@@ -27,6 +27,7 @@ from open_notebook.database.maintenance import (
     reconcile_restored_intents,
 )
 from open_notebook.database.state_store import build_backend_from_env
+from open_notebook.processing.queue import ProcessingQueue
 
 
 def _backend():
@@ -59,6 +60,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser(
         "roll-forward",
         help="Reaplica a migration pendente ou repara/reverifica o schema e limpa recovery_required.",
+    )
+
+    p_resume_upload = sub.add_parser(
+        "resume-upload",
+        aliases=["reconcile-upload"],
+        help=(
+            "Retoma a admissão de upload persistido sem reupload, validando documento, "
+            "versão, arquivo e reutilizando a chave de idempotência original."
+        ),
+    )
+    p_resume_upload.add_argument(
+        "--document-id",
+        required=True,
+        help="ID do documento preservado (ex.: document:uuid).",
+    )
+    p_resume_upload.add_argument(
+        "--version-id",
+        default=None,
+        help="ID da versão atual do documento (opcional; padrão: current_version_id).",
     )
 
     p_reconcile = sub.add_parser(
@@ -136,6 +156,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             )
             return 0
+        if args.command in ("resume-upload", "reconcile-upload"):
+            result = ProcessingQueue(backend=backend).resume_upload_document(
+                document_id=args.document_id,
+                version_id=args.version_id,
+            )
+            print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
+            return 0
         if args.command == "reconcile-restored":
             job_ids = [item.strip() for item in args.jobs.split(",") if item.strip()]
             outbox_ids = [item.strip() for item in args.outbox.split(",") if item.strip()]
@@ -157,7 +184,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
             return 0
-    except (MaintenanceError, DowngradeBlockedError, RuntimeError) as exc:
+    except (MaintenanceError, DowngradeBlockedError, RuntimeError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
     finally:
