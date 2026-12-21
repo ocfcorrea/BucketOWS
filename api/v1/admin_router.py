@@ -1374,6 +1374,7 @@ async def get_audit_chain_verification(
         "read_only": True,
         "chain_verification": integrity["chain_verification"],
         "last_manual_verification": integrity["last_manual_verification"],
+        "persisted_verification_record": integrity.get("persisted_verification_record"),
         "chain_status": integrity["chain_status"],
         "integrity_state": integrity["state"],
         "legacy_chain_status": integrity["legacy_chain_status"],
@@ -1427,6 +1428,7 @@ async def verify_audit_chain(
     integrity = await asyncio.to_thread(rt.audit.integrity_report)
     return {
         **result,
+        "persisted_verification_record": result.get("persisted_record"),
         "outbox": integrity["outbox"],
         "chain_status": integrity["chain_status"],
         "integrity_state": integrity["state"],

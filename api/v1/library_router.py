@@ -8,7 +8,7 @@ from typing import Any, Awaitable, Callable, List, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import ClientDisconnect
@@ -269,6 +269,60 @@ async def _raw_request_chunk_reader(
     return _read
 
 
+def _upload_operation_identity(
+    *,
+    document_id: str,
+    version_id: Optional[str],
+    idempotency_key: str,
+) -> dict[str, Any]:
+    from open_notebook.processing.queue import upload_recovery_command
+
+    recovery_command = upload_recovery_command(
+        document_id=document_id, document_version_id=version_id
+    )
+    return {
+        "operation_id": idempotency_key,
+        "document_id": document_id,
+        "document_version_id": version_id,
+        "version_id": version_id,
+        "idempotency_key": idempotency_key,
+        "recovery_command": recovery_command,
+    }
+
+
+def _upload_error_response(
+    *,
+    detail: str,
+    document_id: str,
+    version_id: Optional[str],
+    idempotency_key: str,
+    recovery_required: bool,
+    extra: Optional[dict[str, Any]] = None,
+) -> JSONResponse:
+    operation = _upload_operation_identity(
+        document_id=document_id,
+        version_id=version_id,
+        idempotency_key=idempotency_key,
+    )
+    content: dict[str, Any] = {
+        "detail": detail,
+        **operation,
+        "operation": operation,
+        "recovery_required": recovery_required,
+    }
+    if extra:
+        content.update(extra)
+    headers = {
+        "Retry-After": "5",
+        "X-BucketOWS-Operation-Id": idempotency_key,
+        "X-BucketOWS-Document-Id": document_id,
+        "X-BucketOWS-Idempotency-Key": idempotency_key,
+    }
+    if version_id:
+        headers["X-BucketOWS-Version-Id"] = version_id
+    return JSONResponse(status_code=503, content=content, headers=headers)
+
+
 async def _run_upload(
     *,
     request: Request,
@@ -282,7 +336,7 @@ async def _run_upload(
     read_chunk: Callable[[int], Awaitable[bytes]],
     expected_size: Optional[int],
     close_coro: Optional[Callable[[], Awaitable[None]]] = None,
-) -> dict[str, Any]:
+) -> dict[str, Any] | JSONResponse:
     _ensure_writable(rt)
     if rt.uploads_blocked:
         raise HTTPException(status_code=503, detail="Uploads temporariamente suspensos por emergência.")
@@ -393,23 +447,32 @@ async def _run_upload(
         JobAdmissionBlockedError,
         JobAdmissionIndeterminateError,
         QueueAuthorityUnavailableError,
+        build_upload_admission_request,
     )
+    from open_notebook.vault.library import UploadCompensationBlockedError
+
+    def _observed_upload_state() -> str:
+        try:
+            return rt.library.uploaded_document_state(
+                document_id=doc.id, version_id=doc.current_version_id
+            )
+        except Exception:
+            return "unknown"
 
     job = None
+    idempotency_key = ""
     if doc.status.value == "queued" and verdict.status.value == "approved":
-        media_formats = {"mp3", "wav", "ogg", "flac", "aac", "m4a", "mp4", "mkv", "webm", "avi", "mov"}
-        jtype = "transcribe_media" if doc.format.lower() in media_formats else "ingest_document"
-        idempotency_key = f"{jtype}:{doc.id}:{doc.current_version_id or 'v1'}"
+        admission_spec = build_upload_admission_request(
+            document_id=str(doc.id),
+            document_version_id=doc.current_version_id,
+            document_format=doc.format,
+            library_id=library_id,
+            actor_id=actor.actor_id,
+        )
+        idempotency_key = str(admission_spec["idempotency_key"])
         try:
-            job = rt.queue.enqueue(
-                job_type=jtype,
-                document_id=doc.id,
-                document_version_id=doc.current_version_id,
-                actor_id=actor.actor_id,
-                idempotency_key=idempotency_key,
-                payload={"library_id": library_id, "format": doc.format},
-            )
-        except (JobAdmissionBlockedError, QueueAuthorityUnavailableError) as exc:
+            job = rt.queue.enqueue(**admission_spec)
+        except (JobAdmissionBlockedError, QueueAuthorityUnavailableError):
             # Rejeição definitiva: só compensa se a transação atômica confirmar que
             # nenhum job correspondente foi persistido (coordenação com a admissão).
             try:
@@ -421,43 +484,131 @@ async def _run_upload(
                     idempotency_key=idempotency_key,
                 )
             except Exception as rollback_exc:
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Admissão rejeitada, mas a compensação não pôde ser confirmada "
-                        "(job correspondente existente ou falha de verificação atômica); "
-                        "documento e versão preservados para reconciliação idempotente."
-                    ),
-                    headers={"Retry-After": "5"},
-                ) from rollback_exc
-            raise HTTPException(
-                status_code=503,
+                state = _observed_upload_state()
+                if isinstance(rollback_exc, UploadCompensationBlockedError):
+                    detail = (
+                        "Admissão rejeitada; existe job de processamento correspondente "
+                        "confirmado para o upload. Documento e versão preservados; "
+                        f"operação '{idempotency_key}' pode ser reconciliada com resume-upload."
+                    )
+                    extra = {
+                        "compensation_state": "confirmed_job_exists",
+                        "document_state": state,
+                    }
+                elif state == "present":
+                    detail = (
+                        "Admissão rejeitada, mas a compensação teve resultado indeterminado; "
+                        "verificação posterior confirmou documento e versão presentes. "
+                        f"Operação '{idempotency_key}'; use resume-upload para reconciliar."
+                    )
+                    extra = {
+                        "compensation_state": "indeterminate_verified_present",
+                        "document_state": "present",
+                    }
+                elif state == "absent":
+                    detail = (
+                        "Admissão rejeitada e a compensação teve resultado indeterminado; "
+                        "verificação posterior não encontrou documento nem versão. "
+                        f"Operação '{idempotency_key}' não possui documento a retomar."
+                    )
+                    extra = {
+                        "compensation_state": "indeterminate_verified_absent",
+                        "document_state": "absent",
+                    }
+                else:
+                    detail = (
+                        "Admissão rejeitada e a compensação teve resultado indeterminado; "
+                        "não foi possível confirmar se documento e versão foram preservados. "
+                        f"Verifique o estado antes de repetir a operação '{idempotency_key}'."
+                    )
+                    extra = {
+                        "compensation_state": "indeterminate_unverified",
+                        "document_state": "unknown",
+                    }
+                return _upload_error_response(
+                    detail=detail,
+                    document_id=str(doc.id),
+                    version_id=doc.current_version_id,
+                    idempotency_key=idempotency_key,
+                    recovery_required=state != "absent",
+                    extra=extra,
+                )
+            return _upload_error_response(
                 detail=(
                     "Upload não admitido: sistema em manutenção/backup ou autoridade "
                     "operacional indisponível; nenhum documento órfão foi mantido."
                 ),
-                headers={"Retry-After": "5"},
-            ) from exc
-        except JobAdmissionIndeterminateError as exc:
+                document_id=str(doc.id),
+                version_id=doc.current_version_id,
+                idempotency_key=idempotency_key,
+                recovery_required=False,
+                extra={
+                    "compensation_state": "compensated",
+                    "document_state": "absent",
+                },
+            )
+        except JobAdmissionIndeterminateError:
             # Resultado indeterminado (possível commit): preservar dados para reconciliação.
-            raise HTTPException(
-                status_code=503,
-                detail=(
-                    "Admissão de processamento em estado indeterminado; documento e versão "
-                    "preservados para reconciliação idempotente."
-                ),
-                headers={"Retry-After": "5"},
-            ) from exc
-        except Exception as exc:
+            state = _observed_upload_state()
+            if state == "present":
+                detail = (
+                    "Admissão de processamento em estado indeterminado; verificação "
+                    "posterior confirmou documento e versão preservados. "
+                    f"Retome sem reupload pela operação '{idempotency_key}'."
+                )
+                recovery_required = True
+            elif state == "absent":
+                detail = (
+                    "Admissão de processamento em estado indeterminado e verificação "
+                    "posterior não encontrou documento nem versão; não há documento a retomar. "
+                    f"Operação '{idempotency_key}'."
+                )
+                recovery_required = False
+            else:
+                detail = (
+                    "Admissão de processamento em estado indeterminado; não foi possível "
+                    "confirmar o estado do documento/versão. Não reenvie; verifique a "
+                    f"operação '{idempotency_key}' antes de qualquer ação."
+                )
+                recovery_required = True
+            return _upload_error_response(
+                detail=detail,
+                document_id=str(doc.id),
+                version_id=doc.current_version_id,
+                idempotency_key=idempotency_key,
+                recovery_required=recovery_required,
+                extra={"document_state": state},
+            )
+        except Exception:
             # Sem confirmação da admissão não é seguro excluir documento/versão/arquivo.
-            raise HTTPException(
-                status_code=503,
-                detail=(
+            state = _observed_upload_state()
+            if state == "present":
+                detail = (
                     "Falha ao confirmar a admissão do processamento; documento e versão "
-                    "preservados para reconciliação idempotente."
-                ),
-                headers={"Retry-After": "5"},
-            ) from exc
+                    "confirmados presentes na verificação posterior. "
+                    f"Retome sem reupload pela operação '{idempotency_key}'."
+                )
+                recovery_required = True
+            elif state == "absent":
+                detail = (
+                    "Falha ao confirmar a admissão e verificação posterior não encontrou "
+                    f"documento nem versão; operação '{idempotency_key}'."
+                )
+                recovery_required = False
+            else:
+                detail = (
+                    "Falha ao confirmar a admissão; não foi possível verificar o estado do "
+                    f"documento/versão da operação '{idempotency_key}'. Não reenvie."
+                )
+                recovery_required = True
+            return _upload_error_response(
+                detail=detail,
+                document_id=str(doc.id),
+                version_id=doc.current_version_id,
+                idempotency_key=idempotency_key,
+                recovery_required=recovery_required,
+                extra={"document_state": state},
+            )
 
     return {
         "document": doc.model_dump(mode="json"),
@@ -486,7 +637,7 @@ async def _handle_upload_request(
     classification: Optional[str],
     filename: Optional[str],
     force_raw: bool = False,
-) -> dict[str, Any]:
+) -> dict[str, Any] | JSONResponse:
     content_type = (request.headers.get("content-type") or "").lower()
     is_multipart = content_type.startswith("multipart/form-data")
     if is_multipart and not force_raw:

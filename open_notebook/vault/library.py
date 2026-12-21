@@ -49,6 +49,14 @@ class VaultIntegrityError(ValueError):
     """Violação de invariante estrutural entre biblioteca, diretório, documento ou arquivo."""
 
 
+class UploadCompensationBlockedError(VaultIntegrityError):
+    """Compensação recusada de forma confirmada porque existe job correspondente."""
+
+
+class UploadCompensationIndeterminateError(VaultIntegrityError):
+    """Resultado da compensação desconhecido (possível commit sem confirmação)."""
+
+
 class PrivacyPolicy(BaseModel):
     local_only: bool = True
     external_query_allowed: bool = False
@@ -529,7 +537,7 @@ class LibraryService:
                     )
                 )
             if has_job:
-                raise VaultIntegrityError(
+                raise UploadCompensationBlockedError(
                     "Compensação recusada: existe job de processamento para o upload; "
                     "documento, versão e arquivo foram preservados."
                 )
@@ -598,13 +606,67 @@ class LibraryService:
             self.backend.run_transaction("\n".join(lines), params)
         except SurrealTransactionError as exc:
             if exc.has_marker("UPLOAD_COMPENSATION_JOB_EXISTS"):
-                raise VaultIntegrityError(
+                raise UploadCompensationBlockedError(
                     "Compensação recusada: existe job de processamento para o upload; "
                     "documento, versão e arquivo foram preservados."
                 ) from exc
-            raise VaultIntegrityError(
-                f"Falha ao compensar upload do documento '{document_id}': {exc}"
+            raise UploadCompensationIndeterminateError(
+                "Compensação do upload teve resultado indeterminado; confirme o estado "
+                f"do documento '{document_id}' antes de afirmar preservação: {exc}"
             ) from exc
+        except Exception as exc:
+            raise UploadCompensationIndeterminateError(
+                "Compensação do upload teve resultado indeterminado; confirme o estado "
+                f"do documento '{document_id}' antes de afirmar preservação: {exc}"
+            ) from exc
+
+    def uploaded_document_state(
+        self, *, document_id: str, version_id: Optional[str] = None
+    ) -> str:
+        """Estado observado do documento/versão após eventual compensação.
+
+        Retorna ``present``, ``absent`` ou ``unknown`` para permitir que a API não
+        afirme preservação quando a transação de compensação teve resultado incerto.
+        """
+        if self.backend is None:
+            doc = self.documents.get(document_id)
+            version = self.versions.get(version_id) if version_id else None
+            if doc is not None and (
+                not version_id
+                or (
+                    version is not None
+                    and str(version.document_id) == str(doc.id)
+                    and str(doc.current_version_id or "") == str(version.id)
+                )
+            ):
+                return "present"
+            if doc is None and version is None:
+                return "absent"
+            return "unknown"
+        from open_notebook.database.state_store import to_record_id
+
+        doc_present = False
+        version_present = False
+        try:
+            doc_row = self.backend.query(
+                "SELECT id FROM $rid;", {"rid": to_record_id("document", document_id)}
+            )
+            doc_present = bool(doc_row)
+            if version_id:
+                ver_rows = self.backend.query(
+                    "SELECT id, document_id FROM $rid;",
+                    {"rid": to_record_id("document_version", version_id)},
+                )
+                if ver_rows and isinstance(ver_rows[0], dict):
+                    ver_doc = str(to_record_id("document", str(ver_rows[0].get("document_id"))))
+                    version_present = ver_doc == str(to_record_id("document", document_id))
+        except Exception:
+            return "unknown"
+        if doc_present and (not version_id or version_present):
+            return "present"
+        if not doc_present and (not version_id or not version_present):
+            return "absent"
+        return "unknown"
 
     def _reserve_or_promote_file_object(
         self,

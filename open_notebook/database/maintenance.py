@@ -457,10 +457,11 @@ LET $schema_v = ((SELECT VALUE version FROM _sbl_migrations ORDER BY version DES
 LET $mt = (SELECT state, version, details FROM system_state:maintenance LIMIT 1);
 LET $rt_rows = (SELECT restore_epoch, operation_revision FROM system_state:runtime LIMIT 1);
 IF array::len($mt) != 1 { THROW "DRAIN_AUTHORITY_UNAVAILABLE"; };
-IF $schema_v >= 39 AND (array::len($rt_rows) != 1 OR ($rt_rows[0].operation_revision ?? NONE) == NONE) {
+LET $rt_has_rev = (array::len($rt_rows) == 1 AND ($rt_rows[0].operation_revision ?? NONE) != NONE);
+IF $schema_v >= 39 AND $rt_has_rev != true {
     THROW "DRAIN_AUTHORITY_UNAVAILABLE";
 };
-LET $observed_op_rev = IF $schema_v < 39 THEN 0 ELSE ($rt_rows[0].operation_revision ?? -1) END;
+LET $observed_op_rev = IF $rt_has_rev THEN ($rt_rows[0].operation_revision ?? 0) ELSE 0 END;
 IF ($mt[0].state ?? 'unknown') != 'draining'
    OR (($mt[0].version ?? -1) != $expected_fence)
    OR (($mt[0].details.operation_id ?? '') != $expected_op_id)
