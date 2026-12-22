@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2026-12-22 (`RELEASE-STABILIZATION-INDEPENDENT-GATE-01` — auditoria independente da estabilização)
+
+### Fixed & Verified
+- **Fila — preservação de chaves distintas (`open_notebook/processing/queue.py`):** admissão/reconciliação passou a casar exclusivamente por `idempotency_key`; jobs legítimos da mesma versão com outra chave (ex.: reindexação) não são reutilizados, excluídos nem bloqueados. Adicionada regressão de rollback real com falha injetada após `DELETE $replaceable_ids`, comprovando preservação transacional do job anterior.
+- **Uploads concorrentes e retry realmente idempotente (`open_notebook/vault/library.py`, `open_notebook/database/state_store.py`, `open_notebook/vault/storage.py`):** criação/append de versões passou a usar transações guardadas/idempotentes (sobrevivem a conflito e resposta perdida após commit sem perder `version_ids`, duplicar `version_number` ou deixar versões órfãs); removido o retry inseguro de `UPSERT CONTENT` em `upsert_model`; incremento de `ref_count` de `file_object` ganhou CAS por `version`; verificações de caminho normalizam prefixo longo do Windows sob concorrência, eliminando falso `Path traversal detectado`.
+- **Autenticação SurrealDB 2.7.0 (`open_notebook/database/session_tokens.py`, `open_notebook/database/repository.py`, `open_notebook/database/state_store.py`):** diagnosticada a falha `-32000 authentication` como falso negativo intermitente do verificador de senha Argon2 do servidor (`The password did not verify` com payload/hash corretos, reproduzido em HTTP/WebSocket e mesma conexão), não como falha de rede. Implementada reutilização de JWT até a expiração por credencial/escopo, sem retries genéricos de autenticação e sem enfraquecer a validação de segurança.
+- **Testes e relatório:** novas regressões reais em `tests/integration/test_release_stabilization.py` e `tests/security/test_session_tokens.py`; anexo independente em `docs/audits/RELEASE-STABILIZATION.md`. Validação final no commit `94544e46259dbaa1d2fb786771573aaf5b996667`: Ruff/Mypy PASS; backend `1032 passed`; segurança `218 passed` (jq 1.7.1 real); integração Memory e RocksDB `67 passed, 2 skipped` em cada; stress concorrente Memory/RocksDB `2 passed` em cada; E2E Coolify afetado `1 passed`; validadores docs/Workflows/Compose/schema todos PASS.
+
 ## [Unreleased] — 2026-12-22 (`RELEASE-STABILIZATION` — estabilização do PR #30, retry Memory e política Dependabot)
 
 ### Fixed & Verified

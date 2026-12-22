@@ -101,3 +101,95 @@ As 5 PRs permanecem intactas no repositório remoto:
 - Nenhuma operação remota (`git push`, PR, merge, comentário remoto, deploy ou alteração em produção/Coolify) foi executada; push, fechamento manual das PRs #32–#35 e eventual abertura/merge de PR ficam integralmente a cargo do proprietário.
 
 **Veredito final:** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.`
+
+---
+
+## Anexo — Auditoria independente (`RELEASE-STABILIZATION-INDEPENDENT-GATE-01`)
+
+> **Veredito independente:** `RELEASE-STABILIZATION-INDEPENDENT-GATE: PASS`
+>
+> **Data:** 2026-12-22
+> **Branch local:** `fix/release-stabilization`
+> **Base verificada:** `48ed2e639c64424bdefba9d8b7205fdbbde6b919`
+> **Commits herdados auditados:** `44e3236` (Dependabot), `a1058f4` (correções de estabilização), `ffd9682` (documentação/changelog)
+> **Commit corretivo independente validado:** `94544e46259dbaa1d2fb786771573aaf5b996667` — `fix(stabilization): preserva idempotencia distinta, integridade concorrente de uploads e sessao SurrealDB`
+> **HEAD documental final:** commit imediatamente posterior que adiciona este anexo e atualiza o `CHANGELOG.md` (árvore de código idêntica a `94544e4`).
+> **Schema:** `40` (`MIN_SUPPORTED_SCHEMA_VERSION=38`, `MAX_SUPPORTED_SCHEMA_VERSION=40`; nenhuma migration alterada).
+> **Escopo:** auditoria crítica independente, correções mínimas em novo commit local e validação integral nos dois mecanismos. **Não houve** `git push`, merge, rebase remoto, deploy, acesso ao OWS-SERVER-03, alteração de produção/Coolify ou alteração das PRs remotas #31–#35.
+
+### A.1 Resumo executivo da auditoria independente
+
+A auditoria confirmou que a maior parte das correções de `a1058f4` está correta e foi mantida, mas refutou a suficiência de três afirmações do relatório original e encontrou defeitos reais adicionais, todos corrigidos no commit `94544e4`:
+
+1. **P1-IG-01 — Jobs legítimos com idempotency_key distinta:** `reconcile_upload_admission`/`enqueue` com validação transacional ainda casavam/deduplicavam por `documento + versão` (`$match_by_ver`), podendo reutilizar um job ativo/completo de reindexação com outra chave ou **excluir** um job legítimo `error`/`cancelled` de outra chave. Corrigido para casar exclusivamente por `idempotency_key`, preservando qualquer job de chave distinta. Evidência: `test_stab_queue_preserves_distinct_idempotency_keys` (PASSED em Memory e RocksDB).
+2. **P1-IG-02 — Corrida de uploads concorrentes no mesmo documento e retry estale:** `upload_document` fazia leitura-modificação-escrita de `Document` (`version_ids`/`current_version_id`) com `upsert_model`; 4 uploads concorrentes de novas versões no mesmo documento perderam 2 de 4 referências em `document.version_ids`, duplicaram `version_number` e deixaram versões órfãs. Além disso, `upsert_model` repetia `UPSERT CONTENT` completo após conflito/resposta perdida, podendo sobrescrever estado concorrente mais novo. Corrigido com transações idempotentes e guardadas para criação/append de versão (`_persist_new_document_version_atomic`, `_append_document_version_atomic`) e reversão do retry inseguro de `upsert_model` para escrita única; a transação de upload reconcilia resposta perdida após commit sem duplicar registros. Evidências: `test_stab_upload_concurrent_same_sha_preserves_integrity`, `test_stab_upload_lost_response_after_commit_retry_is_idempotent` e `test_stab_upsert_model_does_not_retry_stale_content_on_conflict` (PASSED em Memory e RocksDB).
+3. **P1-IG-03 — Perda de incremento de `ref_count` em `file_object`:** o ramo `APPROVED` de `_reserve_or_promote_file_object` fazia `UPDATE ref_count = ref_count + 1` sem CAS de versão; a reprodução com 4 uploads concorrentes do mesmo SHA-256 em Memory resultou em `ref_count=3` para 4 versões/documentos. Corrigido com CAS por `version`, confirmação exata de `version`/`ref_count` e retry limitado do laço de reserva. O teste de concorrência agora exige `ref_count=4`, um único arquivo físico íntegro e ausência de arquivos órfãos em ambos os mecanismos.
+4. **P2-IG-04 — Falso positivo de path traversal no Windows sob concorrência:** `Path.resolve()` pode retornar prefixo `\\?\` para o candidato durante criação concorrente de diretório, fazendo `resolve_safe_path` rejeitar caminhos legítimos (`Path traversal detectado no acesso ao vault`) em ~1/80 uploads concorrentes no host Windows. Corrigido com normalização de prefixo longo/`normcase` nas verificações de contêiner (`resolve_safe_path`, `copy_quarantine_to_original`, `promote_to_original`), sem enfraquecer a checagem. Coberto pelo teste concorrente em Windows e nas suítes dos dois mecanismos.
+5. **P1-IG-05 — Causa raiz do `-32000 authentication` (substitui a classificação anterior de "transitória"):** investigação com logs `--log debug/trace` do SurrealDB v2.7.0 e captura do payload CBOR do cliente provou que o servidor rejeitava a senha correta com `surrealdb_core::iam::signin: Failed to verify signin credentials for user int_root in root: The password did not verify` (`InvalidPass`), apesar de o cliente enviar bytes idênticos (exceto o UUID da requisição), `INFO FOR ROOT` manter o mesmo hash Argon2 válido (`argon2` Python verifica `True`) e o mesmo comportamento ocorrer em:
+   - `test_release_stabilization.py` (agrupamento original, falhas nas migrations 8/12/15/27/38);
+   - HTTP `POST /signin` direto (1/4.000);
+   - WebSocket nova conexão (1/1.500);
+   - WebSocket mesma conexão (1/1.500);
+   - usuário root alternativo criado em runtime (2/1.200).
+   Não é, portanto, ciclo de vida de conexão, corrupção de payload, isolamento de testes nem concorrência do código do repositório: é uma falha intermitente do verificador de senha do servidor SurrealDB v2.7.0 no ambiente local Docker Desktop Windows (~1/1.200 `SIGNIN`s), não observada no runner Linux da CI. **Mitigação implementada sem retries genéricos de autenticação:** `open_notebook/database/session_tokens.py` reutiliza o JWT emitido pelo `SIGNIN` (chaveada por URL/usuário/hash da senha/escopo, com margem de expiração e invalidação em rejeição) em `repository.db_connection` e `SurrealBackend._connect`, usando `authenticate(token)` em vez de reverificar Argon2 a cada conexão curta. As suítes completas deixaram de executar milhares de `SIGNIN`s com senha; a validação de segurança do servidor permanece intacta (nenhum retry de senha, nenhum bypass). Teste unitário: `tests/security/test_session_tokens.py`.
+6. **Refutação/confirmação de pontos do relatório anterior:** o teste `test_stab_queue_preserves_prior_job_on_refusal_and_tx_failure` dizia cobrir rollback transacional, mas seu wrapper falhava antes de chamar a transação; foi adicionado `test_stab_queue_transaction_failure_after_delete_preserves_prior_job`, que injeta falha real após `DELETE $replaceable_ids` e comprova rollback preservando job anterior. A identidade da drenagem, zero jobs running, compatibilidade schema 38/39/40, runbooks, injeção atômica da outbox no E2E e política Dependabot foram auditados e confirmados sem novo defeito.
+
+### A.2 Diagnóstico específico da falha SurrealDB `-32000 authentication`
+
+- **Sintoma:** `-32000` em `db.signin` durante migrations/testes; o relatório original atribuiu a rajada de conexões curtas/Docker Desktop.
+- **Evidência de servidor:** trace do container `surrealdb/surrealdb:v2.7.0` mostra `iam::signin` recebendo a requisição e retornando `The password did not verify`; não há erro de rede, timeout ou conflito de transação.
+- **Evidência de cliente:** spy de `signin`/`_send` registrou o payload CBOR hexadecimal completo; requisições com sucesso e falha têm bytes idênticos exceto o `id` UUID, com `user=int_root` e `pass=int_root_password_change`; o hash em `INFO FOR ROOT` permanece estável em 3.000 leituras e o hash armazenado valida a senha.
+- **Isolamento:** reproduzido em HTTP `/signin` puro (sem WebSocket/DB use), WebSocket nova conexão e mesma conexão, em banco Memory; a mesma falha foi observada no relatório original em RocksDB. Não há relação com isolamento entre testes ou migrações específicas.
+- **Conclusão:** defeito/limitação do servidor SurrealDB v2.7.0 no ambiente local (verificação Argon2 retorna falso negativo raro); não é falha do código BucketOWS. A correção de produto aplicada é reutilização de sessão/JWT (prática recomendada pelo SurrealDB) para eliminar reverificação de senha em cada conexão curta; nenhum retry de autenticação foi adicionado.
+- **Incerteza residual:** o `SIGNIN` inicial (e renovações após expiração de 1h) continua exposto à falha rara do servidor; em execuções locais o risco caiu de milhares de eventos para poucos eventos por processo. Sem evidência de ocorrência no CI Linux.
+
+### A.3 Avaliação de idempotência dos retries transacionais
+
+- `query_with_retry(..., idempotent=True)` em `upsert_model`: **removido** porque `UPSERT CONTENT` com snapshot completo não é idempotente sob concorrência/resposta perdida; agora a escrita é única e falha de conflito não sobrescreve dados mais novos. Teste de regressão com conflito injetado confirma uma única tentativa e preservação do estado concorrente `ready`/`active_generation_id`.
+- `SELECT` inicial de `_reserve_or_promote_file_object` com `idempotent=True`: leitura pura, sem efeitos colaterais; mantido.
+- Escritas de `file_object`: incremento `APPROVED` agora tem CAS de `version` e confirmação exata; ramos `PENDING_DELETE`/`DELETING` já tinham CAS de versão; `CREATE` exclusivo usa índice único com retry limitado. Validação de integridade final (documentos, versões, `file_object`, `ref_count`, arquivo físico e ausência de órfãos) passou em uploads concorrentes nos dois mecanismos.
+- Persistência de upload: transações `_persist_new_document_version_atomic`/`_append_document_version_atomic` são idempotentes por verificação de existência + relação documento/versão dentro da própria transação; retry limitado cobre conflito abortado e resposta perdida após commit sem duplicar registros. Teste injeta `ConnectionError` após commit e valida contagens/arquivos/`ref_count`.
+- Fila: retries de conflito em `enqueue` continuam limitados (6 tentativas), transação relê runtime/manutenção/quiesce/epoch/documento/versão e só remove job `error`/`cancelled` da mesma chave dentro da transação; rollback real após `DELETE` preserva job anterior.
+- **Risco residual P3:** caminhos pré-existentes com `idempotent=True` e incrementos relativos (`_write_setting_bool`, `bootstrap_state`, `_bump_remote_epoch`) podem repetir incremento de contador/versão se a resposta for perdida após commit; não alteram autorização nem conteúdo crítico do release e não foram modificados por estarem fora do diff de estabilização.
+
+### A.4 Matriz de invariantes e testes
+
+| Invariante / problema | Implementação | Teste principal | Memory | RocksDB |
+|---|---|---|---|---|
+| Rejeitar job histórico de qualquer status/epoch | `_read_runtime_restore_epoch`, `_job_restore_epoch`, `$idem_jobs` transacional | `test_stab_queue_historical_jobs_protected_across_all_statuses` | PASS | PASS |
+| Preservar jobs legítimos com idempotency_key diferente | Casamento exclusivo por `idempotency_key` em fila/Python/transação | `test_stab_queue_preserves_distinct_idempotency_keys` | PASS | PASS |
+| Substituição atômica só após guardas e rollback real | `enqueue` transacional + teste com falha após `DELETE` | `test_stab_queue_transaction_failure_after_delete_preserves_prior_job` | PASS | PASS |
+| Documento/versão/arquivo válidos na admissão | `doc_validation_sql` transacional | `test_stab_queue_valid_replacement_concurrent_resume_and_status_guards` | PASS | PASS |
+| `FAILED -> QUEUED` condicional sem regredir `READY` | `UPDATE ... WHERE status='failed' AND current_version_id ... AND deleted_at=NONE` | cenário 10/11 + testes de fila | PASS | PASS |
+| Identidade da drenagem (`operation_id`/fence/revisão) e zero running | `_complete_drain_to_maintenance` CAS estrito por schema 38/39/40 | `test_stab_maintenance_drain_identity_7step...` + `test_cr28_04_real_schema38...` | PASS | PASS |
+| Retry seguro de upload e preservação de documento/versão | transações idempotentes + `upsert_model` sem retry estale | `test_stab_upload_*` + `test_stab_upsert_model...` | PASS | PASS |
+| Reserva/promoção de `file_object` e integridade de arquivos | CAS de versão em `APPROVED`, confirmação exata, normalização de caminho Windows | `test_stab_upload_concurrent_same_sha_preserves_integrity` | PASS | PASS |
+| Injeção histórica de outbox atômica no E2E | `BEGIN ... UPSERT ... UPDATE hold ... COMMIT` em transação única | `test_release_002_to_008...` (E2E Coolify) | PASS | PASS |
+| Política Dependabot preserva security updates | `ignore.update-types` seguro por documentação oficial; grupos `applies-to`; limites; sem auto-merge | validação YAML + referência oficial GitHub | PASS | N/A |
+| Autenticação sem retry genérico | cache de JWT com expiração/credencial/escopo e `authenticate` | `tests/security/test_session_tokens.py` + suítes completas | PASS | PASS |
+
+### A.5 Validações finais executadas após a última alteração de código (`94544e4`)
+
+| Validação | Escopo / comando | Resultado | Evidência / observação |
+|---|---|---|---|
+| Ruff (CI) | escopo oficial do `.github/workflows/ci.yml` | **PASS** — `All checks passed!` | exit `0` |
+| Mypy (CI) | escopo oficial do `.github/workflows/ci.yml` | **PASS** — `Success: no issues found in 75 source files` | exit `0` |
+| Backend não-E2E/não-integração | `uv run pytest --ignore=tests/e2e --ignore=tests/integration -rs -q` | **PASS** — `1032 passed, 1 warning` (`169,00s`) | `PYTHONUTF8=1`, Git Bash e jq 1.7.1 real no PATH; warning é depreciação `pydantic` de dependência `surreal_commands`; zero skips |
+| Segurança completa | `uv run pytest tests/security/ -q` | **PASS** — `218 passed, 1 warning` (`182,23s`) | Inclui `test_cr28_07...` com jq real e `test_session_tokens`; execução inicial isolada teve 1 falha intermitente `401` em `test_rg05_002` (runtime `persist=False`, sem banco) não reproduzida em 10 execuções isoladas nem na reexecução integral 218/218 |
+| Integração Memory | SurrealDB v2.7.0 `memory`, bootstrap + migrations, `BUCKETOWS_REQUIRE_INTEGRATION=1 uv run pytest tests/integration/ -v` | **PASS** — `67 passed, 2 skipped` (`302,20s`) | Container próprio `bucketows-gate-mem`, schema 40; 2 skips são stress opt-in documentados abaixo |
+| Integração RocksDB | SurrealDB v2.7.0 `rocksdb:/mydata/int.db`, bootstrap + migrations, `BUCKETOWS_REQUIRE_INTEGRATION=1 uv run pytest tests/integration/ -v` | **PASS** — `67 passed, 2 skipped` (`295,05s`) | Container/volume próprios `bucketows-gate-rocks` removidos ao final; schema 40 |
+| Concorrência específica (stress) | `BUCKETOWS_RUN_STRESS=1 pytest tests/integration/test_surrealdb_concurrency_stress.py -q` em cada engine | **PASS** — Memory `2 passed` (`83,73s`); RocksDB `2 passed` (`49,91s`) | 1.000 rodadas multi-cliente + 200 rodadas multiprocesso; sem redução de rodadas/asserts |
+| E2E Coolify afetado | `BUCKETOWS_RUN_COOLIFY_E2E=1 pytest tests/e2e/test_coolify_production_gate.py -k test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore -v` | **PASS** — `1 passed, 2 deselected` (`358,42s`) | Inclui injeção histórica de outbox transacional, fases A–E, reconciliação e prova persistida pós-restore |
+| Docs / integridade documental | `scripts/validate_docs.py`; `tests/test_docs_integrity.py` | **PASS** — `53 documentos`; `2 passed` | sem links quebrados/desvios de env |
+| Compose / workflows / schemas | `scripts/validate_compose.py`; `scripts/setup/cli.py validate`; `scripts/coolify/validate.py`; `docker compose config --quiet` (16 perfis) | **PASS** — `16 Compose + 2 workflows`; schema `69+17`; 16/16 configs | perfis de produção/bind-interface/dev/coolify validados com variáveis CI |
+| Dependabot | `.github/dependabot.yml` validado contra documentação oficial vigente | **PASS** — 4 ecossistemas, YAML válido, sem auto-merge | `ignore.update-types` afeta apenas version updates; atualizações de segurança continuam ativas; `open-pull-requests-limit: 3` limita version updates (security tem limite separado); grupos coerentes |
+
+**Testes ignorados/não executados:** nas duas suítes completas de integração, `test_rg04_stress_1000x_clients_and_settings` e `test_rg04_stress_multiprocess_independent_os_processes` ficaram `SKIPPED` por dependerem de `BUCKETOWS_RUN_STRESS=1` (mesmo comportamento padrão da CI); ambos foram executados explicitamente nos dois mecanismos e passaram conforme tabela acima. Frontend (`npm lint`/`test`/`build`), E2E full-stack/Playwright e host de produção/off-site não foram executados nesta auditoria porque o diff não altera frontend e o escopo obrigatório desta gate é backend/integração/E2E Coolify afetado; nenhuma alteração de frontend foi feita.
+
+### A.6 Riscos residuais, estado final e recomendação
+
+- **Risco residual P3 (externo ao código do repositório):** `SIGNIN` por senha contra SurrealDB v2.7.0 no Docker Desktop Windows permanece sujeito à falha rara de verificação Argon2 (~1/1.200) até expiração/renovação do JWT; mitigado por cache de sessão, sem retry genérico. Não observado no runner Linux da CI.
+- **Risco residual P3:** uma execução isolada da suíte de segurança apresentou `401` intermitente não reproduzido em `test_rg05_002` (runtime em memória `persist=False`); 10 execuções isoladas e a suíte completa 218/218 passaram; sem evidência de relação com o diff. Recomenda-se monitorar se reaparecer.
+- **Risco residual P3:** caminhos pré-existentes de contador relativo com `idempotent=True` podem duplicar incremento de métrica/versão em resposta perdida após commit; sem impacto em autorização, outbox ou integridade de dados deste release.
+- **Estado final do Git:** branch `fix/release-stabilization`; base `48ed2e639c64424bdefba9d8b7205fdbbde6b919`; commits `44e3236`, `a1058f4`, `ffd9682`, `94544e46259dbaa1d2fb786771573aaf5b996667` e commit documental final deste anexo; working tree limpo; nenhum arquivo de agente rastreado (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.ai-local/`) nem segredo versionado.
+- **Recomendação:** **PASS**; a branch está apta para publicação controlada pelo proprietário, com revisão das PRs #31–#35 mantida manualmente conforme relatório original. Nenhum `git push`, merge, deploy, acesso ao OWS-SERVER-03, alteração de produção/Coolify ou alteração em PRs remotas foi realizado nesta auditoria.
