@@ -43,7 +43,12 @@ from open_notebook.processing.queue import (
     ProcessingQueue,
     build_upload_admission_request,
 )
-from open_notebook.vault.library import DocumentStatus, LibraryKind
+from open_notebook.vault.library import (
+    DocumentStatus,
+    LibraryKind,
+    UploadPersistenceIndeterminateError,
+    VaultIntegrityError,
+)
 
 SURREAL_HOST = "127.0.0.1"
 SURREAL_PORT = int(os.environ.get("INT_SURREAL_PORT", "18000"))
@@ -226,17 +231,32 @@ async def test_stab_queue_historical_jobs_protected_across_all_statuses(
         )
         captured = capsys.readouterr()
         assert cli_code == 2
-        assert "reconcile-restored" in captured.err
         assert "restore_epoch" in captured.err
 
-        with pytest.raises(JobAdmissionBlockedError, match="reconcile-restored"):
+        def _assert_expected_message(msg: str) -> None:
+            if hist_status == "pending" or (hist_status == "error" and attempts < max_attempts):
+                assert "reconcile-restored" in msg
+                assert "recover-restored-upload" not in msg
+            elif hist_status == "error" and attempts >= max_attempts:
+                assert "recover-restored-upload" in msg
+                assert "reconcile-restored" not in msg
+            else:
+                assert "reconcile-restored" not in msg
+                assert "recover-restored-upload" not in msg
+
+        _assert_expected_message(captured.err)
+
+        with pytest.raises(JobAdmissionBlockedError) as exc_res:
             rt.queue.resume_upload_document(document_id=doc.id, version_id=version.id)
+        _assert_expected_message(str(exc_res.value))
 
-        with pytest.raises(JobAdmissionBlockedError, match="reconcile-restored"):
+        with pytest.raises(JobAdmissionBlockedError) as exc_adm:
             rt.queue.reconcile_upload_admission(**spec)
+        _assert_expected_message(str(exc_adm.value))
 
-        with pytest.raises(JobAdmissionBlockedError, match="reconcile-restored"):
+        with pytest.raises(JobAdmissionBlockedError) as exc_enq:
             rt.queue.enqueue(**spec, validate_document_in_tx=True)
+        _assert_expected_message(str(exc_enq.value))
 
         # Job histórico, tentativas e diagnóstico continuam 100% preservados
         rows = backend.query(
@@ -1067,6 +1087,434 @@ async def test_stab_upsert_model_does_not_retry_stale_content_on_conflict(
         assert row is not None
         assert row["status"] == "ready"
         assert row["active_generation_id"] == "gen-concorrente"
+        backend.reset_connection()
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_cr37_01_vault_post_commit_read_retry_exhaustion_rollback_and_file_create(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR37-01 SurrealDB real: upload, append, leitura pós-commit, esgotamento de retries, rollback real e CREATE perdido."""
+    db = f"bucketows_cr37_vault_{uuid.uuid4().hex[:8]}"
+    try:
+        await _run_migrations(db, monkeypatch)
+        rt = _runtime(tmp_path, db, tag="cr37v")
+        backend = rt.backend
+        assert backend is not None
+        sup, lib = _setup_superadmin_and_lib(rt, db[-6:])
+
+        # 1. Upload inicial + append normal
+        doc, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="base.txt",
+            content=b"cr37-base-content-v1",
+        )
+        v1 = rt.library.versions[doc.current_version_id or ""]
+        fobj1_id = v1.file_object_id
+        assert int((backend.get_by_id(fobj1_id, table="file_object") or {}).get("ref_count") or 0) == 1
+
+        # 2. Append com falha na leitura pós-commit (versions.get): commit ocorre, mas read falha.
+        # ref_count NÃO pode ser decrementado nem file_object movido para pending_delete.
+        v2_content = b"cr37-post-commit-read-failure-v2"
+        v2_sha = hashlib.sha256(v2_content).hexdigest()
+        orig_versions_get = rt.library.versions.get
+        fail_state = {"fail_next_get": True}
+
+        def _failing_versions_get(key: str, default: Any = None) -> Any:
+            if fail_state["fail_next_get"]:
+                fail_state["fail_next_get"] = False
+                raise ConnectionError("leitura pós-commit indisponível")
+            return orig_versions_get(key, default)
+
+        monkeypatch.setattr(rt.library.versions, "get", _failing_versions_get)
+        with pytest.raises(UploadPersistenceIndeterminateError) as exc_pc:
+            rt.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename="v2_post_commit.txt",
+                content=v2_content,
+                existing_document_id=doc.id,
+            )
+        assert exc_pc.value.persisted_confirmed is True
+        assert exc_pc.value.document_state == "present"
+        monkeypatch.setattr(rt.library.versions, "get", orig_versions_get)
+
+        f2_rows = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": v2_sha})
+        assert len(f2_rows) == 1
+        assert int(f2_rows[0]["ref_count"]) == 1
+        assert f2_rows[0]["quarantine_status"] == "approved"
+        v2_rows = backend.query(
+            "SELECT * FROM document_version WHERE file_object_id = $fid;",
+            {"fid": to_record_id("file_object", str(f2_rows[0]["id"]))},
+        )
+        assert len(v2_rows) == 1
+        # Retomada de processamento via resume-upload funciona sobre a versão confirmada
+        resumed = rt.queue.resume_upload_document(
+            document_id=doc.id, version_id=str(v2_rows[0]["id"])
+        )
+        assert resumed["job_status"] == "pending"
+
+        # 3. Esgotamento de tentativas quando COMMIT já persistiu e todas as respostas caem
+        v3_content = b"cr37-exhausted-after-commit-v3"
+        v3_sha = hashlib.sha256(v3_content).hexdigest()
+        orig_run_tx = backend.run_transaction
+        tx_calls = {"committed_once": False}
+
+        def _exhaust_after_commit(sql: str, params: Any = None) -> Any:
+            if "UPLOAD_VERSION_INCONSISTENT" in sql:
+                if not tx_calls["committed_once"]:
+                    tx_calls["committed_once"] = True
+                    orig_run_tx(sql, params)
+                raise ConnectionError("rede indisponível após commit (esgotamento)")
+            return orig_run_tx(sql, params)
+
+        monkeypatch.setattr(backend, "run_transaction", _exhaust_after_commit)
+        monkeypatch.setattr(time_mod := __import__("time"), "sleep", lambda _s: None)
+        with pytest.raises(UploadPersistenceIndeterminateError) as exc_ex:
+            rt.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename="v3_exhausted.txt",
+                content=v3_content,
+                existing_document_id=doc.id,
+            )
+        assert exc_ex.value.document_state == "present"
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
+        f3_rows = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": v3_sha})
+        assert len(f3_rows) == 1
+        assert int(f3_rows[0]["ref_count"]) == 1
+        assert f3_rows[0]["quarantine_status"] == "approved"
+        assert rt.library.reconcile_file_object_references(str(f3_rows[0]["id"]))["actual_refs"] == 1
+
+        # 4. Esgotamento sem commit efetivo: não decrementa às cegas na falha, e reconciliador limpa vazamento depois
+        leak_content = b"cr37-exhausted-uncommitted-leak"
+        leak_sha = hashlib.sha256(leak_content).hexdigest()
+
+        def _always_timeout(sql: str, params: Any = None) -> Any:
+            if "UPLOAD_RECORD_INCOMPLETE" in sql:
+                raise TimeoutError("timeout antes de confirmar transação")
+            return orig_run_tx(sql, params)
+
+        monkeypatch.setattr(backend, "run_transaction", _always_timeout)
+        with pytest.raises(UploadPersistenceIndeterminateError) as exc_abs:
+            rt.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename="leak_timeout.txt",
+                content=leak_content,
+            )
+        assert exc_abs.value.document_state == "absent"
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
+        leak_rows = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": leak_sha})
+        assert len(leak_rows) == 1
+        assert int(leak_rows[0]["ref_count"]) == 1  # preservado no caminho indeterminado
+        rec_leak = rt.library.reconcile_file_object_references(str(leak_rows[0]["id"]))
+        assert rec_leak["actual_refs"] == 0
+        assert rec_leak["quarantine_status"] == "pending_delete"
+        assert rt.library.cleanup_pending_unlinks() >= 1
+        assert not rt.storage.resolve_safe_path("originals", str(leak_rows[0]["storage_key"])).exists()
+
+        # 5. Rollback real in-tx (UPLOAD_DOCUMENT_DELETED após prevalidate_upload) compensa imediatamente
+        dead_doc, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="dead_target.txt",
+            content=b"dead-doc-v1",
+        )
+        rb_content = b"cr37-real-rollback-file"
+        rb_sha = hashlib.sha256(rb_content).hexdigest()
+        marked_dead = {"done": False}
+
+        def _delete_before_append_tx(sql: str, params: Any = None) -> Any:
+            if "UPLOAD_VERSION_INCONSISTENT" in sql and not marked_dead["done"]:
+                marked_dead["done"] = True
+                backend.query(
+                    "UPDATE $rid SET deleted_at = time::now();",
+                    {"rid": to_record_id("document", dead_doc.id)},
+                )
+            return orig_run_tx(sql, params)
+
+        monkeypatch.setattr(backend, "run_transaction", _delete_before_append_tx)
+        with pytest.raises(VaultIntegrityError, match="removido"):
+            rt.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename="rb.txt",
+                content=rb_content,
+                existing_document_id=dead_doc.id,
+            )
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
+        assert marked_dead["done"] is True
+        rb_rows = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": rb_sha})
+        assert len(rb_rows) == 1
+        assert int(rb_rows[0]["ref_count"]) == 0
+        assert rb_rows[0]["quarantine_status"] == "pending_delete"
+
+        # 6. Caminho adjacente CREATE file_object com perda de resposta pós-commit preserva arquivo físico
+        adj_content = b"cr37-adjacent-create-lost-response"
+        adj_sha = hashlib.sha256(adj_content).hexdigest()
+        orig_query = backend.query
+        lost_create = {"fired": False}
+
+        def _lose_file_create(sql: str, params: Any = None, **kwargs: Any) -> Any:
+            if "CREATE $rid CONTENT $data RETURN AFTER;" in sql and not lost_create["fired"]:
+                lost_create["fired"] = True
+                orig_query(sql, params, **kwargs)
+                raise ConnectionError("perda de resposta após CREATE $rid")
+            return orig_query(sql, params, **kwargs)
+
+        monkeypatch.setattr(backend, "query", _lose_file_create)
+        adj_doc, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="adjacent_create.txt",
+            content=adj_content,
+        )
+        assert lost_create["fired"] is True
+        monkeypatch.setattr(backend, "query", orig_query)
+        adj_fobj = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": adj_sha})
+        assert len(adj_fobj) == 1 and int(adj_fobj[0]["ref_count"]) == 1
+        adj_path = rt.storage.resolve_safe_path("originals", str(adj_fobj[0]["storage_key"]))
+        assert adj_path.exists() and rt.storage.compute_sha256(adj_path) == adj_sha
+        _ = adj_doc
+        _ = time_mod
+        backend.reset_connection()
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_cr37_02_historical_exhausted_upload_recovery_and_runbook_enter_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """CR37-02 & CR37-05 SurrealDB real: recuperação autorizada de job histórico esgotado, isolamento, CAS, idempotência e bloqueio de enter."""
+    import json as json_mod
+
+    db = f"bucketows_cr37_rec_{uuid.uuid4().hex[:8]}"
+    try:
+        await _run_migrations(db, monkeypatch)
+        rt = _runtime(tmp_path, db, tag="cr37r")
+        backend = rt.backend
+        assert backend is not None
+
+        sup, lib_a = _setup_superadmin_and_lib(rt, db[-6:])
+        other_user = rt.auth.create_user(
+            username=f"stab_reader_{db[-6:]}",
+            full_name="Leitor Sem Permissao",
+            password="FraseEstabilizacao2026!",
+        )
+        rt.pdp.assign_role(
+            RoleAssignment(
+                subject_type="user",
+                subject_id=other_user.id,
+                role_id="role:reader",
+                scope_type="library",
+                scope_id=lib_a.id,
+                granted_by=sup.id,
+            ),
+            actor_is_superadmin=True,
+        )
+        lib_b = rt.library.create_library(
+            actor_id=sup.id,
+            name=f"LibB_{db[-6:]}",
+            kind=LibraryKind.PRIVATE,
+        )
+
+        # Cria documento com duas versões (v1 antiga, v2 atual)
+        doc, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib_a.id,
+            filename="ex_v1.txt",
+            content=b"versao 1 historica",
+        )
+        v1_id = str(doc.current_version_id)
+        doc, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib_a.id,
+            filename="ex_v2.txt",
+            content=b"versao 2 atual",
+            existing_document_id=doc.id,
+        )
+        v2_id = str(doc.current_version_id)
+        spec_v2 = build_upload_admission_request(
+            document_id=doc.id,
+            document_version_id=v2_id,
+            document_format=doc.format,
+            library_id=lib_a.id,
+            actor_id=sup.id,
+        )
+        old_job = rt.queue.enqueue(**spec_v2)
+
+        # Marca documento em FAILED após esgotamento em epoch 1 e restaura para epoch 3 / rev 10
+        backend.query(
+            "UPDATE $drid SET status = 'failed';",
+            {"drid": to_record_id("document", doc.id)},
+        )
+        backend.query(
+            """
+            UPDATE $jrid SET
+                status = 'error',
+                attempts = 3,
+                max_attempts = 3,
+                restore_epoch = 1,
+                error_message = 'falha-historica-esgotada';
+            """,
+            {"jrid": to_record_id("processing_job", old_job.id)},
+        )
+        # Insere também linha histórica de outbox para validar bloqueio do runbook CR37-05
+        outbox_sql, outbox_params = rt.audit.build_outbox_upsert(
+            outbox_id=f"hist-outbox-{uuid.uuid4().hex[:8]}",
+            action="test.historical",
+            resource_type="system",
+            resource_id="system",
+            outcome="success",
+            actor_id=sup.id,
+            reason="hist_epoch_1",
+        )
+        backend.query(
+            f"BEGIN TRANSACTION; {outbox_sql} "
+            "UPDATE $outbox_rid SET restore_epoch = 1, operation_revision = 2; COMMIT TRANSACTION;",
+            outbox_params,
+        )
+        backend.query(
+            "UPSERT system_state:runtime SET key = 'runtime', state = 'normal', "
+            "restore_epoch = 3, operation_revision = 10, version = (version ?? 0) + 1;"
+        )
+
+        # 1. Prova de incompatibilidade resolvida:
+        #    reconcile-restored NÃO aceita job esgotado, e resume-upload aponta exclusivamente para recover-restored-upload
+        cand = reconcile_restored_intents(backend)
+        assert cand["eligible_job_count"] == 0
+        with pytest.raises(MaintenanceStateConflict, match="elegíveis"):
+            reconcile_restored_intents(
+                backend,
+                job_ids=[old_job.id],
+                expected_restore_epoch=3,
+                expected_operation_revision=10,
+            )
+        with pytest.raises(JobAdmissionBlockedError) as exc_resume:
+            rt.queue.resume_upload_document(document_id=doc.id, version_id=v2_id)
+        assert "recover-restored-upload" in str(exc_resume.value)
+        assert "reconcile-restored" not in str(exc_resume.value)
+
+        # 2. Prova CR37-05: enter_full_maintenance é bloqueado por outbox de epoch anterior
+        with pytest.raises(Exception, match="ROLLBACK_38_BLOCKED_PENDING_AUDIT_OUTBOX"):
+            enter_full_maintenance(backend, reason="teste_runbook", timeout_seconds=1.0)
+        # Restaura maintenance_state=normal para prosseguir com a recuperação (equivalente à Fase C pós-upgrade)
+        leave_maintenance(backend)
+        cur_state = read_system_state(backend)
+        cur_rev = int(cur_state["operation_revision"])
+        cur_epoch = int(cur_state["restore_epoch"])
+
+        # 3. Negação sem permissão, biblioteca errada e versão não-atual
+        with pytest.raises(PermissionError):
+            rt.queue.recover_restored_exhausted_upload(
+                document_id=doc.id,
+                library_id=lib_a.id,
+                version_id=v2_id,
+                expected_restore_epoch=cur_epoch,
+                expected_operation_revision=cur_rev,
+                actor_id=other_user.id,
+                pdp=rt.pdp,
+            )
+        with pytest.raises(ValueError, match="Biblioteca"):
+            rt.queue.recover_restored_exhausted_upload(
+                document_id=doc.id,
+                library_id=lib_b.id,
+                version_id=v2_id,
+                expected_restore_epoch=cur_epoch,
+                expected_operation_revision=cur_rev,
+                actor_id=sup.id,
+                pdp=rt.pdp,
+            )
+        with pytest.raises(ValueError, match="versão atual"):
+            rt.queue.recover_restored_exhausted_upload(
+                document_id=doc.id,
+                library_id=lib_a.id,
+                version_id=v1_id,
+                expected_restore_epoch=cur_epoch,
+                expected_operation_revision=cur_rev,
+                actor_id=sup.id,
+                pdp=rt.pdp,
+            )
+        # Estado inalterado após recusas
+        assert int(read_system_state(backend)["operation_revision"]) == cur_rev
+        assert len(backend.query("SELECT id FROM processing_job;") or []) == 1
+
+        # 4. Concorrência: 4 chamadas simultâneas com a mesma revisão esperada -> exatamente 1 vence CAS
+        def _race_recover(_idx: int) -> str:
+            try:
+                res = rt.queue.recover_restored_exhausted_upload(
+                    document_id=doc.id,
+                    library_id=lib_a.id,
+                    version_id=v2_id,
+                    expected_restore_epoch=cur_epoch,
+                    expected_operation_revision=cur_rev,
+                    actor_id=sup.id,
+                    reason="recuperacao_concorrente_teste",
+                    pdp=rt.pdp,
+                )
+                return f"ok:{res['job_id']}"
+            except MaintenanceStateConflict:
+                return "conflict"
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            race_results = list(pool.map(_race_recover, range(4)))
+        winners = [r for r in race_results if r.startswith("ok:")]
+        assert len(winners) == 1
+        assert race_results.count("conflict") == 3
+        new_job_id = winners[0].split(":", 1)[1]
+        assert new_job_id != old_job.id
+
+        # Documento transitou FAILED -> QUEUED, runtime incrementou revisão e job histórico segue intacto
+        doc_row_after = backend.get_by_id(doc.id, table="document")
+        assert doc_row_after is not None and doc_row_after["status"] == DocumentStatus.QUEUED.value
+        old_row = backend.get_by_id(old_job.id, table="processing_job")
+        assert old_row is not None
+        assert old_row["status"] == "error"
+        assert int(old_row["attempts"]) == 3
+        assert int(old_row["restore_epoch"]) == 1
+        assert old_row["error_message"] == "falha-historica-esgotada"
+
+        # 5. Idempotência pela CLI recover-restored-upload com a revisão vigente e por resume-upload
+        new_rev = int(read_system_state(backend)["operation_revision"])
+        assert new_rev == cur_rev + 1
+        capsys.readouterr()
+        cli_rc = cli_maint.main(
+            [
+                "recover-restored-upload",
+                "--document-id",
+                doc.id,
+                "--library-id",
+                lib_a.id,
+                "--version-id",
+                v2_id,
+                "--expected-epoch",
+                str(cur_epoch),
+                "--expected-operation-revision",
+                str(new_rev),
+                "--actor-id",
+                sup.id,
+                "--reason",
+                "reexecucao_idempotente",
+            ]
+        )
+        assert cli_rc == 0
+        cli_out = json_mod.loads(capsys.readouterr().out)
+        assert cli_out["job_id"] == new_job_id
+        assert cli_out["reused_existing_job"] is True
+        assert len(backend.query("SELECT id FROM processing_job;") or []) == 2
+
+        resumed_after = rt.queue.resume_upload_document(document_id=doc.id, version_id=v2_id)
+        assert resumed_after["job_id"] == new_job_id
+        assert resumed_after["reused_existing_job"] is True
+
+        # 6. Worker reivindica normalmente apenas o novo job no epoch atual
+        claimed = rt.queue.claim_next_job(worker_id="worker-cr37")
+        assert claimed is not None and claimed.id == new_job_id
         backend.reset_connection()
     finally:
         await _drop_database(db, monkeypatch)

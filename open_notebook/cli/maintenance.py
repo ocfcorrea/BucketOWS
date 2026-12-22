@@ -113,6 +113,51 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_reconcile.add_argument("--reason", default="reconcile_restored_intents")
     p_reconcile.add_argument("--actor-id", default="system:maintenance")
 
+    p_recover_upload = sub.add_parser(
+        "recover-restored-upload",
+        help=(
+            "Recupera de forma autorizada e auditável upload da versão atual cujo job "
+            "histórico (restore_epoch anterior) está em error com tentativas esgotadas."
+        ),
+    )
+    p_recover_upload.add_argument(
+        "--document-id",
+        required=True,
+        help="ID do documento preservado (ex.: document:uuid).",
+    )
+    p_recover_upload.add_argument(
+        "--library-id",
+        required=True,
+        help="ID da biblioteca proprietária do documento (obrigatório para isolamento).",
+    )
+    p_recover_upload.add_argument(
+        "--version-id",
+        default=None,
+        help="ID da versão atual do documento (opcional; padrão: current_version_id).",
+    )
+    p_recover_upload.add_argument(
+        "--expected-epoch",
+        type=int,
+        required=True,
+        help="restore_epoch atual confirmado antes da recuperação.",
+    )
+    p_recover_upload.add_argument(
+        "--expected-operation-revision",
+        type=int,
+        required=True,
+        help="operation_revision atual confirmado antes da recuperação.",
+    )
+    p_recover_upload.add_argument(
+        "--actor-id",
+        required=True,
+        help="Identificador do ator autorizado (validado via PDP RBAC).",
+    )
+    p_recover_upload.add_argument(
+        "--reason",
+        default="recover_restored_exhausted_upload",
+        help="Motivo operacional registrado na trilha de auditoria.",
+    )
+
     args = parser.parse_args(argv)
     backend = _backend()
     try:
@@ -184,7 +229,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             )
             print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
             return 0
-    except (MaintenanceError, DowngradeBlockedError, RuntimeError, ValueError) as exc:
+        if args.command == "recover-restored-upload":
+            result = ProcessingQueue(backend=backend).recover_restored_exhausted_upload(
+                document_id=args.document_id,
+                library_id=args.library_id,
+                version_id=args.version_id,
+                expected_restore_epoch=args.expected_epoch,
+                expected_operation_revision=args.expected_operation_revision,
+                actor_id=args.actor_id,
+                reason=args.reason,
+            )
+            print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
+            return 0
+    except (MaintenanceError, DowngradeBlockedError, PermissionError, RuntimeError, ValueError) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
     finally:

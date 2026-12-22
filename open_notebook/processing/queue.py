@@ -10,7 +10,17 @@ import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Any, Dict, FrozenSet, Iterable, List, MutableMapping, Optional
+from typing import (
+    Any,
+    Dict,
+    FrozenSet,
+    Iterable,
+    List,
+    MutableMapping,
+    Optional,
+    Set,
+    Tuple,
+)
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -131,6 +141,39 @@ def upload_recovery_command(
     ]
     if document_version_id:
         parts.extend(["--version-id", str(document_version_id)])
+    return " ".join(shlex.quote(part) for part in parts)
+
+
+def upload_exhausted_recovery_command(
+    *,
+    document_id: str,
+    library_id: str,
+    document_version_id: Optional[str] = None,
+    expected_epoch: Optional[int] = None,
+    expected_operation_revision: Optional[int] = None,
+    actor_id: Optional[str] = None,
+    reason: str = "recover_restored_exhausted_upload",
+) -> str:
+    """Comando operacional autorizado para recuperar upload com job histórico esgotado."""
+    parts = [
+        "python",
+        "-m",
+        "open_notebook.cli.maintenance",
+        "recover-restored-upload",
+        "--document-id",
+        str(document_id),
+        "--library-id",
+        str(library_id),
+    ]
+    if document_version_id:
+        parts.extend(["--version-id", str(document_version_id)])
+    if expected_epoch is not None:
+        parts.extend(["--expected-epoch", str(expected_epoch)])
+    if expected_operation_revision is not None:
+        parts.extend(["--expected-operation-revision", str(expected_operation_revision)])
+    if actor_id:
+        parts.extend(["--actor-id", str(actor_id)])
+    parts.extend(["--reason", str(reason or "recover_restored_exhausted_upload")])
     return " ".join(shlex.quote(part) for part in parts)
 
 
@@ -391,17 +434,54 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
 
     @classmethod
     def _historical_epoch_error(
-        cls, job: ProcessingJob, current_epoch: int
+        cls,
+        job: ProcessingJob,
+        current_epoch: int,
+        *,
+        library_id: Optional[str] = None,
+        current_revision: Optional[int] = None,
     ) -> JobAdmissionBlockedError:
         job_epoch = cls._job_restore_epoch(job)
         relation = "anterior ao" if job_epoch < current_epoch else "divergente do"
+        reconcilable = (
+            job.status == JobStatus.PENDING
+            or (job.status == JobStatus.ERROR and int(job.attempts) < int(job.max_attempts))
+        )
+        if reconcilable:
+            return JobAdmissionBlockedError(
+                f"Job histórico '{job.id}' (status={job.status.value}, "
+                f"attempts={job.attempts}/{job.max_attempts}, restore_epoch={job_epoch}) "
+                f"pertence a restore_epoch {relation} atual ({current_epoch}) e permanece protegido "
+                "pela autoridade de restore; encaminhe ao procedimento "
+                "'python -m open_notebook.cli.maintenance reconcile-restored' "
+                "após validação do estado restaurado."
+            )
+        if job.status == JobStatus.ERROR and int(job.attempts) >= int(job.max_attempts):
+            lib_arg = str(
+                library_id
+                or (job.payload.get("library_id") if isinstance(job.payload, dict) else "")
+                or "<library_id>"
+            )
+            cmd = upload_exhausted_recovery_command(
+                document_id=str(job.document_id),
+                library_id=lib_arg,
+                document_version_id=job.document_version_id,
+                expected_epoch=current_epoch,
+                expected_operation_revision=current_revision,
+            )
+            return JobAdmissionBlockedError(
+                f"Job histórico '{job.id}' (status={job.status.value}, "
+                f"attempts={job.attempts}/{job.max_attempts}, restore_epoch={job_epoch}) "
+                f"pertence a restore_epoch {relation} atual ({current_epoch}) e está com "
+                "tentativas esgotadas; preservando o histórico, utilize exclusivamente o fluxo "
+                f"autorizado e rastreável: '{cmd}' informando --actor-id autorizado e "
+                "--expected-operation-revision vigente."
+            )
         return JobAdmissionBlockedError(
             f"Job histórico '{job.id}' (status={job.status.value}, "
             f"attempts={job.attempts}/{job.max_attempts}, restore_epoch={job_epoch}) "
-            f"pertence a restore_epoch {relation} atual ({current_epoch}) e permanece protegido "
-            "pela autoridade de restore; encaminhe ao procedimento "
-            "'python -m open_notebook.cli.maintenance reconcile-restored' "
-            "após validação do estado restaurado."
+            f"pertence a restore_epoch {relation} atual ({current_epoch}) e possui estado "
+            "definitivo incompatível com reconciliação ou retomada automática."
         )
 
     @staticmethod
@@ -647,7 +727,57 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             library_id=str(doc.library_id),
             actor_id=str(version.created_by or doc.owner_id),
         )
+        cur_epoch = self._read_runtime_restore_epoch()
+        recovery_prefix = f"{spec['idempotency_key']}:restored_recovery:{cur_epoch}:"
+        existing_recovery = self._find_current_epoch_recovery_job(
+            recovery_prefix=recovery_prefix,
+            current_epoch=cur_epoch,
+            document_id=canonical_doc_id,
+            document_version_id=canonical_version_id,
+        )
+        if existing_recovery is not None:
+            reused_job = self.reconcile_upload_admission(
+                job_type=spec["job_type"],
+                document_id=canonical_doc_id,
+                document_version_id=canonical_version_id,
+                actor_id=existing_recovery.actor_id,
+                idempotency_key=existing_recovery.idempotency_key,
+                payload=dict(existing_recovery.payload or spec["payload"]),
+                validate_document_in_tx=True,
+            )
+            return {
+                "operation_id": existing_recovery.idempotency_key,
+                "document_id": canonical_doc_id,
+                "document_version_id": canonical_version_id,
+                "version_id": canonical_version_id,
+                "idempotency_key": existing_recovery.idempotency_key,
+                "job_id": reused_job.id,
+                "job_status": reused_job.status.value,
+                "job_type": reused_job.job_type,
+                "actor_id": reused_job.actor_id,
+                "restore_epoch": self._job_restore_epoch(reused_job),
+                "operation_revision": int(reused_job.operation_revision or 0),
+                "reused_existing_job": True,
+                "recovery_command": upload_recovery_command(
+                    document_id=canonical_doc_id,
+                    document_version_id=canonical_version_id,
+                ),
+            }
         existing_before = self._find_by_idempotency(spec["idempotency_key"])
+        if existing_before is not None and self._job_restore_epoch(existing_before) != cur_epoch:
+            rt_row = self.backend.get_by_id("system_state:runtime", table="system_state")
+            cur_rev: Optional[int] = None
+            if isinstance(rt_row, dict) and rt_row.get("operation_revision") is not None:
+                try:
+                    cur_rev = int(rt_row["operation_revision"])
+                except (TypeError, ValueError):
+                    cur_rev = None
+            raise self._historical_epoch_error(
+                existing_before,
+                cur_epoch,
+                library_id=str(doc.library_id),
+                current_revision=cur_rev,
+            )
         job = self.reconcile_upload_admission(**spec, validate_document_in_tx=True)
         return {
             "operation_id": spec["idempotency_key"],
@@ -668,6 +798,490 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 document_id=canonical_doc_id,
                 document_version_id=canonical_version_id,
             ),
+        }
+
+    def _find_current_epoch_recovery_job(
+        self,
+        *,
+        recovery_prefix: str,
+        current_epoch: int,
+        document_id: str,
+        document_version_id: str,
+    ) -> Optional[ProcessingJob]:
+        if self.backend is None:
+            return None
+        rows = self.backend.query(
+            """
+            SELECT * FROM processing_job
+            WHERE (restore_epoch ?? 1) = $epoch
+              AND string::starts_with(idempotency_key ?? '', $prefix)
+              AND NOT (status IN ['error', 'cancelled'])
+            ORDER BY created_at DESC
+            LIMIT 1;
+            """,
+            {"epoch": int(current_epoch), "prefix": recovery_prefix},
+        )
+        if not rows or not isinstance(rows[0], dict):
+            return None
+        candidate = ProcessingJob.model_validate(rows[0])
+        if not self._upload_job_matches(
+            candidate,
+            document_id=document_id,
+            document_version_id=document_version_id,
+        ):
+            return None
+        return candidate
+
+    def recover_restored_exhausted_upload(
+        self,
+        *,
+        document_id: str,
+        library_id: str,
+        actor_id: str,
+        version_id: Optional[str] = None,
+        expected_restore_epoch: int,
+        expected_operation_revision: int,
+        reason: str = "recover_restored_exhausted_upload",
+        pdp: Optional[Any] = None,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> Dict[str, Any]:
+        """Recupera de forma autorizada e idempotente upload cujo job histórico esgotou tentativas.
+
+        Preserva o histórico imutável do job esgotado de ``restore_epoch`` anterior,
+        valida isolamento (usuário, biblioteca, documento e versão atual), exige estado
+        ``normal`` sem backup ativo e cria um novo job rastreável no epoch vigente
+        incrementando ``operation_revision`` sob CAS.
+        """
+        from open_notebook.auth.models import PermissionCatalog, ScopeType
+        from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
+        from open_notebook.database.maintenance import MaintenanceStateConflict
+        from open_notebook.database.state_store import _prepare_payload
+        from open_notebook.security.audit import AuditLogger
+        from open_notebook.vault.library import (
+            Document,
+            DocumentStatus,
+            DocumentVersion,
+            Library,
+            LibraryKind,
+            QuarantineStatus,
+        )
+
+        if self.backend is None:
+            raise RuntimeError(
+                "Recuperação autorizada de upload histórico exige backend SurrealDB persistente."
+            )
+        clean_actor = str(actor_id or "").strip()
+        if not clean_actor:
+            raise PermissionError(
+                "--actor-id autorizado é obrigatório para recuperar upload histórico."
+            )
+        clean_reason = str(reason or "").strip()[:300]
+        if not clean_reason:
+            raise ValueError("--reason obrigatório para registrar trilha de auditoria.")
+        doc_token = str(document_id or "").strip()
+        lib_token = str(library_id or "").strip()
+        if not doc_token or not lib_token:
+            raise ValueError("--document-id e --library-id são obrigatórios.")
+        try:
+            doc_rid = to_record_id("document", doc_token)
+            lib_rid = to_record_id("library", lib_token)
+            canonical_doc_id = str(doc_rid)
+            canonical_lib_id = str(lib_rid)
+        except ValueError as exc:
+            raise ValueError(f"Identificador inválido: {exc}") from exc
+
+        doc_row = self.backend.get_by_id(canonical_doc_id, table="document")
+        if not doc_row:
+            raise RuntimeError(f"Documento '{doc_token}' inexistente; recuperação recusada.")
+        doc = Document.model_validate(doc_row)
+        if doc.deleted_at is not None or doc.status in (
+            DocumentStatus.TRASHED,
+            DocumentStatus.PENDING_DELETE,
+            DocumentStatus.QUARANTINED,
+        ):
+            raise RuntimeError(
+                f"Documento '{canonical_doc_id}' não elegível para recuperação "
+                f"(status={doc.status.value}, deleted_at={doc.deleted_at})."
+            )
+        if doc.quarantine_status != QuarantineStatus.APPROVED:
+            raise RuntimeError(
+                f"Documento '{canonical_doc_id}' não elegível: quarentena "
+                f"'{doc.quarantine_status.value}' não aprovada."
+            )
+        if doc.status not in (
+            DocumentStatus.QUEUED,
+            DocumentStatus.READY,
+            DocumentStatus.FAILED,
+            DocumentStatus.PROCESSING,
+        ):
+            raise RuntimeError(
+                f"Documento '{canonical_doc_id}' em estado não elegível: '{doc.status.value}'."
+            )
+        doc_lib_canonical = str(to_record_id("library", str(doc.library_id)))
+        if doc_lib_canonical != canonical_lib_id:
+            raise ValueError(
+                f"Biblioteca '{canonical_lib_id}' não corresponde à biblioteca "
+                f"'{doc_lib_canonical}' do documento '{canonical_doc_id}'."
+            )
+        lib_row = self.backend.get_by_id(canonical_lib_id, table="library")
+        if not lib_row:
+            raise RuntimeError(f"Biblioteca '{canonical_lib_id}' inexistente.")
+        lib = Library.model_validate(lib_row)
+        if lib.deleted_at is not None:
+            raise RuntimeError(f"Biblioteca '{canonical_lib_id}' foi removida.")
+
+        current_version_token = str(doc.current_version_id or "").strip()
+        if not current_version_token:
+            raise RuntimeError(
+                f"Documento '{canonical_doc_id}' não possui versão atual."
+            )
+        requested_version = str(version_id or "").strip() or current_version_token
+        try:
+            ver_rid = to_record_id("document_version", requested_version)
+            canonical_version_id = str(ver_rid)
+            canonical_current_version = str(
+                to_record_id("document_version", current_version_token)
+            )
+        except ValueError as exc:
+            raise ValueError(f"version_id inválido: {exc}") from exc
+        if canonical_version_id != canonical_current_version:
+            raise ValueError(
+                f"Versão '{canonical_version_id}' não é a versão atual "
+                f"('{canonical_current_version}') do documento '{canonical_doc_id}'."
+            )
+        ver_row = self.backend.get_by_id(canonical_version_id, table="document_version")
+        if not ver_row:
+            raise RuntimeError(f"Versão '{canonical_version_id}' inexistente.")
+        version = DocumentVersion.model_validate(ver_row)
+        if str(to_record_id("document", str(version.document_id))) != canonical_doc_id:
+            raise ValueError(
+                f"Versão '{canonical_version_id}' não pertence ao documento '{canonical_doc_id}'."
+            )
+        file_row = self.backend.get_by_id(str(version.file_object_id), table="file_object")
+        if not file_row:
+            raise RuntimeError(
+                f"Arquivo '{version.file_object_id}' da versão '{canonical_version_id}' inexistente."
+            )
+        try:
+            ref_count = int(file_row.get("ref_count") or 0)
+        except (TypeError, ValueError):
+            ref_count = 0
+        if (
+            str(file_row.get("quarantine_status") or "") != QuarantineStatus.APPROVED.value
+            or ref_count < 1
+        ):
+            raise RuntimeError(
+                f"Arquivo '{version.file_object_id}' não elegível para recuperação "
+                f"(ref_count={ref_count}, quarantine_status={file_row.get('quarantine_status')})."
+            )
+
+        # Avaliação RBAC estrita (usuário + biblioteca + diretórios ancestrais + documento)
+        ancestors: List[Tuple[ScopeType, str, bool]] = []
+        cursor_folder = doc.folder_id
+        visited_folders: Set[str] = set()
+        while cursor_folder:
+            if cursor_folder in visited_folders:
+                raise RuntimeError("Ciclo detectado na hierarquia de diretórios do documento.")
+            visited_folders.add(cursor_folder)
+            f_row = self.backend.get_by_id(str(cursor_folder), table="folder")
+            if not f_row or f_row.get("deleted_at") is not None:
+                raise RuntimeError(f"Diretório ancestral '{cursor_folder}' indisponível.")
+            ancestors.append(
+                (
+                    ScopeType.FOLDER,
+                    str(f_row.get("id") or cursor_folder),
+                    bool(f_row.get("inherit_permissions", True)),
+                )
+            )
+            cursor_folder = f_row.get("parent_id")
+        ancestors.append((ScopeType.LIBRARY, lib.id, True))
+        doc_node = ResourceNode(
+            scope_type=ScopeType.DOCUMENT,
+            scope_id=doc.id,
+            inherit_permissions=doc.inherit_permissions,
+            owner_id=doc.owner_id,
+            is_private_library=(lib.kind == LibraryKind.PRIVATE),
+            ancestors=ancestors,
+        )
+        effective_pdp = pdp or PolicyDecisionPoint(backend=self.backend)
+        decision = effective_pdp.evaluate(
+            clean_actor,
+            PermissionCatalog.DOCUMENTS_REPROCESS,
+            doc_node,
+            token_scopes=token_scopes,
+        )
+        if not decision.allowed:
+            AuditLogger(backend=self.backend).record(
+                action="authz.denied.restore.upload.recover_exhausted",
+                resource_type="document",
+                resource_id=canonical_doc_id,
+                outcome="denied",
+                actor_id=clean_actor,
+                reason=decision.reason,
+                details={
+                    "library_id": canonical_lib_id,
+                    "version_id": canonical_version_id,
+                },
+            )
+            raise PermissionError(decision.reason)
+
+        base_spec = build_upload_admission_request(
+            document_id=canonical_doc_id,
+            document_version_id=canonical_version_id,
+            document_format=doc.format,
+            library_id=canonical_lib_id,
+            actor_id=clean_actor,
+        )
+        base_idem = str(base_spec["idempotency_key"])
+        old_job = self._find_by_idempotency(base_idem)
+        if old_job is None:
+            raise JobAdmissionBlockedError(
+                f"Nenhum job histórico de upload encontrado para a operação '{base_idem}'."
+            )
+        cur_epoch = self._read_runtime_restore_epoch()
+        if int(expected_restore_epoch) != cur_epoch:
+            raise MaintenanceStateConflict(
+                f"restore_epoch esperado ({expected_restore_epoch}) diverge do atual ({cur_epoch}); "
+                "reavalie o estado operacional antes de executar."
+            )
+        old_epoch = self._job_restore_epoch(old_job)
+        if old_epoch >= cur_epoch:
+            raise JobAdmissionBlockedError(
+                f"Job '{old_job.id}' já pertence ao restore_epoch atual ({old_epoch}); "
+                "utilize resume-upload em vez de recover-restored-upload."
+            )
+        if not (
+            old_job.status == JobStatus.ERROR
+            and int(old_job.attempts) >= int(old_job.max_attempts)
+        ):
+            raise JobAdmissionBlockedError(
+                f"Job histórico '{old_job.id}' (status={old_job.status.value}, "
+                f"attempts={old_job.attempts}/{old_job.max_attempts}) não está em estado "
+                "error com tentativas esgotadas."
+            )
+
+        rec_idem = f"{base_idem}:restored_recovery:{cur_epoch}:{old_job.id}"
+        new_job = ProcessingJob(
+            job_type=str(base_spec["job_type"]),
+            document_id=canonical_doc_id,
+            document_version_id=canonical_version_id,
+            actor_id=clean_actor,
+            idempotency_key=rec_idem,
+            priority=5,
+            max_attempts=max(1, int(old_job.max_attempts)),
+            payload={
+                **dict(base_spec["payload"]),
+                "recovered_from_job_id": old_job.id,
+                "recovered_from_epoch": old_epoch,
+                "recovery_reason": clean_reason,
+            },
+        )
+        rec_rid = to_record_id("processing_job", new_job.id)
+        rec_data = _prepare_payload("processing_job", new_job.model_dump(mode="python"))
+        now = datetime.now(timezone.utc)
+        audit_sql, audit_params = AuditLogger.build_outbox_upsert(
+            outbox_id=f"recover-restored-upload-{uuid4().hex}",
+            action="restore.upload.recover_exhausted",
+            resource_type="document",
+            resource_id=canonical_doc_id,
+            outcome="success",
+            actor_id=clean_actor,
+            reason=clean_reason,
+            details={
+                "library_id": canonical_lib_id,
+                "document_version_id": canonical_version_id,
+                "old_job_id": old_job.id,
+                "old_restore_epoch": old_epoch,
+                "old_attempts": int(old_job.attempts),
+                "old_max_attempts": int(old_job.max_attempts),
+                "recovery_idempotency_key": rec_idem,
+                "expected_operation_revision": int(expected_operation_revision),
+            },
+            occurred_at=now,
+        )
+
+        tx_sql = (
+            "BEGIN TRANSACTION;\n"
+            + self._runtime_authority_sql()
+            + """
+LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "QUEUE_AUTHORITY_UNAVAILABLE"; };
+IF ($mt[0].state ?? 'unknown') != 'normal' { THROW "RECOVER_REQUIRES_NORMAL"; };
+IF array::len($bl) == 1
+   AND (($bl[0].lock_state ?? 'released') IN ['active', 'pending'])
+   AND ($bl[0].expires_at ?? NONE) != NONE
+   AND $bl[0].expires_at > time::now()
+{ THROW "RECOVER_BLOCKED_BACKUP"; };
+LET $epoch = ($rt[0].restore_epoch ?? 1);
+IF $epoch != $expected_epoch { THROW "RECOVER_EPOCH_CHANGED"; };
+IF ($rt[0].operation_revision ?? 0) != $expected_revision { THROW "RECOVER_REVISION_CHANGED"; };
+
+LET $docs = (SELECT * FROM $drid LIMIT 1);
+IF array::len($docs) != 1 { THROW "ADMISSION_DOC_NOT_FOUND"; };
+LET $d = $docs[0];
+IF $d.deleted_at != NONE
+   OR (($d.status ?? '') IN ['trashed', 'pending_delete', 'quarantined'])
+   OR (($d.quarantine_status ?? '') != 'approved')
+   OR NOT (($d.status ?? '') IN ['queued', 'ready', 'failed', 'processing']) {
+    THROW "ADMISSION_DOC_NOT_ELIGIBLE";
+};
+IF string::concat($d.library_id ?? '') != $lib_id_str { THROW "RECOVER_LIBRARY_MISMATCH"; };
+LET $libs = (SELECT id, deleted_at FROM $lrid LIMIT 1);
+IF array::len($libs) != 1 OR $libs[0].deleted_at != NONE { THROW "ADMISSION_LIBRARY_NOT_FOUND"; };
+LET $vers = (SELECT * FROM $vrid LIMIT 1);
+IF array::len($vers) != 1 { THROW "ADMISSION_VERSION_NOT_FOUND"; };
+LET $v = $vers[0];
+IF string::concat($v.document_id ?? '') != string::concat($drid) {
+    THROW "ADMISSION_VERSION_MISMATCH";
+};
+IF string::concat($d.current_version_id ?? '') != string::concat($vrid) {
+    THROW "ADMISSION_VERSION_NOT_CURRENT";
+};
+LET $fobjs = (SELECT ref_count, quarantine_status FROM file_object WHERE id = $v.file_object_id LIMIT 1);
+IF array::len($fobjs) != 1
+   OR (($fobjs[0].quarantine_status ?? '') != 'approved')
+   OR (($fobjs[0].ref_count ?? 0) < 1) {
+    THROW "ADMISSION_FILE_INVALID";
+};
+
+LET $old_jobs = (SELECT * FROM processing_job WHERE idempotency_key = $base_idem LIMIT 1);
+IF array::len($old_jobs) != 1 { THROW "RECOVER_HISTORICAL_JOB_MISSING"; };
+LET $old = $old_jobs[0];
+IF (string::concat($old.document_id ?? '') != $doc_id_str AND string::concat($old.document_id ?? '') != $raw_doc_id)
+   OR (string::concat($old.document_version_id ?? '') != $ver_id_str AND string::concat($old.document_version_id ?? '') != $raw_ver_id) {
+    THROW "ADMISSION_IDEMPOTENCY_CONFLICT";
+};
+IF ($old.restore_epoch ?? 1) >= $epoch { THROW "RECOVER_NOT_HISTORICAL_EPOCH"; };
+IF ($old.status ?? '') != 'error' OR ($old.attempts ?? 0) < ($old.max_attempts ?? 1) {
+    THROW "RECOVER_JOB_NOT_EXHAUSTED";
+};
+
+LET $existing_rec = (SELECT * FROM processing_job WHERE idempotency_key = $rec_idem LIMIT 1);
+LET $tx_out = IF array::len($existing_rec) == 1 THEN {
+    LET $cur_rec = $existing_rec[0];
+    IF ($cur_rec.status IN ['pending', 'running', 'paused']) {
+        UPDATE $drid SET status = 'queued', updated_at = $now
+        WHERE status = 'failed'
+          AND string::concat(current_version_id ?? '') = $ver_id_str
+          AND deleted_at = NONE;
+    };
+    RETURN {
+        reused: true,
+        job_id: string::concat($cur_rec.id),
+        old_job_id: string::concat($old.id),
+        operation_revision: ($rt[0].operation_revision ?? 0),
+        restore_epoch: $epoch
+    };
+} ELSE {
+    LET $new_rev = (($rt[0].operation_revision ?? 0) + 1);
+    UPSERT $rec_rid CONTENT $rec_data;
+    LET $inserted = (UPDATE $rec_rid SET
+        operation_revision = $new_rev,
+        restore_epoch = $epoch,
+        updated_at = $now
+      RETURN AFTER);
+    IF array::len($inserted) != 1 { THROW "ADMISSION_WRITE_FAILED"; };
+    UPDATE $drid SET status = 'queued', updated_at = $now
+    WHERE status = 'failed'
+      AND string::concat(current_version_id ?? '') = $ver_id_str
+      AND deleted_at = NONE;
+    UPSERT system_state:runtime SET key = 'runtime', state = 'normal',
+        operation_revision = $new_rev, restore_epoch = $epoch,
+        version = (version ?? 0) + 1, updated_at = $now;
+    UPDATE processing_job SET operation_revision = $new_rev, updated_at = $now
+    WHERE status = 'running'
+      AND (restore_epoch ?? 1) = $epoch
+      AND (operation_revision ?? 0) = $expected_revision
+      AND (operation_revision ?? 0) != $new_rev;
+    """
+            + audit_sql
+            + """
+    RETURN {
+        reused: false,
+        job_id: string::concat($inserted[0].id),
+        old_job_id: string::concat($old.id),
+        operation_revision: $new_rev,
+        restore_epoch: $epoch
+    };
+} END;
+COMMIT TRANSACTION;
+RETURN $tx_out;
+"""
+        )
+        tx_params: Dict[str, Any] = {
+            "expected_epoch": int(expected_restore_epoch),
+            "expected_revision": int(expected_operation_revision),
+            "drid": doc_rid,
+            "lrid": lib_rid,
+            "vrid": ver_rid,
+            "lib_id_str": canonical_lib_id,
+            "doc_id_str": canonical_doc_id,
+            "raw_doc_id": str(doc.id),
+            "ver_id_str": canonical_version_id,
+            "raw_ver_id": str(version.id),
+            "base_idem": base_idem,
+            "rec_idem": rec_idem,
+            "rec_rid": rec_rid,
+            "rec_data": rec_data,
+            "now": now,
+            **audit_params,
+        }
+        try:
+            result = self.backend.run_transaction(tx_sql, tx_params)
+        except SurrealTransactionError as exc:
+            if exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE"):
+                raise QueueAuthorityUnavailableError(str(exc)) from exc
+            if exc.has_marker("RECOVER_REQUIRES_NORMAL"):
+                raise MaintenanceStateConflict(
+                    "Recuperação explícita de upload histórico exige maintenance_state=normal."
+                ) from exc
+            if exc.has_marker("RECOVER_BLOCKED_BACKUP"):
+                raise MaintenanceStateConflict(
+                    "Backup/quiesce ativo: recuperação bloqueada durante janela de backup."
+                ) from exc
+            if exc.has_marker("RECOVER_EPOCH_CHANGED"):
+                raise MaintenanceStateConflict(
+                    "restore_epoch alterado concorrentemente; reavalie o estado operacional."
+                ) from exc
+            if exc.has_marker("RECOVER_REVISION_CHANGED"):
+                raise MaintenanceStateConflict(
+                    "operation_revision alterada concorrentemente; reavalie antes de repetir."
+                ) from exc
+            if exc.has_marker("RECOVER_LIBRARY_MISMATCH"):
+                raise ValueError(
+                    f"Biblioteca '{canonical_lib_id}' não corresponde à biblioteca do documento '{canonical_doc_id}'."
+                ) from exc
+            if exc.has_marker("ADMISSION_VERSION_NOT_CURRENT"):
+                raise ValueError(
+                    f"Versão '{canonical_version_id}' não é a versão atual do documento '{canonical_doc_id}'."
+                ) from exc
+            if exc.has_marker("RECOVER_HISTORICAL_JOB_MISSING") or exc.has_marker(
+                "RECOVER_NOT_HISTORICAL_EPOCH"
+            ) or exc.has_marker("RECOVER_JOB_NOT_EXHAUSTED"):
+                raise JobAdmissionBlockedError(str(exc)) from exc
+            raise
+        payload_out = result[0] if result and isinstance(result[0], dict) else {}
+        recovered_job_id = str(payload_out.get("job_id") or rec_rid)
+        stored = self.jobs.get(recovered_job_id)
+        if stored is None:
+            raise JobAdmissionIndeterminateError(
+                "Recuperação criada, mas confirmação do novo job falhou."
+            )
+        return {
+            "document_id": canonical_doc_id,
+            "library_id": canonical_lib_id,
+            "document_version_id": canonical_version_id,
+            "old_job_id": str(payload_out.get("old_job_id") or old_job.id),
+            "old_job_status": old_job.status.value,
+            "old_restore_epoch": old_epoch,
+            "job_id": stored.id,
+            "job_status": stored.status.value,
+            "idempotency_key": rec_idem,
+            "actor_id": stored.actor_id,
+            "restore_epoch": int(payload_out.get("restore_epoch") or cur_epoch),
+            "operation_revision": int(payload_out.get("operation_revision") or 0),
+            "reused_existing_job": bool(payload_out.get("reused")),
         }
 
     def enqueue(
@@ -864,9 +1478,33 @@ RETURN $tx_out;
                             "Admissão de novo job bloqueada: janela de backup/quiesce ativa."
                         ) from exc
                     if exc.has_marker("ADMISSION_BLOCKED_HISTORICAL_EPOCH"):
+                        existing_hist = self._find_by_idempotency(idempotency_key)
+                        if existing_hist is not None:
+                            cur_epoch = self._read_runtime_restore_epoch()
+                            lib_id = (
+                                str(payload.get("library_id"))
+                                if isinstance(payload, dict) and payload.get("library_id")
+                                else None
+                            )
+                            rt_row = self.backend.get_by_id(
+                                "system_state:runtime", table="system_state"
+                            )
+                            cur_rev = (
+                                int(rt_row["operation_revision"])
+                                if isinstance(rt_row, dict)
+                                and rt_row.get("operation_revision") is not None
+                                else None
+                            )
+                            raise self._historical_epoch_error(
+                                existing_hist,
+                                cur_epoch,
+                                library_id=lib_id,
+                                current_revision=cur_rev,
+                            ) from exc
                         raise JobAdmissionBlockedError(
                             "Job histórico pertence a restore_epoch anterior e permanece protegido "
-                            "pela autoridade de restore; utilize 'python -m open_notebook.cli.maintenance reconcile-restored'."
+                            "pela autoridade de restore; utilize 'python -m open_notebook.cli.maintenance reconcile-restored' "
+                            "(ou 'recover-restored-upload' se o job estiver com tentativas esgotadas)."
                         ) from exc
                     if exc.has_marker("ADMISSION_IDEMPOTENCY_CONFLICT"):
                         raise JobAdmissionConflictError(

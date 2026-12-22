@@ -50,6 +50,33 @@ class VaultIntegrityError(ValueError):
     """Violação de invariante estrutural entre biblioteca, diretório, documento ou arquivo."""
 
 
+class UploadPersistenceIndeterminateError(RuntimeError):
+    """Persistência do upload confirmada ou em estado indeterminado após reserva do arquivo.
+
+    A reserva em ``file_object`` foi preservada (não compensada) para evitar
+    perda de referência física; requer verificação/reconciliação posterior.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        document_id: str,
+        version_id: Optional[str],
+        file_object_id: str,
+        document_state: str = "unknown",
+        persisted_confirmed: bool = False,
+        recovery_command: Optional[str] = None,
+    ) -> None:
+        super().__init__(message)
+        self.document_id = document_id
+        self.version_id = version_id
+        self.file_object_id = file_object_id
+        self.document_state = document_state
+        self.persisted_confirmed = persisted_confirmed
+        self.recovery_command = recovery_command
+
+
 class UploadCompensationBlockedError(VaultIntegrityError):
     """Compensação recusada de forma confirmada porque existe job correspondente."""
 
@@ -465,17 +492,29 @@ class LibraryService:
             return existing_doc
         return None
 
-    def _rollback_file_reservation(self, file_object_id: str) -> None:
-        """Compensa uma reserva de file_object se a criação da DocumentVersion falhar."""
+    def _rollback_file_reservation(
+        self, file_object_id: str, *, version_id: Optional[str] = None
+    ) -> bool:
+        """Compensa uma reserva de file_object somente quando nenhuma versão associada existe.
+
+        Retorna ``True`` se houve compensação e ``False`` se recusada (ex.: versão
+        já persistida no banco) ou falha de comunicação.
+        """
         if self.backend is not None:
             from open_notebook.database.state_store import to_record_id
 
             try:
-                self.backend.query_with_retry(
+                frid = to_record_id("file_object", file_object_id)
+                vrid = to_record_id("document_version", version_id) if version_id else None
+                rows = self.backend.query_with_retry(
                     """
                     BEGIN TRANSACTION;
+                    LET $existing_ver = IF $vrid != NONE { (SELECT id FROM $vrid LIMIT 1) } ELSE { [] };
+                    IF array::len($existing_ver) > 0 {
+                        THROW "ROLLBACK_REFUSED_VERSION_EXISTS";
+                    };
                     LET $cur = (SELECT ref_count, quarantine_status FROM $rid)[0];
-                    IF $cur != NONE AND $cur.quarantine_status == 'approved' AND $cur.ref_count >= 1 {
+                    LET $did_update = IF $cur != NONE AND $cur.quarantine_status == 'approved' AND $cur.ref_count >= 1 {
                         LET $next_ref = $cur.ref_count - 1;
                         UPDATE $rid SET
                             ref_count = $next_ref,
@@ -485,16 +524,22 @@ class LibraryService:
                             version = (version ?? 1) + 1
                         WHERE ref_count == $cur.ref_count AND quarantine_status = 'approved'
                         RETURN AFTER;
+                        RETURN true;
+                    } ELSE {
+                        RETURN false;
                     };
                     COMMIT TRANSACTION;
+                    RETURN $did_update;
                     """,
-                    {"rid": to_record_id("file_object", file_object_id)},
+                    {"rid": frid, "vrid": vrid},
                 )
+                return bool(rows and rows[0] is True)
             except Exception:
-                pass
-            return
+                return False
 
         with self._file_ref_lock:
+            if version_id and version_id in self.versions:
+                return False
             fobj = self.file_objects_by_id.get(file_object_id)
             if fobj and fobj.ref_count >= 1:
                 fobj.ref_count -= 1
@@ -504,6 +549,8 @@ class LibraryService:
                     fobj.delete_claim_expires_at = None
                 fobj.version += 1
                 self.file_objects_by_id[fobj.id] = fobj
+                return True
+        return False
 
     def rollback_uploaded_document(
         self,
@@ -669,6 +716,58 @@ class LibraryService:
             return "absent"
         return "unknown"
 
+    def _inspect_persisted_upload_state(
+        self,
+        *,
+        document_id: str,
+        version_id: str,
+        is_version_append: bool,
+    ) -> str:
+        """Verifica se a versão recém-submetida existe no armazenamento persistente.
+
+        Retorna ``present``, ``absent`` ou ``unknown``. Em apêndice de versão sobre
+        documento existente, ``absent`` exige ausência explícita da nova versão mesmo
+        que o documento base já exista.
+        """
+        if self.backend is None:
+            ver = self.versions.get(version_id)
+            if ver is not None:
+                return "present"
+            doc = self.documents.get(document_id)
+            if is_version_append:
+                if doc is None or version_id not in (doc.version_ids or []):
+                    return "absent"
+                return "unknown"
+            if doc is None:
+                return "absent"
+            return "unknown"
+
+        from open_notebook.database.state_store import to_record_id
+
+        try:
+            drid = to_record_id("document", document_id)
+            vrid = to_record_id("document_version", version_id)
+            ver_rows = self.backend.query(
+                "SELECT id, document_id FROM $rid LIMIT 1;", {"rid": vrid}
+            )
+            if ver_rows and isinstance(ver_rows[0], dict):
+                return "present"
+            doc_rows = self.backend.query(
+                "SELECT id, version_ids FROM $rid LIMIT 1;", {"rid": drid}
+            )
+            if is_version_append:
+                if not doc_rows:
+                    return "absent"
+                vids = [str(v) for v in (doc_rows[0].get("version_ids") or [])]
+                if str(vrid) not in vids and version_id not in vids:
+                    return "absent"
+                return "unknown"
+            if not doc_rows:
+                return "absent"
+            return "unknown"
+        except Exception:
+            return "unknown"
+
     def _run_upload_persistence_tx(
         self,
         backend: SurrealBackend,
@@ -692,15 +791,19 @@ class LibraryService:
                     if exc.has_marker("UPLOAD_DOCUMENT_MISSING") or exc.has_marker(
                         "UPLOAD_DOCUMENT_DELETED"
                     ):
-                        raise VaultIntegrityError(
+                        err = VaultIntegrityError(
                             "Documento foi removido durante o upload da nova versão."
-                        ) from exc
+                        )
+                        setattr(err, "tx_rolled_back", True)
+                        raise err from exc
                     if exc.has_marker("UPLOAD_RECORD_INCOMPLETE") or exc.has_marker(
                         "UPLOAD_VERSION_INCONSISTENT"
                     ):
-                        raise VaultIntegrityError(
+                        err = VaultIntegrityError(
                             "Persistência do upload ficou inconsistente; operação abortada."
-                        ) from exc
+                        )
+                        setattr(err, "tx_rolled_back", True)
+                        raise err from exc
                 message = str(exc).lower()
                 retryable = isinstance(exc, (ConnectionError, TimeoutError)) or any(
                     token in message
@@ -1009,7 +1112,27 @@ RETURN {status: 'ok'};
                             },
                         )
                     except Exception:
-                        self.storage.delete_original_if_unreferenced(new_key, 0)
+                        # Só remove new_key se o banco confirmar que o registro NÃO aponta para new_key.
+                        try:
+                            probe = self.backend.query(
+                                "SELECT * FROM $rid LIMIT 1;", {"rid": frid}
+                            )
+                        except Exception:
+                            probe = None
+                        if isinstance(probe, list):
+                            if (
+                                len(probe) == 1
+                                and isinstance(probe[0], dict)
+                                and str(probe[0].get("storage_key") or "") == new_key
+                                and str(probe[0].get("quarantine_status") or "")
+                                == QuarantineStatus.APPROVED.value
+                                and int(probe[0].get("ref_count") or 0) >= 1
+                            ):
+                                q_path.unlink(missing_ok=True)
+                                return StoredFileMetadata.model_validate(
+                                    _normalize_from_surreal(probe[0])
+                                )
+                            self.storage.delete_original_if_unreferenced(new_key, 0)
                         raise
                     if (
                         len(upd_rows) == 1
@@ -1043,18 +1166,55 @@ RETURN {status: 'ok'};
                 version=1,
             )
             payload = _prepare_payload("file_object", candidate.model_dump(mode="python"))
+            cand_rid = to_record_id("file_object", candidate.id)
             try:
                 created = self.backend.query(
                     "CREATE $rid CONTENT $data RETURN AFTER;",
-                    {"rid": to_record_id("file_object", candidate.id), "data": payload},
+                    {"rid": cand_rid, "data": payload},
                 )
             except Exception as exc:
-                self.storage.delete_original_if_unreferenced(new_key, 0)
                 low = str(exc).lower()
-                if any(
+                is_conflict = any(
                     marker in low
                     for marker in ("already contains", "already exists", "unique", "idx_file_object_sha", "conflict")
-                ):
+                )
+                # Verifica antes de apagar new_key: em perda de resposta pós-commit o registro já existe.
+                try:
+                    probe = self.backend.query(
+                        "SELECT * FROM $rid LIMIT 1;", {"rid": cand_rid}
+                    )
+                except Exception:
+                    probe = None
+                if isinstance(probe, list):
+                    if (
+                        len(probe) == 1
+                        and isinstance(probe[0], dict)
+                        and str(probe[0].get("sha256") or "") == sha256
+                        and str(probe[0].get("storage_key") or "") == new_key
+                        and int(probe[0].get("ref_count") or 0) >= 1
+                    ):
+                        q_path.unlink(missing_ok=True)
+                        return StoredFileMetadata.model_validate(
+                            _normalize_from_surreal(probe[0])
+                        )
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                elif is_conflict:
+                    # Conflito de índice único: o INSERT concorrente venceu antes deste candidato.
+                    # Se outro registro por sha256 já existe com outra chave, new_key pode ser limpo.
+                    try:
+                        by_sha = self.backend.query(
+                            "SELECT id, storage_key FROM file_object WHERE sha256 = $sha LIMIT 1;",
+                            {"sha": sha256},
+                        )
+                        if (
+                            isinstance(by_sha, list)
+                            and len(by_sha) == 1
+                            and str(by_sha[0].get("storage_key") or "") != new_key
+                        ):
+                            self.storage.delete_original_if_unreferenced(new_key, 0)
+                    except Exception:
+                        pass
+                if is_conflict:
                     last_conflict = str(exc)
                     continue
                 raise
@@ -1067,7 +1227,24 @@ RETURN {status: 'ok'};
             ):
                 q_path.unlink(missing_ok=True)
                 return StoredFileMetadata.model_validate(_normalize_from_surreal(created[0]))
-            self.storage.delete_original_if_unreferenced(new_key, 0)
+            try:
+                probe = self.backend.query(
+                    "SELECT * FROM $rid LIMIT 1;", {"rid": cand_rid}
+                )
+            except Exception:
+                probe = None
+            if (
+                isinstance(probe, list)
+                and len(probe) == 1
+                and isinstance(probe[0], dict)
+                and str(probe[0].get("sha256") or "") == sha256
+                and str(probe[0].get("storage_key") or "") == new_key
+                and int(probe[0].get("ref_count") or 0) >= 1
+            ):
+                q_path.unlink(missing_ok=True)
+                return StoredFileMetadata.model_validate(_normalize_from_surreal(probe[0]))
+            if isinstance(probe, list):
+                self.storage.delete_original_if_unreferenced(new_key, 0)
             last_conflict = "CREATE de file_object não retornou confirmação"
 
         q_path.unlink(missing_ok=True)
@@ -1152,10 +1329,16 @@ RETURN {status: 'ok'};
             q_path.unlink(missing_ok=True)
             raise
 
+        tx_stage = "not_executed"
+        persisted_confirmed = False
+        doc_id_for_state: Optional[str] = None
+        ver_id_for_state: Optional[str] = None
+        is_version_append = bool(existing_document_id)
         try:
             now = datetime.now(timezone.utc)
             if existing_document_id:
                 doc = self.documents[existing_document_id]
+                doc_id_for_state = doc.id
                 self._require(
                     actor_id,
                     PermissionCatalog.DOCUMENTS_MANAGE_VERSIONS,
@@ -1171,7 +1354,9 @@ RETURN {status: 'ok'};
                     mime_type=verdict.detected_mime,
                     created_by=actor_id,
                 )
+                ver_id_for_state = ver.id
                 if self.backend is None:
+                    tx_stage = "executing"
                     next_num = len(doc.version_ids) + 1
                     ver = ver.model_copy(update={"version_number": next_num})
                     self.versions[ver.id] = ver
@@ -1179,13 +1364,18 @@ RETURN {status: 'ok'};
                     doc.current_version_id = ver.id
                     doc.updated_at = now
                     self.documents[doc.id] = doc
+                    tx_stage = "persisted"
+                    persisted_confirmed = True
                 else:
+                    tx_stage = "executing"
                     self._append_document_version_atomic(
                         self.backend,
                         document_id=doc.id,
                         version=ver,
                         now=now,
                     )
+                    tx_stage = "persisted"
+                    persisted_confirmed = True
                     stored_ver = self.versions.get(ver.id)
                     if stored_ver is None:
                         raise VaultIntegrityError(
@@ -1222,23 +1412,96 @@ RETURN {status: 'ok'};
                     mime_type=verdict.detected_mime,
                     created_by=actor_id,
                 )
+                doc_id_for_state = doc.id
+                ver_id_for_state = ver.id
                 next_num = 1
                 doc.version_ids = [ver.id]
                 doc.current_version_id = ver.id
                 doc.updated_at = now
                 if self.backend is None:
+                    tx_stage = "executing"
                     self.documents[doc.id] = doc
                     self.versions[ver.id] = ver
+                    tx_stage = "persisted"
+                    persisted_confirmed = True
                 else:
+                    tx_stage = "executing"
                     self._persist_new_document_version_atomic(
                         self.backend,
                         doc=doc,
                         version=ver,
                         now=now,
                     )
-        except Exception:
-            self._rollback_file_reservation(file_obj.id)
-            raise
+                    tx_stage = "persisted"
+                    persisted_confirmed = True
+        except Exception as exc:
+            def _recovery_cmd() -> Optional[str]:
+                if not doc_id_for_state:
+                    return None
+                try:
+                    from open_notebook.processing.queue import upload_recovery_command
+
+                    return upload_recovery_command(
+                        document_id=str(doc_id_for_state),
+                        document_version_id=ver_id_for_state,
+                    )
+                except Exception:
+                    return None
+
+            # 1. Transação comprovadamente não executada (falha pré-transação: RBAC, validação, LookupError).
+            if tx_stage == "not_executed":
+                self._rollback_file_reservation(file_obj.id, version_id=ver_id_for_state)
+                raise
+
+            # 3 e 5. Transação confirmadamente persistida e falha de leitura/confirmação posterior ao commit.
+            if persisted_confirmed:
+                raise UploadPersistenceIndeterminateError(
+                    "Upload persistido no repositório, mas a leitura posterior ao commit falhou; "
+                    "reserva do arquivo preservada sem decrementar ref_count.",
+                    document_id=str(doc_id_for_state or ""),
+                    version_id=ver_id_for_state,
+                    file_object_id=file_obj.id,
+                    document_state="present",
+                    persisted_confirmed=True,
+                    recovery_command=_recovery_cmd(),
+                ) from exc
+
+            observed = "unknown"
+            if doc_id_for_state and ver_id_for_state:
+                observed = self._inspect_persisted_upload_state(
+                    document_id=str(doc_id_for_state),
+                    version_id=str(ver_id_for_state),
+                    is_version_append=is_version_append,
+                )
+
+            # 2. Transação revertida explicitamente pelo banco por invariante de domínio, com ausência confirmada.
+            if isinstance(exc, VaultIntegrityError) and getattr(exc, "tx_rolled_back", False):
+                if observed == "absent":
+                    self._rollback_file_reservation(file_obj.id, version_id=ver_id_for_state)
+                    raise
+                raise UploadPersistenceIndeterminateError(
+                    "Falha de invariante sem ausência confirmada no banco; "
+                    "reserva do arquivo preservada sem decrementar ref_count.",
+                    document_id=str(doc_id_for_state or ""),
+                    version_id=ver_id_for_state,
+                    file_object_id=file_obj.id,
+                    document_state=observed,
+                    persisted_confirmed=(observed == "present"),
+                    recovery_command=_recovery_cmd(),
+                ) from exc
+
+            # 4. Transação com resultado indeterminado (perda de resposta, timeout ou esgotamento de retries).
+            # Nunca decrementa ref_count sem certeza de rollback; reconciliador posterior ajusta sobras.
+            raise UploadPersistenceIndeterminateError(
+                "Persistência do upload retornou resultado indeterminado; reserva de arquivo "
+                "preservada para evitar perda de referência física.",
+                document_id=str(doc_id_for_state or ""),
+                version_id=ver_id_for_state,
+                file_object_id=file_obj.id,
+                document_state=observed,
+                persisted_confirmed=(observed == "present"),
+                recovery_command=_recovery_cmd(),
+            ) from exc
 
         self.audit.record(
             action="documents.upload",
@@ -1513,6 +1776,137 @@ RETURN {status: 'ok'};
             actor_id=actor_id,
         )
         return doc
+
+    def reconcile_file_object_references(
+        self, file_object_id: str
+    ) -> Dict[str, Any]:
+        """Reconcilia ``ref_count`` e estado de ``file_object`` a partir de versões reais.
+
+        Corrige reservas excedentes oriundas de transações indeterminadas que não se
+        concretizaram (evitando vazamento permanente sem perder referências válidas)
+        e garante ``approved`` enquanto houver ao menos uma ``document_version``
+        apontando para o arquivo.
+        """
+        if self.backend is not None:
+            from open_notebook.database.state_store import (
+                SurrealTransactionError,
+                to_record_id,
+            )
+
+            frid = to_record_id("file_object", file_object_id)
+            sql = """
+BEGIN TRANSACTION;
+LET $cur_rows = (SELECT * FROM $frid LIMIT 1);
+IF array::len($cur_rows) != 1 {
+    RETURN {
+        status: 'absent',
+        file_object_id: string::concat($frid),
+        reconciled: false
+    };
+};
+LET $cur = $cur_rows[0];
+LET $cur_ver = ($cur.version ?? 1);
+LET $prev_ref = ($cur.ref_count ?? 0);
+LET $prev_status = ($cur.quarantine_status ?? 'approved');
+LET $refs = (
+    SELECT count() AS c FROM document_version
+    WHERE file_object_id = $frid
+       OR string::concat(file_object_id ?? '') = string::concat($frid)
+    GROUP ALL
+);
+LET $actual = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+IF $actual == 0
+   AND $prev_status == 'deleting'
+   AND ($cur.delete_claim_expires_at ?? NONE) != NONE
+   AND $cur.delete_claim_expires_at > time::now() {
+    RETURN {
+        status: 'deleting_locked',
+        file_object_id: string::concat($frid),
+        previous_ref_count: $prev_ref,
+        actual_refs: 0,
+        quarantine_status: $prev_status,
+        reconciled: false
+    };
+};
+LET $target_status = IF $actual > 0 THEN 'approved' ELSE 'pending_delete' END;
+LET $upd = (
+    UPDATE $frid SET
+        ref_count = $actual,
+        quarantine_status = $target_status,
+        delete_claim_token = NONE,
+        delete_claim_expires_at = NONE,
+        version = (version ?? 1) + 1
+    WHERE (version ?? 1) = $cur_ver
+    RETURN AFTER
+);
+IF array::len($upd) != 1 {
+    THROW "FILE_RECONCILE_CONFLICT";
+};
+COMMIT TRANSACTION;
+RETURN {
+    status: 'ok',
+    file_object_id: string::concat($frid),
+    previous_ref_count: $prev_ref,
+    actual_refs: $actual,
+    quarantine_status: $target_status,
+    reconciled: ($prev_ref != $actual OR $prev_status != $target_status)
+};
+"""
+            last_exc: Optional[Exception] = None
+            for attempt in range(8):
+                try:
+                    rows = self.backend.run_transaction(sql, {"frid": frid})
+                    if rows and isinstance(rows[0], dict):
+                        return dict(rows[0])
+                    raise RuntimeError(
+                        f"Reconciliação de referências para '{frid}' sem retorno estruturado."
+                    )
+                except SurrealTransactionError as exc:
+                    last_exc = exc
+                    if attempt < 7 and (
+                        exc.has_marker("FILE_RECONCILE_CONFLICT")
+                        or exc.has_marker("read or write conflict")
+                        or exc.has_marker("can be retried")
+                    ):
+                        time.sleep(0.01 * (attempt + 1))
+                        continue
+                    raise
+            raise RuntimeError(
+                f"Falha ao reconciliar referências de '{file_object_id}' após retries: {last_exc}"
+            )
+
+        with self._file_ref_lock:
+            fobj = self.file_objects_by_id.get(file_object_id)
+            if fobj is None:
+                return {
+                    "status": "absent",
+                    "file_object_id": file_object_id,
+                    "reconciled": False,
+                }
+            prev_ref = int(fobj.ref_count)
+            prev_status = str(fobj.quarantine_status)
+            actual = sum(
+                1 for v in self.versions.values() if v.file_object_id == file_object_id
+            )
+            target_status = (
+                QuarantineStatus.APPROVED.value
+                if actual > 0
+                else QuarantineStatus.PENDING_DELETE.value
+            )
+            fobj.ref_count = actual
+            fobj.quarantine_status = target_status
+            fobj.delete_claim_token = None
+            fobj.delete_claim_expires_at = None
+            fobj.version += 1
+            self.file_objects_by_id[fobj.id] = fobj
+            return {
+                "status": "ok",
+                "file_object_id": file_object_id,
+                "previous_ref_count": prev_ref,
+                "actual_refs": actual,
+                "quarantine_status": target_status,
+                "reconciled": (prev_ref != actual or prev_status != target_status),
+            }
 
     def cleanup_pending_unlinks(
         self,

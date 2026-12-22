@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 from typing import Any, Awaitable, Callable, List, Optional
 from urllib.parse import quote
 
@@ -431,9 +432,38 @@ async def _run_upload(
         if q_file:
             q_file[0].unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except BaseException:
+    except BaseException as exc:
         if q_file:
             q_file[0].unlink(missing_ok=True)
+        from open_notebook.processing.queue import build_upload_admission_request
+        from open_notebook.vault.library import UploadPersistenceIndeterminateError
+
+        if isinstance(exc, UploadPersistenceIndeterminateError):
+            idem = ""
+            if exc.document_id and exc.version_id:
+                ext = Path(filename).suffix.lstrip(".").lower() or "txt"
+                idem = str(
+                    build_upload_admission_request(
+                        document_id=exc.document_id,
+                        document_version_id=exc.version_id,
+                        document_format=ext,
+                        library_id=library_id,
+                        actor_id=actor.actor_id,
+                    )["idempotency_key"]
+                )
+            return _upload_error_response(
+                detail=str(exc),
+                document_id=exc.document_id,
+                version_id=exc.version_id,
+                idempotency_key=idem or f"upload:{exc.document_id}:{exc.version_id or 'pending'}",
+                recovery_required=True,
+                extra={
+                    "document_state": exc.document_state,
+                    "persisted_confirmed": exc.persisted_confirmed,
+                    "file_object_id": exc.file_object_id,
+                    "recovery_command": exc.recovery_command,
+                },
+            )
         raise
     finally:
         semaphore.release()
