@@ -746,9 +746,10 @@ class LibraryService:
 
         last_conflict = "conflito concorrente de file_object"
         for _ in range(12):
-            found_rows = self.backend.query(
+            found_rows = self.backend.query_with_retry(
                 "SELECT * FROM file_object WHERE sha256 = $sha LIMIT 1;",
                 {"sha": sha256},
+                idempotent=True,
             )
             if found_rows and isinstance(found_rows[0], dict):
                 existing = StoredFileMetadata.model_validate(_normalize_from_surreal(found_rows[0]))

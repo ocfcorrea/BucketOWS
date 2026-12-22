@@ -355,6 +355,56 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         return False
 
     @staticmethod
+    def _job_restore_epoch(job: ProcessingJob) -> int:
+        return 1 if job.restore_epoch is None else int(job.restore_epoch)
+
+    def _read_runtime_restore_epoch(self) -> int:
+        if self.backend is None:
+            return 1
+        mig_rows = self.backend.query(
+            "SELECT version FROM _sbl_migrations ORDER BY version DESC LIMIT 1;"
+        )
+        try:
+            schema_v = int((mig_rows[0] or {}).get("version") or 0) if mig_rows else 0
+        except (TypeError, ValueError, AttributeError):
+            schema_v = 0
+        rt_row = self.backend.get_by_id("system_state:runtime", table="system_state")
+        if rt_row is None:
+            if schema_v >= 39:
+                raise QueueAuthorityUnavailableError(
+                    "Estado operacional de autoridade (system_state:runtime) ausente ou inválido."
+                )
+            return 1
+        raw_epoch = rt_row.get("restore_epoch")
+        if raw_epoch is None:
+            if schema_v >= 39:
+                raise QueueAuthorityUnavailableError(
+                    "restore_epoch ausente em system_state:runtime no schema 39+."
+                )
+            return 1
+        try:
+            return int(raw_epoch)
+        except (TypeError, ValueError) as exc:
+            raise QueueAuthorityUnavailableError(
+                "restore_epoch inválido em system_state:runtime."
+            ) from exc
+
+    @classmethod
+    def _historical_epoch_error(
+        cls, job: ProcessingJob, current_epoch: int
+    ) -> JobAdmissionBlockedError:
+        job_epoch = cls._job_restore_epoch(job)
+        relation = "anterior ao" if job_epoch < current_epoch else "divergente do"
+        return JobAdmissionBlockedError(
+            f"Job histórico '{job.id}' (status={job.status.value}, "
+            f"attempts={job.attempts}/{job.max_attempts}, restore_epoch={job_epoch}) "
+            f"pertence a restore_epoch {relation} atual ({current_epoch}) e permanece protegido "
+            "pela autoridade de restore; encaminhe ao procedimento "
+            "'python -m open_notebook.cli.maintenance reconcile-restored' "
+            "após validação do estado restaurado."
+        )
+
+    @staticmethod
     def _upload_job_matches(
         job: ProcessingJob,
         *,
@@ -376,14 +426,17 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         actor_id: str,
         idempotency_key: str,
         payload: Optional[Dict[str, Any]] = None,
+        validate_document_in_tx: bool = True,
     ) -> ProcessingJob:
         """Reconciliação idempotente de upload cuja admissão teve resultado indeterminado.
 
-        Retorna o job já persistido para o documento/versão (inclusive por
-        idempotência) ou executa a admissão atômica normal quando nenhum job existe.
-        Um job de outra versão nunca é reutilizado quando a versão é informada.
+        Retorna o job já persistido para o documento/versão no ``restore_epoch`` atual
+        (inclusive por idempotência) ou executa a admissão atômica normal. Jobs históricos
+        de ``restore_epoch`` anterior/divergente (de qualquer status) permanecem protegidos
+        pela autoridade de restore e exigem ``reconcile-restored``.
         """
         if self.backend is not None:
+            current_epoch = self._read_runtime_restore_epoch()
             existing = self._find_by_idempotency(idempotency_key)
             if existing is not None:
                 if not self._upload_job_matches(
@@ -395,17 +448,25 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                         "Chave de idempotência existente pertence a outro documento/versão; "
                         "retomada recusada sem reutilizar job incorreto."
                     )
+                if self._job_restore_epoch(existing) != current_epoch:
+                    raise self._historical_epoch_error(existing, current_epoch)
                 if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
-                    return existing
+                    if not (
+                        validate_document_in_tx
+                        and existing.status
+                        in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED)
+                    ):
+                        return existing
             clauses = ["document_id = $doc"]
             params: Dict[str, Any] = {"doc": document_id}
             if document_version_id:
                 clauses.append("document_version_id = $ver")
                 params["ver"] = document_version_id
             rows = self.backend.query(
-                f"SELECT * FROM processing_job WHERE {' AND '.join(clauses)} LIMIT 5;",
+                f"SELECT * FROM processing_job WHERE {' AND '.join(clauses)} LIMIT 10;",
                 params,
             )
+            matching_candidates: List[ProcessingJob] = []
             for row in rows or []:
                 if not isinstance(row, dict):
                     continue
@@ -419,8 +480,17 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                     document_version_id=document_version_id,
                 ):
                     continue
+                if self._job_restore_epoch(candidate) != current_epoch:
+                    raise self._historical_epoch_error(candidate, current_epoch)
+                matching_candidates.append(candidate)
+            for candidate in matching_candidates:
                 if candidate.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
-                    return candidate
+                    if not (
+                        validate_document_in_tx
+                        and candidate.status
+                        in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED)
+                    ):
+                        return candidate
         else:
             with self._mem_lock:
                 existing = self._find_by_idempotency(idempotency_key)
@@ -434,6 +504,8 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                             "Chave de idempotência existente pertence a outro documento/versão; "
                             "retomada recusada sem reutilizar job incorreto."
                         )
+                    if self._job_restore_epoch(existing) != 1:
+                        raise self._historical_epoch_error(existing, 1)
                     if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                         return existing
                 for candidate in list(self.jobs.values()):
@@ -443,6 +515,8 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                         document_version_id=document_version_id,
                     ):
                         continue
+                    if self._job_restore_epoch(candidate) != 1:
+                        raise self._historical_epoch_error(candidate, 1)
                     if candidate.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                         return candidate
         try:
@@ -453,10 +527,14 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 actor_id=actor_id,
                 idempotency_key=idempotency_key,
                 payload=payload,
+                validate_document_in_tx=validate_document_in_tx,
             )
         except JobAdmissionIndeterminateError:
             # Corrida entre retomadas concorrentes: se a outra transação confirmou o
-            # job idempotente, reconcilia devolvendo o mesmo job (nunca duplica).
+            # job idempotente no epoch vigente, reconcilia devolvendo o mesmo job.
+            current_epoch = (
+                self._read_runtime_restore_epoch() if self.backend is not None else 1
+            )
             for attempt in range(4):
                 try:
                     existing = self._find_by_idempotency(idempotency_key)
@@ -472,6 +550,8 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                             "Chave de idempotência existente pertence a outro documento/versão; "
                             "retomada recusada sem reutilizar job incorreto."
                         )
+                    if self._job_restore_epoch(existing) != current_epoch:
+                        raise self._historical_epoch_error(existing, current_epoch)
                     if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                         return existing
                 if attempt < 3:
@@ -486,8 +566,10 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
     ) -> Dict[str, Any]:
         """Retoma operacionalmente a admissão de um upload persistido sem reupload.
 
-        Valida documento, biblioteca, versão atual, arquivo e elegibilidade antes de
-        reutilizar a chave de idempotência original e reconciliar/admitir o job.
+        Valida documento, biblioteca, versão atual, arquivo (no Python e dentro da
+        transação no SurrealDB), recusa jobs históricos de ``restore_epoch`` anterior
+        e atualiza condicionalmente ``Document.status`` de ``FAILED`` para ``QUEUED``
+        somente após admissão confirmada sem sobrescrever conclusões concorrentes.
         """
         from open_notebook.vault.library import (
             Document,
@@ -609,7 +691,7 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             actor_id=str(version.created_by or doc.owner_id),
         )
         existing_before = self._find_by_idempotency(spec["idempotency_key"])
-        job = self.reconcile_upload_admission(**spec)
+        job = self.reconcile_upload_admission(**spec, validate_document_in_tx=True)
         return {
             "operation_id": spec["idempotency_key"],
             "document_id": canonical_doc_id,
@@ -620,7 +702,7 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             "job_status": job.status.value,
             "job_type": job.job_type,
             "actor_id": job.actor_id,
-            "restore_epoch": int(job.restore_epoch or 1),
+            "restore_epoch": self._job_restore_epoch(job),
             "operation_revision": int(job.operation_revision or 0),
             "reused_existing_job": bool(
                 existing_before is not None and existing_before.id == job.id
@@ -641,20 +723,8 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         priority: int = 5,
         document_version_id: Optional[str] = None,
         payload: Optional[Dict[str, Any]] = None,
+        validate_document_in_tx: bool = False,
     ) -> ProcessingJob:
-        try:
-            existing = self._find_by_idempotency(idempotency_key)
-        except Exception as exc:
-            raise JobAdmissionIndeterminateError(
-                "Falha ao verificar admissão idempotente; resultado indeterminado."
-            ) from exc
-        if existing is not None:
-            if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
-                return existing
-            # Permite reprocessamento após falha/cancelamento mantendo unicidade no índice
-            if self.backend is not None:
-                self.backend.delete_by_id(existing.id, table="processing_job")
-
         job = ProcessingJob(
             job_type=job_type,
             document_id=document_id,
@@ -667,6 +737,62 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         if self.backend is not None:
             rid = to_record_id("processing_job", job.id)
             data = _prepare_payload("processing_job", job.model_dump(mode="python"))
+            try:
+                drid = to_record_id("document", document_id)
+                canonical_doc_str = str(drid)
+            except ValueError as exc:
+                if validate_document_in_tx:
+                    raise ValueError(f"document_id inválido: {exc}") from exc
+                drid = None
+                canonical_doc_str = str(document_id)
+
+            canonical_ver_str = str(document_version_id or "").strip()
+            vrid = None
+            if canonical_ver_str:
+                try:
+                    vrid = to_record_id("document_version", canonical_ver_str)
+                    canonical_ver_str = str(vrid)
+                except ValueError as exc:
+                    if validate_document_in_tx:
+                        raise ValueError(f"version_id inválido: {exc}") from exc
+                    vrid = None
+            elif validate_document_in_tx:
+                raise RuntimeError(
+                    "Versão do documento obrigatória para validação transacional da admissão."
+                )
+
+            doc_validation_sql = ""
+            if validate_document_in_tx:
+                doc_validation_sql = """
+IF $drid == NONE OR $vrid == NONE { THROW "ADMISSION_DOC_NOT_FOUND"; };
+LET $docs = (SELECT * FROM $drid LIMIT 1);
+IF array::len($docs) != 1 { THROW "ADMISSION_DOC_NOT_FOUND"; };
+LET $d = $docs[0];
+IF $d.deleted_at != NONE
+   OR (($d.status ?? '') IN ['trashed', 'pending_delete', 'quarantined'])
+   OR (($d.quarantine_status ?? '') != 'approved')
+   OR NOT (($d.status ?? '') IN ['queued', 'ready', 'failed', 'processing']) {
+    THROW "ADMISSION_DOC_NOT_ELIGIBLE";
+};
+LET $vers = (SELECT * FROM $vrid LIMIT 1);
+IF array::len($vers) != 1 { THROW "ADMISSION_VERSION_NOT_FOUND"; };
+LET $v = $vers[0];
+IF string::concat($v.document_id ?? '') != string::concat($drid) {
+    THROW "ADMISSION_VERSION_MISMATCH";
+};
+IF string::concat($d.current_version_id ?? '') != string::concat($vrid) {
+    THROW "ADMISSION_VERSION_NOT_CURRENT";
+};
+LET $libs = (SELECT id FROM library WHERE id = $d.library_id LIMIT 1);
+IF array::len($libs) != 1 { THROW "ADMISSION_LIBRARY_NOT_FOUND"; };
+LET $fobjs = (SELECT ref_count, quarantine_status FROM file_object WHERE id = $v.file_object_id LIMIT 1);
+IF array::len($fobjs) != 1
+   OR (($fobjs[0].quarantine_status ?? '') != 'approved')
+   OR (($fobjs[0].ref_count ?? 0) < 1) {
+    THROW "ADMISSION_FILE_INVALID";
+};
+"""
+
             tx_sql = (
                 "BEGIN TRANSACTION;\n"
                 + self._runtime_authority_sql()
@@ -680,25 +806,123 @@ IF array::len($bl) == 1
    AND ($bl[0].expires_at ?? NONE) != NONE
    AND $bl[0].expires_at > time::now()
 { THROW "ADMISSION_BLOCKED_BACKUP"; };
-UPSERT $rid CONTENT $data;
-UPDATE $rid SET
-    operation_revision = ($rt[0].operation_revision ?? 0),
-    restore_epoch = ($rt[0].restore_epoch ?? 1),
-    updated_at = $now;
-IF array::len($rt_rows) == 1 {
-    UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+LET $cur_epoch = ($rt[0].restore_epoch ?? 1);
+LET $cur_rev = ($rt[0].operation_revision ?? 0);
+LET $idem_jobs = (SELECT * FROM processing_job WHERE idempotency_key = $idem LIMIT 5);
+IF array::len($idem_jobs) > 0 {
+    LET $ej = $idem_jobs[0];
+    IF (string::concat($ej.document_id ?? '') != $doc_id_str AND string::concat($ej.document_id ?? '') != $raw_doc_id)
+       OR ($doc_ver_str != '' AND string::concat($ej.document_version_id ?? '') != $doc_ver_str AND string::concat($ej.document_version_id ?? '') != $raw_ver_id) {
+        THROW "ADMISSION_IDEMPOTENCY_CONFLICT";
+    };
+    IF ($ej.restore_epoch ?? 1) != $cur_epoch {
+        THROW "ADMISSION_BLOCKED_HISTORICAL_EPOCH";
+    };
 };
+LET $ver_jobs = IF $match_by_ver AND $doc_ver_str != '' THEN
+    (SELECT * FROM processing_job
+     WHERE (document_id = $doc_id_str OR document_id = $raw_doc_id)
+       AND (document_version_id = $doc_ver_str OR document_version_id = $raw_ver_id)
+     LIMIT 10)
+  ELSE [] END;
+FOR $vj IN $ver_jobs {
+    IF ($vj.restore_epoch ?? 1) != $cur_epoch {
+        THROW "ADMISSION_BLOCKED_HISTORICAL_EPOCH";
+    };
+};
+"""
+                + doc_validation_sql
+                + """
+LET $active_candidates = (
+    SELECT * FROM processing_job
+    WHERE (
+        idempotency_key = $idem
+        OR (
+            $match_by_ver
+            AND $doc_ver_str != ''
+            AND (document_id = $doc_id_str OR document_id = $raw_doc_id)
+            AND (document_version_id = $doc_ver_str OR document_version_id = $raw_ver_id)
+        )
+    )
+    AND NOT (status IN ['error', 'cancelled'])
+    LIMIT 1
+);
+LET $tx_out = IF array::len($active_candidates) == 1 THEN {
+    LET $existing_active = $active_candidates[0];
+    IF $drid != NONE AND $doc_ver_str != '' AND ($existing_active.status IN ['pending', 'running', 'paused']) {
+        UPDATE $drid SET status = 'queued', updated_at = $now
+        WHERE status = 'failed'
+          AND (string::concat(current_version_id ?? '') = $doc_ver_str OR string::concat(current_version_id ?? '') = $raw_ver_id)
+          AND deleted_at = NONE;
+    };
+    RETURN {
+        job_id: string::concat($existing_active.id),
+        reused: true,
+        operation_revision: ($existing_active.operation_revision ?? $cur_rev),
+        restore_epoch: ($existing_active.restore_epoch ?? $cur_epoch)
+    };
+} ELSE {
+    LET $replaceable_ids = (
+        SELECT VALUE id FROM processing_job
+        WHERE (
+            idempotency_key = $idem
+            OR (
+                $match_by_ver
+                AND $doc_ver_str != ''
+                AND (document_id = $doc_id_str OR document_id = $raw_doc_id)
+                AND (document_version_id = $doc_ver_str OR document_version_id = $raw_ver_id)
+            )
+        )
+        AND status IN ['error', 'cancelled']
+    );
+    IF array::len($replaceable_ids) > 0 {
+        DELETE $replaceable_ids;
+    };
+    UPSERT $rid CONTENT $data;
+    LET $inserted = (UPDATE $rid SET
+        operation_revision = $cur_rev,
+        restore_epoch = $cur_epoch,
+        updated_at = $now
+      RETURN AFTER);
+    IF array::len($inserted) != 1 { THROW "ADMISSION_WRITE_FAILED"; };
+    IF $drid != NONE AND $doc_ver_str != '' {
+        UPDATE $drid SET status = 'queued', updated_at = $now
+        WHERE status = 'failed'
+          AND (string::concat(current_version_id ?? '') = $doc_ver_str OR string::concat(current_version_id ?? '') = $raw_ver_id)
+          AND deleted_at = NONE;
+    };
+    IF array::len($rt_rows) == 1 {
+        UPDATE system_state:runtime SET version = (version ?? 0) + 1, updated_at = time::now();
+    };
+    RETURN {
+        job_id: string::concat($inserted[0].id),
+        reused: false,
+        operation_revision: $cur_rev,
+        restore_epoch: $cur_epoch
+    };
+} END;
 COMMIT TRANSACTION;
-RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($rt[0].restore_epoch ?? 1)};
+RETURN $tx_out;
 """
             )
+            tx_params: Dict[str, Any] = {
+                "rid": rid,
+                "data": data,
+                "now": datetime.now(timezone.utc),
+                "idem": idempotency_key,
+                "drid": drid,
+                "vrid": vrid,
+                "doc_id_str": canonical_doc_str,
+                "raw_doc_id": str(document_id),
+                "doc_ver_str": canonical_ver_str,
+                "raw_ver_id": str(document_version_id or ""),
+                "match_by_ver": bool(validate_document_in_tx),
+            }
             result: Any = None
             transaction_completed = False
             for attempt in range(6):
                 try:
-                    result = self.backend.run_transaction(
-                        tx_sql, {"rid": rid, "data": data, "now": datetime.now(timezone.utc)}
-                    )
+                    result = self.backend.run_transaction(tx_sql, tx_params)
                     transaction_completed = True
                     break
                 except SurrealTransactionError as exc:
@@ -709,6 +933,44 @@ RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($r
                     if exc.has_marker("ADMISSION_BLOCKED_BACKUP"):
                         raise JobAdmissionBlockedError(
                             "Admissão de novo job bloqueada: janela de backup/quiesce ativa."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_BLOCKED_HISTORICAL_EPOCH"):
+                        raise JobAdmissionBlockedError(
+                            "Job histórico pertence a restore_epoch anterior e permanece protegido "
+                            "pela autoridade de restore; utilize 'python -m open_notebook.cli.maintenance reconcile-restored'."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_IDEMPOTENCY_CONFLICT"):
+                        raise JobAdmissionConflictError(
+                            "Chave de idempotência existente pertence a outro documento/versão; "
+                            "retomada recusada sem reutilizar job incorreto."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_DOC_NOT_FOUND"):
+                        raise RuntimeError(
+                            f"Documento '{document_id}' inexistente; admissão recusada."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_DOC_NOT_ELIGIBLE"):
+                        raise RuntimeError(
+                            f"Documento '{document_id}' não elegível para processamento/retomada."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_VERSION_NOT_FOUND"):
+                        raise RuntimeError(
+                            f"Versão '{document_version_id}' inexistente; admissão recusada."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_VERSION_MISMATCH"):
+                        raise RuntimeError(
+                            f"Versão '{document_version_id}' não pertence ao documento '{document_id}'."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_VERSION_NOT_CURRENT"):
+                        raise RuntimeError(
+                            f"Versão '{document_version_id}' não é a versão atual do documento '{document_id}'."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_LIBRARY_NOT_FOUND"):
+                        raise RuntimeError(
+                            f"Biblioteca do documento '{document_id}' inexistente; admissão recusada."
+                        ) from exc
+                    if exc.has_marker("ADMISSION_FILE_INVALID"):
+                        raise RuntimeError(
+                            f"Arquivo da versão '{document_version_id}' não elegível ou removido."
                         ) from exc
                     if exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE"):
                         raise QueueAuthorityUnavailableError(str(exc)) from exc
@@ -731,8 +993,9 @@ RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($r
                     "Conflito concorrente persistente: admissão de job não confirmada."
                 )
             payload_result = result[0] if result and isinstance(result[0], dict) else {}
+            confirmed_job_id = str(payload_result.get("job_id") or job.id)
             try:
-                stored = self.jobs.get(job.id)
+                stored = self.jobs.get(confirmed_job_id)
             except Exception as exc:
                 raise JobAdmissionIndeterminateError(
                     "Falha ao confirmar job após admissão; resultado indeterminado."
@@ -746,9 +1009,26 @@ RETURN {operation_revision: ($rt[0].operation_revision ?? 0), restore_epoch: ($r
             if isinstance(payload_result.get("restore_epoch"), int):
                 stored.restore_epoch = int(payload_result["restore_epoch"])
             return stored
-        self.jobs[job.id] = job
-        self.idempotency_index[idempotency_key] = job.id
-        return job
+
+        with self._mem_lock:
+            existing = self._find_by_idempotency(idempotency_key)
+            if existing is not None:
+                if not self._upload_job_matches(
+                    existing,
+                    document_id=document_id,
+                    document_version_id=document_version_id,
+                ):
+                    raise JobAdmissionConflictError(
+                        "Chave de idempotência existente pertence a outro documento/versão."
+                    )
+                if self._job_restore_epoch(existing) != 1:
+                    raise self._historical_epoch_error(existing, 1)
+                if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
+                    return existing
+                self.jobs.pop(existing.id, None)
+            self.jobs[job.id] = job
+            self.idempotency_index[idempotency_key] = job.id
+            return job
 
     def claim_next_job(
         self,

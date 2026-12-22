@@ -686,7 +686,11 @@ class SurrealBackend:
         raw = model.model_dump(mode="python")
         clean = _prepare_payload(table, raw)
         rid = to_record_id(table, record_id)
-        self.query("UPSERT $rid CONTENT $data;", {"rid": rid, "data": clean})
+        self.query_with_retry(
+            "UPSERT $rid CONTENT $data;",
+            {"rid": rid, "data": clean},
+            idempotent=True,
+        )
 
     def patch_fields(
         self,

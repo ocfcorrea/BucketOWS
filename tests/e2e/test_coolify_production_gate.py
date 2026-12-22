@@ -209,7 +209,7 @@ def _persisted_verification_record_in_container(
 def _inject_historical_pending_outbox(
     compose_fn, proj: str, env_file: pathlib.Path, outbox_id: str
 ) -> None:
-    """Insere pendência histórica real na outbox antes do backup (epoch 1)."""
+    """Insere e adia pendência histórica real na outbox na mesma transação (epoch 1)."""
     script = (
         "from datetime import datetime, timezone; "
         "from open_notebook.database.state_store import build_backend_from_env, to_record_id; "
@@ -220,10 +220,12 @@ def _inject_historical_pending_outbox(
         "resource_id='system', outcome='success', actor_id='user:gate_hist', "
         "details={'origem': 'pre-restore'}, "
         "occurred_at=datetime(2026, 12, 1, 10, 30, 0, tzinfo=timezone.utc)); "
-        "b.run_transaction('BEGIN TRANSACTION; ' + sql + ' COMMIT TRANSACTION;', params); "
-        "b.query(\"UPDATE $rid SET next_attempt_at = time::now() + 24h, "
-        "last_error = 'HISTORICAL_PENDING_HOLD';\", "
-        f"{{'rid': to_record_id('audit_outbox', {outbox_id!r})}}); "
+        f"params['outbox_rid'] = to_record_id('audit_outbox', {outbox_id!r}); "
+        "b.run_transaction("
+        "'BEGIN TRANSACTION; ' + sql + "
+        "\" UPDATE $outbox_rid SET next_attempt_at = time::now() + 24h, "
+        "last_error = 'HISTORICAL_PENDING_HOLD'; COMMIT TRANSACTION;\", "
+        "params); "
         "b.reset_connection()"
     )
     injected = compose_fn(
