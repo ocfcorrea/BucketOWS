@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -668,6 +669,146 @@ class LibraryService:
             return "absent"
         return "unknown"
 
+    def _run_upload_persistence_tx(
+        self,
+        backend: SurrealBackend,
+        sql: str,
+        params: Dict[str, Any],
+    ) -> Any:
+        """Executa transação idempotente de upload com retry de conflito/resposta perdida.
+
+        A própria transação verifica existência de documento/versão antes de escrever,
+        portanto repetir após conflito abortado ou resposta perdida após commit não
+        duplica registros nem sobrescreve conteúdo concorrente.
+        """
+        from open_notebook.database.state_store import SurrealTransactionError
+
+        attempts = 16
+        for attempt in range(attempts):
+            try:
+                return backend.run_transaction(sql, params)
+            except Exception as exc:
+                if isinstance(exc, SurrealTransactionError):
+                    if exc.has_marker("UPLOAD_DOCUMENT_MISSING") or exc.has_marker(
+                        "UPLOAD_DOCUMENT_DELETED"
+                    ):
+                        raise VaultIntegrityError(
+                            "Documento foi removido durante o upload da nova versão."
+                        ) from exc
+                    if exc.has_marker("UPLOAD_RECORD_INCOMPLETE") or exc.has_marker(
+                        "UPLOAD_VERSION_INCONSISTENT"
+                    ):
+                        raise VaultIntegrityError(
+                            "Persistência do upload ficou inconsistente; operação abortada."
+                        ) from exc
+                message = str(exc).lower()
+                retryable = isinstance(exc, (ConnectionError, TimeoutError)) or any(
+                    token in message
+                    for token in (
+                        "read or write conflict",
+                        "can be retried",
+                        "transaction conflict",
+                        "serialization",
+                        "deadlock",
+                        "closed",
+                        "broken pipe",
+                        "connection",
+                        "eof",
+                        "timeout",
+                    )
+                )
+                if attempt + 1 < attempts and retryable:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+        raise AssertionError("Retry de persistência de upload esgotado sem exceção.")
+
+    def _persist_new_document_version_atomic(
+        self,
+        backend: SurrealBackend,
+        *,
+        doc: Document,
+        version: DocumentVersion,
+        now: datetime,
+    ) -> None:
+        from open_notebook.database.state_store import _prepare_payload, to_record_id
+
+        sql = """
+BEGIN TRANSACTION;
+LET $existing_doc = (SELECT id FROM $drid LIMIT 1);
+LET $existing_ver = (SELECT id FROM $vrid LIMIT 1);
+IF array::len($existing_doc) == 1 AND array::len($existing_ver) == 1 {
+    // Reentrada idempotente após commit confirmado: registros já existem.
+} ELSE IF array::len($existing_doc) == 0 AND array::len($existing_ver) == 0 {
+    UPSERT $drid CONTENT $ddata;
+    UPSERT $vrid CONTENT $vdata;
+} ELSE {
+    THROW "UPLOAD_RECORD_INCOMPLETE";
+};
+COMMIT TRANSACTION;
+RETURN {status: 'ok'};
+"""
+        self._run_upload_persistence_tx(
+            backend,
+            sql,
+            {
+                "drid": to_record_id("document", doc.id),
+                "vrid": to_record_id("document_version", version.id),
+                "ddata": _prepare_payload("document", doc.model_dump(mode="python")),
+                "vdata": _prepare_payload(
+                    "document_version", version.model_dump(mode="python")
+                ),
+                "now": now,
+            },
+        )
+
+    def _append_document_version_atomic(
+        self,
+        backend: SurrealBackend,
+        *,
+        document_id: str,
+        version: DocumentVersion,
+        now: datetime,
+    ) -> None:
+        from open_notebook.database.state_store import _prepare_payload, to_record_id
+
+        sql = """
+BEGIN TRANSACTION;
+LET $docs = (SELECT * FROM $drid LIMIT 1);
+IF array::len($docs) != 1 { THROW "UPLOAD_DOCUMENT_MISSING"; };
+LET $d = $docs[0];
+IF $d.deleted_at != NONE { THROW "UPLOAD_DOCUMENT_DELETED"; };
+LET $existing_ver = (SELECT id FROM $vrid LIMIT 1);
+IF array::len($existing_ver) == 0 {
+    LET $vids = ($d.version_ids ?? []);
+    LET $next = array::len($vids) + 1;
+    UPSERT $vrid CONTENT $vdata;
+    UPDATE $vrid SET version_number = $next;
+    UPDATE $drid SET
+        version_ids = array::concat($vids, [string::concat($vrid)]),
+        current_version_id = string::concat($vrid),
+        updated_at = $now;
+} ELSE {
+    IF string::concat($vrid) NOT IN ($d.version_ids ?? []) {
+        THROW "UPLOAD_VERSION_INCONSISTENT";
+    };
+};
+COMMIT TRANSACTION;
+RETURN {status: 'ok'};
+"""
+        self._run_upload_persistence_tx(
+            backend,
+            sql,
+            {
+                "drid": to_record_id("document", document_id),
+                "vrid": to_record_id("document_version", version.id),
+                "vdata": _prepare_payload(
+                    "document_version", version.model_dump(mode="python")
+                ),
+                "now": now,
+            },
+        )
+
     def _reserve_or_promote_file_object(
         self,
         *,
@@ -757,6 +898,7 @@ class LibraryService:
                 cur_ver = int(existing.version or 1)
 
                 if existing.quarantine_status == QuarantineStatus.APPROVED.value:
+                    previous_ref_count = int(existing.ref_count or 0)
                     upd_rows = self.backend.query_with_retry(
                         """
                         UPDATE $rid SET
@@ -765,14 +907,17 @@ class LibraryService:
                         WHERE quarantine_status = 'approved'
                           AND ref_count >= 1
                           AND delete_claim_token = NONE
+                          AND (version ?? 1) = $ver
                         RETURN AFTER;
                         """,
-                        {"rid": frid},
+                        {"rid": frid, "ver": cur_ver},
                     )
                     if (
                         len(upd_rows) == 1
                         and isinstance(upd_rows[0], dict)
                         and str(upd_rows[0].get("quarantine_status") or "") == QuarantineStatus.APPROVED.value
+                        and int(upd_rows[0].get("version") or 0) == cur_ver + 1
+                        and int(upd_rows[0].get("ref_count") or 0) == previous_ref_count + 1
                         and int(upd_rows[0].get("ref_count") or 0) >= 2
                         and upd_rows[0].get("delete_claim_token") is None
                     ):
@@ -1008,6 +1153,7 @@ class LibraryService:
             raise
 
         try:
+            now = datetime.now(timezone.utc)
             if existing_document_id:
                 doc = self.documents[existing_document_id]
                 self._require(
@@ -1016,7 +1162,43 @@ class LibraryService:
                     self.document_node(doc.id),
                     token_scopes=token_scopes,
                 )
-                next_num = len(doc.version_ids) + 1
+                ver = DocumentVersion(
+                    document_id=doc.id,
+                    version_number=0,
+                    file_object_id=file_obj.id,
+                    sha256=sha256,
+                    size_bytes=content_size,
+                    mime_type=verdict.detected_mime,
+                    created_by=actor_id,
+                )
+                if self.backend is None:
+                    next_num = len(doc.version_ids) + 1
+                    ver = ver.model_copy(update={"version_number": next_num})
+                    self.versions[ver.id] = ver
+                    doc.version_ids.append(ver.id)
+                    doc.current_version_id = ver.id
+                    doc.updated_at = now
+                    self.documents[doc.id] = doc
+                else:
+                    self._append_document_version_atomic(
+                        self.backend,
+                        document_id=doc.id,
+                        version=ver,
+                        now=now,
+                    )
+                    stored_ver = self.versions.get(ver.id)
+                    if stored_ver is None:
+                        raise VaultIntegrityError(
+                            f"Versão '{ver.id}' não confirmada após upload atômico."
+                        )
+                    ver = stored_ver
+                    next_num = int(ver.version_number)
+                    updated_doc = self.documents.get(doc.id)
+                    if updated_doc is None:
+                        raise VaultIntegrityError(
+                            f"Documento '{doc.id}' não confirmado após upload da versão."
+                        )
+                    doc = updated_doc
             else:
                 doc = Document(
                     library_id=library_id,
@@ -1031,23 +1213,29 @@ class LibraryService:
                     quarantine_status=QuarantineStatus.APPROVED,
                     quarantine_reason=verdict.reason,
                 )
+                ver = DocumentVersion(
+                    document_id=doc.id,
+                    version_number=1,
+                    file_object_id=file_obj.id,
+                    sha256=sha256,
+                    size_bytes=content_size,
+                    mime_type=verdict.detected_mime,
+                    created_by=actor_id,
+                )
                 next_num = 1
-                self.documents[doc.id] = doc
-
-            ver = DocumentVersion(
-                document_id=doc.id,
-                version_number=next_num,
-                file_object_id=file_obj.id,
-                sha256=sha256,
-                size_bytes=content_size,
-                mime_type=verdict.detected_mime,
-                created_by=actor_id,
-            )
-            self.versions[ver.id] = ver
-            doc.version_ids.append(ver.id)
-            doc.current_version_id = ver.id
-            doc.updated_at = datetime.now(timezone.utc)
-            self.documents[doc.id] = doc
+                doc.version_ids = [ver.id]
+                doc.current_version_id = ver.id
+                doc.updated_at = now
+                if self.backend is None:
+                    self.documents[doc.id] = doc
+                    self.versions[ver.id] = ver
+                else:
+                    self._persist_new_document_version_atomic(
+                        self.backend,
+                        doc=doc,
+                        version=ver,
+                        now=now,
+                    )
         except Exception:
             self._rollback_file_reservation(file_obj.id)
             raise

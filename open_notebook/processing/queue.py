@@ -430,10 +430,12 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
     ) -> ProcessingJob:
         """Reconciliação idempotente de upload cuja admissão teve resultado indeterminado.
 
-        Retorna o job já persistido para o documento/versão no ``restore_epoch`` atual
-        (inclusive por idempotência) ou executa a admissão atômica normal. Jobs históricos
-        de ``restore_epoch`` anterior/divergente (de qualquer status) permanecem protegidos
-        pela autoridade de restore e exigem ``reconcile-restored``.
+        Retorna o job já persistido para a mesma chave de idempotência no
+        ``restore_epoch`` atual ou executa a admissão atômica normal. Jobs de
+        ``restore_epoch`` anterior/divergente (de qualquer status) permanecem protegidos
+        pela autoridade de restore e exigem ``reconcile-restored``. Jobs legítimos da
+        mesma versão com outra ``idempotency_key`` (ex.: reindexação) são preservados e
+        nunca reutilizados nem removidos por esta reconciliação.
         """
         if self.backend is not None:
             current_epoch = self._read_runtime_restore_epoch()
@@ -457,40 +459,6 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                         in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED)
                     ):
                         return existing
-            clauses = ["document_id = $doc"]
-            params: Dict[str, Any] = {"doc": document_id}
-            if document_version_id:
-                clauses.append("document_version_id = $ver")
-                params["ver"] = document_version_id
-            rows = self.backend.query(
-                f"SELECT * FROM processing_job WHERE {' AND '.join(clauses)} LIMIT 10;",
-                params,
-            )
-            matching_candidates: List[ProcessingJob] = []
-            for row in rows or []:
-                if not isinstance(row, dict):
-                    continue
-                try:
-                    candidate = ProcessingJob.model_validate(row)
-                except Exception:
-                    continue
-                if not self._upload_job_matches(
-                    candidate,
-                    document_id=document_id,
-                    document_version_id=document_version_id,
-                ):
-                    continue
-                if self._job_restore_epoch(candidate) != current_epoch:
-                    raise self._historical_epoch_error(candidate, current_epoch)
-                matching_candidates.append(candidate)
-            for candidate in matching_candidates:
-                if candidate.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
-                    if not (
-                        validate_document_in_tx
-                        and candidate.status
-                        in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED)
-                    ):
-                        return candidate
         else:
             with self._mem_lock:
                 existing = self._find_by_idempotency(idempotency_key)
@@ -508,17 +476,6 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                         raise self._historical_epoch_error(existing, 1)
                     if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                         return existing
-                for candidate in list(self.jobs.values()):
-                    if not self._upload_job_matches(
-                        candidate,
-                        document_id=document_id,
-                        document_version_id=document_version_id,
-                    ):
-                        continue
-                    if self._job_restore_epoch(candidate) != 1:
-                        raise self._historical_epoch_error(candidate, 1)
-                    if candidate.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
-                        return candidate
         try:
             return self.enqueue(
                 job_type=job_type,
@@ -819,32 +776,13 @@ IF array::len($idem_jobs) > 0 {
         THROW "ADMISSION_BLOCKED_HISTORICAL_EPOCH";
     };
 };
-LET $ver_jobs = IF $match_by_ver AND $doc_ver_str != '' THEN
-    (SELECT * FROM processing_job
-     WHERE (document_id = $doc_id_str OR document_id = $raw_doc_id)
-       AND (document_version_id = $doc_ver_str OR document_version_id = $raw_ver_id)
-     LIMIT 10)
-  ELSE [] END;
-FOR $vj IN $ver_jobs {
-    IF ($vj.restore_epoch ?? 1) != $cur_epoch {
-        THROW "ADMISSION_BLOCKED_HISTORICAL_EPOCH";
-    };
-};
 """
                 + doc_validation_sql
                 + """
 LET $active_candidates = (
     SELECT * FROM processing_job
-    WHERE (
-        idempotency_key = $idem
-        OR (
-            $match_by_ver
-            AND $doc_ver_str != ''
-            AND (document_id = $doc_id_str OR document_id = $raw_doc_id)
-            AND (document_version_id = $doc_ver_str OR document_version_id = $raw_ver_id)
-        )
-    )
-    AND NOT (status IN ['error', 'cancelled'])
+    WHERE idempotency_key = $idem
+      AND NOT (status IN ['error', 'cancelled'])
     LIMIT 1
 );
 LET $tx_out = IF array::len($active_candidates) == 1 THEN {
@@ -864,16 +802,8 @@ LET $tx_out = IF array::len($active_candidates) == 1 THEN {
 } ELSE {
     LET $replaceable_ids = (
         SELECT VALUE id FROM processing_job
-        WHERE (
-            idempotency_key = $idem
-            OR (
-                $match_by_ver
-                AND $doc_ver_str != ''
-                AND (document_id = $doc_id_str OR document_id = $raw_doc_id)
-                AND (document_version_id = $doc_ver_str OR document_version_id = $raw_ver_id)
-            )
-        )
-        AND status IN ['error', 'cancelled']
+        WHERE idempotency_key = $idem
+          AND status IN ['error', 'cancelled']
     );
     IF array::len($replaceable_ids) > 0 {
         DELETE $replaceable_ids;
@@ -916,7 +846,6 @@ RETURN $tx_out;
                 "raw_doc_id": str(document_id),
                 "doc_ver_str": canonical_ver_str,
                 "raw_ver_id": str(document_version_id or ""),
-                "match_by_ver": bool(validate_document_in_tx),
             }
             result: Any = None
             transaction_completed = False

@@ -8,6 +8,12 @@ from loguru import logger
 from surrealdb import AsyncSurreal, RecordID  # type: ignore
 from surrealdb.data.types.table import Table  # type: ignore
 
+from open_notebook.database.session_tokens import (
+    credential_cache_key,
+    get_cached_token,
+    invalidate_token,
+    store_token,
+)
 from open_notebook.exceptions import DatabaseOperationError
 from open_notebook.utils.proxy import ensure_internal_no_proxy
 
@@ -115,27 +121,43 @@ def ensure_record_id(value: Union[str, RecordID]) -> RecordID:
 
 @asynccontextmanager
 async def db_connection():
-    db = AsyncSurreal(get_database_url())
+    url = get_database_url()
+    db = AsyncSurreal(url)
     username = os.environ.get("SURREAL_USER")
     password = get_database_password()
     ns = get_database_namespace()
     db_name = get_database_name()
     auth_scope = os.environ.get("SURREAL_AUTH_SCOPE", "auto").strip().lower()
 
-    if auth_scope == "root":
-        await db.signin({"username": username, "password": password})
-    elif auth_scope == "database":
-        await db.signin(
-            {
-                "username": username,
-                "password": password,
-                "namespace": ns,
-                "database": db_name,
-            }
+    def _cache_key(scope: str):
+        return credential_cache_key(
+            url=url,
+            username=username or "",
+            password=password,
+            scope=scope,
         )
-    else:
+
+    async def _authenticate_cached(key) -> bool:
+        token = get_cached_token(key)
+        if not token:
+            return False
         try:
-            await db.signin(
+            await db.authenticate(token)
+        except Exception:
+            invalidate_token(key)
+            raise
+        return True
+
+    if auth_scope == "root":
+        root_key = _cache_key("root")
+        if not await _authenticate_cached(root_key):
+            token = await db.signin({"username": username, "password": password})
+            if token:
+                store_token(root_key, token)
+    elif auth_scope == "database":
+        db_key = _cache_key(f"db:{ns}:{db_name}")
+        if not await _authenticate_cached(db_key):
+            token = await db.signin(
                 {
                     "username": username,
                     "password": password,
@@ -143,13 +165,46 @@ async def db_connection():
                     "database": db_name,
                 }
             )
-        except Exception as db_signin_err:
-            # Permite credenciais de nível root (ex.: bootstrap/migrations) sem exigir SURREAL_AUTH_SCOPE
-            if "authentication" in str(db_signin_err).lower() or "namespace" in str(db_signin_err).lower():
-                await db.signin({"username": username, "password": password})
-            else:
-                await db.close()
+            if token:
+                store_token(db_key, token)
+    else:
+        db_key = _cache_key(f"db:{ns}:{db_name}")
+        root_key = _cache_key("root")
+        cached_key = None
+        cached_token = get_cached_token(db_key)
+        if cached_token:
+            cached_key = db_key
+        else:
+            cached_token = get_cached_token(root_key)
+            if cached_token:
+                cached_key = root_key
+        if cached_token is not None and cached_key is not None:
+            try:
+                await db.authenticate(cached_token)
+            except Exception:
+                invalidate_token(cached_key)
                 raise
+        else:
+            try:
+                token = await db.signin(
+                    {
+                        "username": username,
+                        "password": password,
+                        "namespace": ns,
+                        "database": db_name,
+                    }
+                )
+                if token:
+                    store_token(db_key, token)
+            except Exception as db_signin_err:
+                # Permite credenciais de nível root (ex.: bootstrap/migrations) sem exigir SURREAL_AUTH_SCOPE
+                if "authentication" in str(db_signin_err).lower() or "namespace" in str(db_signin_err).lower():
+                    token = await db.signin({"username": username, "password": password})
+                    if token:
+                        store_token(root_key, token)
+                else:
+                    await db.close()
+                    raise
 
     await db.use(ns, db_name)
     try:

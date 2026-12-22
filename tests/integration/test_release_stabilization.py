@@ -12,6 +12,7 @@ Cobre:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import socket
 import threading
@@ -38,6 +39,7 @@ from open_notebook.database.maintenance import (
 from open_notebook.database.state_store import SurrealBackend, to_record_id
 from open_notebook.processing.queue import (
     JobAdmissionBlockedError,
+    JobAdmissionIndeterminateError,
     ProcessingQueue,
     build_upload_admission_request,
 )
@@ -618,5 +620,453 @@ async def test_stab_maintenance_drain_identity_7step_deterministic_concurrency(
         b_main.reset_connection()
         b_drain1.reset_connection()
         b_drain2.reset_connection()
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_stab_queue_preserves_distinct_idempotency_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Jobs legítimos da mesma versão com outra idempotency_key não são reutilizados nem removidos."""
+    db = f"bucketows_stab_idem_{uuid.uuid4().hex[:8]}"
+    try:
+        await _run_migrations(db, monkeypatch)
+        rt = _runtime(tmp_path, db, tag="idem")
+        backend = rt.backend
+        assert backend is not None
+        sup, lib = _setup_superadmin_and_lib(rt, db[-6:])
+
+        # Job ativo de reindexação com chave distinta permanece íntegro e não é devolvido como upload.
+        doc_active, ver_active, spec_active = _upload_doc(
+            rt, sup_id=sup.id, lib_id=lib.id, name="idem_active.txt"
+        )
+        reindex_key = f"reindex-active-{uuid.uuid4().hex}"
+        reindex_job = rt.queue.enqueue(
+            job_type="ingest_document",
+            document_id=doc_active.id,
+            document_version_id=ver_active.id,
+            actor_id=sup.id,
+            idempotency_key=reindex_key,
+        )
+        resumed_active = rt.queue.resume_upload_document(
+            document_id=doc_active.id, version_id=ver_active.id
+        )
+        assert resumed_active["job_id"] != reindex_job.id
+        assert resumed_active["idempotency_key"] == spec_active["idempotency_key"]
+        assert resumed_active["reused_existing_job"] is False
+        kept_active = backend.get_by_id(reindex_job.id, table="processing_job")
+        assert kept_active is not None
+        assert kept_active["idempotency_key"] == reindex_key
+        assert kept_active["status"] == "pending"
+        jobs_active = backend.query(
+            "SELECT id, idempotency_key FROM processing_job WHERE document_id = $doc;",
+            {"doc": doc_active.id},
+        )
+        assert len(jobs_active) == 2
+
+        # Jobs error/cancelled legítimos com chave distinta são preservados integralmente.
+        for status in ("error", "cancelled"):
+            doc, ver, spec = _upload_doc(
+                rt, sup_id=sup.id, lib_id=lib.id, name=f"idem_{status}.txt"
+            )
+            legitimate_key = f"reindex-{status}-{uuid.uuid4().hex}"
+            prior = rt.queue.enqueue(
+                job_type="ingest_document",
+                document_id=doc.id,
+                document_version_id=ver.id,
+                actor_id=sup.id,
+                idempotency_key=legitimate_key,
+            )
+            diagnostic = f"diagnostico-legitimo-{status}"
+            backend.query(
+                """
+                UPDATE $rid SET status = $st, attempts = 2, error_message = $diag;
+                UPDATE $drid SET status = 'failed';
+                """,
+                {
+                    "rid": to_record_id("processing_job", prior.id),
+                    "drid": to_record_id("document", doc.id),
+                    "st": status,
+                    "diag": diagnostic,
+                },
+            )
+            resumed = rt.queue.resume_upload_document(
+                document_id=doc.id, version_id=ver.id
+            )
+            assert resumed["job_id"] != prior.id
+            assert resumed["idempotency_key"] == spec["idempotency_key"]
+            assert resumed["job_status"] == "pending"
+            kept = backend.get_by_id(prior.id, table="processing_job")
+            assert kept is not None
+            assert kept["idempotency_key"] == legitimate_key
+            assert kept["status"] == status
+            assert int(kept["attempts"]) == 2
+            assert kept["error_message"] == diagnostic
+            jobs = backend.query(
+                "SELECT id, idempotency_key FROM processing_job WHERE document_id = $doc;",
+                {"doc": doc.id},
+            )
+            assert len(jobs) == 2
+            assert {str(row["idempotency_key"]) for row in jobs} == {
+                legitimate_key,
+                spec["idempotency_key"],
+            }
+            doc_row = backend.get_by_id(doc.id, table="document")
+            assert doc_row is not None and doc_row["status"] == "queued"
+        backend.reset_connection()
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_stab_upload_concurrent_same_sha_preserves_integrity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uploads concorrentes com SHA idêntico preservam documentos, versões, ref_count e arquivo físico."""
+    db = f"bucketows_stab_dedup_{uuid.uuid4().hex[:8]}"
+    shared_vault = tmp_path / f"vault_stab_dedup_{uuid.uuid4().hex[:8]}"
+    shared_vault.mkdir(parents=True, exist_ok=True)
+
+    def _rt_shared() -> BucketOWSRuntime:
+        return BucketOWSRuntime(
+            storage_root=str(shared_vault),
+            backend=_backend(db),
+            persist=True,
+        )
+
+    try:
+        await _run_migrations(db, monkeypatch)
+        rt0 = _rt_shared()
+        sup, lib = _setup_superadmin_and_lib(rt0, db[-6:])
+
+        content_a = f"conteudo-dedup-{uuid.uuid4().hex}".encode("utf-8")
+        sha_a = hashlib.sha256(content_a).hexdigest()
+        barrier_a = threading.Barrier(4)
+        uploaded_a: list[str] = []
+        errors_a: list[tuple[int, str]] = []
+        lock = threading.Lock()
+
+        def _upload_new(index: int) -> None:
+            wb = _backend(db)
+            rt_w = BucketOWSRuntime(
+                storage_root=str(shared_vault), backend=wb, persist=True
+            )
+            try:
+                barrier_a.wait(timeout=15)
+                doc, _ = rt_w.library.upload_document(
+                    actor_id=sup.id,
+                    library_id=lib.id,
+                    filename=f"dedup_{index}.txt",
+                    content=content_a,
+                )
+                with lock:
+                    uploaded_a.append(doc.id)
+            except BaseException as exc:
+                with lock:
+                    errors_a.append((index, repr(exc)))
+            finally:
+                wb.reset_connection()
+
+        threads = [threading.Thread(target=_upload_new, args=(i,)) for i in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=60)
+        assert all(not th.is_alive() for th in threads)
+        assert errors_a == []
+        assert len(set(uploaded_a)) == 4
+
+        inspect = _rt_shared()
+        be = inspect.backend
+        assert be is not None
+        docs = be.query("SELECT * FROM document;")
+        assert len(docs) == 4
+        for row in docs:
+            version_ids = [str(v) for v in row.get("version_ids", [])]
+            assert len(version_ids) == 1
+            assert str(row.get("current_version_id")) == version_ids[0]
+        fobs_a = be.query(
+            "SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha_a}
+        )
+        assert len(fobs_a) == 1
+        assert fobs_a[0]["quarantine_status"] == "approved"
+        assert int(fobs_a[0]["ref_count"]) == 4
+        versions_a = be.query("SELECT * FROM document_version;")
+        assert len(versions_a) == 4
+        assert {str(v["file_object_id"]) for v in versions_a} == {str(fobs_a[0]["id"])}
+        physical_a = inspect.storage.resolve_safe_path(
+            "originals", str(fobs_a[0]["storage_key"])
+        )
+        assert physical_a.exists()
+        assert inspect.storage.compute_sha256(physical_a) == sha_a
+        originals_root = inspect.storage.subdir("originals")
+        originals_a = [p for p in originals_root.rglob("*") if p.is_file()]
+        assert len(originals_a) == 1
+
+        # Nova versão concorrente no MESMO documento (mesmo SHA) não perde referências nem duplica numeração.
+        base_doc, _ = inspect.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="base_dedup.txt",
+            content=b"base-" + content_a,
+        )
+        content_b = b"versao-" + content_a
+        sha_b = hashlib.sha256(content_b).hexdigest()
+        barrier_b = threading.Barrier(4)
+        errors_b: list[tuple[int, str]] = []
+
+        def _upload_version(index: int) -> None:
+            wb = _backend(db)
+            rt_w = BucketOWSRuntime(
+                storage_root=str(shared_vault), backend=wb, persist=True
+            )
+            try:
+                barrier_b.wait(timeout=15)
+                rt_w.library.upload_document(
+                    actor_id=sup.id,
+                    library_id=lib.id,
+                    filename=f"versao_{index}.txt",
+                    content=content_b,
+                    existing_document_id=base_doc.id,
+                )
+            except BaseException as exc:
+                with lock:
+                    errors_b.append((index, repr(exc)))
+            finally:
+                wb.reset_connection()
+
+        threads_b = [
+            threading.Thread(target=_upload_version, args=(i,)) for i in range(4)
+        ]
+        for th in threads_b:
+            th.start()
+        for th in threads_b:
+            th.join(timeout=60)
+        assert all(not th.is_alive() for th in threads_b)
+        assert errors_b == []
+        doc_row = be.get_by_id(base_doc.id, table="document")
+        assert doc_row is not None
+        version_ids = [str(v) for v in doc_row.get("version_ids", [])]
+        assert len(version_ids) == 5
+        assert len(set(version_ids)) == 5
+        assert str(doc_row["current_version_id"]) in version_ids
+        versions_b = be.query(
+            "SELECT * FROM document_version WHERE document_id = $doc;",
+            {"doc": to_record_id("document", base_doc.id)},
+        )
+        assert len(versions_b) == 5
+        assert {str(v["id"]) for v in versions_b} == set(version_ids)
+        assert sorted(int(v["version_number"]) for v in versions_b) == [1, 2, 3, 4, 5]
+        fobs_b = be.query(
+            "SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha_b}
+        )
+        assert len(fobs_b) == 1
+        assert int(fobs_b[0]["ref_count"]) == 4
+        assert fobs_b[0]["quarantine_status"] == "approved"
+        versions_b_linked = [
+            v for v in versions_b if str(v["file_object_id"]) == str(fobs_b[0]["id"])
+        ]
+        assert len(versions_b_linked) == 4
+        physical_b = inspect.storage.resolve_safe_path(
+            "originals", str(fobs_b[0]["storage_key"])
+        )
+        assert physical_b.exists()
+        assert inspect.storage.compute_sha256(physical_b) == sha_b
+        be.reset_connection()
+        rt0.backend.reset_connection()  # type: ignore[union-attr]
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_stab_queue_transaction_failure_after_delete_preserves_prior_job(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Falha real dentro da transação após DELETE desfaz a substituição e preserva o job anterior."""
+    db = f"bucketows_stab_rb_{uuid.uuid4().hex[:8]}"
+    try:
+        await _run_migrations(db, monkeypatch)
+        rt = _runtime(tmp_path, db, tag="rb")
+        backend = rt.backend
+        assert backend is not None
+        sup, lib = _setup_superadmin_and_lib(rt, db[-6:])
+        doc, version, spec = _upload_doc(
+            rt, sup_id=sup.id, lib_id=lib.id, name="rollback_tx.txt"
+        )
+        prior = rt.queue.enqueue(**spec)
+        diagnostic = "falha legítima anterior"
+        backend.query(
+            """
+            UPDATE $rid SET status = 'error', attempts = 2, error_message = $diag;
+            UPDATE $drid SET status = 'failed';
+            """,
+            {
+                "rid": to_record_id("processing_job", prior.id),
+                "drid": to_record_id("document", doc.id),
+                "diag": diagnostic,
+            },
+        )
+        original_run_tx = backend.run_transaction
+
+        def _inject_failure_after_delete(sql: str, params: Any = None) -> Any:
+            if "DELETE $replaceable_ids;" in sql:
+                sql = sql.replace(
+                    "DELETE $replaceable_ids;",
+                    'DELETE $replaceable_ids;\nTHROW "ADMISSION_INJECTED_FAILURE";',
+                )
+            return original_run_tx(sql, params)
+
+        monkeypatch.setattr(backend, "run_transaction", _inject_failure_after_delete)
+        with pytest.raises(JobAdmissionIndeterminateError):
+            rt.queue.resume_upload_document(
+                document_id=doc.id, version_id=version.id
+            )
+        monkeypatch.setattr(backend, "run_transaction", original_run_tx)
+        kept = backend.get_by_id(prior.id, table="processing_job")
+        assert kept is not None
+        assert kept["status"] == "error"
+        assert int(kept["attempts"]) == 2
+        assert kept["error_message"] == diagnostic
+        jobs = backend.query(
+            "SELECT id FROM processing_job WHERE document_id = $doc;",
+            {"doc": doc.id},
+        )
+        assert len(jobs) == 1 and str(jobs[0]["id"]) == prior.id
+        doc_row = backend.get_by_id(doc.id, table="document")
+        assert doc_row is not None and doc_row["status"] == "failed"
+        backend.reset_connection()
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_stab_upload_lost_response_after_commit_retry_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resposta perdida após commit da transação de upload é reconciliada sem duplicar registros."""
+    db = f"bucketows_stab_lostup_{uuid.uuid4().hex[:8]}"
+    try:
+        await _run_migrations(db, monkeypatch)
+        rt = _runtime(tmp_path, db, tag="lostup")
+        backend = rt.backend
+        assert backend is not None
+        sup, lib = _setup_superadmin_and_lib(rt, db[-6:])
+        original_run_tx = backend.run_transaction
+        state = {"lost_new": False, "lost_append": False}
+
+        def _lose_after_commit(sql: str, params: Any = None) -> Any:
+            result = original_run_tx(sql, params)
+            if "UPLOAD_RECORD_INCOMPLETE" in sql and not state["lost_new"]:
+                state["lost_new"] = True
+                raise ConnectionError("resposta perdida após commit do upload inicial")
+            if "UPLOAD_VERSION_INCONSISTENT" in sql and not state["lost_append"]:
+                state["lost_append"] = True
+                raise ConnectionError("resposta perdida após commit da nova versão")
+            return result
+
+        monkeypatch.setattr(backend, "run_transaction", _lose_after_commit)
+        content_a = f"conteudo-lost-{uuid.uuid4().hex}".encode("utf-8")
+        sha_a = hashlib.sha256(content_a).hexdigest()
+        doc, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="lost_new.txt",
+            content=content_a,
+        )
+        assert state["lost_new"] is True
+        docs = backend.query("SELECT id FROM document;")
+        assert len(docs) == 1
+        versions = backend.query("SELECT id FROM document_version;")
+        assert len(versions) == 1
+        fobs = backend.query(
+            "SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha_a}
+        )
+        assert len(fobs) == 1 and int(fobs[0]["ref_count"]) == 1
+        physical = rt.storage.resolve_safe_path(
+            "originals", str(fobs[0]["storage_key"])
+        )
+        assert physical.exists() and rt.storage.compute_sha256(physical) == sha_a
+
+        content_b = b"versao-" + content_a
+        sha_b = hashlib.sha256(content_b).hexdigest()
+        updated_doc, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="lost_append.txt",
+            content=content_b,
+            existing_document_id=doc.id,
+        )
+        assert state["lost_append"] is True
+        assert len(updated_doc.version_ids) == 2
+        assert updated_doc.current_version_id in updated_doc.version_ids
+        versions_after = backend.query(
+            "SELECT * FROM document_version WHERE document_id = $doc;",
+            {"doc": to_record_id("document", doc.id)},
+        )
+        assert len(versions_after) == 2
+        assert sorted(int(v["version_number"]) for v in versions_after) == [1, 2]
+        fobs_b = backend.query(
+            "SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha_b}
+        )
+        assert len(fobs_b) == 1 and int(fobs_b[0]["ref_count"]) == 1
+        physical_b = rt.storage.resolve_safe_path(
+            "originals", str(fobs_b[0]["storage_key"])
+        )
+        assert physical_b.exists() and rt.storage.compute_sha256(physical_b) == sha_b
+        monkeypatch.setattr(backend, "run_transaction", original_run_tx)
+        backend.reset_connection()
+    finally:
+        await _drop_database(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_stab_upsert_model_does_not_retry_stale_content_on_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UPSERT CONTENT desatualizado não pode ser repetido após conflito e sobrescrever estado mais novo."""
+    db = f"bucketows_stab_upsert_{uuid.uuid4().hex[:8]}"
+    try:
+        await _run_migrations(db, monkeypatch)
+        rt = _runtime(tmp_path, db, tag="upsert")
+        backend = rt.backend
+        assert backend is not None
+        sup, lib = _setup_superadmin_and_lib(rt, db[-6:])
+        doc, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="stale.txt",
+            content=b"conteudo para snapshot desatualizado",
+        )
+        stale_snapshot = rt.library.documents[doc.id]
+        backend.query(
+            """
+            UPDATE $rid SET status = 'ready', active_generation_id = 'gen-concorrente';
+            """,
+            {"rid": to_record_id("document", doc.id)},
+        )
+        original_query = backend.query
+        attempts = {"count": 0}
+
+        def _conflict_once(sql: str, params: Any = None, **kwargs: Any) -> Any:
+            if "UPSERT $rid CONTENT $data;" in sql:
+                attempts["count"] += 1
+                raise RuntimeError(
+                    "The query was not executed due to a failed transaction. "
+                    "Failed to commit transaction due to a read or write conflict. "
+                    "This transaction can be retried"
+                )
+            return original_query(sql, params, **kwargs)
+
+        monkeypatch.setattr(backend, "query", _conflict_once)
+        with pytest.raises(RuntimeError, match="read or write conflict"):
+            rt.library.documents[doc.id] = stale_snapshot
+        assert attempts["count"] == 1
+        monkeypatch.setattr(backend, "query", original_query)
+        row = backend.get_by_id(doc.id, table="document")
+        assert row is not None
+        assert row["status"] == "ready"
+        assert row["active_generation_id"] == "gen-concorrente"
+        backend.reset_connection()
     finally:
         await _drop_database(db, monkeypatch)
