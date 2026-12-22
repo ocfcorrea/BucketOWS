@@ -522,42 +522,16 @@ class SurrealBackend:
                 raise
             return True
 
-        if self.auth_scope == "root":
-            root_key = _cache_key("root")
-            if not _authenticate_cached(root_key):
-                token = db.signin({"username": self.username, "password": self.password})
-                if token:
-                    store_token(root_key, token)
-        elif self.auth_scope == "database":
-            db_key = _cache_key(f"db:{self.namespace}:{self.database}")
-            if not _authenticate_cached(db_key):
-                token = db.signin(
-                    {
-                        "username": self.username,
-                        "password": self.password,
-                        "namespace": self.namespace,
-                        "database": self.database,
-                    }
-                )
-                if token:
-                    store_token(db_key, token)
-        else:
-            db_key = _cache_key(f"db:{self.namespace}:{self.database}")
-            root_key = _cache_key("root")
-            cached_token = get_cached_token(db_key)
-            cached_key = db_key if cached_token else None
-            if not cached_token:
-                cached_token = get_cached_token(root_key)
-                if cached_token:
-                    cached_key = root_key
-            if cached_token is not None and cached_key is not None:
-                try:
-                    db.authenticate(cached_token)
-                except Exception:
-                    invalidate_token(cached_key)
-                    raise
-            else:
-                try:
+        try:
+            if self.auth_scope == "root":
+                root_key = _cache_key("root")
+                if not _authenticate_cached(root_key):
+                    token = db.signin({"username": self.username, "password": self.password})
+                    if token:
+                        store_token(root_key, token)
+            elif self.auth_scope == "database":
+                db_key = _cache_key(f"db:{self.namespace}:{self.database}")
+                if not _authenticate_cached(db_key):
                     token = db.signin(
                         {
                             "username": self.username,
@@ -568,18 +542,51 @@ class SurrealBackend:
                     )
                     if token:
                         store_token(db_key, token)
-                except Exception as exc:
-                    msg = str(exc).lower()
-                    if "authentication" in msg or "namespace" in msg:
+            else:
+                db_key = _cache_key(f"db:{self.namespace}:{self.database}")
+                root_key = _cache_key("root")
+                cached_token = get_cached_token(db_key)
+                cached_key = db_key if cached_token else None
+                if not cached_token:
+                    cached_token = get_cached_token(root_key)
+                    if cached_token:
+                        cached_key = root_key
+                if cached_token is not None and cached_key is not None:
+                    try:
+                        db.authenticate(cached_token)
+                    except Exception:
+                        invalidate_token(cached_key)
+                        raise
+                else:
+                    try:
                         token = db.signin(
-                            {"username": self.username, "password": self.password}
+                            {
+                                "username": self.username,
+                                "password": self.password,
+                                "namespace": self.namespace,
+                                "database": self.database,
+                            }
                         )
                         if token:
-                            store_token(root_key, token)
-                    else:
-                        raise
-        db.use(self.namespace, self.database)
-        return db
+                            store_token(db_key, token)
+                    except Exception as exc:
+                        msg = str(exc).lower()
+                        if "authentication" in msg or "namespace" in msg:
+                            token = db.signin(
+                                {"username": self.username, "password": self.password}
+                            )
+                            if token:
+                                store_token(root_key, token)
+                        else:
+                            raise
+            db.use(self.namespace, self.database)
+            return db
+        except BaseException:
+            try:
+                db.close()
+            except Exception:
+                pass
+            raise
 
     def _get_conn(self) -> Any:
         if self._conn is None:
