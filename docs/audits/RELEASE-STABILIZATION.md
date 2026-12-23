@@ -1,6 +1,8 @@
 # RELEASE-STABILIZATION — Estabilização da Release (PR #30 e Dependabot)
 
-> **Veredito vigente (CR37-PREUPGRADE-RECOVERY-06):** consulte `docs/audits/CR37-PREUPGRADE-RECOVERY-06.md` para a conclusão mais recente e o gate de publicação. Desde CR37-FINAL-CLOSURE-04, `resume-upload` recusa criar geração para sucessor terminal; a recuperação exige `recover-restored-upload` autenticado e autorizado.
+> **Veredito vigente (CR37-FINAL-07):** **NÃO APTO PARA MERGE / `BLOCKED_EXTERNAL_DEPENDENCY`** — procedência das chaves corrigida (`182fa2da6bd9c4c6146cdb421aa438f734fc2954`), mas `pip-audit` permanece bloqueado por `pillow 13.0.0 / CVE-2026-137940` sem versão oficial corrigida. Consulte `docs/audits/CR37-FINAL-07.md`.
+>
+> **Veredito histórico (CR37-PREUPGRADE-RECOVERY-06):** consulte `docs/audits/CR37-PREUPGRADE-RECOVERY-06.md` para as evidências dessa etapa. Desde CR37-FINAL-CLOSURE-04, `resume-upload` recusa criar geração para sucessor terminal; a recuperação exige `recover-restored-upload` autenticado e autorizado.
 >
 > **Veredito histórico (CR37-CRYPTO-COMPATIBILITY-05): FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY.** Consulte `docs/audits/CR37-CRYPTO-COMPATIBILITY-05.md` para as evidências dessa etapa.
 

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2026-12-23 (`CR37-FINAL-07`)
+
+- **Procedência criptográfica na prova pré-upgrade:** `SecretProvider.get_secret_with_source()` distingue `openbao_kv`, `openbao_fallback_arquivo`, `openbao_fallback_ambiente`, `arquivo`, `ambiente`, `padrao`, `ausente` e `provedor` sem expor segredos; `scripts/verify_crypto_upgrade.py` classifica também imagens antigas sem o novo método e orienta corretamente a transferência ao KV estrito. Regressões em `tests/security/test_cr37_key_provenance.py` e documentação em `docs/installation/secrets.md`.
+- **Bloqueio externo Pillow mantido:** `pillow 13.0.0 / CVE-2026-137940` (`GHSA-rr9w-vmjp-9cg9`) permanece sem versão corrigida publicada no PyPI (`latest=13.0.0`, `13.1.0` ausente; OSV afeta todas as versões até `13.0.0`). Lockfile e gate inalterados; `pip-audit` continua exit `1`. Relatório, alternativas do mantenedor e evidências em `docs/audits/CR37-FINAL-07.md`; veredito **NÃO APTO PARA MERGE** por bloqueio externo.
+
 ## [Unreleased] — 2026-12-23 (`CR37-PREUPGRADE-RECOVERY-06`)
 
 - Prova de equivalência criptográfica pré-upgrade com desafios aleatórios cifrados pela origem e verificados pela candidata isolada, validando todo o anel sem expor chaves. O procedimento distingue histórico efetivo do OpenBao e configuração legada obsoleta, e exige confirmação de leitura de dados e MFA antes da promoção.
