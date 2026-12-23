@@ -144,7 +144,7 @@ async def db_connection():
         try:
             await db.authenticate(token)
         except Exception:
-            invalidate_token(key)
+            invalidate_token(key, token)
             raise
         return True
 
@@ -179,7 +179,7 @@ async def db_connection():
                 try:
                     await db.authenticate(cached_token)
                 except Exception:
-                    invalidate_token(db_key)
+                    invalidate_token(db_key, cached_token)
                     raise
             else:
                 try:
@@ -204,7 +204,7 @@ async def db_connection():
                             try:
                                 await db.authenticate(cached_root)
                             except Exception:
-                                invalidate_token(root_key)
+                                invalidate_token(root_key, cached_root)
                                 raise
                         else:
                             token = await db.signin(

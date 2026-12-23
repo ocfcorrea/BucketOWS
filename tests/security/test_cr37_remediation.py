@@ -355,21 +355,33 @@ async def test_cr37_03_async_db_connection_closes_on_setup_failure(
     monkeypatch.setenv("SURREAL_NAMESPACE", "ns")
     monkeypatch.setenv("SURREAL_DATABASE", "db")
     repo_mod.invalidate_token(
-        repo_mod.credential_cache_key(
+            repo_mod.credential_cache_key(
             url=repo_mod.get_database_url(),
             username="usr",
             password="pwd",
             scope="root",
+        ),
+            repo_mod.get_cached_token(repo_mod.credential_cache_key(
+            url=repo_mod.get_database_url(),
+            username="usr",
+            password="pwd",
+            scope="root",
+        )) or "",
         )
-    )
     repo_mod.invalidate_token(
-        repo_mod.credential_cache_key(
+            repo_mod.credential_cache_key(
             url=repo_mod.get_database_url(),
             username="usr",
             password="pwd",
             scope="db:ns:db",
+        ),
+            repo_mod.get_cached_token(repo_mod.credential_cache_key(
+            url=repo_mod.get_database_url(),
+            username="usr",
+            password="pwd",
+            scope="db:ns:db",
+        )) or "",
         )
-    )
 
     instances: list[Any] = []
 
@@ -458,7 +470,7 @@ def test_cr37_04_sync_surreal_backend_connect_closes_on_setup_failure(
         password="pwd",
         scope=scope_for_cache,
     )
-    store_mod.invalidate_token(cache_key)
+    store_mod.invalidate_token(cache_key, store_mod.get_cached_token(cache_key) or "")
     instances: list[Any] = []
 
     class _FakeSyncSurreal:

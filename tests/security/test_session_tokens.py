@@ -40,7 +40,7 @@ def test_session_tokens_cache_validates_expiry_and_separates_credentials() -> No
     assert session_tokens.get_cached_token(key) == valid_token
     assert session_tokens.get_cached_token(other_password_key) is None
 
-    session_tokens.invalidate_token(key)
+    session_tokens.invalidate_token(key, valid_token)
     expired_token = _jwt_with_exp(time.time() - 5)
     session_tokens.store_token(key, expired_token)
     assert session_tokens.get_cached_token(key) is None
@@ -53,5 +53,20 @@ def test_session_tokens_cache_validates_expiry_and_separates_credentials() -> No
 
     session_tokens.store_token(key, valid_token)
     assert session_tokens.get_cached_token(key) == valid_token
-    session_tokens.invalidate_token(key)
+    session_tokens.invalidate_token(key, valid_token)
+    assert session_tokens.get_cached_token(key) is None
+
+
+def test_late_rejection_preserves_replacement_token() -> None:
+    key = session_tokens.credential_cache_key(
+        url="ws://localhost:18000/rpc", username="operador",
+        password="teste", scope="db:ns:db",
+    )
+    rejected = _jwt_with_exp(time.time() + 3600)
+    replacement = _jwt_with_exp(time.time() + 7200)
+    session_tokens.store_token(key, rejected)
+    session_tokens.store_token(key, replacement)
+    session_tokens.invalidate_token(key, rejected)
+    assert session_tokens.get_cached_token(key) == replacement
+    session_tokens.invalidate_token(key, replacement)
     assert session_tokens.get_cached_token(key) is None

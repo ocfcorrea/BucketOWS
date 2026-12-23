@@ -70,6 +70,8 @@ def store_token(key: TokenCacheKey, token: str) -> None:
         _TOKENS[key] = (token, expires_at)
 
 
-def invalidate_token(key: TokenCacheKey) -> None:
+def invalidate_token(key: TokenCacheKey, rejected_token: str) -> None:
     with _LOCK:
-        _TOKENS.pop(key, None)
+        entry = _TOKENS.get(key)
+        if entry is not None and entry[0] == rejected_token:
+            _TOKENS.pop(key, None)

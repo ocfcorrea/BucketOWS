@@ -46,12 +46,18 @@ def _clear_auth_caches(*, url: str, username: str, password: str) -> None:
         store_mod.invalidate_token(
             store_mod.credential_cache_key(
                 url=url, username=username, password=password, scope=scope
-            )
+            ),
+            store_mod.get_cached_token(store_mod.credential_cache_key(
+                url=url, username=username, password=password, scope=scope
+            )) or "",
         )
         repo_mod.invalidate_token(
             repo_mod.credential_cache_key(
                 url=url, username=username, password=password, scope=scope
-            )
+            ),
+            repo_mod.get_cached_token(repo_mod.credential_cache_key(
+                url=url, username=username, password=password, scope=scope
+            )) or "",
         )
 
 
