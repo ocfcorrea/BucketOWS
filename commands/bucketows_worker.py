@@ -10,6 +10,7 @@ import asyncio
 import os
 import signal
 import socket
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
@@ -535,9 +536,14 @@ class BucketOWSWorker:
 
         logger.info("Worker {} pronto e aguardando tarefas persistidas...", self.worker_id)
         self._touch_healthcheck()
+        next_reservation_reconciliation = 0.0
         while not stop_event.is_set():
             try:
                 self._touch_healthcheck()
+                if time.monotonic() >= next_reservation_reconciliation:
+                    next_reservation_reconciliation = time.monotonic() + 60
+                    if not await asyncio.to_thread(self._is_backup_quiesce_active) and not await asyncio.to_thread(self._mutations_blocked_by_maintenance):
+                        await asyncio.to_thread(self.library.reconcile_abandoned_upload_reservations)
                 did_work = await self.process_one_job()
                 if not did_work:
                     await asyncio.sleep(poll_interval)

@@ -83,6 +83,7 @@ class UploadPersistenceIndeterminateError(RuntimeError):
         document_state: str = "unknown",
         persisted_confirmed: bool = False,
         recovery_command: Optional[str] = None,
+        reservation_reconciliation_required: bool = True,
     ) -> None:
         super().__init__(message)
         self.document_id = document_id
@@ -91,6 +92,7 @@ class UploadPersistenceIndeterminateError(RuntimeError):
         self.document_state = document_state
         self.persisted_confirmed = persisted_confirmed
         self.recovery_command = recovery_command
+        self.reservation_reconciliation_required = reservation_reconciliation_required
 
 
 class UploadCompensationBlockedError(VaultIntegrityError):
@@ -2177,6 +2179,15 @@ RETURN $tx_out;
                     persisted_confirmed = True
                     self._release_upload_lease(file_obj.id, lease_id)
         except Exception as exc:
+            def _compensate_reservation() -> bool:
+                try:
+                    with self._file_sha_distributed_guard(sha256):
+                        return self._rollback_file_reservation(
+                            file_obj.id, version_id=ver_id_for_state, lease_id=lease_id
+                        )
+                except Exception:
+                    return False
+
             def _recovery_cmd() -> Optional[str]:
                 if not doc_id_for_state:
                     return None
@@ -2192,9 +2203,7 @@ RETURN $tx_out;
 
             # 1. Transação comprovadamente não executada (falha pré-transação: RBAC, validação, LookupError).
             if tx_stage == "not_executed":
-                self._rollback_file_reservation(
-                    file_obj.id, version_id=ver_id_for_state, lease_id=lease_id
-                )
+                _compensate_reservation()
                 raise
 
             # 3 e 5. Transação confirmadamente persistida e falha de leitura/confirmação posterior ao commit.
@@ -2222,9 +2231,7 @@ RETURN $tx_out;
             # 2. Transação revertida explicitamente pelo banco por invariante de domínio, com ausência confirmada.
             if isinstance(exc, VaultIntegrityError) and getattr(exc, "tx_rolled_back", False):
                 if observed == "absent":
-                    self._rollback_file_reservation(
-                        file_obj.id, version_id=ver_id_for_state, lease_id=lease_id
-                    )
+                    _compensate_reservation()
                     raise
                 if observed == "present":
                     self._release_upload_lease(file_obj.id, lease_id)
@@ -2242,8 +2249,13 @@ RETURN $tx_out;
             # 4. Transação com resultado indeterminado (perda de resposta, timeout ou esgotamento de retries).
             # Libera o lease apenas se o banco respondeu confirmando estado após o término desta chamada;
             # em "unknown" mantém TTL de proteção caso uma escrita lenta ainda esteja concluindo.
-            if observed in ("present", "absent"):
+            compensated = False
+            if observed == "present":
                 self._release_upload_lease(file_obj.id, lease_id)
+            elif observed == "absent":
+                # A compensação verifica a ausência da versão e consome o lease
+                # na mesma transação. Uma falha preserva o marcador para reconciliação.
+                compensated = _compensate_reservation()
             raise UploadPersistenceIndeterminateError(
                 "Persistência do upload retornou resultado indeterminado; reserva de arquivo "
                 "preservada para evitar perda de referência física.",
@@ -2252,7 +2264,8 @@ RETURN $tx_out;
                 file_object_id=file_obj.id,
                 document_state=observed,
                 persisted_confirmed=(observed == "present"),
-                recovery_command=_recovery_cmd(),
+                recovery_command=_recovery_cmd() if observed != "absent" else None,
+                reservation_reconciliation_required=not compensated,
             ) from exc
 
         self.audit.record(
@@ -2530,7 +2543,7 @@ RETURN $tx_out;
         return doc
 
     def reconcile_file_object_references(
-        self, file_object_id: str
+        self, file_object_id: str, *, require_operational: bool = False
     ) -> Dict[str, Any]:
         """Reconcilia ``ref_count`` e estado de ``file_object`` a partir de versões reais.
 
@@ -2548,12 +2561,13 @@ RETURN $tx_out;
 
             frid = to_record_id("file_object", file_object_id)
             cur_row = self.backend.get_by_id(file_object_id, table="file_object")
-            if cur_row is None:
+            if cur_row is None and not require_operational:
                 return {
                     "status": "absent",
                     "file_object_id": f"{frid}",
                     "reconciled": False,
                 }
+            cur_row = cur_row or {}
             # Fast-path fail-closed: nunca espera trava/transação enquanto existe lease
             # ativo deste arquivo; upload em voo permanece protegido sem bloquear a API.
             active_lease_rows = self.backend.query(
@@ -2602,11 +2616,22 @@ RETURN $tx_out;
                     "quarantine_status": str(cur_row.get("quarantine_status") or ""),
                     "reconciled": False,
                 }
-            sha_guard = str(cur_row.get("sha256") or "")
+            sha_guard = str((cur_row or {}).get("sha256") or "")
             sql = """
 BEGIN TRANSACTION;
+IF $require_operational {
+    LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+    LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+    IF array::len($mt) != 1 OR $mt[0].state != 'normal'
+       OR (array::len($bl) = 1 AND $bl[0].lock_state IN ['active', 'pending']
+           AND $bl[0].expires_at > time::now()) {
+        THROW "FILE_RECONCILE_BLOCKED";
+    };
+};
 LET $cur_rows = (SELECT * FROM $frid LIMIT 1);
 LET $tx_out = IF array::len($cur_rows) != 1 THEN {
+    DELETE system_state WHERE state = 'upload_reserved' AND value = string::concat($frid)
+      AND finished_at != NONE AND finished_at <= time::now();
     RETURN {
         status: 'absent',
         file_object_id: string::concat($frid),
@@ -2670,6 +2695,8 @@ LET $tx_out = IF array::len($cur_rows) != 1 THEN {
         IF array::len($upd) != 1 {
             THROW "FILE_RECONCILE_CONFLICT";
         };
+        DELETE system_state WHERE state = 'upload_reserved' AND value = string::concat($frid)
+          AND finished_at != NONE AND finished_at <= time::now();
         RETURN {
             status: 'ok',
             file_object_id: string::concat($frid),
@@ -2688,7 +2715,9 @@ RETURN $tx_out;
                 last_exc: Optional[Exception] = None
                 for attempt in range(8):
                     try:
-                        rows = self.backend.run_transaction(sql, {"frid": frid})
+                        rows = self.backend.run_transaction(
+                            sql, {"frid": frid, "require_operational": require_operational}
+                        )
                         if rows and isinstance(rows[0], dict):
                             return dict(rows[0])
                         raise RuntimeError(
@@ -2762,6 +2791,22 @@ RETURN $tx_out;
                 "quarantine_status": target_status,
                 "reconciled": (prev_ref != actual or prev_status != target_status),
             }
+
+    def reconcile_abandoned_upload_reservations(self) -> None:
+        """Reconciliador interno do worker para leases expirados de uploads."""
+        if self.backend is None:
+            return
+        candidates = self.backend.query(
+            """
+            SELECT `value` AS file_id FROM system_state WHERE state = 'upload_reserved'
+              AND finished_at != NONE AND finished_at <= time::now() GROUP BY file_id;
+            """
+        )
+        for row in candidates:
+            file_id = str(row.get("file_id") or "")
+            if not file_id.startswith("file_object:"):
+                continue
+            self.reconcile_file_object_references(file_id, require_operational=True)
 
     def cleanup_pending_unlinks(
         self,

@@ -457,15 +457,16 @@ async def _run_upload(
                 )
             document_state = str(exc.document_state or "unknown")
             if document_state == "absent":
+                reconciliation_required = exc.reservation_reconciliation_required
                 # Ausência confirmada: não há documento/versão para resume-upload.
                 # A reserva de arquivo preservada exige reconciliação separada.
                 return _upload_error_response(
                     detail=(
                         "Persistência do upload não confirmou documento nem versão "
                         "(ausência confirmada no banco). Não há documento/versão a "
-                        "retomar; a reserva de file_object preservada "
-                        f"('{exc.file_object_id}') precisa ser reconciliada pelo fluxo "
-                        "de reconciliação de referências do Vault."
+                        "retomar. "
+                        + ("Reserva pendente de reconciliação automática pelo Vault."
+                           if reconciliation_required else "Reserva compensada.")
                     ),
                     document_id=exc.document_id,
                     version_id=exc.version_id,
@@ -476,9 +477,9 @@ async def _run_upload(
                         "document_state": "absent",
                         "persisted_confirmed": False,
                         "file_object_id": exc.file_object_id,
-                        "reservation_reconciliation_required": True,
+                        "reservation_reconciliation_required": reconciliation_required,
                         "reservation_reconciliation": {
-                            "required": True,
+                            "required": reconciliation_required,
                             "file_object_id": exc.file_object_id,
                             "operation": "reconcile_file_object_references",
                         },

@@ -1210,12 +1210,39 @@ async def test_cr37_01_vault_post_commit_read_retry_exhaustion_rollback_and_file
         monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
         leak_rows = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": leak_sha})
         assert len(leak_rows) == 1
-        assert int(leak_rows[0]["ref_count"]) == 1  # preservado no caminho indeterminado
+        assert int(leak_rows[0]["ref_count"]) == 0
+        assert exc_abs.value.reservation_reconciliation_required is False
         rec_leak = rt.library.reconcile_file_object_references(str(leak_rows[0]["id"]))
         assert rec_leak["actual_refs"] == 0
         assert rec_leak["quarantine_status"] == "pending_delete"
         assert rt.library.cleanup_pending_unlinks() >= 1
         assert not rt.storage.resolve_safe_path("originals", str(leak_rows[0]["storage_key"])).exists()
+
+        # Resultado desconhecido mantém a reserva até expiração; o worker a reconcilia.
+        with monkeypatch.context() as fault:
+            fault.setattr(backend, "run_transaction", _always_timeout)
+            fault.setattr(rt.library, "_inspect_persisted_upload_state", lambda **_: "unknown")
+            with pytest.raises(UploadPersistenceIndeterminateError) as unknown:
+                rt.library.upload_document(
+                    actor_id=sup.id, library_id=lib.id,
+                    filename="unknown_timeout.txt", content=b"cr37-unknown-timeout",
+                )
+        assert unknown.value.document_state == "unknown"
+        unknown_file_id = unknown.value.file_object_id
+        unknown_file = backend.get_by_id(unknown_file_id, table="file_object")
+        assert unknown_file["ref_count"] == 1
+        assert rt.library.reconcile_file_object_references(unknown_file_id)["status"] == "upload_in_flight"
+        backend.query(
+            "UPDATE system_state SET finished_at = time::now() - 1s "
+            "WHERE state = 'upload_reserved' AND value = $file_id;",
+            {"file_id": unknown_file_id},
+        )
+        rt.library.reconcile_abandoned_upload_reservations()
+        rt.library.reconcile_abandoned_upload_reservations()
+        unknown_after = backend.get_by_id(unknown_file_id, table="file_object")
+        assert unknown_after["ref_count"] == 0
+        assert unknown_after["quarantine_status"] == "pending_delete"
+        assert rt.library.cleanup_pending_unlinks() >= 1
 
         # 5. Rollback real in-tx (UPLOAD_DOCUMENT_DELETED após prevalidate_upload) compensa imediatamente
         dead_doc, _ = rt.library.upload_document(

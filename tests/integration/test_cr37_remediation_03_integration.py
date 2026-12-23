@@ -208,10 +208,8 @@ async def test_cr37_03_vault_lease_expiry_blocks_late_persistence_and_renewal_fe
             )
             with pytest.raises(UploadLeaseLostError):
                 orig_renew(fobj_id, lease_id)
-            rec = rt.library.reconcile_file_object_references(fobj_id)
-            assert rec["status"] == "ok"
-            assert rec["actual_refs"] == 0
-            assert rec["quarantine_status"] == "pending_delete"
+            rt.library.reconcile_abandoned_upload_reservations()
+            assert backend.get_by_id(lease_id, table="system_state") is None
             fobj_after = backend.get_by_id(fobj_id, table="file_object")
             assert fobj_after is not None
             assert int(fobj_after["ref_count"]) == 0
