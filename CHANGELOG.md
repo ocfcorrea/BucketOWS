@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2026-12-23 (`CR37-CRYPTO-COMPATIBILITY-05`)
+
+- Validação compartilhada do `KeyRing` na API e CLI recusa configuração legada incompatível antes de iniciar a autenticação. Instalações com OpenBao estrito devem preservar no KV o identificador ativo anterior e as chaves históricas faltantes, sem habilitar fallback de secrets.
+- Regressões com ciphertext produzido pela `main` comprovam a leitura dos envelopes anteriores, incluindo MFA com chave ativa e histórica, e a ausência de recifragem implícita.
+- Runbook de upgrade inclui a verificação criptográfica prévia. Relatório de estabilização aponta para o fechamento atual e registra o risco residual P3 de marcadores `upload_committed` em caso de falha de liberação, sem alterar o Vault. Evidências em `docs/audits/CR37-CRYPTO-COMPATIBILITY-05.md`.
+
 ## [Unreleased] — 2026-12-23 (`CR37-FINAL-CLOSURE-04`)
 
 - Recuperação pós-restore restrita à admissão autenticada de `recover-restored-upload`; `resume-upload` reutiliza sucessores elegíveis e recusa criação a partir de terminais. A seleção validada na transação usa guarda distribuída por origem/epoch, preservando o histórico.

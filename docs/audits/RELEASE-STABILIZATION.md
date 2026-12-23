@@ -1,8 +1,10 @@
 # RELEASE-STABILIZATION — Estabilização da Release (PR #30 e Dependabot)
 
-> **Veredito vigente (2026-12-23, CR37-FINAL-CLOSURE-04): FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY.** Validações funcionais locais concluídas; integração e release bloqueadas pela CVE-2026-137940 do Pillow. Consulte `docs/audits/CR37-FINAL-CLOSURE-04.md`.
+> **Veredito vigente (CR37-CRYPTO-COMPATIBILITY-05): FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY.** Consulte `docs/audits/CR37-CRYPTO-COMPATIBILITY-05.md` para a conclusão mais recente e o gate de publicação. Desde CR37-FINAL-CLOSURE-04, `resume-upload` recusa criar geração para sucessor terminal; a recuperação exige `recover-restored-upload` autenticado e autorizado.
 
-> **Veredito histórico (2026-12-23, `CR37-REMEDIATION-03`):** `CR37-REMEDIATION-03: BLOCKED` — bloqueio externo de upstream no PyPI (`pillow==13.1.0`/correção de `CVE-2026-137940` indisponível; `latest=13.0.0`) mantém `pip-audit` em exit `1`, sem `--ignore-vuln`. Ver relatório vigente em `docs/audits/CR37-REMEDIATION-03.md`.
+> **Veredito histórico (2026-12-23, CR37-FINAL-CLOSURE-04): FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY.** Validações funcionais locais concluídas; integração e release bloqueadas pela CVE-2026-137940 do Pillow. Consulte `docs/audits/CR37-FINAL-CLOSURE-04.md`.
+
+> **Veredito histórico (2026-12-23, `CR37-REMEDIATION-03`):** `CR37-REMEDIATION-03: BLOCKED` — bloqueio externo de upstream no PyPI (`pillow==13.1.0`/correção de `CVE-2026-137940` indisponível; `latest=13.0.0`) mantém `pip-audit` em exit `1`, sem `--ignore-vuln`. Ver relatório histórico em `docs/audits/CR37-REMEDIATION-03.md`. A conclusão mais recente consta no topo deste documento.
 >
 > **Veredito histórico (2026-12-22, estado original deste relatório):** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.` — **histórico/superado** pelo veredito vigente acima; mantido apenas como registro do estado daquela data.
 >
@@ -104,13 +106,13 @@ As 5 PRs permanecem intactas no repositório remoto:
 - Nenhum arquivo de agente (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.ai-local/`) ou segredo real foi versionado no Git.
 - Nenhuma operação remota (`git push`, PR, merge, comentário remoto, deploy ou alteração em produção/Coolify) foi executada; push, fechamento manual das PRs #32–#35 e eventual abertura/merge de PR ficam integralmente a cargo do proprietário.
 
-**Veredito histórico desta seção (2026-12-22):** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.` — superado pelo veredito vigente `CR37-REMEDIATION-03: BLOCKED` (ver topo e `docs/audits/CR37-REMEDIATION-03.md`).
+**Veredito histórico desta seção (2026-12-22):** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.` — superado pelos fechamentos posteriores; consulte o veredito vigente no topo deste documento.
 
 ---
 
 ## Anexo — Auditoria independente (`RELEASE-STABILIZATION-INDEPENDENT-GATE-01`) — **registro histórico de 2026-12-22**
 
-> **Veredito independente (histórico, 2026-12-22):** `RELEASE-STABILIZATION-INDEPENDENT-GATE: PASS` (válido para o commit `94544e4` à época; superado pelo veredito vigente `CR37-REMEDIATION-03: BLOCKED` registrado no topo e em `docs/audits/CR37-REMEDIATION-03.md`)
+> **Veredito independente (histórico, 2026-12-22):** `RELEASE-STABILIZATION-INDEPENDENT-GATE: PASS` (válido para o commit `94544e4` à época; superado pelos fechamentos posteriores; consulte o veredito vigente no topo deste documento)
 >
 > **Data:** 2026-12-22
 > **Branch local:** `fix/release-stabilization`
@@ -197,7 +199,7 @@ A auditoria confirmou que a maior parte das correções de `a1058f4` está corre
 - **Risco residual P3:** caminhos pré-existentes de contador relativo com `idempotent=True` podem duplicar incremento de métrica/versão em resposta perdida após commit; sem impacto em autorização, outbox ou integridade de dados deste release.
 - **Estado final do Git:** branch `fix/release-stabilization`; base `48ed2e639c64424bdefba9d8b7205fdbbde6b919`; commits `44e3236`, `a1058f4`, `ffd9682`, `94544e46259dbaa1d2fb786771573aaf5b996667` e commit documental final deste anexo; working tree limpo; nenhum arquivo de agente rastreado (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.ai-local/`) nem segredo versionado.
 - **Recomendação histórica (na data da auditoria independente, 2026-12-22):** **PASS**; naquele estado a branch estava apta para publicação controlada pelo proprietário, com revisão das PRs #31–#35 mantida manualmente conforme relatório original. Nenhum `git push`, merge, deploy, acesso ao OWS-SERVER-03, alteração de produção/Coolify ou alteração em PRs remotas foi realizado nesta auditoria.
-- **Estado vigente (2026-12-23, `CR37-REMEDIATION-03`):** **`BLOCKED`** por dependência externa `pillow` (`CVE-2026-137940` sem versão corrigida publicada); a recomendação `PASS` acima é histórica e não deve ser usada como autorização de publicação. Ver `docs/audits/CR37-REMEDIATION-03.md`.
+- **Estado histórico (2026-12-23, `CR37-REMEDIATION-03`):** **`BLOCKED`** por dependência externa `pillow` (`CVE-2026-137940` sem versão corrigida publicada); a recomendação `PASS` acima é histórica e não deve ser usada como autorização de publicação. Ver registro histórico em `docs/audits/CR37-REMEDIATION-03.md` e a conclusão vigente no topo deste documento.
 
 ---
 

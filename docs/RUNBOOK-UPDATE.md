@@ -13,6 +13,9 @@
 2. **Preservação de identidade e segredos:** manter intactos `.env`, arquivos `*_FILE`, variáveis secretas do
    Coolify/Compose e `OPEN_NOTEBOOK_ENCRYPTION_KEY*`; **não** executar modo `new`, **não** regenerar chaves,
    senhas, tokens de bootstrap, `SESSION_SECRET`, `BACKUP_COORD_TOKEN` ou credenciais do SurrealDB.
+   Antes de trocar a imagem ou aplicar migrations, execute também a [verificação de compatibilidade
+   criptográfica](installation/secrets.md#compatibilidade-criptográfica-antes-do-upgrade), incluindo a
+   identidade anterior, chaves históricas e a transferência obrigatória para o KV quando necessário.
 3. **Preservação de volumes e storage:** manter todos os volumes persistentes (banco SurrealDB/RocksDB, vault,
    modelos Ollama/Whisper, backups Restic, logs/config) e o storage host existente
    `/mnt/storage-dockers/SISTEMAS/bucketows` (referência do mantenedor; nunca apagar, mover ou recriar diretórios).

@@ -75,3 +75,33 @@ echo "[OK] $TARGET_ENV criado com modo 0600 (11 segredos independentes sem dupli
   - `docker_secrets` (`<NAME>_FILE`): suporte parcial apenas nos serviços Python (`bucketows-api`, `bucketows-worker`, `bucketows-transcriber`); SurrealDB, Restic, `bucketows-egress` e a interpolação `${VAR:?}` de `deploy/compose.production.yml` ainda exigem variáveis de ambiente.
   - `openbao` (`OPENBAO_ADDR` com **`https://` obrigatório** em produção, `OPENBAO_CA_BUNDLE` e bloqueio `3xx`): **EXPERIMENTAL / PENDENTE DE HOMOLOGAÇÃO (`FINAL-05`)**. Embora [`OpenBaoSecretProvider`](../../open_notebook/security/secrets.py) valide HTTPS e AppRole em código, os serviços `bucketows-api`, `bucketows-worker` e `bucketows-transcriber` participam exclusivamente de redes Docker `internal: true` sem rota direta para OpenBao externo; **não** libere saída geral à internet na API nem ative *Connect to Predefined Network* no Coolify para contornar essa topologia.
 - Em instalações existentes, faça cópia segura de `OPEN_NOTEBOOK_ENCRYPTION_KEY` e `RESTIC_PASSWORD` em cofre separado do volume de backups.
+
+## Compatibilidade criptográfica antes do upgrade
+
+Antes de atualizar uma instalação legada, confirme o identificador ativo efetivamente usado pela imagem de origem. A implementação anterior à PR #37 consultava `OPEN_NOTEBOOK_ENCRYPTION_KEY_ID` diretamente do ambiente (padrão `k1`), mesmo com OpenBao. Para as chaves anteriores, o valor fornecido pelo provedor prevalecia e, se ausente, o runtime consultava `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS` no ambiente.
+
+- Preserve a chave mestra exata, o identificador ativo anterior e todos os pares de identificador/segredo histórico efetivamente usados. Guarde-os de forma protegida e não registre valores em logs.
+- Em OpenBao com `OPENBAO_ALLOW_ENV_FALLBACK=false`, transfira previamente para o KV os identificadores legados personalizados e as chaves anteriores presentes somente no ambiente. Use o canal de administração autorizado do cofre, preservando todos os demais campos do KV e os bytes exatos dos segredos. Não habilite o fallback para contornar a validação.
+- O runtime e a CLI recusam a inicialização da autenticação diante de um ID de ambiente incompatível com o ID efetivo do provedor. Em OpenBao estrito, as chaves anteriores legadas devem estar presentes no KV com os mesmos valores. Alinhe a configuração com o anel efetivamente utilizado pela origem antes de continuar. Arquivos `*_FILE` conservam a precedência do provedor, desde que o ID ativo não conflite com o ID legado explícito.
+- Se o ID estava ausente ou vazio na imagem anterior, a identidade efetiva era `k1`. Preserve esse ID durante a atualização. Uma configuração de KV ou arquivo com ID diferente exige avaliação explícita das chaves da origem antes de qualquer troca de imagem.
+
+**Verificação obrigatória pré-upgrade:** execute na imagem candidata com a configuração de segredos que será utilizada, em ambiente isolado com acesso autorizado ao provedor. Substitua `k1` pelo ID efetivo da imagem de origem (identificador público, não chave mestra). O comando só imprime a confirmação, não os segredos. Qualquer erro impede o upgrade até a configuração ser corrigida.
+
+```bash
+python - k1 <<'PY'
+import sys
+from open_notebook.security.crypto import KeyRing
+from open_notebook.security.secrets import get_secret_provider, SecretConfigurationError
+
+provider = get_secret_provider()
+secret = provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY")
+if not secret:
+    raise SecretConfigurationError("Chave mestra ativa ausente.")
+ring = KeyRing.from_secret_provider(active_secret=secret, provider=provider)
+if ring.active_key_id != sys.argv[1]:
+    raise SecretConfigurationError("Identidade criptográfica divergente da origem.")
+print("Configuração criptográfica compatível.")
+PY
+```
+
+Com os mesmos valores e permissões, confirme em homologação isolada o acesso a dados históricos e o login de uma conta MFA já existente, inclusive pela CLI de manutenção. A verificação não efetua rotação, recifragem, redefinição de MFA ou alteração do KV. Preserve a configuração anterior até a prova de compatibilidade.
