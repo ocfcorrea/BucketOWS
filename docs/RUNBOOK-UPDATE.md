@@ -206,8 +206,8 @@
       (`occurred_at`/`correlation_id`); claims já invalidados permanecem sem autoridade. Jobs de upload da
       versão atual em `error` com tentativas esgotadas não são elegíveis para `reconcile-restored` e exigem o
       comando autorizado e autenticado `python -m open_notebook.cli.maintenance recover-restored-upload
-      --document-id <doc> --library-id <lib> --expected-epoch <epoch> --expected-operation-revision <revisão>
-      --username <operador> --password-stdin --reason <motivo>` (ou `--session-token` / `--api-token`,
+      --document-id <doc> --library-id <lib> --version-id <versão-aprovada> --expected-epoch <epoch> --expected-operation-revision <revisão>
+      --username <operador> --reason <motivo>` (use o prompt protegido de senha; `--password-stdin` requer uma fonte de entrada protegida e stdin por si só não desativa eco; quando houver MFA, informe `--totp-code`; alternativamente, omita as opções de senha, usuário e MFA e injete somente `BUCKETOWS_OPERATOR_SESSION_TOKEN` ou `BUCKETOWS_OPERATOR_API_TOKEN` por canal protegido, sem registrar tokens ou senhas em argumentos ou histórico,
       validando conta ativa via RBAC sem aceitar `--actor-id` autodeclarado), que preserva o job histórico
       imutável. **Atualize `operation_revision` antes de cada recuperação:** tanto `reconcile-restored` quanto
       cada `recover-restored-upload` confirmado incrementam `operation_revision`; obtenha a revisão vigente com

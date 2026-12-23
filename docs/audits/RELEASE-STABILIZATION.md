@@ -1,6 +1,8 @@
 # RELEASE-STABILIZATION — Estabilização da Release (PR #30 e Dependabot)
 
-> **Veredito vigente (2026-12-23, `CR37-REMEDIATION-03`):** `CR37-REMEDIATION-03: BLOCKED` — bloqueio externo de upstream no PyPI (`pillow==13.1.0`/correção de `CVE-2026-137940` indisponível; `latest=13.0.0`) mantém `pip-audit` em exit `1`, sem `--ignore-vuln`. Ver relatório vigente em `docs/audits/CR37-REMEDIATION-03.md`.
+> **Veredito vigente (2026-12-23, CR37-FINAL-CLOSURE-04): FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY.** Validações funcionais locais concluídas; integração e release bloqueadas pela CVE-2026-137940 do Pillow. Consulte `docs/audits/CR37-FINAL-CLOSURE-04.md`.
+
+> **Veredito histórico (2026-12-23, `CR37-REMEDIATION-03`):** `CR37-REMEDIATION-03: BLOCKED` — bloqueio externo de upstream no PyPI (`pillow==13.1.0`/correção de `CVE-2026-137940` indisponível; `latest=13.0.0`) mantém `pip-audit` em exit `1`, sem `--ignore-vuln`. Ver relatório vigente em `docs/audits/CR37-REMEDIATION-03.md`.
 >
 > **Veredito histórico (2026-12-22, estado original deste relatório):** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.` — **histórico/superado** pelo veredito vigente acima; mantido apenas como registro do estado daquela data.
 >
@@ -201,7 +203,7 @@ A auditoria confirmou que a maior parte das correções de `a1058f4` está corre
 
 ## Anexo CR37 — Remediação PR #37 e Auditoria de Dependências (`RELEASE-STABILIZATION-CR37-01`)
 
-> **Veredito vigente (CR37-REMEDIATION-03, 2026-12-23):** `CR37-REMEDIATION-03: BLOCKED` (bloqueio externo de upstream no PyPI para `pillow>=13.1.0` / `CVE-2026-137940`; `pillow==13.1.0` ausente, `latest=13.0.0`; auditoria de dependências mantida estrita em exit `1` sem `--ignore-vuln`; demais correções/testes/validadores registrados em `docs/audits/CR37-REMEDIATION-03.md`).
+> **Veredito histórico (CR37-REMEDIATION-03, 2026-12-23):** `CR37-REMEDIATION-03: BLOCKED` (bloqueio externo de upstream no PyPI para `pillow>=13.1.0` / `CVE-2026-137940`; `pillow==13.1.0` ausente, `latest=13.0.0`; auditoria de dependências mantida estrita em exit `1` sem `--ignore-vuln`; demais correções/testes/validadores registrados em `docs/audits/CR37-REMEDIATION-03.md`).
 >
 > **Veredito histórico (CR37-01, 2026-12-22, estado de `1e50887`):** `CR37-REMEDIATION: BLOCKED` (mesmo bloqueio externo de `pillow`; código, testes, lint, tipagem e suítes SurrealDB Memory/RocksDB daquele commit). Registro preservado abaixo como histórico.
 >

@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2026-12-23 (`CR37-FINAL-CLOSURE-04`)
+
+- Recuperação pós-restore restrita à admissão autenticada de `recover-restored-upload`; `resume-upload` reutiliza sucessores elegíveis e recusa criação a partir de terminais. A seleção validada na transação usa guarda distribuída por origem/epoch, preservando o histórico.
+- Runtime e CLI de manutenção resolvem o identificador e as chaves anteriores pelo mesmo provedor de segredos e `KeyRing`.
+- O Vault compensa reservas de uploads com ausência confirmada sob guarda por SHA-256; leases indeterminados permanecem protegidos e o worker reconcilia reservas expiradas pelo mecanismo de referências existente.
+- A rejeição de JWT invalida apenas o próprio token, preservando substituições concorrentes e a propagação da falha de autenticação.
+- Runbooks explicitam a versão aprovada e o fornecimento seguro de credenciais. Evidências e veredito em `docs/audits/CR37-FINAL-CLOSURE-04.md`.
+
 ## [Unreleased] — 2026-12-23 (`CR37-REMEDIATION-03` — apontamentos da review 6472563457 do PR #37)
 
 ### Fixed & Verified
