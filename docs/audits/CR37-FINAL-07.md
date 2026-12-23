@@ -2,6 +2,8 @@
 
 > **Veredito:** **NÃO APTO PARA MERGE (`BLOCKED_EXTERNAL_DEPENDENCY`)** — a observação arquitetural de procedência das chaves foi corrigida e validada, mas a auditoria obrigatória `pip-audit` permanece reprovada por `pillow 13.0.0 / CVE-2026-137940` sem versão corrigida publicada oficialmente.
 >
+> **Nota histórica (CR37-FINAL-08):** relatório do ciclo encerrado em `ed24535`; a cobertura de provedor legado independente sem `get_secret_with_source` foi adicionada no ciclo CR37-FINAL-08 e a orientação de push foi alinhada em `docs/audits/CR37-FINAL-08.md` e `docs/audits/RELEASE-STABILIZATION.md` (B.2).
+>
 > **Data:** 2026-12-23
 > **Branch local:** `fix/release-stabilization` (PR #37)
 > **Commit remoto de referência:** `dbe1539ceeded7f2dbe4a0c3121e82eb81dc1145`
@@ -46,7 +48,7 @@
 - `open_notebook/security/secrets.py`: adicionado `SecretProvider.get_secret_with_source(name, default)` com retorno `(valor, procedência_categórica)`; `DockerSecretsProvider` distingue `arquivo`, `ambiente`, `ausente` e `padrao`; `OpenBaoSecretProvider` distingue `openbao_kv`, `openbao_fallback_arquivo`, `openbao_fallback_ambiente`, `ausente` e `padrao`, mantendo `get_secret()` compatível e o comportamento fail-closed existente.
 - `scripts/verify_crypto_upgrade.py`: `resolve_origin()` usa a procedência do provedor atual; para imagens antigas sem `get_secret_with_source` faz classificação segura por cache KV/arquivo/ambiente sem imprimir valores; `ausente`/`ambiente legado` são reportados corretamente. A saída imprime somente categoria, nunca chave, senha, token ou ciphertext.
 - `docs/installation/secrets.md`: documentados os rótulos e a ação operacional correspondente (transferir fallback ao KV, não copiar valor obsoleto quando `openbao_kv`, transferir `ambiente legado`, etc.), mantendo a exigência de prova, leitura histórica e MFA antes da promoção.
-- `tests/security/test_cr37_key_provenance.py`: 9 regressões cobrindo provedor de ambiente/arquivo, OpenBao KV × fallback ambiente/arquivo × ausência/padrão, `resolve_origin` em imagem atual e legada sem `get_secret_with_source`, e saída sem vazamento de segredos.
+- `tests/security/test_cr37_key_provenance.py`: regressões cobrindo provedor de ambiente/arquivo, OpenBao KV × fallback ambiente/arquivo × ausência/padrão, `resolve_origin` em imagem atual e legada com `KeyRing` sem `from_secret_provider`, e saída sem vazamento de segredos; a cobertura complementar de provedor legado independente sem `get_secret_with_source` foi adicionada em CR37-FINAL-08 (`test_resolve_origin_legacy_provider_without_source_api_classifies_sources`).
 - `tests/security/test_cr37_preupgrade_recovery.py`: expectativa atualizada de `provedor` para `openbao_kv` no caso KV legado.
 
 ## 4. Validações locais (árvore funcional `182fa2d`)

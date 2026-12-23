@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2026-12-23 (`CR37-FINAL-08`)
+
+- **CLI `recover-restored-upload` sem tokens em argumentos:** removidas as opções `--api-token`/`--session-token`; tentativas antigas são recusadas com exit `2` sem autenticação e sem refletir o segredo. Tokens são recebidos por `--api-token-stdin`/`--session-token-stdin` (stdin; prompt sem eco em terminal interativo) ou variáveis `BUCKETOWS_OPERATOR_*` em canal protegido, preservando precedência inequívoca, recusa de ambiguidades, RBAC/escopos, anti-impersonação, revogação da sessão temporária e fail-closed. Runbooks e mensagem da fila atualizados; regressões de CLI/segurança e cobertura de provedor legado sem `get_secret_with_source` adicionadas.
+- **Documentação de publicação alinhada:** `docs/audits/RELEASE-STABILIZATION.md` (B.2) distingue push manual do proprietário para validação da branch (permitido), push automatizado por agentes (proibido) e merge/publicação em produção com gate vermelho (bloqueados), preservando relatórios históricos.
+- **Bloqueio externo Pillow mantido:** `pillow 13.0.0 / CVE-2026-137940` permanece sem versão corrigida publicada no PyPI (`latest=13.0.0`, `13.1.0` ausente); lockfile e gate inalterados; `pip-audit` continua exit `1`. Evidências e veredito **NÃO APTO PARA MERGE** em `docs/audits/CR37-FINAL-08.md`.
+
 ## [Unreleased] — 2026-12-23 (`CR37-FINAL-07`)
 
 - **Procedência criptográfica na prova pré-upgrade:** `SecretProvider.get_secret_with_source()` distingue `openbao_kv`, `openbao_fallback_arquivo`, `openbao_fallback_ambiente`, `arquivo`, `ambiente`, `padrao`, `ausente` e `provedor` sem expor segredos; `scripts/verify_crypto_upgrade.py` classifica também imagens antigas sem o novo método e orienta corretamente a transferência ao KV estrito. Regressões em `tests/security/test_cr37_key_provenance.py` e documentação em `docs/installation/secrets.md`.
