@@ -485,8 +485,12 @@ async def _run_upload(
                         },
                     },
                 )
-            return _upload_error_response(
-                detail=str(exc),
+            response = _upload_error_response(
+                detail=(
+                    str(exc) + " Confirme a existência da versão antes de executar a retomada. "
+                    "Não reenvie o arquivo enquanto o resultado estiver indeterminado."
+                    if document_state == "unknown" else str(exc)
+                ),
                 document_id=exc.document_id,
                 version_id=exc.version_id,
                 idempotency_key=idem or f"upload:{exc.document_id}:{exc.version_id or 'pending'}",
@@ -498,6 +502,9 @@ async def _run_upload(
                     "recovery_command": exc.recovery_command,
                 },
             )
+            # A recuperação é da operação identificada, não um retry do POST de upload.
+            del response.headers["Retry-After"]
+            return response
         raise
     finally:
         semaphore.release()

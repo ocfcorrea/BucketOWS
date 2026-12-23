@@ -67,11 +67,7 @@ class UploadLeaseLostError(VaultIntegrityError):
 
 
 class UploadPersistenceIndeterminateError(RuntimeError):
-    """Persistência do upload confirmada ou em estado indeterminado após reserva do arquivo.
-
-    A reserva em ``file_object`` foi preservada (não compensada) para evitar
-    perda de referência física; requer verificação/reconciliação posterior.
-    """
+    """Resultado observado da persistência e reconciliação da reserva do upload."""
 
     def __init__(
         self,
@@ -2228,44 +2224,46 @@ RETURN $tx_out;
                     is_version_append=is_version_append,
                 )
 
-            # 2. Transação revertida explicitamente pelo banco por invariante de domínio, com ausência confirmada.
-            if isinstance(exc, VaultIntegrityError) and getattr(exc, "tx_rolled_back", False):
-                if observed == "absent":
-                    _compensate_reservation()
-                    raise
-                if observed == "present":
-                    self._release_upload_lease(file_obj.id, lease_id)
-                raise UploadPersistenceIndeterminateError(
-                    "Falha de invariante sem ausência confirmada no banco; "
-                    "reserva do arquivo preservada sem decrementar ref_count.",
-                    document_id=str(doc_id_for_state or ""),
-                    version_id=ver_id_for_state,
-                    file_object_id=file_obj.id,
-                    document_state=observed,
-                    persisted_confirmed=(observed == "present"),
-                    recovery_command=_recovery_cmd(),
-                ) from exc
-
-            # 4. Transação com resultado indeterminado (perda de resposta, timeout ou esgotamento de retries).
-            # Libera o lease apenas se o banco respondeu confirmando estado após o término desta chamada;
-            # em "unknown" mantém TTL de proteção caso uma escrita lenta ainda esteja concluindo.
+            # A primeira leitura de ausência é provisória: uma tentativa anterior
+            # pode confirmar antes da compensação. Só o consumo confirmado do
+            # lease, seguido de nova leitura de ausência, autoriza esse resultado.
             compensated = False
+            if observed == "absent" and doc_id_for_state and ver_id_for_state:
+                compensated = _compensate_reservation()
+                after = self._inspect_persisted_upload_state(
+                    document_id=str(doc_id_for_state),
+                    version_id=str(ver_id_for_state),
+                    is_version_append=is_version_append,
+                )
+                if after == "present":
+                    observed = "present"
+                elif not compensated or after != "absent":
+                    observed = "unknown"
+
+            # Preserva as exceções de domínio quando a reversão e ausência foram confirmadas.
+            if (
+                observed == "absent"
+                and isinstance(exc, VaultIntegrityError)
+                and getattr(exc, "tx_rolled_back", False)
+            ):
+                raise
             if observed == "present":
                 self._release_upload_lease(file_obj.id, lease_id)
+                detail = "Persistência do upload confirmada; retome o processamento sem reenviar o arquivo."
             elif observed == "absent":
-                # A compensação verifica a ausência da versão e consome o lease
-                # na mesma transação. Uma falha preserva o marcador para reconciliação.
-                compensated = _compensate_reservation()
+                detail = "Ausência da versão confirmada após compensação da reserva."
+            else:
+                # Mantém a proteção restante para reconciliação.
+                detail = "Resultado da persistência ainda indeterminado."
             raise UploadPersistenceIndeterminateError(
-                "Persistência do upload retornou resultado indeterminado; reserva de arquivo "
-                "preservada para evitar perda de referência física.",
+                detail,
                 document_id=str(doc_id_for_state or ""),
                 version_id=ver_id_for_state,
                 file_object_id=file_obj.id,
                 document_state=observed,
                 persisted_confirmed=(observed == "present"),
                 recovery_command=_recovery_cmd() if observed != "absent" else None,
-                reservation_reconciliation_required=not compensated,
+                reservation_reconciliation_required=not compensated and observed != "present",
             ) from exc
 
         self.audit.record(

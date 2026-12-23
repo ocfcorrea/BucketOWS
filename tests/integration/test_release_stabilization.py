@@ -36,7 +36,11 @@ from open_notebook.database.maintenance import (
     read_system_state,
     reconcile_restored_intents,
 )
-from open_notebook.database.state_store import SurrealBackend, to_record_id
+from open_notebook.database.state_store import (
+    SurrealBackend,
+    SurrealTransactionError,
+    to_record_id,
+)
 from open_notebook.processing.queue import (
     JobAdmissionBlockedError,
     JobAdmissionIndeterminateError,
@@ -1192,9 +1196,11 @@ async def test_cr37_01_vault_post_commit_read_retry_exhaustion_rollback_and_file
         # 4. Esgotamento sem commit efetivo: não decrementa às cegas na falha, e reconciliador limpa vazamento depois
         leak_content = b"cr37-exhausted-uncommitted-leak"
         leak_sha = hashlib.sha256(leak_content).hexdigest()
+        refused_attempt: dict[str, Any] = {}
 
         def _always_timeout(sql: str, params: Any = None) -> Any:
             if "UPLOAD_RECORD_INCOMPLETE" in sql:
+                refused_attempt.update(sql=sql, params=params)
                 raise TimeoutError("timeout antes de confirmar transação")
             return orig_run_tx(sql, params)
 
@@ -1212,6 +1218,11 @@ async def test_cr37_01_vault_post_commit_read_retry_exhaustion_rollback_and_file
         assert len(leak_rows) == 1
         assert int(leak_rows[0]["ref_count"]) == 0
         assert exc_abs.value.reservation_reconciliation_required is False
+        # Depois da compensação confirmada, a mesma tentativa não tem mais lease.
+        with pytest.raises(SurrealTransactionError) as rejected:
+            orig_run_tx(refused_attempt["sql"], refused_attempt["params"])
+        assert rejected.value.has_marker("UPLOAD_LEASE_LOST")
+        assert backend.get_by_id(exc_abs.value.version_id or "", table="document_version") is None
         rec_leak = rt.library.reconcile_file_object_references(str(leak_rows[0]["id"]))
         assert rec_leak["actual_refs"] == 0
         assert rec_leak["quarantine_status"] == "pending_delete"
@@ -1356,6 +1367,117 @@ async def test_cr37_01_vault_post_commit_read_retry_exhaustion_rollback_and_file
         _ = time_mod
         backend.reset_connection()
     finally:
+        await _drop_database(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("append", [False, True])
+@pytest.mark.parametrize("outcome", ["late_commit", "rollback_unavailable", "rollback_response_lost"])
+async def test_cr37_06_upload_outcome_after_absence_observation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, append: bool, outcome: str
+) -> None:
+    from fastapi.testclient import TestClient
+
+    from api.bucketows_app import create_bucketows_app
+
+    db = f"bucketows_cr3706_{uuid.uuid4().hex[:8]}"
+    late_commit = outcome == "late_commit"
+    delayed_backend = _backend(db)
+    try:
+        await _run_migrations(db, monkeypatch)
+        rt = _runtime(tmp_path, db, tag="late_commit")
+        backend = rt.backend
+        assert backend is not None
+        sup, lib = _setup_superadmin_and_lib(rt, db[-6:])
+        base_doc = _upload_doc(rt, sup_id=sup.id, lib_id=lib.id, name="base.txt")[0] if append else None
+        content = b"CR37-06: persistencia de resposta atrasada"
+        sha = hashlib.sha256(content).hexdigest()
+        original_transaction = backend.run_transaction
+        original_inspect = rt.library._inspect_persisted_upload_state
+        pending: dict[str, Any] = {}
+        observed: list[str] = []
+        rollback_calls = 0
+
+        def lose_response(sql: str, params: Any = None) -> Any:
+            nonlocal rollback_calls
+            if "UPLOAD_RECORD_INCOMPLETE" in sql and "UPLOAD_VERSION_INCONSISTENT" in sql:
+                pending.update(sql=sql, params=params)
+                raise TimeoutError("resposta de persistencia indeterminada")
+            if "ROLLBACK_REFUSED_VERSION_EXISTS" in sql:
+                rollback_calls += 1
+                if outcome == "rollback_response_lost":
+                    original_transaction(sql, params)
+                    raise ConnectionError("comunicacao perdida depois da compensacao")
+                if outcome == "rollback_unavailable":
+                    raise ConnectionError("comunicacao perdida durante compensacao")
+            return original_transaction(sql, params)
+
+        def inspect_with_delayed_commit(**kwargs: Any) -> str:
+            state = original_inspect(**kwargs)
+            observed.append(state)
+            if len(observed) == 1:
+                assert state == "absent"
+                assert pending
+                if late_commit:
+                    # Mesmo SQL, parâmetros e lease da tentativa original, em conexão independente.
+                    delayed_backend.run_transaction(pending["sql"], pending["params"])
+            return state
+
+        with monkeypatch.context() as fault:
+            fault.setattr(backend, "run_transaction", lose_response)
+            fault.setattr(rt.library, "_inspect_persisted_upload_state", inspect_with_delayed_commit)
+            if append:
+                assert base_doc is not None
+                with pytest.raises(UploadPersistenceIndeterminateError) as caught:
+                    rt.library.upload_document(
+                        actor_id=sup.id, library_id=lib.id, filename="atrasado.txt",
+                        content=content, existing_document_id=base_doc.id,
+                    )
+                result = vars(caught.value)
+            else:
+                with TestClient(create_bucketows_app(runtime=rt)) as client:
+                    login = client.post("/api/v1/auth/login", json={"username": sup.username,
+                                         "password": "FraseEstabilizacao2026!"})
+                    assert login.status_code == 200, login.text
+                    response = client.post(
+                        "/api/v1/documents/upload", data={"library_id": lib.id},
+                        files={"file": ("atrasado.txt", content, "text/plain")},
+                        headers={"X-CSRF-Token": login.json()["csrf_token"]},
+                    )
+                    assert response.status_code == 503, response.text
+                    assert "Retry-After" not in response.headers
+                    result = response.json()
+                    assert result["recovery_required"] is True
+                    assert result["recovery_command"] == result["operation"]["recovery_command"]
+                    if not late_commit:
+                        assert "Não reenvie" in result["detail"]
+
+        assert observed[0] == "absent" and rollback_calls >= 1
+        assert result["document_state"] == ("present" if late_commit else "unknown")
+        assert result["persisted_confirmed"] is late_commit
+        assert "resume-upload" in result["recovery_command"]
+        assert result["version_id"] in result["recovery_command"]
+        files = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha})
+        assert len(files) == 1
+        assert files[0]["ref_count"] == (0 if outcome == "rollback_response_lost" else 1)
+        assert files[0]["quarantine_status"] == ("pending_delete" if outcome == "rollback_response_lost" else "approved")
+        assert rt.storage.resolve_safe_path("originals", files[0]["storage_key"]).read_bytes() == content
+        version = backend.get_by_id(result["version_id"], table="document_version")
+        if late_commit:
+            assert version and str(version["file_object_id"]) == str(files[0]["id"])
+            resumed = rt.queue.resume_upload_document(document_id=result["document_id"], version_id=result["version_id"])
+            assert resumed["job_status"] == "pending"
+        else:
+            assert version is None
+            leases = backend.query("SELECT id FROM system_state WHERE state = 'upload_reserved' AND value = $fid;",
+                                   {"fid": str(files[0]["id"])})
+            assert len(leases) == (0 if outcome == "rollback_response_lost" else 1)
+            if outcome == "rollback_response_lost":
+                with pytest.raises(SurrealTransactionError) as rejected:
+                    original_transaction(pending["sql"], pending["params"])
+                assert rejected.value.has_marker("UPLOAD_LEASE_LOST")
+    finally:
+        delayed_backend.reset_connection()
         await _drop_database(db, monkeypatch)
 
 

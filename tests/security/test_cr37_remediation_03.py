@@ -381,6 +381,9 @@ def test_cr37_03_http_upload_present_unknown_keep_recovery_command(
     assert "resume-upload" in body["recovery_command"]
     assert "resume-upload" in body["operation"]["recovery_command"]
     assert "reservation_reconciliation_required" not in body
+    assert "Retry-After" not in resp.headers
+    if state == "unknown":
+        assert "Não reenvie" in body["detail"]
 
 
 def test_cr37_03_cli_build_operator_auth_uses_provider_files_and_previous_key_mfa(
