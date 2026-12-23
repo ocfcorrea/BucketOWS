@@ -195,10 +195,12 @@
       ativo/epoch ou revisão divergentes e preserva fencing, epoch, revisão e a identidade dos eventos
       (`occurred_at`/`correlation_id`); claims já invalidados permanecem sem autoridade. Jobs de upload da
       versão atual em `error` com tentativas esgotadas não são elegíveis para `reconcile-restored` e exigem o
-      comando autorizado `python -m open_notebook.cli.maintenance recover-restored-upload --document-id <doc>
-      --library-id <lib> --expected-epoch <epoch> --expected-operation-revision <revisão> --actor-id <ator>
-      --reason <motivo>`, que preserva o job histórico imutável. Nunca publicar eventos antigos
-      indiscriminadamente; nunca reutilizar uma revisão anterior à Fase B/upgrade.
+      comando autorizado e autenticado `python -m open_notebook.cli.maintenance recover-restored-upload
+      --document-id <doc> --library-id <lib> --expected-epoch <epoch> --expected-operation-revision <revisão>
+      --username <operador> --password-stdin --reason <motivo>` (ou `--session-token` / `--api-token`,
+      validando conta ativa via RBAC sem aceitar `--actor-id` autodeclarado), que preserva o job histórico
+      imutável. Nunca publicar eventos antigos indiscriminadamente; nunca reutilizar uma revisão anterior à
+      Fase B/upgrade.
     - **Fase D — validação final antes da liberação:** aguardar a publicação normal das intenções
       reconciliadas e confirmar `outbox.pending_count == 0` em `/api/v1/admin/audit/outbox`; executar uma
       **nova** verificação `POST /api/v1/admin/audit/chain-verify` (execução atual, distinta da evidência

@@ -12,10 +12,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import getpass
 import json
+import os
 import sys
-from typing import Optional, Sequence
+from typing import Optional, Sequence, Set, Tuple
 
+from open_notebook.auth.rbac import PolicyDecisionPoint
+from open_notebook.auth.service import AuthenticationFailure, AuthService
 from open_notebook.database.async_migrate import AsyncMigration, AsyncMigrationManager
 from open_notebook.database.maintenance import (
     DowngradeBlockedError,
@@ -28,6 +32,8 @@ from open_notebook.database.maintenance import (
 )
 from open_notebook.database.state_store import build_backend_from_env
 from open_notebook.processing.queue import ProcessingQueue
+from open_notebook.security.audit import AuditLogger
+from open_notebook.security.crypto import KeyRing, SecretCipher
 
 
 def _backend():
@@ -35,6 +41,102 @@ def _backend():
     if backend is None:
         raise RuntimeError("SURREAL_URL obrigatório para operações de manutenção.")
     return backend
+
+
+def _build_operator_auth(backend) -> AuthService:
+    enc_key = os.environ.get("OPEN_NOTEBOOK_ENCRYPTION_KEY") or ""
+    session_secret = os.environ.get("SESSION_SECRET") or ""
+    if not enc_key or not session_secret:
+        raise RuntimeError(
+            "OPEN_NOTEBOOK_ENCRYPTION_KEY e SESSION_SECRET obrigatórios para autenticar o operador."
+        )
+    pdp = PolicyDecisionPoint(backend=backend)
+    audit = AuditLogger(backend=backend)
+    cipher = SecretCipher(KeyRing.from_master_secret(enc_key))
+    return AuthService(
+        pdp=pdp,
+        audit=audit,
+        cipher=cipher,
+        session_pepper=session_secret,
+        backend=backend,
+    )
+
+
+def _authenticate_cli_operator(
+    backend, args: argparse.Namespace
+) -> Tuple[AuthService, str, Optional[Set[str]], Optional[Tuple[str, str]]]:
+    """Autentica criptograficamente o operador do recover-restored-upload.
+
+    Recusa qualquer tentativa de autodeclaração por ``--actor-id`` sem credencial ou
+    em desacordo com o token/sessão/usuário autenticado.
+    """
+    auth = _build_operator_auth(backend)
+    claimed_actor = str(getattr(args, "actor_id", None) or "").strip()
+    api_token = str(
+        getattr(args, "api_token", None)
+        or os.environ.get("BUCKETOWS_OPERATOR_API_TOKEN")
+        or ""
+    ).strip()
+    session_token = str(
+        getattr(args, "session_token", None)
+        or os.environ.get("BUCKETOWS_OPERATOR_SESSION_TOKEN")
+        or ""
+    ).strip()
+    username = str(getattr(args, "username", None) or "").strip()
+    totp_code = str(getattr(args, "totp_code", None) or "").strip() or None
+
+    if api_token:
+        svc, tok = auth.authenticate_api_token(api_token)
+        if claimed_actor and claimed_actor != svc.id:
+            raise PermissionError(
+                "Impersonação recusada: --actor-id diverge da conta de serviço autenticada."
+            )
+        return auth, svc.id, set(svc.scopes) & set(tok.scopes), None
+
+    if session_token:
+        user, _sess = auth.authenticate_session(session_token)
+        if claimed_actor and claimed_actor != user.id:
+            raise PermissionError(
+                "Impersonação recusada: --actor-id diverge do usuário autenticado na sessão."
+            )
+        return auth, user.id, None, None
+
+    password = ""
+    if getattr(args, "password_stdin", False):
+        password = sys.stdin.readline().rstrip("\r\n")
+    elif os.environ.get("BUCKETOWS_OPERATOR_PASSWORD"):
+        password = str(os.environ.get("BUCKETOWS_OPERATOR_PASSWORD") or "")
+    elif sys.stdin.isatty():
+        password = getpass.getpass("Senha do operador autorizado: ")
+
+    if not password:
+        raise PermissionError(
+            "Autenticação obrigatória do operador via --session-token, --api-token "
+            "ou senha (--username + --password-stdin / BUCKETOWS_OPERATOR_PASSWORD)."
+        )
+
+    if not username:
+        if claimed_actor:
+            user_row = backend.get_by_id(claimed_actor, table="user")
+            username = str((user_row or {}).get("username") or "").strip()
+        if not username:
+            raise PermissionError(
+                "--username (ou --actor-id de usuário ativo existente) obrigatório para autenticar por senha."
+            )
+
+    user, _raw, temp_session = auth.login_local(
+        username=username,
+        password=password,
+        source_ip="127.0.0.1",
+        user_agent="bucketows-maintenance-cli",
+        totp_code=totp_code,
+    )
+    if claimed_actor and claimed_actor != user.id:
+        auth.revoke_session_by_id(user.id, temp_session.id, actor_id=user.id)
+        raise PermissionError(
+            "Impersonação recusada: --actor-id diverge da credencial autenticada."
+        )
+    return auth, user.id, None, (user.id, temp_session.id)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -149,8 +251,33 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     p_recover_upload.add_argument(
         "--actor-id",
-        required=True,
-        help="Identificador do ator autorizado (validado via PDP RBAC).",
+        default=None,
+        help="Opcional; quando informado deve coincidir exatamente com a identidade autenticada.",
+    )
+    p_recover_upload.add_argument(
+        "--username",
+        default=None,
+        help="Nome de usuário do operador para autenticação por senha.",
+    )
+    p_recover_upload.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Lê a senha do operador via stdin sem eco.",
+    )
+    p_recover_upload.add_argument(
+        "--totp-code",
+        default=None,
+        help="Código MFA TOTP quando habilitado na conta do operador.",
+    )
+    p_recover_upload.add_argument(
+        "--session-token",
+        default=None,
+        help="Token de sessão ativo do operador autenticado (ou env BUCKETOWS_OPERATOR_SESSION_TOKEN).",
+    )
+    p_recover_upload.add_argument(
+        "--api-token",
+        default=None,
+        help="Token de API btk_... com escopo documents.reprocess na biblioteca (ou env BUCKETOWS_OPERATOR_API_TOKEN).",
     )
     p_recover_upload.add_argument(
         "--reason",
@@ -230,18 +357,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
             return 0
         if args.command == "recover-restored-upload":
-            result = ProcessingQueue(backend=backend).recover_restored_exhausted_upload(
-                document_id=args.document_id,
-                library_id=args.library_id,
-                version_id=args.version_id,
-                expected_restore_epoch=args.expected_epoch,
-                expected_operation_revision=args.expected_operation_revision,
-                actor_id=args.actor_id,
-                reason=args.reason,
+            auth, verified_actor_id, token_scopes, temp_sess = _authenticate_cli_operator(
+                backend, args
             )
+            try:
+                result = ProcessingQueue(backend=backend).recover_restored_exhausted_upload(
+                    document_id=args.document_id,
+                    library_id=args.library_id,
+                    version_id=args.version_id,
+                    expected_restore_epoch=args.expected_epoch,
+                    expected_operation_revision=args.expected_operation_revision,
+                    actor_id=verified_actor_id,
+                    reason=args.reason,
+                    pdp=auth.pdp,
+                    token_scopes=token_scopes,
+                )
+            finally:
+                if temp_sess is not None:
+                    auth.revoke_session_by_id(
+                        temp_sess[0], temp_sess[1], actor_id=temp_sess[0]
+                    )
             print(json.dumps(result, indent=2, default=str, ensure_ascii=False))
             return 0
-    except (MaintenanceError, DowngradeBlockedError, PermissionError, RuntimeError, ValueError) as exc:
+    except (
+        MaintenanceError,
+        DowngradeBlockedError,
+        AuthenticationFailure,
+        PermissionError,
+        RuntimeError,
+        ValueError,
+    ) as exc:
         print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 2
     finally:

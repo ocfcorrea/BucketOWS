@@ -1252,21 +1252,21 @@ async def test_cr37_01_vault_post_commit_read_retry_exhaustion_rollback_and_file
         assert len(rb_rows) == 1
         assert int(rb_rows[0]["ref_count"]) == 0
         assert rb_rows[0]["quarantine_status"] == "pending_delete"
+        assert rt.library.cleanup_pending_unlinks() == 1
 
         # 6. Caminho adjacente CREATE file_object com perda de resposta pós-commit preserva arquivo físico
         adj_content = b"cr37-adjacent-create-lost-response"
         adj_sha = hashlib.sha256(adj_content).hexdigest()
-        orig_query = backend.query
         lost_create = {"fired": False}
 
-        def _lose_file_create(sql: str, params: Any = None, **kwargs: Any) -> Any:
-            if "CREATE $rid CONTENT $data RETURN AFTER;" in sql and not lost_create["fired"]:
+        def _lose_file_create(sql: str, params: Any = None) -> Any:
+            if "CREATE $rid CONTENT $data" in sql and not lost_create["fired"]:
                 lost_create["fired"] = True
-                orig_query(sql, params, **kwargs)
+                orig_run_tx(sql, params)
                 raise ConnectionError("perda de resposta após CREATE $rid")
-            return orig_query(sql, params, **kwargs)
+            return orig_run_tx(sql, params)
 
-        monkeypatch.setattr(backend, "query", _lose_file_create)
+        monkeypatch.setattr(backend, "run_transaction", _lose_file_create)
         adj_doc, _ = rt.library.upload_document(
             actor_id=sup.id,
             library_id=lib.id,
@@ -1274,12 +1274,58 @@ async def test_cr37_01_vault_post_commit_read_retry_exhaustion_rollback_and_file
             content=adj_content,
         )
         assert lost_create["fired"] is True
-        monkeypatch.setattr(backend, "query", orig_query)
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
         adj_fobj = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": adj_sha})
         assert len(adj_fobj) == 1 and int(adj_fobj[0]["ref_count"]) == 1
         adj_path = rt.storage.resolve_safe_path("originals", str(adj_fobj[0]["storage_key"]))
         assert adj_path.exists() and rt.storage.compute_sha256(adj_path) == adj_sha
-        _ = adj_doc
+
+        # 7. Concorrência: reconcile_file_object_references NÃO pode decrementar nem remover
+        #    reserva enquanto upload concorrente ainda está em andamento entre reserva e commit.
+        inflight_content = b"cr37-inflight-upload-lease-protection"
+        inflight_sha = hashlib.sha256(inflight_content).hexdigest()
+        entered_tx = threading.Event()
+        release_tx = threading.Event()
+        conc_reconcile: list[dict[str, Any]] = []
+
+        def _pause_before_doc_tx(sql: str, params: Any = None) -> Any:
+            if "UPLOAD_RECORD_INCOMPLETE" in sql:
+                entered_tx.set()
+                assert release_tx.wait(timeout=10.0)
+            return orig_run_tx(sql, params)
+
+        monkeypatch.setattr(backend, "run_transaction", _pause_before_doc_tx)
+
+        def _bg_upload() -> Any:
+            return rt.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename="inflight.txt",
+                content=inflight_content,
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut = pool.submit(_bg_upload)
+            assert entered_tx.wait(timeout=10.0)
+            inf_rows = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": inflight_sha})
+            assert len(inf_rows) == 1 and int(inf_rows[0]["ref_count"]) == 1
+            rec_mid = rt.library.reconcile_file_object_references(str(inf_rows[0]["id"]))
+            conc_reconcile.append(rec_mid)
+            assert rec_mid["status"] == "upload_in_flight"
+            assert int(rec_mid["active_upload_leases"]) >= 1
+            assert rec_mid["reconciled"] is False
+            assert rt.library.cleanup_pending_unlinks() == 0
+            release_tx.set()
+            inf_doc, _ = fut.result(timeout=10.0)
+
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
+        inf_after = backend.query("SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": inflight_sha})
+        assert len(inf_after) == 1 and int(inf_after[0]["ref_count"]) == 1
+        assert inf_after[0]["quarantine_status"] == "approved"
+        assert rt.library.reconcile_file_object_references(str(inf_after[0]["id"]))["actual_refs"] == 1
+        inf_path = rt.storage.resolve_safe_path("originals", str(inf_after[0]["storage_key"]))
+        assert inf_path.exists() and rt.storage.compute_sha256(inf_path) == inflight_sha
+        _ = adj_doc, inf_doc
         _ = time_mod
         backend.reset_connection()
     finally:
@@ -1409,7 +1455,69 @@ async def test_cr37_02_historical_exhausted_upload_recovery_and_runbook_enter_gu
         cur_rev = int(cur_state["operation_revision"])
         cur_epoch = int(cur_state["restore_epoch"])
 
-        # 3. Negação sem permissão, biblioteca errada e versão não-atual
+        # 3. Negação sem permissão, usuário desativado/sintético, system_admin, biblioteca errada e versão não-atual
+        with pytest.raises(PermissionError):
+            rt.queue.recover_restored_exhausted_upload(
+                document_id=doc.id,
+                library_id=lib_a.id,
+                version_id=v2_id,
+                expected_restore_epoch=cur_epoch,
+                expected_operation_revision=cur_rev,
+                actor_id="system:maintenance",
+                pdp=rt.pdp,
+            )
+        disabled_owner = rt.auth.create_user(
+            username=f"stab_disabled_{db[-6:]}",
+            full_name="Desativado CR37",
+            password="FraseEstabilizacao2026!",
+        )
+        rt.pdp.assign_role(
+            RoleAssignment(
+                subject_type="user",
+                subject_id=disabled_owner.id,
+                role_id="role:superadmin",
+                granted_by=sup.id,
+            ),
+            actor_is_superadmin=True,
+        )
+        backend.query(
+            "UPDATE $rid SET status = 'disabled';",
+            {"rid": to_record_id("user", disabled_owner.id)},
+        )
+        with pytest.raises(PermissionError, match="desativad|inexistente|suspens"):
+            rt.queue.recover_restored_exhausted_upload(
+                document_id=doc.id,
+                library_id=lib_a.id,
+                version_id=v2_id,
+                expected_restore_epoch=cur_epoch,
+                expected_operation_revision=cur_rev,
+                actor_id=disabled_owner.id,
+                pdp=rt.pdp,
+            )
+        sys_admin = rt.auth.create_user(
+            username=f"stab_sysadmin_{db[-6:]}",
+            full_name="System Admin Sem Conteudo",
+            password="FraseEstabilizacao2026!",
+        )
+        rt.pdp.assign_role(
+            RoleAssignment(
+                subject_type="user",
+                subject_id=sys_admin.id,
+                role_id="role:system_admin",
+                granted_by=sup.id,
+            ),
+            actor_is_superadmin=True,
+        )
+        with pytest.raises(PermissionError):
+            rt.queue.recover_restored_exhausted_upload(
+                document_id=doc.id,
+                library_id=lib_a.id,
+                version_id=v2_id,
+                expected_restore_epoch=cur_epoch,
+                expected_operation_revision=cur_rev,
+                actor_id=sys_admin.id,
+                pdp=rt.pdp,
+            )
         with pytest.raises(PermissionError):
             rt.queue.recover_restored_exhausted_upload(
                 document_id=doc.id,
@@ -1420,6 +1528,55 @@ async def test_cr37_02_historical_exhausted_upload_recovery_and_runbook_enter_gu
                 actor_id=other_user.id,
                 pdp=rt.pdp,
             )
+        # CLI recusa --actor-id sem credencial e recusa impersonação de operador
+        monkeypatch.delenv("BUCKETOWS_OPERATOR_PASSWORD", raising=False)
+        monkeypatch.delenv("BUCKETOWS_OPERATOR_SESSION_TOKEN", raising=False)
+        monkeypatch.delenv("BUCKETOWS_OPERATOR_API_TOKEN", raising=False)
+        assert (
+            cli_maint.main(
+                [
+                    "recover-restored-upload",
+                    "--document-id",
+                    doc.id,
+                    "--library-id",
+                    lib_a.id,
+                    "--version-id",
+                    v2_id,
+                    "--expected-epoch",
+                    str(cur_epoch),
+                    "--expected-operation-revision",
+                    str(cur_rev),
+                    "--actor-id",
+                    sup.id,
+                ]
+            )
+            == 2
+        )
+        monkeypatch.setenv("BUCKETOWS_OPERATOR_PASSWORD", "FraseEstabilizacao2026!")
+        assert (
+            cli_maint.main(
+                [
+                    "recover-restored-upload",
+                    "--document-id",
+                    doc.id,
+                    "--library-id",
+                    lib_a.id,
+                    "--version-id",
+                    v2_id,
+                    "--expected-epoch",
+                    str(cur_epoch),
+                    "--expected-operation-revision",
+                    str(cur_rev),
+                    "--username",
+                    other_user.username,
+                    "--actor-id",
+                    sup.id,
+                ]
+            )
+            == 2
+        )
+        monkeypatch.delenv("BUCKETOWS_OPERATOR_PASSWORD", raising=False)
+        capsys.readouterr()
         with pytest.raises(ValueError, match="Biblioteca"):
             rt.queue.recover_restored_exhausted_upload(
                 document_id=doc.id,
@@ -1479,10 +1636,11 @@ async def test_cr37_02_historical_exhausted_upload_recovery_and_runbook_enter_gu
         assert int(old_row["restore_epoch"]) == 1
         assert old_row["error_message"] == "falha-historica-esgotada"
 
-        # 5. Idempotência pela CLI recover-restored-upload com a revisão vigente e por resume-upload
+        # 5. Idempotência pela CLI autenticada recover-restored-upload com a revisão vigente e por resume-upload
         new_rev = int(read_system_state(backend)["operation_revision"])
         assert new_rev == cur_rev + 1
         capsys.readouterr()
+        monkeypatch.setenv("BUCKETOWS_OPERATOR_PASSWORD", "FraseEstabilizacao2026!")
         cli_rc = cli_maint.main(
             [
                 "recover-restored-upload",
@@ -1496,17 +1654,26 @@ async def test_cr37_02_historical_exhausted_upload_recovery_and_runbook_enter_gu
                 str(cur_epoch),
                 "--expected-operation-revision",
                 str(new_rev),
+                "--username",
+                sup.username,
                 "--actor-id",
                 sup.id,
                 "--reason",
                 "reexecucao_idempotente",
             ]
         )
+        monkeypatch.delenv("BUCKETOWS_OPERATOR_PASSWORD", raising=False)
         assert cli_rc == 0
         cli_out = json_mod.loads(capsys.readouterr().out)
         assert cli_out["job_id"] == new_job_id
         assert cli_out["reused_existing_job"] is True
         assert len(backend.query("SELECT id FROM processing_job;") or []) == 2
+        # Sessão CLI temporária foi revogada ao encerrar o comando
+        active_sup_sessions = backend.query(
+            "SELECT id FROM user_session WHERE user_id = $uid AND revoked = false;",
+            {"uid": to_record_id("user", sup.id)},
+        )
+        assert not active_sup_sessions
 
         resumed_after = rt.queue.resume_upload_document(document_id=doc.id, version_id=v2_id)
         assert resumed_after["job_id"] == new_job_id

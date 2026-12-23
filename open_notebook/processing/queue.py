@@ -474,7 +474,8 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 f"attempts={job.attempts}/{job.max_attempts}, restore_epoch={job_epoch}) "
                 f"pertence a restore_epoch {relation} atual ({current_epoch}) e está com "
                 "tentativas esgotadas; preservando o histórico, utilize exclusivamente o fluxo "
-                f"autorizado e rastreável: '{cmd}' informando --actor-id autorizado e "
+                f"autorizado e rastreável: '{cmd}' autenticando o operador "
+                "(--username/--password-stdin, --session-token ou --api-token) e informando "
                 "--expected-operation-revision vigente."
             )
         return JobAdmissionBlockedError(
@@ -871,9 +872,10 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 "Recuperação autorizada de upload histórico exige backend SurrealDB persistente."
             )
         clean_actor = str(actor_id or "").strip()
-        if not clean_actor:
+        if not clean_actor or clean_actor.startswith("system:"):
             raise PermissionError(
-                "--actor-id autorizado é obrigatório para recuperar upload histórico."
+                "Identidade autenticada (user:<id> ou service_account:<id>) é obrigatória "
+                "para recuperar upload histórico."
             )
         clean_reason = str(reason or "").strip()[:300]
         if not clean_reason:
@@ -885,8 +887,15 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         try:
             doc_rid = to_record_id("document", doc_token)
             lib_rid = to_record_id("library", lib_token)
+            if clean_actor.startswith("service_account:"):
+                actor_rid = to_record_id("service_account", clean_actor)
+                is_service_account = True
+            else:
+                actor_rid = to_record_id("user", clean_actor)
+                is_service_account = False
             canonical_doc_id = str(doc_rid)
             canonical_lib_id = str(lib_rid)
+            canonical_actor_id = str(actor_rid)
         except ValueError as exc:
             raise ValueError(f"Identificador inválido: {exc}") from exc
 
@@ -975,7 +984,26 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 f"(ref_count={ref_count}, quarantine_status={file_row.get('quarantine_status')})."
             )
 
-        # Avaliação RBAC estrita (usuário + biblioteca + diretórios ancestrais + documento)
+        # Garante que apenas contas ativas existentes no banco possam autorizar a operação.
+        # Evita contorno por usuário desativado/removido ou conta sintética fora do PDP.
+        if is_service_account:
+            svc_row = self.backend.get_by_id(canonical_actor_id, table="service_account")
+            if not svc_row or not bool(svc_row.get("active")):
+                raise PermissionError(
+                    f"Conta de serviço '{canonical_actor_id}' inexistente ou desativada."
+                )
+        else:
+            user_row = self.backend.get_by_id(canonical_actor_id, table="user")
+            if (
+                not user_row
+                or str(user_row.get("status") or "") != "active"
+                or user_row.get("deleted_at") is not None
+            ):
+                raise PermissionError(
+                    f"Operador '{canonical_actor_id}' inexistente, suspenso ou desativado."
+                )
+
+        # Avaliação RBAC estrita (usuário ativo + biblioteca + diretórios ancestrais + documento)
         ancestors: List[Tuple[ScopeType, str, bool]] = []
         cursor_folder = doc.folder_id
         visited_folders: Set[str] = set()
@@ -1004,8 +1032,13 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             ancestors=ancestors,
         )
         effective_pdp = pdp or PolicyDecisionPoint(backend=self.backend)
+        if is_service_account and getattr(effective_pdp, "_service_accounts", None) is None:
+            raise PermissionError(
+                "Recuperação por conta de serviço exige catálogo de contas de serviço validado."
+            )
+        expected_policy_revision = effective_pdp.current_policy_revision()
         decision = effective_pdp.evaluate(
-            clean_actor,
+            canonical_actor_id,
             PermissionCatalog.DOCUMENTS_REPROCESS,
             doc_node,
             token_scopes=token_scopes,
@@ -1016,7 +1049,7 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 resource_type="document",
                 resource_id=canonical_doc_id,
                 outcome="denied",
-                actor_id=clean_actor,
+                actor_id=canonical_actor_id,
                 reason=decision.reason,
                 details={
                     "library_id": canonical_lib_id,
@@ -1030,7 +1063,7 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             document_version_id=canonical_version_id,
             document_format=doc.format,
             library_id=canonical_lib_id,
-            actor_id=clean_actor,
+            actor_id=canonical_actor_id,
         )
         base_idem = str(base_spec["idempotency_key"])
         old_job = self._find_by_idempotency(base_idem)
@@ -1065,7 +1098,7 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             job_type=str(base_spec["job_type"]),
             document_id=canonical_doc_id,
             document_version_id=canonical_version_id,
-            actor_id=clean_actor,
+            actor_id=canonical_actor_id,
             idempotency_key=rec_idem,
             priority=5,
             max_attempts=max(1, int(old_job.max_attempts)),
@@ -1073,6 +1106,8 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 **dict(base_spec["payload"]),
                 "recovered_from_job_id": old_job.id,
                 "recovered_from_epoch": old_epoch,
+                "recovered_from_actor_id": old_job.actor_id,
+                "recovered_by": canonical_actor_id,
                 "recovery_reason": clean_reason,
             },
         )
@@ -1085,7 +1120,7 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             resource_type="document",
             resource_id=canonical_doc_id,
             outcome="success",
-            actor_id=clean_actor,
+            actor_id=canonical_actor_id,
             reason=clean_reason,
             details={
                 "library_id": canonical_lib_id,
@@ -1096,8 +1131,25 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 "old_max_attempts": int(old_job.max_attempts),
                 "recovery_idempotency_key": rec_idem,
                 "expected_operation_revision": int(expected_operation_revision),
+                "expected_policy_revision": int(expected_policy_revision),
             },
             occurred_at=now,
+        )
+
+        actor_guard_sql = (
+            """
+LET $actor_rows = (SELECT id, active FROM $actor_rid LIMIT 1);
+IF array::len($actor_rows) != 1 OR ($actor_rows[0].active ?? false) != true {
+    THROW "RECOVER_ACTOR_INACTIVE";
+};
+"""
+            if is_service_account
+            else """
+LET $actor_rows = (SELECT id, status, deleted_at FROM $actor_rid LIMIT 1);
+IF array::len($actor_rows) != 1 OR ($actor_rows[0].status ?? '') != 'active' OR $actor_rows[0].deleted_at != NONE {
+    THROW "RECOVER_ACTOR_INACTIVE";
+};
+"""
         )
 
         tx_sql = (
@@ -1108,6 +1160,10 @@ LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
 LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
 IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "QUEUE_AUTHORITY_UNAVAILABLE"; };
 IF ($mt[0].state ?? 'unknown') != 'normal' { THROW "RECOVER_REQUIRES_NORMAL"; };
+LET $pols = (SELECT version FROM system_state:policy LIMIT 1);
+IF array::len($pols) == 1 AND ($pols[0].version ?? 0) != $expected_policy_rev {
+    THROW "RECOVER_POLICY_CHANGED";
+};
 IF array::len($bl) == 1
    AND (($bl[0].lock_state ?? 'released') IN ['active', 'pending'])
    AND ($bl[0].expires_at ?? NONE) != NONE
@@ -1116,7 +1172,9 @@ IF array::len($bl) == 1
 LET $epoch = ($rt[0].restore_epoch ?? 1);
 IF $epoch != $expected_epoch { THROW "RECOVER_EPOCH_CHANGED"; };
 IF ($rt[0].operation_revision ?? 0) != $expected_revision { THROW "RECOVER_REVISION_CHANGED"; };
-
+"""
+            + actor_guard_sql
+            + """
 LET $docs = (SELECT * FROM $drid LIMIT 1);
 IF array::len($docs) != 1 { THROW "ADMISSION_DOC_NOT_FOUND"; };
 LET $d = $docs[0];
@@ -1212,6 +1270,8 @@ RETURN $tx_out;
         tx_params: Dict[str, Any] = {
             "expected_epoch": int(expected_restore_epoch),
             "expected_revision": int(expected_operation_revision),
+            "expected_policy_rev": int(expected_policy_revision),
+            "actor_rid": actor_rid,
             "drid": doc_rid,
             "lrid": lib_rid,
             "vrid": ver_rid,
@@ -1235,6 +1295,14 @@ RETURN $tx_out;
             if exc.has_marker("RECOVER_REQUIRES_NORMAL"):
                 raise MaintenanceStateConflict(
                     "Recuperação explícita de upload histórico exige maintenance_state=normal."
+                ) from exc
+            if exc.has_marker("RECOVER_ACTOR_INACTIVE"):
+                raise PermissionError(
+                    f"Operador '{canonical_actor_id}' inexistente, suspenso ou desativado."
+                ) from exc
+            if exc.has_marker("RECOVER_POLICY_CHANGED"):
+                raise MaintenanceStateConflict(
+                    "Política RBAC alterada concorrentemente; reautorize e repita."
                 ) from exc
             if exc.has_marker("RECOVER_BLOCKED_BACKUP"):
                 raise MaintenanceStateConflict(

@@ -181,12 +181,6 @@ def test_cr37_01_post_commit_read_and_adjacent_file_create_with_backend_stub(
             return None
 
         def query(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
-            if "CREATE $rid CONTENT $data" in sql:
-                # Simula commit bem-sucedido no banco seguido de perda de resposta na rede
-                data = dict((params or {}).get("data") or {})
-                data["id"] = str((params or {}).get("rid"))
-                self.created_file = data
-                raise ConnectionError("resposta perdida após CREATE file_object")
             if "SELECT * FROM $rid LIMIT 1" in sql and self.created_file:
                 return [self.created_file]
             return []
@@ -199,6 +193,12 @@ def test_cr37_01_post_commit_read_and_adjacent_file_create_with_backend_stub(
             return [True]
 
         def run_transaction(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
+            if "CREATE $rid CONTENT $data" in sql:
+                # Simula commit bem-sucedido no banco seguido de perda de resposta na rede
+                data = dict((params or {}).get("data") or {})
+                data["id"] = str((params or {}).get("rid"))
+                self.created_file = data
+                raise ConnectionError("resposta perdida após CREATE file_object")
             if "UPLOAD_VERSION_INCONSISTENT" in sql:
                 return [{"status": "ok"}]
             return []
@@ -345,6 +345,7 @@ async def test_cr37_03_async_db_connection_closes_on_setup_failure(
     """Falha em authenticate/signin/use no async db_connection fecha AsyncSurreal sem retries extras."""
     monkeypatch.setenv("SURREAL_AUTH_SCOPE", auth_scope)
     monkeypatch.setenv("SURREAL_USER", "usr")
+    monkeypatch.setenv("SURREAL_PASSWORD", "pwd")
     monkeypatch.setenv("SURREAL_PASS", "pwd")
     monkeypatch.setenv("SURREAL_NAMESPACE", "ns")
     monkeypatch.setenv("SURREAL_DATABASE", "db")
@@ -522,3 +523,132 @@ def test_cr37_05_runbooks_forbid_enter_before_phase_c() -> None:
     assert "OUTBOX_RESTORE_EPOCH_MISMATCH" in backup_doc
     assert "recover-restored-upload" in runbook
     assert "recover-restored-upload" in backup_doc
+
+
+def test_cr37_01_reconcile_protects_inflight_upload_reservations_in_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """reconcile_file_object_references recusa baixar ref_count enquanto houver upload em andamento."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    rt = _runtime(tmp_path, monkeypatch, "inflight_mem")
+    sup = rt.auth.bootstrap_superadmin(
+        username="cr37inflight",
+        full_name="Inflight CR37",
+        password="FraseCR37Segura2026!",
+    )
+    lib = rt.library.create_library(
+        actor_id=sup.id, name="Lib Inflight", kind=LibraryKind.SHARED
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    orig_setitem = rt.library.documents.__setitem__
+
+    class _BlockedDocs(dict):  # type: ignore[type-arg]
+        def __setitem__(self, k: Any, v: Any) -> None:
+            entered.set()
+            assert release.wait(timeout=5.0)
+            super().__setitem__(k, v)
+
+    _ = orig_setitem
+    docs_proxy = _BlockedDocs(rt.library.documents)
+    monkeypatch.setattr(rt.library, "documents", docs_proxy)
+
+    def _run_upload() -> Any:
+        return rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="inflight_mem.txt",
+            content=b"conteudo protegido em voo",
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fut = pool.submit(_run_upload)
+        assert entered.wait(timeout=5.0)
+        fobjs = list(rt.library.file_objects_by_id.values())
+        assert len(fobjs) == 1 and fobjs[0].ref_count == 1
+        rec = rt.library.reconcile_file_object_references(fobjs[0].id)
+        assert rec["status"] == "upload_in_flight"
+        assert rec["active_upload_leases"] == 1
+        assert rec["reconciled"] is False
+        assert fobjs[0].ref_count == 1
+        assert fobjs[0].quarantine_status == QuarantineStatus.APPROVED.value
+        assert rt.library.cleanup_pending_unlinks() == 0
+        release.set()
+        fut.result(timeout=5.0)
+
+    assert rt.library.reconcile_file_object_references(fobjs[0].id)["actual_refs"] == 1
+
+
+def test_cr37_02_cli_authenticate_operator_blocks_spoofing_and_impersonation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fronteira CLI de recover-restored-upload recusa autodeclaração sem credencial e impersonação."""
+    from types import SimpleNamespace
+
+    from open_notebook.cli import maintenance as cli_maint
+
+    class _FakeUser:
+        id = "user:real_op"
+        username = "real_op"
+
+    class _FakeSvc:
+        id = "service_account:svc1"
+        scopes = {"documents.reprocess", "jobs.read"}
+
+    class _FakeTok:
+        scopes = {"documents.reprocess"}
+
+    class _FakeSession:
+        id = "user_session:s1"
+
+    class _FakeAuth:
+        def authenticate_api_token(self, token: str) -> tuple[Any, Any]:
+            assert token == "btk_valido"
+            return _FakeSvc(), _FakeTok()
+
+        def authenticate_session(self, token: str) -> tuple[Any, Any]:
+            assert token == "sess_valida"
+            return _FakeUser(), _FakeSession()
+
+        def login_local(self, **_kwargs: Any) -> tuple[Any, str, Any]:
+            return _FakeUser(), "raw", _FakeSession()
+
+        def revoke_session_by_id(self, *_args: Any, **_kwargs: Any) -> bool:
+            return True
+
+    fake_backend = object()
+    monkeypatch.setattr(cli_maint, "_build_operator_auth", lambda _b: _FakeAuth())
+    monkeypatch.delenv("BUCKETOWS_OPERATOR_PASSWORD", raising=False)
+    monkeypatch.delenv("BUCKETOWS_OPERATOR_SESSION_TOKEN", raising=False)
+    monkeypatch.delenv("BUCKETOWS_OPERATOR_API_TOKEN", raising=False)
+
+    # 1. --actor-id sem credencial -> recusado
+    with pytest.raises(PermissionError, match="Autenticação obrigatória"):
+        cli_maint._authenticate_cli_operator(
+            fake_backend,
+            SimpleNamespace(actor_id="user:superadmin"),
+        )
+
+    # 2. --session-token válido + --actor-id divergente -> recusado como impersonação
+    with pytest.raises(PermissionError, match="Impersonação recusada"):
+        cli_maint._authenticate_cli_operator(
+            fake_backend,
+            SimpleNamespace(session_token="sess_valida", actor_id="user:superadmin"),
+        )
+
+    # 3. --api-token válido + --actor-id divergente -> recusado como impersonação
+    with pytest.raises(PermissionError, match="Impersonação recusada"):
+        cli_maint._authenticate_cli_operator(
+            fake_backend,
+            SimpleNamespace(api_token="btk_valido", actor_id="user:superadmin"),
+        )
+
+    # 4. --api-token válido sem impersonação deriva actor_id e interseção de escopos
+    _auth, actor_id, scopes, _tmp = cli_maint._authenticate_cli_operator(
+        fake_backend,
+        SimpleNamespace(api_token="btk_valido", actor_id=None),
+    )
+    assert actor_id == "service_account:svc1"
+    assert scopes == {"documents.reprocess"}
