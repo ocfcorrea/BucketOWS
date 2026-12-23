@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2026-12-23 (`CR37-PREUPGRADE-RECOVERY-06`)
+
+- Prova de equivalência criptográfica pré-upgrade com desafios aleatórios cifrados pela origem e verificados pela candidata isolada, validando todo o anel sem expor chaves. O procedimento distingue histórico efetivo do OpenBao e configuração legada obsoleta, e exige confirmação de leitura de dados e MFA antes da promoção.
+- Upload com ausência inicialmente observada reavalia o estado após compensação: commit tardio oferece recuperação e falha de compensação sem confirmação de persistência mantém resultado desconhecido. Respostas recuperáveis não sugerem reenvio do POST de upload. SQL e leases existentes preservados.
+- Evidências, riscos residuais e estado do gate de publicação em `docs/audits/CR37-PREUPGRADE-RECOVERY-06.md`.
+
 ## [Unreleased] — 2026-12-23 (`CR37-CRYPTO-COMPATIBILITY-05`)
 
 - Validação compartilhada do `KeyRing` na API e CLI recusa configuração legada incompatível antes de iniciar a autenticação. Instalações com OpenBao estrito devem preservar no KV o identificador ativo anterior e as chaves históricas faltantes, sem habilitar fallback de secrets.

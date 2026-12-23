@@ -1,6 +1,8 @@
 # RELEASE-STABILIZATION — Estabilização da Release (PR #30 e Dependabot)
 
-> **Veredito vigente (CR37-CRYPTO-COMPATIBILITY-05): FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY.** Consulte `docs/audits/CR37-CRYPTO-COMPATIBILITY-05.md` para a conclusão mais recente e o gate de publicação. Desde CR37-FINAL-CLOSURE-04, `resume-upload` recusa criar geração para sucessor terminal; a recuperação exige `recover-restored-upload` autenticado e autorizado.
+> **Veredito vigente (CR37-PREUPGRADE-RECOVERY-06):** consulte `docs/audits/CR37-PREUPGRADE-RECOVERY-06.md` para a conclusão mais recente e o gate de publicação. Desde CR37-FINAL-CLOSURE-04, `resume-upload` recusa criar geração para sucessor terminal; a recuperação exige `recover-restored-upload` autenticado e autorizado.
+>
+> **Veredito histórico (CR37-CRYPTO-COMPATIBILITY-05): FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY.** Consulte `docs/audits/CR37-CRYPTO-COMPATIBILITY-05.md` para as evidências dessa etapa.
 
 > **Veredito histórico (2026-12-23, CR37-FINAL-CLOSURE-04): FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY.** Validações funcionais locais concluídas; integração e release bloqueadas pela CVE-2026-137940 do Pillow. Consulte `docs/audits/CR37-FINAL-CLOSURE-04.md`.
 

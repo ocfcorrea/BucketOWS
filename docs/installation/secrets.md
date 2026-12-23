@@ -81,27 +81,34 @@ echo "[OK] $TARGET_ENV criado com modo 0600 (11 segredos independentes sem dupli
 Antes de atualizar uma instalação legada, confirme o identificador ativo efetivamente usado pela imagem de origem. A implementação anterior à PR #37 consultava `OPEN_NOTEBOOK_ENCRYPTION_KEY_ID` diretamente do ambiente (padrão `k1`), mesmo com OpenBao. Para as chaves anteriores, o valor fornecido pelo provedor prevalecia e, se ausente, o runtime consultava `OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS` no ambiente.
 
 - Preserve a chave mestra exata, o identificador ativo anterior e todos os pares de identificador/segredo histórico efetivamente usados. Guarde-os de forma protegida e não registre valores em logs.
-- Em OpenBao com `OPENBAO_ALLOW_ENV_FALLBACK=false`, transfira previamente para o KV os identificadores legados personalizados e as chaves anteriores presentes somente no ambiente. Use o canal de administração autorizado do cofre, preservando todos os demais campos do KV e os bytes exatos dos segredos. Não habilite o fallback para contornar a validação.
+- Em OpenBao com `OPENBAO_ALLOW_ENV_FALLBACK=false`, transfira previamente para o KV o identificador ativo e as chaves históricas **efetivamente utilizadas** pela origem quando estiverem ausentes. Se a origem antiga já recebia um mapa de chaves anteriores do KV, esse mapa prevalecia sobre o ambiente, inclusive quando vazio. Retire da configuração **candidata** a variável de ambiente obsoleta somente depois de identificar essa precedência e gerar a prova a partir do anel efetivo da origem. Não copie valores ignorados para o KV nem sobrescreva chaves válidas. Use o canal de administração autorizado do cofre e preserve exatamente os bytes dos segredos. Não habilite o fallback para contornar a validação.
 - O runtime e a CLI recusam a inicialização da autenticação diante de um ID de ambiente incompatível com o ID efetivo do provedor. Em OpenBao estrito, as chaves anteriores legadas devem estar presentes no KV com os mesmos valores. Alinhe a configuração com o anel efetivamente utilizado pela origem antes de continuar. Arquivos `*_FILE` conservam a precedência do provedor, desde que o ID ativo não conflite com o ID legado explícito.
 - Se o ID estava ausente ou vazio na imagem anterior, a identidade efetiva era `k1`. Preserve esse ID durante a atualização. Uma configuração de KV ou arquivo com ID diferente exige avaliação explícita das chaves da origem antes de qualquer troca de imagem.
 
-**Verificação obrigatória pré-upgrade:** execute na imagem candidata com a configuração de segredos que será utilizada, em ambiente isolado com acesso autorizado ao provedor. Substitua `k1` pelo ID efetivo da imagem de origem (identificador público, não chave mestra). O comando só imprime a confirmação, não os segredos. Qualquer erro impede o upgrade até a configuração ser corrigida.
+**Verificação obrigatória pré-upgrade:** use o script [`scripts/verify_crypto_upgrade.py`](../../scripts/verify_crypto_upgrade.py) da versão candidata montado somente para leitura nas duas imagens Linux, com a configuração de segredos efetiva de cada uma. A origem deve ser reproduzida em ambiente isolado. O script usa o `KeyRing` da própria imagem: se a origem não possui `from_secret_provider`, aplica o contrato anterior de `from_env` com o valor histórico do provedor, inclusive quando vazio. Ele cifra um desafio aleatório sob cada chave efetiva, sem exportar chaves ou fingerprints determinísticos. A candidata deve possuir o mesmo ID ativo, exatamente o mesmo conjunto de IDs de chaves e recuperar cada desafio com o material correspondente.
+
+No host Linux isolado, sob o mesmo UID/GID efetivo dos dois runtimes, prepare os arquivos de configuração protegidos da origem e candidata e defina `ORIGIN_IMAGE`, `CANDIDATE_IMAGE`, `ORIGIN_ENV` e `CANDIDATE_ENV` com as imagens e arquivos correspondentes. Os comandos abaixo exemplificam o provedor de ambiente sem rede; para o OpenBao experimental, utilize somente a rede isolada autorizada para o cofre de teste, mantendo o fallback e a política de TLS. Se houver `*_FILE`, monte os respectivos arquivos protegidos com as mesmas permissões e caminhos efetivos. Nenhum container deve iniciar seu entrypoint de aplicação ou executar migrations.
 
 ```bash
-python - k1 <<'PY'
-import sys
-from open_notebook.security.crypto import KeyRing
-from open_notebook.security.secrets import get_secret_provider, SecretConfigurationError
+set -euo pipefail
+umask 077
+PROOF_DIR="$(mktemp -d)"
+trap 'rm -f "$PROOF_DIR/proof.json"; rmdir "$PROOF_DIR"' EXIT
+SCRIPT="$(pwd)/scripts/verify_crypto_upgrade.py"
 
-provider = get_secret_provider()
-secret = provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY")
-if not secret:
-    raise SecretConfigurationError("Chave mestra ativa ausente.")
-ring = KeyRing.from_secret_provider(active_secret=secret, provider=provider)
-if ring.active_key_id != sys.argv[1]:
-    raise SecretConfigurationError("Identidade criptográfica divergente da origem.")
-print("Configuração criptográfica compatível.")
-PY
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --env-file "$ORIGIN_ENV" -e PYTHONPATH=/app \
+  --mount "type=bind,src=$SCRIPT,dst=/verify_crypto_upgrade.py,readonly" \
+  --mount "type=bind,src=$PROOF_DIR,dst=/proof" --entrypoint python \
+  "$ORIGIN_IMAGE" /verify_crypto_upgrade.py origin /proof/proof.json
+
+docker run --rm --network none --user "$(id -u):$(id -g)" \
+  --env-file "$CANDIDATE_ENV" -e PYTHONPATH=/app \
+  --mount "type=bind,src=$SCRIPT,dst=/verify_crypto_upgrade.py,readonly" \
+  --mount "type=bind,src=$PROOF_DIR,dst=/proof" --entrypoint python \
+  "$CANDIDATE_IMAGE" /verify_crypto_upgrade.py verify /proof/proof.json
 ```
 
-Com os mesmos valores e permissões, confirme em homologação isolada o acesso a dados históricos e o login de uma conta MFA já existente, inclusive pela CLI de manutenção. A verificação não efetua rotação, recifragem, redefinição de MFA ou alteração do KV. Preserve a configuração anterior até a prova de compatibilidade.
+O diretório precisa ter modo `0700` e pertencer ao mesmo operador nos dois containers. A prova é criada com modo `0600`, sem sobrescrita; a leitura válida consome o arquivo antes de verificar a configuração candidata. O conteúdo não deve ser registrado, copiado para Git, anexado a relatórios nem reutilizado. Gere nova prova se houver falha, corrigindo apenas a configuração candidata. A saída da origem informa somente se o histórico veio do provedor ou do fallback legado; use essa indicação para decidir se um valor de ambiente precisa ser transferido ou se era obsoleto. O comando falha fechado diante de qualquer divergência ou erro de configuração.
+
+Antes de promover a candidata, confirme obrigatoriamente em homologação isolada com os mesmos valores e permissões: (1) equivalência criptográfica aprovada; (2) leitura efetiva dos dados históricos de uma cópia protegida da origem; (3) login de conta MFA existente na aplicação e autenticação pela CLI de manutenção. **Qualquer falha impede a troca da imagem, a aplicação de migrations de produção e a liberação de usuários.** A prova não realiza rotação, recifragem, redefinição de MFA ou alteração do KV. Preserve a configuração original até a aprovação de todos os passos.
