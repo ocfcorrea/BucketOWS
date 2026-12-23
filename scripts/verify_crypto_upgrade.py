@@ -11,14 +11,57 @@ import stat
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 from open_notebook.security.crypto import KeyRing, SecretCipher
-from open_notebook.security.secrets import SecretProvider, get_secret_provider
+from open_notebook.security.secrets import (
+    OpenBaoSecretProvider,
+    SecretProvider,
+    get_secret_provider,
+)
+
+_PREVIOUS_ENCRYPTION_KEYS = "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS"
 
 
 class CompatibilityError(RuntimeError):
     """A compatibilidade não pode ser comprovada."""
+
+
+def _legacy_previous_source(
+    provider: SecretProvider, name: str, previous: Optional[str]
+) -> str:
+    """Classifica a fonte efetiva sem expor valores em provedores anteriores."""
+    cache = getattr(provider, "_cache", None)
+    if isinstance(cache, dict) and name in cache:
+        return "openbao_kv" if isinstance(provider, OpenBaoSecretProvider) else "provedor"
+    if previous is None:
+        return "ausente"
+    file_path = os.environ.get(f"{name}_FILE")
+    file_value: Optional[str] = None
+    if file_path:
+        path = Path(file_path)
+        try:
+            if path.exists() and path.is_file():
+                file_value = path.read_text(encoding="utf-8").rstrip("\r\n")
+        except Exception:
+            file_value = None
+    is_openbao = isinstance(provider, OpenBaoSecretProvider)
+    if file_value and file_value == previous:
+        return "openbao_fallback_arquivo" if is_openbao else "arquivo"
+    if name in os.environ and os.environ.get(name) == previous:
+        return "openbao_fallback_ambiente" if is_openbao else "ambiente"
+    return "provedor"
+
+
+def _previous_with_source(provider: SecretProvider) -> tuple[Optional[str], str]:
+    getter = getattr(provider, "get_secret_with_source", None)
+    if callable(getter):
+        value, source = getter(_PREVIOUS_ENCRYPTION_KEYS)
+        return value, str(source)
+    previous = provider.get_secret(_PREVIOUS_ENCRYPTION_KEYS)
+    return previous, _legacy_previous_source(
+        provider, _PREVIOUS_ENCRYPTION_KEYS, previous
+    )
 
 
 def resolve_origin(provider: SecretProvider) -> tuple[KeyRing, str]:
@@ -27,12 +70,32 @@ def resolve_origin(provider: SecretProvider) -> tuple[KeyRing, str]:
         raise CompatibilityError("Chave mestra da origem ausente.")
     factory = getattr(KeyRing, "from_secret_provider", None)
     if factory is not None:
-        return factory(active_secret=active, provider=provider), "provedor validado"
+        ring = factory(active_secret=active, provider=provider)
+        previous, source = _previous_with_source(provider)
+        if previous is None:
+            # O contrato estrito só aceita ambiente legado ausente/vazio neste ramo.
+            source = "ambiente legado" if os.environ.get(_PREVIOUS_ENCRYPTION_KEYS) else "ausente"
+        return ring, source
     # Mesmo contrato do runtime anterior: ID do ambiente e mapa do provedor
     # quando presente, inclusive vazio. Só None acionava o fallback legado.
-    previous = provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")
+    previous = provider.get_secret(_PREVIOUS_ENCRYPTION_KEYS)
+    if previous is not None:
+        getter = getattr(provider, "get_secret_with_source", None)
+        if callable(getter):
+            _, source = getter(_PREVIOUS_ENCRYPTION_KEYS)
+            source = str(source)
+        else:
+            source = _legacy_previous_source(
+                provider, _PREVIOUS_ENCRYPTION_KEYS, previous
+            )
+    else:
+        source = (
+            "ambiente legado"
+            if os.environ.get(_PREVIOUS_ENCRYPTION_KEYS)
+            else "ausente"
+        )
     ring = KeyRing.from_env(active_secret=active, previous_raw=previous)
-    return ring, "provedor" if previous is not None else "ambiente legado"
+    return ring, source
 
 
 def resolve_candidate(provider: SecretProvider) -> KeyRing:

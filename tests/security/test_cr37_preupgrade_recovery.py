@@ -77,7 +77,7 @@ def test_legacy_origin_precedence_and_candidate_migration(monkeypatch, kv_has_hi
     with monkeypatch.context() as legacy:
         legacy.setattr(upgrade, "KeyRing", LegacyKeyRing)
         origin, source = upgrade.resolve_origin(_openbao(monkeypatch, values))
-    assert source == ("provedor" if kv_has_history else "ambiente legado")
+    assert source == ("openbao_kv" if kv_has_history else "ambiente legado")
     assert set(origin.keys) == {"k2", "k0"}
     proof = upgrade.create_proof(origin)
     with pytest.raises(SecretConfigurationError, match=PREVIOUS):
