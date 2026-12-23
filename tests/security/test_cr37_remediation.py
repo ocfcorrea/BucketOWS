@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import time
 from pathlib import Path
@@ -648,24 +649,36 @@ def test_cr37_02_cli_authenticate_operator_blocks_spoofing_and_impersonation(
             SimpleNamespace(actor_id="user:superadmin"),
         )
 
-    # 2. --session-token válido + --actor-id divergente -> recusado como impersonação
+    # 2. --session-token-stdin válido + --actor-id divergente -> impersonação
+    monkeypatch.setattr("sys.stdin", io.StringIO("sess_valida\n"))
     with pytest.raises(PermissionError, match="Impersonação recusada"):
         cli_maint._authenticate_cli_operator(
             fake_backend,
-            SimpleNamespace(session_token="sess_valida", actor_id="user:superadmin"),
+            SimpleNamespace(
+                session_token_stdin=True, actor_id="user:superadmin"
+            ),
         )
 
-    # 3. --api-token válido + --actor-id divergente -> recusado como impersonação
+    # 3. --api-token-stdin válido + --actor-id divergente -> impersonação
+    monkeypatch.setattr("sys.stdin", io.StringIO("btk_valido\n"))
     with pytest.raises(PermissionError, match="Impersonação recusada"):
         cli_maint._authenticate_cli_operator(
             fake_backend,
-            SimpleNamespace(api_token="btk_valido", actor_id="user:superadmin"),
+            SimpleNamespace(api_token_stdin=True, actor_id="user:superadmin"),
         )
 
-    # 4. --api-token válido sem impersonação deriva actor_id e interseção de escopos
+    # 4. --api-token-stdin válido sem impersonação deriva actor_id e escopos
+    monkeypatch.setattr("sys.stdin", io.StringIO("btk_valido\n"))
     _auth, actor_id, scopes, _tmp = cli_maint._authenticate_cli_operator(
         fake_backend,
-        SimpleNamespace(api_token="btk_valido", actor_id=None),
+        SimpleNamespace(api_token_stdin=True, actor_id=None),
     )
     assert actor_id == "service_account:svc1"
     assert scopes == {"documents.reprocess"}
+
+    # 5. Antigas opções em argumentos são recusadas fail-closed
+    with pytest.raises(PermissionError, match="removidas"):
+        cli_maint._authenticate_cli_operator(
+            fake_backend,
+            SimpleNamespace(api_token="btk_valido", actor_id=None),
+        )

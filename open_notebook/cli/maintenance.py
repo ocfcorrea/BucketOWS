@@ -71,23 +71,60 @@ def _build_operator_auth(backend) -> AuthService:
     )
 
 
+_LEGACY_TOKEN_FLAGS = ("--api-token", "--session-token")
+
+
+def _contains_legacy_token_flag(argv: Sequence[str]) -> bool:
+    return any(arg.split("=", 1)[0] in _LEGACY_TOKEN_FLAGS for arg in argv)
+
+
+def _stdin_is_tty() -> bool:
+    isatty = getattr(sys.stdin, "isatty", None)
+    return bool(isatty()) if callable(isatty) else False
+
+
+def _read_token_from_stdin(prompt: str) -> str:
+    """Lê token do stdin; em terminal interativo usa prompt sem eco."""
+    if _stdin_is_tty():
+        raw = getpass.getpass(prompt)
+    else:
+        raw = sys.stdin.readline()
+    return raw.rstrip("\r\n").strip()
+
+
+def _reject_legacy_token_arguments(args: argparse.Namespace) -> None:
+    if getattr(args, "api_token", None) is not None or getattr(
+        args, "session_token", None
+    ) is not None:
+        raise PermissionError(
+            "As opções --api-token e --session-token foram removidas para evitar "
+            "exposição de credenciais em argumentos; use --api-token-stdin, "
+            "--session-token-stdin, variáveis BUCKETOWS_OPERATOR_* em canal protegido "
+            "ou autenticação por senha."
+        )
+
+
 def _authenticate_cli_operator(
     backend, args: argparse.Namespace
 ) -> Tuple[AuthService, str, Optional[Set[str]], Optional[Tuple[str, str]]]:
     """Autentica criptograficamente o operador do recover-restored-upload.
 
-    Precedência inequívoca: credencial explícita na linha de comando (uma única
-    modalidade entre --api-token, --session-token ou senha) vence variáveis de
-    ambiente herdadas. Sem credencial explícita, aceita apenas uma modalidade do
-    ambiente (BUCKETOWS_OPERATOR_API_TOKEN, BUCKETOWS_OPERATOR_SESSION_TOKEN ou
-    BUCKETOWS_OPERATOR_PASSWORD); combinações ambíguas são recusadas. Recusa
-    qualquer tentativa de autodeclaração por ``--actor-id`` sem credencial ou em
-    desacordo com o token/sessão/usuário autenticado; nunca registra tokens/senhas.
+    Precedência inequívoca: uma única modalidade explícita entre
+    --api-token-stdin, --session-token-stdin ou senha vence variáveis de ambiente
+    herdadas. Sem modalidade explícita, aceita apenas uma modalidade do ambiente
+    (BUCKETOWS_OPERATOR_API_TOKEN, BUCKETOWS_OPERATOR_SESSION_TOKEN ou
+    BUCKETOWS_OPERATOR_PASSWORD); combinações ambíguas são recusadas. Tokens são
+    lidos apenas do stdin (prompt sem eco em terminal interativo) ou do ambiente,
+    nunca de argumentos da linha de comando; as antigas opções --api-token e
+    --session-token são recusadas. Recusa qualquer tentativa de autodeclaração
+    por ``--actor-id`` sem credencial ou em desacordo com o token/sessão/usuário
+    autenticado; nunca registra tokens/senhas.
     """
+    _reject_legacy_token_arguments(args)
     auth = _build_operator_auth(backend)
     claimed_actor = str(getattr(args, "actor_id", None) or "").strip()
-    explicit_api = str(getattr(args, "api_token", None) or "").strip()
-    explicit_session = str(getattr(args, "session_token", None) or "").strip()
+    api_token_stdin = bool(getattr(args, "api_token_stdin", False))
+    session_token_stdin = bool(getattr(args, "session_token_stdin", False))
     explicit_username = str(getattr(args, "username", None) or "").strip()
     password_stdin_flag = bool(getattr(args, "password_stdin", False))
     totp_code = str(getattr(args, "totp_code", None) or "").strip() or None
@@ -95,10 +132,10 @@ def _authenticate_cli_operator(
         explicit_username or password_stdin_flag or totp_code is not None
     )
     explicit_methods: list[str] = []
-    if explicit_api:
-        explicit_methods.append("--api-token")
-    if explicit_session:
-        explicit_methods.append("--session-token")
+    if api_token_stdin:
+        explicit_methods.append("--api-token-stdin")
+    if session_token_stdin:
+        explicit_methods.append("--session-token-stdin")
     if explicit_password:
         explicit_methods.append("--username/--password-stdin/--totp-code")
     if len(explicit_methods) > 1:
@@ -111,10 +148,24 @@ def _authenticate_cli_operator(
     method = ""
     api_token = ""
     session_token = ""
-    if explicit_api:
-        method, api_token = "api", explicit_api
-    elif explicit_session:
-        method, session_token = "session", explicit_session
+    if api_token_stdin:
+        method = "api"
+        api_token = _read_token_from_stdin(
+            "Token de API do operador (entrada sem eco): "
+        )
+        if not api_token:
+            raise PermissionError(
+                "Token de API vazio no stdin; informe-o por canal protegido."
+            )
+    elif session_token_stdin:
+        method = "session"
+        session_token = _read_token_from_stdin(
+            "Token de sessão do operador (entrada sem eco): "
+        )
+        if not session_token:
+            raise PermissionError(
+                "Token de sessão vazio no stdin; informe-o por canal protegido."
+            )
     elif explicit_password:
         method = "password"
     else:
@@ -169,8 +220,9 @@ def _authenticate_cli_operator(
 
     if not password:
         raise PermissionError(
-            "Autenticação obrigatória do operador via --session-token, --api-token "
-            "ou senha (--username + --password-stdin / BUCKETOWS_OPERATOR_PASSWORD)."
+            "Autenticação obrigatória do operador via --session-token-stdin, "
+            "--api-token-stdin, variáveis BUCKETOWS_OPERATOR_* em canal protegido ou "
+            "senha (--username + --password-stdin / BUCKETOWS_OPERATOR_PASSWORD)."
         )
 
     username = explicit_username
@@ -199,6 +251,24 @@ def _authenticate_cli_operator(
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if _contains_legacy_token_flag(raw_argv):
+        print(
+            json.dumps(
+                {
+                    "error": (
+                        "As opções --api-token e --session-token foram removidas "
+                        "para evitar exposição de credenciais em argumentos; use "
+                        "--api-token-stdin, --session-token-stdin, variáveis "
+                        "BUCKETOWS_OPERATOR_* em canal protegido ou autenticação "
+                        "por senha."
+                    )
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        return 2
     parser = argparse.ArgumentParser(
         prog="bucketows-maintenance",
         description="Coordenação de manutenção, downgrade guardado e roll-forward do BucketOWS.",
@@ -329,14 +399,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Código MFA TOTP quando habilitado na conta do operador.",
     )
     p_recover_upload.add_argument(
-        "--session-token",
-        default=None,
-        help="Token de sessão ativo do operador autenticado (ou env BUCKETOWS_OPERATOR_SESSION_TOKEN).",
+        "--session-token-stdin",
+        action="store_true",
+        help=(
+            "Lê o token de sessão ativo do operador via stdin (prompt sem eco em "
+            "terminal interativo); use canal protegido ou "
+            "BUCKETOWS_OPERATOR_SESSION_TOKEN."
+        ),
     )
     p_recover_upload.add_argument(
-        "--api-token",
-        default=None,
-        help="Token de API btk_... com escopo documents.reprocess na biblioteca (ou env BUCKETOWS_OPERATOR_API_TOKEN).",
+        "--api-token-stdin",
+        action="store_true",
+        help=(
+            "Lê o token de API btk_... via stdin (prompt sem eco em terminal "
+            "interativo), com escopo documents.reprocess na biblioteca; use canal "
+            "protegido ou BUCKETOWS_OPERATOR_API_TOKEN."
+        ),
     )
     p_recover_upload.add_argument(
         "--reason",
@@ -344,7 +422,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Motivo operacional registrado na trilha de auditoria.",
     )
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     backend = _backend()
     try:
         if args.command == "status":

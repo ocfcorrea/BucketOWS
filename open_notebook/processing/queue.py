@@ -478,8 +478,8 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 f"pertence a restore_epoch {relation} atual ({current_epoch}) e está com "
                 "tentativas esgotadas; preservando o histórico, utilize exclusivamente o fluxo "
                 f"autorizado e rastreável: '{cmd}' autenticando o operador "
-                "(--username/--password-stdin, --session-token ou --api-token) e informando "
-                "--expected-operation-revision vigente."
+                "(--username/--password-stdin, --session-token-stdin ou "
+                "--api-token-stdin) e informando --expected-operation-revision vigente."
             )
         return JobAdmissionBlockedError(
             f"Job histórico '{job.id}' (status={job.status.value}, "

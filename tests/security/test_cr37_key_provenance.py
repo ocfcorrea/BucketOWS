@@ -155,6 +155,78 @@ def test_resolve_origin_current_image_distinguishes_openbao_kv_and_fallbacks(
     assert set(ring.keys) == {"k0", "k2"}
 
 
+def test_resolve_origin_legacy_provider_without_source_api_classifies_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class LegacyKeyRing:
+        from_env = KeyRing.from_env
+
+    class LegacyOpenBaoProvider:
+        def __init__(self, values: dict[str, str], *, fallback: bool) -> None:
+            self._cache = dict(values)
+            self.allow_env_fallback = fallback
+
+        def get_secret(self, name: str, default: str | None = None) -> str | None:
+            if name in self._cache:
+                return self._cache[name]
+            if self.allow_env_fallback:
+                return EnvironmentSecretProvider().get_secret(name, default)
+            return default
+
+    class LegacyEnvironmentProvider:
+        def get_secret(self, name: str, default: str | None = None) -> str | None:
+            return EnvironmentSecretProvider().get_secret(name, default)
+
+    legacy_provider = LegacyOpenBaoProvider({MASTER: ACTIVE}, fallback=False)
+    assert not hasattr(legacy_provider, "get_secret_with_source")
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(upgrade, "KeyRing", LegacyKeyRing)
+        legacy.setattr(upgrade, "OpenBaoSecretProvider", LegacyOpenBaoProvider)
+        monkeypatch.setenv(MASTER, ACTIVE)
+        monkeypatch.setenv(ID, "k2")
+        monkeypatch.setenv(PREVIOUS, OBSOLETE_RAW)
+
+        provider_kv = LegacyOpenBaoProvider(
+            {MASTER: ACTIVE, PREVIOUS: HISTORICAL_RAW}, fallback=False
+        )
+        ring, source = upgrade.resolve_origin(provider_kv)
+        assert source == "openbao_kv"
+        assert ring.active_key_id == "k2"
+        assert set(ring.keys) == {"k0", "k2"}
+
+        monkeypatch.delenv(PREVIOUS)
+        monkeypatch.setenv(PREVIOUS, HISTORICAL_RAW)
+        provider_environment = LegacyOpenBaoProvider(
+            {MASTER: ACTIVE}, fallback=True
+        )
+        ring, source = upgrade.resolve_origin(provider_environment)
+        assert source == "openbao_fallback_ambiente"
+        assert set(ring.keys) == {"k0", "k2"}
+
+        monkeypatch.delenv(PREVIOUS)
+        previous_file = tmp_path / "legacy_provider_previous"
+        previous_file.write_text(HISTORICAL_RAW + "\n", encoding="utf-8")
+        monkeypatch.setenv(PREVIOUS + "_FILE", str(previous_file))
+        monkeypatch.setenv(PREVIOUS, OBSOLETE_RAW)
+        provider_file = LegacyOpenBaoProvider({MASTER: ACTIVE}, fallback=True)
+        ring, source = upgrade.resolve_origin(provider_file)
+        assert source == "openbao_fallback_arquivo"
+        assert set(ring.keys) == {"k0", "k2"}
+
+        monkeypatch.delenv(PREVIOUS + "_FILE")
+        monkeypatch.setenv(PREVIOUS, HISTORICAL_RAW)
+        ring, source = upgrade.resolve_origin(LegacyEnvironmentProvider())
+        assert source == "ambiente"
+        assert set(ring.keys) == {"k0", "k2"}
+
+        monkeypatch.setenv(PREVIOUS + "_FILE", str(previous_file))
+        monkeypatch.setenv(PREVIOUS, OBSOLETE_RAW)
+        ring, source = upgrade.resolve_origin(LegacyEnvironmentProvider())
+        assert source == "arquivo"
+        assert set(ring.keys) == {"k0", "k2"}
+
+
 def test_resolve_origin_legacy_image_distinguishes_sources_without_leaking(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

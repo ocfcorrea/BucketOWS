@@ -537,10 +537,15 @@ def test_cr37_03_cli_credential_precedence_ambiguity_and_no_secret_logging(
     monkeypatch.delenv("BUCKETOWS_OPERATOR_SESSION_TOKEN", raising=False)
     monkeypatch.delenv("BUCKETOWS_OPERATOR_PASSWORD", raising=False)
 
+    def _stdin(value: str) -> None:
+        monkeypatch.setattr("sys.stdin", io.StringIO(value))
+
     def _args(**overrides: Any) -> SimpleNamespace:
         base = {
             "api_token": None,
             "session_token": None,
+            "api_token_stdin": False,
+            "session_token_stdin": False,
             "actor_id": None,
             "username": None,
             "password_stdin": False,
@@ -549,17 +554,16 @@ def test_cr37_03_cli_credential_precedence_ambiguity_and_no_secret_logging(
         base.update(overrides)
         return SimpleNamespace(**base)
 
-    # 1. Credencial explícita vence token herdado do ambiente.
+    # 1. Credencial explícita por stdin vence token herdado do ambiente.
+    _stdin("sess_explicita_segredo_unico\n")
     _auth, actor_id, _scopes, _tmp = cli_maint._authenticate_cli_operator(
-        object(), _args(session_token="sess_explicita_segredo_unico")
+        object(), _args(session_token_stdin=True)
     )
     assert actor_id == "user:real_op"
     assert calls == [("session", "sess_explicita_segredo_unico")]
 
     calls.clear()
-    monkeypatch.setattr(
-        "sys.stdin", io.StringIO("SenhaExplicitaSegredoUnico!\n")
-    )
+    _stdin("SenhaExplicitaSegredoUnico!\n")
     _auth, actor_id, _scopes, _tmp = cli_maint._authenticate_cli_operator(
         object(),
         _args(username="real_op", password_stdin=True),
@@ -567,28 +571,26 @@ def test_cr37_03_cli_credential_precedence_ambiguity_and_no_secret_logging(
     assert actor_id == "user:real_op"
     assert calls == [("password", "real_op")]
 
-    # 2. Combinações explícitas ambíguas são recusadas sem chamar autenticação.
+    # 2. Combinações explícitas ambíguas são recusadas sem chamar autenticação
+    # nem consumir stdin.
     calls.clear()
     with pytest.raises(PermissionError, match="ambígua") as exc_amb1:
         cli_maint._authenticate_cli_operator(
             object(),
-            _args(
-                api_token="btk_explicito_segredo_unico",
-                session_token="sess_explicita_segredo_unico",
-            ),
+            _args(api_token_stdin=True, session_token_stdin=True),
         )
     assert calls == []
     with pytest.raises(PermissionError, match="ambígua") as exc_amb2:
         cli_maint._authenticate_cli_operator(
             object(),
-            _args(api_token="btk_explicito_segredo_unico", username="real_op"),
+            _args(api_token_stdin=True, username="real_op"),
         )
     assert calls == []
     for secret in ("btk_explicito_segredo_unico", "sess_explicita_segredo_unico"):
         assert secret not in str(exc_amb1.value)
         assert secret not in str(exc_amb2.value)
 
-    # 3. Ambiente com duas modalidades é ambíguo; uma modalidade explícita vence o ambiente.
+    # 3. Ambiente com múltiplas modalidades é ambíguo; modalidade explícita vence.
     monkeypatch.setenv(
         "BUCKETOWS_OPERATOR_SESSION_TOKEN", "sess_explicita_segredo_unico"
     )
@@ -600,37 +602,122 @@ def test_cr37_03_cli_credential_precedence_ambiguity_and_no_secret_logging(
     ):
         assert secret not in str(exc_env.value)
     monkeypatch.setenv("BUCKETOWS_OPERATOR_PASSWORD", "SenhaExplicitaSegredoUnico!")
-    assert len(
-        [
-            key
-            for key, value in {
-                "BUCKETOWS_OPERATOR_API_TOKEN": "btk_herdado_segredo_unico",
-                "BUCKETOWS_OPERATOR_SESSION_TOKEN": "sess_explicita_segredo_unico",
-                "BUCKETOWS_OPERATOR_PASSWORD": "SenhaExplicitaSegredoUnico!",
-            }.items()
-            if value
-        ]
-    ) == 3
     calls.clear()
-    _auth, actor_id, _scopes, _tmp = cli_maint._authenticate_cli_operator(
+    _stdin("btk_explicito_segredo_unico\n")
+    _auth, actor_id, scopes, _tmp = cli_maint._authenticate_cli_operator(
         object(),
-        _args(api_token="btk_explicito_segredo_unico"),
+        _args(api_token_stdin=True),
     )
     assert actor_id == "service_account:svc1"
+    assert scopes == {"documents.reprocess"}
     assert calls == [("api", "btk_explicito_segredo_unico")]
 
     # 4. Impersonação continua recusada sem vazar token.
     calls.clear()
+    _stdin("btk_explicito_segredo_unico\n")
     with pytest.raises(PermissionError, match="Impersonação") as exc_imp:
         cli_maint._authenticate_cli_operator(
             object(),
             _args(
-                api_token="btk_explicito_segredo_unico",
+                api_token_stdin=True,
                 actor_id="service_account:outro",
             ),
         )
     assert "btk_explicito_segredo_unico" not in str(exc_imp.value)
+
+    # 5. Token vazio no stdin falha fechado; prompt interativo não ecoa.
+    calls.clear()
+    _stdin("\n")
+    with pytest.raises(PermissionError, match="vazio") as exc_empty:
+        cli_maint._authenticate_cli_operator(object(), _args(api_token_stdin=True))
+    assert calls == []
+    assert "btk_explicito_segredo_unico" not in str(exc_empty.value)
+
+    class _TtyStdin:
+        def isatty(self) -> bool:
+            return True
+
+        def readline(self) -> str:
+            raise AssertionError("TTY não deve ler credencial com eco")
+
+    prompts: list[str] = []
+
+    def _hidden_prompt(prompt: str) -> str:
+        prompts.append(prompt)
+        return "btk_explicito_segredo_unico"
+
+    calls.clear()
+    with monkeypatch.context() as tty:
+        tty.setattr("sys.stdin", _TtyStdin())
+        tty.setattr(cli_maint.getpass, "getpass", _hidden_prompt)
+        _auth, actor_id, _scopes, _tmp = cli_maint._authenticate_cli_operator(
+            object(), _args(api_token_stdin=True)
+        )
+    assert actor_id == "service_account:svc1"
+    assert calls == [("api", "btk_explicito_segredo_unico")]
+    assert prompts and "sem eco" in prompts[0]
+
+    # 6. As antigas opções de token em argumentos são recusadas sem autenticação
+    # e sem refletir o segredo em mensagens.
+    calls.clear()
+    for attrs, secret in (
+        ({"api_token": "btk_explicito_segredo_unico"}, "btk_explicito_segredo_unico"),
+        (
+            {"session_token": "sess_explicita_segredo_unico"},
+            "sess_explicita_segredo_unico",
+        ),
+    ):
+        with pytest.raises(PermissionError, match="removidas") as exc_legacy:
+            cli_maint._authenticate_cli_operator(object(), SimpleNamespace(**attrs))
+        assert secret not in str(exc_legacy.value)
+    assert calls == []
     captured = capsys.readouterr()
     joined = captured.out + captured.err
     for secret in secrets_to_hide:
         assert secret not in joined
+
+
+def test_cr37_03_cli_rejects_token_arguments_without_echoing_secrets(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend_calls: list[bool] = []
+    monkeypatch.setattr(
+        cli_maint, "_backend", lambda: backend_calls.append(True) or object()
+    )
+    base_args = [
+        "recover-restored-upload",
+        "--document-id",
+        "document:doc",
+        "--library-id",
+        "library:lib",
+        "--expected-epoch",
+        "1",
+        "--expected-operation-revision",
+        "1",
+    ]
+    for flag, secret in (
+        ("--api-token", "btk_argumento_segredo_unico"),
+        ("--session-token", "sess_argumento_segredo_unico"),
+    ):
+        for tail in ([flag, secret], [f"{flag}={secret}"]):
+            assert cli_maint.main(base_args + tail) == 2
+            captured = capsys.readouterr()
+            joined = captured.out + captured.err
+            assert secret not in joined
+            assert "removidas" in captured.err
+    assert backend_calls == []
+
+
+def test_cr37_03_cli_help_offers_only_stdin_token_options(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import re
+
+    with pytest.raises(SystemExit) as exc_help:
+        cli_maint.main(["recover-restored-upload", "--help"])
+    assert exc_help.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--api-token-stdin" in help_text
+    assert "--session-token-stdin" in help_text
+    assert re.search(r"--api-token(?!-stdin)", help_text) is None
+    assert re.search(r"--session-token(?!-stdin)", help_text) is None
