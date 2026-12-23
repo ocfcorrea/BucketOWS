@@ -1,8 +1,10 @@
 # RELEASE-STABILIZATION — Estabilização da Release (PR #30 e Dependabot)
 
-> **Veredito:** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.`
+> **Veredito vigente (2026-12-23, `CR37-REMEDIATION-03`):** `CR37-REMEDIATION-03: BLOCKED` — bloqueio externo de upstream no PyPI (`pillow==13.1.0`/correção de `CVE-2026-137940` indisponível; `latest=13.0.0`) mantém `pip-audit` em exit `1`, sem `--ignore-vuln`. Ver relatório vigente em `docs/audits/CR37-REMEDIATION-03.md`.
 >
-> **Data:** 2026-12-22
+> **Veredito histórico (2026-12-22, estado original deste relatório):** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.` — **histórico/superado** pelo veredito vigente acima; mantido apenas como registro do estado daquela data.
+>
+> **Data original:** 2026-12-22 (**atualizado em 2026-12-23 com marcação histórica e veredito vigente**)
 > **Branch local:** `fix/release-stabilization`
 > **Base (`main` / `origin/main`):** `48ed2e639c64424bdefba9d8b7205fdbbde6b919` (`Merge pull request #30 from ocfcorrea/fix/release-operational-closure`)
 > **Commits locais (sem push):**
@@ -95,18 +97,18 @@ As 5 PRs permanecem intactas no repositório remoto:
 
 ---
 
-## 6. Encerramento
+## 6. Encerramento (histórico — estado de 2026-12-22)
 
 - Nenhum arquivo de agente (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.ai-local/`) ou segredo real foi versionado no Git.
 - Nenhuma operação remota (`git push`, PR, merge, comentário remoto, deploy ou alteração em produção/Coolify) foi executada; push, fechamento manual das PRs #32–#35 e eventual abertura/merge de PR ficam integralmente a cargo do proprietário.
 
-**Veredito final:** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.`
+**Veredito histórico desta seção (2026-12-22):** `RELEASE-STABILIZATION CONCLUÍDA — APTA PARA PUBLICAÇÃO CONTROLADA.` — superado pelo veredito vigente `CR37-REMEDIATION-03: BLOCKED` (ver topo e `docs/audits/CR37-REMEDIATION-03.md`).
 
 ---
 
-## Anexo — Auditoria independente (`RELEASE-STABILIZATION-INDEPENDENT-GATE-01`)
+## Anexo — Auditoria independente (`RELEASE-STABILIZATION-INDEPENDENT-GATE-01`) — **registro histórico de 2026-12-22**
 
-> **Veredito independente:** `RELEASE-STABILIZATION-INDEPENDENT-GATE: PASS`
+> **Veredito independente (histórico, 2026-12-22):** `RELEASE-STABILIZATION-INDEPENDENT-GATE: PASS` (válido para o commit `94544e4` à época; superado pelo veredito vigente `CR37-REMEDIATION-03: BLOCKED` registrado no topo e em `docs/audits/CR37-REMEDIATION-03.md`)
 >
 > **Data:** 2026-12-22
 > **Branch local:** `fix/release-stabilization`
@@ -192,15 +194,18 @@ A auditoria confirmou que a maior parte das correções de `a1058f4` está corre
 - **Risco residual P3:** uma execução isolada da suíte de segurança apresentou `401` intermitente não reproduzido em `test_rg05_002` (runtime em memória `persist=False`); 10 execuções isoladas e a suíte completa 218/218 passaram; sem evidência de relação com o diff. Recomenda-se monitorar se reaparecer.
 - **Risco residual P3:** caminhos pré-existentes de contador relativo com `idempotent=True` podem duplicar incremento de métrica/versão em resposta perdida após commit; sem impacto em autorização, outbox ou integridade de dados deste release.
 - **Estado final do Git:** branch `fix/release-stabilization`; base `48ed2e639c64424bdefba9d8b7205fdbbde6b919`; commits `44e3236`, `a1058f4`, `ffd9682`, `94544e46259dbaa1d2fb786771573aaf5b996667` e commit documental final deste anexo; working tree limpo; nenhum arquivo de agente rastreado (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.ai-local/`) nem segredo versionado.
-- **Recomendação:** **PASS**; a branch está apta para publicação controlada pelo proprietário, com revisão das PRs #31–#35 mantida manualmente conforme relatório original. Nenhum `git push`, merge, deploy, acesso ao OWS-SERVER-03, alteração de produção/Coolify ou alteração em PRs remotas foi realizado nesta auditoria.
+- **Recomendação histórica (na data da auditoria independente, 2026-12-22):** **PASS**; naquele estado a branch estava apta para publicação controlada pelo proprietário, com revisão das PRs #31–#35 mantida manualmente conforme relatório original. Nenhum `git push`, merge, deploy, acesso ao OWS-SERVER-03, alteração de produção/Coolify ou alteração em PRs remotas foi realizado nesta auditoria.
+- **Estado vigente (2026-12-23, `CR37-REMEDIATION-03`):** **`BLOCKED`** por dependência externa `pillow` (`CVE-2026-137940` sem versão corrigida publicada); a recomendação `PASS` acima é histórica e não deve ser usada como autorização de publicação. Ver `docs/audits/CR37-REMEDIATION-03.md`.
 
 ---
 
 ## Anexo CR37 — Remediação PR #37 e Auditoria de Dependências (`RELEASE-STABILIZATION-CR37-01`)
 
-> **Veredito:** `CR37-REMEDIATION: BLOCKED` (bloqueio externo de upstream no PyPI para `pillow==13.1.0` / `CVE-2026-137940`; código, testes, lint, tipagem e suites SurrealDB Memory/RocksDB integralmente corrigidos e preservados localmente)
+> **Veredito vigente (CR37-REMEDIATION-03, 2026-12-23):** `CR37-REMEDIATION-03: BLOCKED` (bloqueio externo de upstream no PyPI para `pillow>=13.1.0` / `CVE-2026-137940`; `pillow==13.1.0` ausente, `latest=13.0.0`; auditoria de dependências mantida estrita em exit `1` sem `--ignore-vuln`; demais correções/testes/validadores registrados em `docs/audits/CR37-REMEDIATION-03.md`).
 >
-> **Data:** 2026-12-22
+> **Veredito histórico (CR37-01, 2026-12-22, estado de `1e50887`):** `CR37-REMEDIATION: BLOCKED` (mesmo bloqueio externo de `pillow`; código, testes, lint, tipagem e suítes SurrealDB Memory/RocksDB daquele commit). Registro preservado abaixo como histórico.
+>
+> **Data original:** 2026-12-22 (**revisado em 2026-12-23**)
 > **Branch local:** `fix/release-stabilization` (PR #37, HEAD inicial analisado `5870530099ba696643cfd660c7baa3b603f3d3d6`)
 > **Base (`main` / `origin/main`):** `48ed2e639c64424bdefba9d8b7205fdbbde6b919`
 > **Commits locais separados por responsabilidade (sem push):**

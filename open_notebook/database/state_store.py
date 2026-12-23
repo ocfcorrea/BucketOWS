@@ -545,17 +545,13 @@ class SurrealBackend:
             else:
                 db_key = _cache_key(f"db:{self.namespace}:{self.database}")
                 root_key = _cache_key("root")
+                # Modo auto: nunca aceita JWT root em cache antes de tentar o escopo de banco.
                 cached_token = get_cached_token(db_key)
-                cached_key = db_key if cached_token else None
-                if not cached_token:
-                    cached_token = get_cached_token(root_key)
-                    if cached_token:
-                        cached_key = root_key
-                if cached_token is not None and cached_key is not None:
+                if cached_token is not None:
                     try:
                         db.authenticate(cached_token)
                     except Exception:
-                        invalidate_token(cached_key)
+                        invalidate_token(db_key)
                         raise
                 else:
                     try:
@@ -572,11 +568,19 @@ class SurrealBackend:
                     except Exception as exc:
                         msg = str(exc).lower()
                         if "authentication" in msg or "namespace" in msg:
-                            token = db.signin(
-                                {"username": self.username, "password": self.password}
-                            )
-                            if token:
-                                store_token(root_key, token)
+                            cached_root = get_cached_token(root_key)
+                            if cached_root is not None:
+                                try:
+                                    db.authenticate(cached_root)
+                                except Exception:
+                                    invalidate_token(root_key)
+                                    raise
+                            else:
+                                token = db.signin(
+                                    {"username": self.username, "password": self.password}
+                                )
+                                if token:
+                                    store_token(root_key, token)
                         else:
                             raise
             db.use(self.namespace, self.database)

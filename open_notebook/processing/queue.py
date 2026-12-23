@@ -730,35 +730,97 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         )
         cur_epoch = self._read_runtime_restore_epoch()
         recovery_prefix = f"{spec['idempotency_key']}:restored_recovery:{cur_epoch}:"
-        existing_recovery = self._find_current_epoch_recovery_job(
+        existing_jobs = self._list_current_epoch_recovery_jobs(
             recovery_prefix=recovery_prefix,
             current_epoch=cur_epoch,
             document_id=canonical_doc_id,
             document_version_id=canonical_version_id,
         )
+        existing_recovery = existing_jobs[-1] if existing_jobs else None
         if existing_recovery is not None:
-            reused_job = self.reconcile_upload_admission(
+            terminal_failure = existing_recovery.status in (
+                JobStatus.ERROR,
+                JobStatus.CANCELLED,
+                JobStatus.BLOCKED_BY_SECURITY,
+            )
+            if not terminal_failure:
+                reused_job = self.reconcile_upload_admission(
+                    job_type=spec["job_type"],
+                    document_id=canonical_doc_id,
+                    document_version_id=canonical_version_id,
+                    actor_id=existing_recovery.actor_id,
+                    idempotency_key=existing_recovery.idempotency_key,
+                    payload=dict(existing_recovery.payload or spec["payload"]),
+                    validate_document_in_tx=True,
+                )
+                return {
+                    "operation_id": existing_recovery.idempotency_key,
+                    "document_id": canonical_doc_id,
+                    "document_version_id": canonical_version_id,
+                    "version_id": canonical_version_id,
+                    "idempotency_key": existing_recovery.idempotency_key,
+                    "job_id": reused_job.id,
+                    "job_status": reused_job.status.value,
+                    "job_type": reused_job.job_type,
+                    "actor_id": reused_job.actor_id,
+                    "restore_epoch": self._job_restore_epoch(reused_job),
+                    "operation_revision": int(reused_job.operation_revision or 0),
+                    "reused_existing_job": True,
+                    "recovery_command": upload_recovery_command(
+                        document_id=canonical_doc_id,
+                        document_version_id=canonical_version_id,
+                    ),
+                }
+            # Sucessor terminal (falhou/cancelado): preserva o job anterior e cria
+            # uma nova geração de recuperação com chave própria, sem reativação.
+            old_job_id = ""
+            if isinstance(existing_recovery.payload, dict):
+                old_job_id = str(
+                    existing_recovery.payload.get("recovered_from_job_id") or ""
+                )
+            if not old_job_id:
+                raise RuntimeError(
+                    "Job de recuperação terminal sem referência ao job histórico; "
+                    "retomada recusada sem perder auditoria."
+                )
+            recovery_base = f"{recovery_prefix}{old_job_id}"
+            prior_generations = self._list_recovery_jobs_for_base(
+                base=recovery_base,
+                current_epoch=cur_epoch,
+                document_id=canonical_doc_id,
+                document_version_id=canonical_version_id,
+            )
+            next_generation = max(
+                (gen for gen, _job in prior_generations), default=1
+            ) + 1
+            next_key = f"{recovery_base}:g{next_generation}"
+            next_payload = dict(existing_recovery.payload or spec["payload"])
+            next_payload["previous_recovery_job_id"] = existing_recovery.id
+            next_payload["recovery_generation"] = next_generation
+            new_recovery_job = self.reconcile_upload_admission(
                 job_type=spec["job_type"],
                 document_id=canonical_doc_id,
                 document_version_id=canonical_version_id,
                 actor_id=existing_recovery.actor_id,
-                idempotency_key=existing_recovery.idempotency_key,
-                payload=dict(existing_recovery.payload or spec["payload"]),
+                idempotency_key=next_key,
+                payload=next_payload,
                 validate_document_in_tx=True,
             )
             return {
-                "operation_id": existing_recovery.idempotency_key,
+                "operation_id": next_key,
                 "document_id": canonical_doc_id,
                 "document_version_id": canonical_version_id,
                 "version_id": canonical_version_id,
-                "idempotency_key": existing_recovery.idempotency_key,
-                "job_id": reused_job.id,
-                "job_status": reused_job.status.value,
-                "job_type": reused_job.job_type,
-                "actor_id": reused_job.actor_id,
-                "restore_epoch": self._job_restore_epoch(reused_job),
-                "operation_revision": int(reused_job.operation_revision or 0),
-                "reused_existing_job": True,
+                "idempotency_key": next_key,
+                "job_id": new_recovery_job.id,
+                "job_status": new_recovery_job.status.value,
+                "job_type": new_recovery_job.job_type,
+                "actor_id": new_recovery_job.actor_id,
+                "restore_epoch": self._job_restore_epoch(new_recovery_job),
+                "operation_revision": int(new_recovery_job.operation_revision or 0),
+                "reused_existing_job": False,
+                "previous_recovery_job_id": existing_recovery.id,
+                "recovery_generation": next_generation,
                 "recovery_command": upload_recovery_command(
                     document_id=canonical_doc_id,
                     document_version_id=canonical_version_id,
@@ -801,6 +863,108 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             ),
         }
 
+    @staticmethod
+    def _recovery_generation_from_key(key: str, base: str) -> Optional[int]:
+        if key == base:
+            return 1
+        prefix = f"{base}:g"
+        if key.startswith(prefix):
+            suffix = key[len(prefix) :]
+            if suffix.isdigit():
+                return int(suffix)
+        return None
+
+    def _list_recovery_jobs_for_base(
+        self,
+        *,
+        base: str,
+        current_epoch: int,
+        document_id: str,
+        document_version_id: Optional[str],
+    ) -> List[Tuple[int, ProcessingJob]]:
+        """Lista gerações de recuperação do epoch atual em ordem determinística."""
+        if self.backend is None:
+            return []
+        rows = self.backend.query(
+            """
+            SELECT * FROM processing_job
+            WHERE string::starts_with(idempotency_key ?? '', $base)
+              AND (restore_epoch ?? 1) = $epoch;
+            """,
+            {"base": base, "epoch": int(current_epoch)},
+        )
+        found: List[Tuple[int, ProcessingJob]] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                candidate = ProcessingJob.model_validate(row)
+            except Exception:
+                continue
+            generation = self._recovery_generation_from_key(
+                candidate.idempotency_key, base
+            )
+            if generation is None:
+                continue
+            if not self._upload_job_matches(
+                candidate,
+                document_id=document_id,
+                document_version_id=document_version_id,
+            ):
+                continue
+            found.append((generation, candidate))
+        found.sort(key=lambda item: (item[0], item[1].created_at, item[1].id))
+        return found
+
+    def _list_current_epoch_recovery_jobs(
+        self,
+        *,
+        recovery_prefix: str,
+        current_epoch: int,
+        document_id: str,
+        document_version_id: Optional[str],
+    ) -> List[ProcessingJob]:
+        """Localiza sucessores de recuperação do epoch atual, inclusive terminais."""
+        if self.backend is None:
+            return []
+        rows = self.backend.query(
+            """
+            SELECT * FROM processing_job
+            WHERE (restore_epoch ?? 1) = $epoch
+              AND string::starts_with(idempotency_key ?? '', $prefix);
+            """,
+            {"epoch": int(current_epoch), "prefix": recovery_prefix},
+        )
+        ranked: List[Tuple[int, ProcessingJob]] = []
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            try:
+                candidate = ProcessingJob.model_validate(row)
+            except Exception:
+                continue
+            if not self._upload_job_matches(
+                candidate,
+                document_id=document_id,
+                document_version_id=document_version_id,
+            ):
+                continue
+            old_job_id = ""
+            if isinstance(candidate.payload, dict):
+                old_job_id = str(candidate.payload.get("recovered_from_job_id") or "")
+            base = f"{recovery_prefix}{old_job_id}" if old_job_id else ""
+            generation = (
+                self._recovery_generation_from_key(candidate.idempotency_key, base)
+                if base
+                else None
+            )
+            if generation is None:
+                # Compatibilidade com chaves de recuperação legadas (geração 1).
+                generation = 1
+            ranked.append((generation, candidate))
+        ranked.sort(key=lambda item: (item[0], item[1].created_at, item[1].id))
+        return [job for _gen, job in ranked]
+
     def _find_current_epoch_recovery_job(
         self,
         *,
@@ -809,29 +973,13 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         document_id: str,
         document_version_id: str,
     ) -> Optional[ProcessingJob]:
-        if self.backend is None:
-            return None
-        rows = self.backend.query(
-            """
-            SELECT * FROM processing_job
-            WHERE (restore_epoch ?? 1) = $epoch
-              AND string::starts_with(idempotency_key ?? '', $prefix)
-              AND NOT (status IN ['error', 'cancelled'])
-            ORDER BY created_at DESC
-            LIMIT 1;
-            """,
-            {"epoch": int(current_epoch), "prefix": recovery_prefix},
-        )
-        if not rows or not isinstance(rows[0], dict):
-            return None
-        candidate = ProcessingJob.model_validate(rows[0])
-        if not self._upload_job_matches(
-            candidate,
+        jobs = self._list_current_epoch_recovery_jobs(
+            recovery_prefix=recovery_prefix,
+            current_epoch=current_epoch,
             document_id=document_id,
             document_version_id=document_version_id,
-        ):
-            return None
-        return candidate
+        )
+        return jobs[-1] if jobs else None
 
     def recover_restored_exhausted_upload(
         self,
@@ -1005,6 +1153,7 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
 
         # Avaliação RBAC estrita (usuário ativo + biblioteca + diretórios ancestrais + documento)
         ancestors: List[Tuple[ScopeType, str, bool]] = []
+        expected_folders: List[Dict[str, Any]] = []
         cursor_folder = doc.folder_id
         visited_folders: Set[str] = set()
         while cursor_folder:
@@ -1014,15 +1163,36 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             f_row = self.backend.get_by_id(str(cursor_folder), table="folder")
             if not f_row or f_row.get("deleted_at") is not None:
                 raise RuntimeError(f"Diretório ancestral '{cursor_folder}' indisponível.")
-            ancestors.append(
-                (
-                    ScopeType.FOLDER,
-                    str(f_row.get("id") or cursor_folder),
-                    bool(f_row.get("inherit_permissions", True)),
-                )
+            folder_canonical = str(
+                to_record_id("folder", str(f_row.get("id") or cursor_folder))
             )
-            cursor_folder = f_row.get("parent_id")
+            parent_raw = f_row.get("parent_id")
+            parent_canonical = (
+                str(to_record_id("folder", str(parent_raw))) if parent_raw else ""
+            )
+            folder_library = str(
+                to_record_id("library", str(f_row.get("library_id") or lib.id))
+            )
+            folder_inherit = bool(f_row.get("inherit_permissions", True))
+            ancestors.append((ScopeType.FOLDER, folder_canonical, folder_inherit))
+            expected_folders.append(
+                {
+                    "id": folder_canonical,
+                    "parent": parent_canonical,
+                    "library_id": folder_library,
+                    "inherit": folder_inherit,
+                }
+            )
+            cursor_folder = parent_raw if parent_raw else None
         ancestors.append((ScopeType.LIBRARY, lib.id, True))
+        expected_doc_folder = (
+            str(to_record_id("folder", str(doc.folder_id))) if doc.folder_id else ""
+        )
+        expected_doc_owner = str(doc.owner_id)
+        expected_doc_inherit = bool(doc.inherit_permissions)
+        expected_lib_kind = (
+            lib.kind.value if isinstance(lib.kind, LibraryKind) else str(lib.kind)
+        )
         doc_node = ResourceNode(
             scope_type=ScopeType.DOCUMENT,
             scope_id=doc.id,
@@ -1093,7 +1263,44 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 "error com tentativas esgotadas."
             )
 
-        rec_idem = f"{base_idem}:restored_recovery:{cur_epoch}:{old_job.id}"
+        recovery_base = f"{base_idem}:restored_recovery:{cur_epoch}:{old_job.id}"
+        prior_recoveries = self._list_recovery_jobs_for_base(
+            base=recovery_base,
+            current_epoch=cur_epoch,
+            document_id=canonical_doc_id,
+            document_version_id=canonical_version_id,
+        )
+        active_recoveries = [
+            job
+            for _gen, job in prior_recoveries
+            if job.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED)
+        ]
+        latest_recovery = prior_recoveries[-1][1] if prior_recoveries else None
+        reuse_recovery: Optional[ProcessingJob] = None
+        if active_recoveries:
+            reuse_recovery = active_recoveries[-1]
+        elif latest_recovery is not None and latest_recovery.status in (
+            JobStatus.COMPLETED,
+            JobStatus.COMPLETED_WITH_WARNINGS,
+        ):
+            reuse_recovery = latest_recovery
+        max_generation = max(
+            (gen for gen, _job in prior_recoveries), default=0
+        )
+        next_generation = max_generation + 1
+        allow_create = reuse_recovery is None
+        if reuse_recovery is not None:
+            rec_idem = reuse_recovery.idempotency_key
+            previous_recovery_job_id = None
+            recovery_generation = max_generation or 1
+        else:
+            rec_idem = (
+                recovery_base
+                if next_generation == 1
+                else f"{recovery_base}:g{next_generation}"
+            )
+            previous_recovery_job_id = latest_recovery.id if latest_recovery else None
+            recovery_generation = next_generation
         new_job = ProcessingJob(
             job_type=str(base_spec["job_type"]),
             document_id=canonical_doc_id,
@@ -1109,6 +1316,12 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 "recovered_from_actor_id": old_job.actor_id,
                 "recovered_by": canonical_actor_id,
                 "recovery_reason": clean_reason,
+                "recovery_generation": int(recovery_generation),
+                **(
+                    {"previous_recovery_job_id": previous_recovery_job_id}
+                    if previous_recovery_job_id
+                    else {}
+                ),
             },
         )
         rec_rid = to_record_id("processing_job", new_job.id)
@@ -1130,17 +1343,67 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                 "old_attempts": int(old_job.attempts),
                 "old_max_attempts": int(old_job.max_attempts),
                 "recovery_idempotency_key": rec_idem,
+                "recovery_generation": int(recovery_generation),
+                "previous_recovery_job_id": previous_recovery_job_id,
                 "expected_operation_revision": int(expected_operation_revision),
                 "expected_policy_revision": int(expected_policy_revision),
             },
             occurred_at=now,
         )
 
+        hierarchy_params: Dict[str, Any] = {
+            "expected_doc_folder": expected_doc_folder,
+            "expected_doc_owner": expected_doc_owner,
+            "expected_doc_inherit": expected_doc_inherit,
+            "expected_lib_kind": expected_lib_kind,
+            "expected_anc_count": len(expected_folders),
+        }
+        ancestor_conditions: List[str] = []
+        for idx, folder_expected in enumerate(expected_folders):
+            hierarchy_params[f"anc{idx}_id"] = to_record_id(
+                "folder", folder_expected["id"]
+            )
+            hierarchy_params[f"anc{idx}_parent"] = folder_expected["parent"]
+            hierarchy_params[f"anc{idx}_lib"] = folder_expected["library_id"]
+            hierarchy_params[f"anc{idx}_inherit"] = bool(folder_expected["inherit"])
+            ancestor_conditions.append(
+                f"(id = $anc{idx}_id"
+                f" AND string::concat(parent_id ?? '') = $anc{idx}_parent"
+                f" AND string::concat(library_id ?? '') = $anc{idx}_lib"
+                f" AND (inherit_permissions ?? true) = $anc{idx}_inherit"
+                " AND deleted_at = NONE)"
+            )
+        hierarchy_sql = """
+IF string::concat($d.folder_id ?? '') != $expected_doc_folder
+   OR ($d.inherit_permissions ?? true) != $expected_doc_inherit
+   OR string::concat($d.owner_id ?? '') != $expected_doc_owner {
+    THROW "RECOVER_HIERARCHY_CHANGED";
+};
+LET $libs = (SELECT id, deleted_at, kind FROM $lrid LIMIT 1);
+IF array::len($libs) != 1 OR $libs[0].deleted_at != NONE { THROW "ADMISSION_LIBRARY_NOT_FOUND"; };
+IF string::concat($libs[0].kind ?? '') != $expected_lib_kind {
+    THROW "RECOVER_HIERARCHY_CHANGED";
+};
+"""
+        if ancestor_conditions:
+            hierarchy_sql += (
+                "LET $anc_matches = (SELECT count() AS c FROM folder WHERE "
+                + " OR ".join(ancestor_conditions)
+                + " GROUP ALL);\n"
+                "LET $anc_count = IF array::len($anc_matches) > 0 "
+                "THEN ($anc_matches[0].c ?? 0) ELSE 0 END;\n"
+                "IF $anc_count != $expected_anc_count { THROW \"RECOVER_HIERARCHY_CHANGED\"; };\n"
+            )
+
         actor_guard_sql = (
             """
-LET $actor_rows = (SELECT id, active FROM $actor_rid LIMIT 1);
+LET $actor_rows = (SELECT id, active, library_ids, scopes FROM $actor_rid LIMIT 1);
 IF array::len($actor_rows) != 1 OR ($actor_rows[0].active ?? false) != true {
     THROW "RECOVER_ACTOR_INACTIVE";
+};
+IF NOT ($lib_id_str IN ($actor_rows[0].library_ids ?? []))
+   OR NOT ('documents.reprocess' IN ($actor_rows[0].scopes ?? [])) {
+    THROW "RECOVER_ACTOR_SCOPE_CHANGED";
 };
 """
             if is_service_account
@@ -1161,7 +1424,7 @@ LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
 IF array::len($rt) != 1 OR array::len($mt) != 1 { THROW "QUEUE_AUTHORITY_UNAVAILABLE"; };
 IF ($mt[0].state ?? 'unknown') != 'normal' { THROW "RECOVER_REQUIRES_NORMAL"; };
 LET $pols = (SELECT version FROM system_state:policy LIMIT 1);
-IF array::len($pols) == 1 AND ($pols[0].version ?? 0) != $expected_policy_rev {
+IF array::len($pols) != 1 OR ($pols[0].version ?? -1) != $expected_policy_rev {
     THROW "RECOVER_POLICY_CHANGED";
 };
 IF array::len($bl) == 1
@@ -1185,8 +1448,9 @@ IF $d.deleted_at != NONE
     THROW "ADMISSION_DOC_NOT_ELIGIBLE";
 };
 IF string::concat($d.library_id ?? '') != $lib_id_str { THROW "RECOVER_LIBRARY_MISMATCH"; };
-LET $libs = (SELECT id, deleted_at FROM $lrid LIMIT 1);
-IF array::len($libs) != 1 OR $libs[0].deleted_at != NONE { THROW "ADMISSION_LIBRARY_NOT_FOUND"; };
+"""
+            + hierarchy_sql
+            + """
 LET $vers = (SELECT * FROM $vrid LIMIT 1);
 IF array::len($vers) != 1 { THROW "ADMISSION_VERSION_NOT_FOUND"; };
 LET $v = $vers[0];
@@ -1218,6 +1482,14 @@ IF ($old.status ?? '') != 'error' OR ($old.attempts ?? 0) < ($old.max_attempts ?
 LET $existing_rec = (SELECT * FROM processing_job WHERE idempotency_key = $rec_idem LIMIT 1);
 LET $tx_out = IF array::len($existing_rec) == 1 THEN {
     LET $cur_rec = $existing_rec[0];
+    IF ($cur_rec.status ?? '') IN ['error', 'cancelled', 'blocked_by_security'] {
+        THROW "RECOVER_TERMINAL_CHANGED";
+    };
+    IF string::concat($cur_rec.document_id ?? '') != $doc_id_str
+       OR string::concat($cur_rec.document_version_id ?? '') != $ver_id_str
+       OR ($cur_rec.restore_epoch ?? 1) != $epoch {
+        THROW "ADMISSION_IDEMPOTENCY_CONFLICT";
+    };
     IF ($cur_rec.status IN ['pending', 'running', 'paused']) {
         UPDATE $drid SET status = 'queued', updated_at = $now
         WHERE status = 'failed'
@@ -1232,6 +1504,18 @@ LET $tx_out = IF array::len($existing_rec) == 1 THEN {
         restore_epoch: $epoch
     };
 } ELSE {
+    IF $allow_create != true {
+        THROW "RECOVER_EXISTING_MISSING";
+    };
+    LET $active_rec = (
+        SELECT count() AS c FROM processing_job
+        WHERE string::starts_with(idempotency_key ?? '', $recovery_base)
+          AND (restore_epoch ?? 1) = $epoch
+          AND status IN ['pending', 'running', 'paused']
+        GROUP ALL
+    );
+    LET $active_rec_count = IF array::len($active_rec) > 0 THEN ($active_rec[0].c ?? 0) ELSE 0 END;
+    IF $active_rec_count > 0 { THROW "RECOVER_ACTIVE_RECOVERY_EXISTS"; };
     LET $new_rev = (($rt[0].operation_revision ?? 0) + 1);
     UPSERT $rec_rid CONTENT $rec_data;
     LET $inserted = (UPDATE $rec_rid SET
@@ -1284,51 +1568,133 @@ RETURN $tx_out;
             "rec_idem": rec_idem,
             "rec_rid": rec_rid,
             "rec_data": rec_data,
+            "recovery_base": recovery_base,
+            "allow_create": bool(allow_create),
             "now": now,
+            **hierarchy_params,
             **audit_params,
         }
-        try:
-            result = self.backend.run_transaction(tx_sql, tx_params)
-        except SurrealTransactionError as exc:
-            if exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE"):
-                raise QueueAuthorityUnavailableError(str(exc)) from exc
-            if exc.has_marker("RECOVER_REQUIRES_NORMAL"):
-                raise MaintenanceStateConflict(
-                    "Recuperação explícita de upload histórico exige maintenance_state=normal."
-                ) from exc
-            if exc.has_marker("RECOVER_ACTOR_INACTIVE"):
-                raise PermissionError(
-                    f"Operador '{canonical_actor_id}' inexistente, suspenso ou desativado."
-                ) from exc
-            if exc.has_marker("RECOVER_POLICY_CHANGED"):
-                raise MaintenanceStateConflict(
-                    "Política RBAC alterada concorrentemente; reautorize e repita."
-                ) from exc
-            if exc.has_marker("RECOVER_BLOCKED_BACKUP"):
-                raise MaintenanceStateConflict(
-                    "Backup/quiesce ativo: recuperação bloqueada durante janela de backup."
-                ) from exc
-            if exc.has_marker("RECOVER_EPOCH_CHANGED"):
-                raise MaintenanceStateConflict(
-                    "restore_epoch alterado concorrentemente; reavalie o estado operacional."
-                ) from exc
-            if exc.has_marker("RECOVER_REVISION_CHANGED"):
-                raise MaintenanceStateConflict(
-                    "operation_revision alterada concorrentemente; reavalie antes de repetir."
-                ) from exc
-            if exc.has_marker("RECOVER_LIBRARY_MISMATCH"):
-                raise ValueError(
-                    f"Biblioteca '{canonical_lib_id}' não corresponde à biblioteca do documento '{canonical_doc_id}'."
-                ) from exc
-            if exc.has_marker("ADMISSION_VERSION_NOT_CURRENT"):
-                raise ValueError(
-                    f"Versão '{canonical_version_id}' não é a versão atual do documento '{canonical_doc_id}'."
-                ) from exc
-            if exc.has_marker("RECOVER_HISTORICAL_JOB_MISSING") or exc.has_marker(
-                "RECOVER_NOT_HISTORICAL_EPOCH"
-            ) or exc.has_marker("RECOVER_JOB_NOT_EXHAUSTED"):
-                raise JobAdmissionBlockedError(str(exc)) from exc
-            raise
+        result: Any = None
+        for attempt in range(4):
+            try:
+                result = self.backend.run_transaction(tx_sql, tx_params)
+                break
+            except SurrealTransactionError as exc:
+                if exc.has_marker("QUEUE_AUTHORITY_UNAVAILABLE"):
+                    raise QueueAuthorityUnavailableError(str(exc)) from exc
+                if exc.has_marker("RECOVER_REQUIRES_NORMAL"):
+                    raise MaintenanceStateConflict(
+                        "Recuperação explícita de upload histórico exige maintenance_state=normal."
+                    ) from exc
+                if exc.has_marker("RECOVER_ACTOR_INACTIVE"):
+                    raise PermissionError(
+                        f"Operador '{canonical_actor_id}' inexistente, suspenso ou desativado."
+                    ) from exc
+                if exc.has_marker("RECOVER_ACTOR_SCOPE_CHANGED"):
+                    raise PermissionError(
+                        "Escopo/bibliotecas da conta de serviço divergiram da decisão PDP autorizada; reavalie e repita."
+                    ) from exc
+                if exc.has_marker("RECOVER_HIERARCHY_CHANGED"):
+                    raise PermissionError(
+                        "Biblioteca, pasta ou cadeia de ancestrais do documento divergiu da decisão PDP autorizada; reavalie e repita."
+                    ) from exc
+                if exc.has_marker("RECOVER_POLICY_CHANGED"):
+                    raise MaintenanceStateConflict(
+                        "Política RBAC alterada concorrentemente; reautorize e repita."
+                    ) from exc
+                if (
+                    exc.has_marker("RECOVER_TERMINAL_CHANGED")
+                    or exc.has_marker("RECOVER_ACTIVE_RECOVERY_EXISTS")
+                    or exc.has_marker("RECOVER_EXISTING_MISSING")
+                ):
+                    raise MaintenanceStateConflict(
+                        "Estado de recuperação alterado concorrentemente; releia e repita."
+                    ) from exc
+                if exc.has_marker("RECOVER_BLOCKED_BACKUP"):
+                    raise MaintenanceStateConflict(
+                        "Backup/quiesce ativo: recuperação bloqueada durante janela de backup."
+                    ) from exc
+                if exc.has_marker("RECOVER_EPOCH_CHANGED"):
+                    raise MaintenanceStateConflict(
+                        "restore_epoch alterado concorrentemente; reavalie o estado operacional."
+                    ) from exc
+                if exc.has_marker("RECOVER_REVISION_CHANGED"):
+                    raise MaintenanceStateConflict(
+                        "operation_revision alterada concorrentemente; reavalie antes de repetir."
+                    ) from exc
+                if exc.has_marker("RECOVER_LIBRARY_MISMATCH"):
+                    raise ValueError(
+                        f"Biblioteca '{canonical_lib_id}' não corresponde à biblioteca do documento '{canonical_doc_id}'."
+                    ) from exc
+                if exc.has_marker("ADMISSION_VERSION_NOT_CURRENT"):
+                    raise ValueError(
+                        f"Versão '{canonical_version_id}' não é a versão atual do documento '{canonical_doc_id}'."
+                    ) from exc
+                if (
+                    exc.has_marker("RECOVER_HISTORICAL_JOB_MISSING")
+                    or exc.has_marker("RECOVER_NOT_HISTORICAL_EPOCH")
+                    or exc.has_marker("RECOVER_JOB_NOT_EXHAUSTED")
+                ):
+                    raise JobAdmissionBlockedError(str(exc)) from exc
+                conflict_message = str(exc).lower()
+                if any(
+                    tok in conflict_message
+                    for tok in (
+                        "read or write conflict",
+                        "can be retried",
+                        "transaction conflict",
+                        "serialization",
+                        "deadlock",
+                    )
+                ):
+                    if attempt < 3:
+                        time.sleep(0.01 * (attempt + 1))
+                        continue
+                    raise MaintenanceStateConflict(
+                        "Conflito concorrente persistente na recuperação; reavalie e repita."
+                    ) from exc
+                raise
+            except Exception:
+                # Resultado de transporte indeterminado: confirma se a transação
+                # efetivamente persistiu a recuperação antes de propagar a falha.
+                confirmed: Optional[ProcessingJob] = None
+                try:
+                    found_row = self.backend.find_one(
+                        "processing_job", "idempotency_key", rec_idem
+                    )
+                    if isinstance(found_row, dict):
+                        candidate_confirmed = ProcessingJob.model_validate(found_row)
+                        if (
+                            candidate_confirmed.idempotency_key == rec_idem
+                            and self._upload_job_matches(
+                                candidate_confirmed,
+                                document_id=canonical_doc_id,
+                                document_version_id=canonical_version_id,
+                            )
+                            and self._job_restore_epoch(candidate_confirmed) == cur_epoch
+                        ):
+                            confirmed = candidate_confirmed
+                except Exception:
+                    confirmed = None
+                if confirmed is None:
+                    raise
+                return {
+                    "document_id": canonical_doc_id,
+                    "library_id": canonical_lib_id,
+                    "document_version_id": canonical_version_id,
+                    "old_job_id": old_job.id,
+                    "old_job_status": old_job.status.value,
+                    "old_restore_epoch": old_epoch,
+                    "job_id": confirmed.id,
+                    "job_status": confirmed.status.value,
+                    "idempotency_key": rec_idem,
+                    "actor_id": confirmed.actor_id,
+                    "restore_epoch": self._job_restore_epoch(confirmed),
+                    "operation_revision": int(confirmed.operation_revision or 0),
+                    "reused_existing_job": bool(confirmed.id != new_job.id),
+                    "recovery_generation": int(recovery_generation),
+                    "previous_recovery_job_id": previous_recovery_job_id,
+                }
         payload_out = result[0] if result and isinstance(result[0], dict) else {}
         recovered_job_id = str(payload_out.get("job_id") or rec_rid)
         stored = self.jobs.get(recovered_job_id)
@@ -1350,6 +1716,8 @@ RETURN $tx_out;
             "restore_epoch": int(payload_out.get("restore_epoch") or cur_epoch),
             "operation_revision": int(payload_out.get("operation_revision") or 0),
             "reused_existing_job": bool(payload_out.get("reused")),
+            "recovery_generation": int(recovery_generation),
+            "previous_recovery_job_id": previous_recovery_job_id,
         }
 
     def enqueue(

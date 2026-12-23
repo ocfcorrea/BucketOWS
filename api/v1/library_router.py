@@ -275,20 +275,22 @@ def _upload_operation_identity(
     document_id: str,
     version_id: Optional[str],
     idempotency_key: str,
+    include_recovery_command: bool = True,
 ) -> dict[str, Any]:
-    from open_notebook.processing.queue import upload_recovery_command
-
-    recovery_command = upload_recovery_command(
-        document_id=document_id, document_version_id=version_id
-    )
-    return {
+    identity: dict[str, Any] = {
         "operation_id": idempotency_key,
         "document_id": document_id,
         "document_version_id": version_id,
         "version_id": version_id,
         "idempotency_key": idempotency_key,
-        "recovery_command": recovery_command,
     }
+    if include_recovery_command:
+        from open_notebook.processing.queue import upload_recovery_command
+
+        identity["recovery_command"] = upload_recovery_command(
+            document_id=document_id, document_version_id=version_id
+        )
+    return identity
 
 
 def _upload_error_response(
@@ -299,11 +301,13 @@ def _upload_error_response(
     idempotency_key: str,
     recovery_required: bool,
     extra: Optional[dict[str, Any]] = None,
+    include_recovery_command: bool = True,
 ) -> JSONResponse:
     operation = _upload_operation_identity(
         document_id=document_id,
         version_id=version_id,
         idempotency_key=idempotency_key,
+        include_recovery_command=include_recovery_command,
     )
     content: dict[str, Any] = {
         "detail": detail,
@@ -451,6 +455,35 @@ async def _run_upload(
                         actor_id=actor.actor_id,
                     )["idempotency_key"]
                 )
+            document_state = str(exc.document_state or "unknown")
+            if document_state == "absent":
+                # Ausência confirmada: não há documento/versão para resume-upload.
+                # A reserva de arquivo preservada exige reconciliação separada.
+                return _upload_error_response(
+                    detail=(
+                        "Persistência do upload não confirmou documento nem versão "
+                        "(ausência confirmada no banco). Não há documento/versão a "
+                        "retomar; a reserva de file_object preservada "
+                        f"('{exc.file_object_id}') precisa ser reconciliada pelo fluxo "
+                        "de reconciliação de referências do Vault."
+                    ),
+                    document_id=exc.document_id,
+                    version_id=exc.version_id,
+                    idempotency_key=idem or f"upload:{exc.document_id}:{exc.version_id or 'pending'}",
+                    recovery_required=False,
+                    include_recovery_command=False,
+                    extra={
+                        "document_state": "absent",
+                        "persisted_confirmed": False,
+                        "file_object_id": exc.file_object_id,
+                        "reservation_reconciliation_required": True,
+                        "reservation_reconciliation": {
+                            "required": True,
+                            "file_object_id": exc.file_object_id,
+                            "operation": "reconcile_file_object_references",
+                        },
+                    },
+                )
             return _upload_error_response(
                 detail=str(exc),
                 document_id=exc.document_id,
@@ -458,7 +491,7 @@ async def _run_upload(
                 idempotency_key=idem or f"upload:{exc.document_id}:{exc.version_id or 'pending'}",
                 recovery_required=True,
                 extra={
-                    "document_state": exc.document_state,
+                    "document_state": document_state,
                     "persisted_confirmed": exc.persisted_confirmed,
                     "file_object_id": exc.file_object_id,
                     "recovery_command": exc.recovery_command,

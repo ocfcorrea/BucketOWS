@@ -171,19 +171,15 @@ async def db_connection():
         else:
             db_key = _cache_key(f"db:{ns}:{db_name}")
             root_key = _cache_key("root")
-            cached_key = None
+            # Modo auto: o escopo de banco é sempre tentado primeiro. Um JWT root
+            # armazenado por outro cliente/processo só pode ser usado no fallback
+            # autorizado após a recusa do login de banco, nunca para evitar essa tentativa.
             cached_token = get_cached_token(db_key)
-            if cached_token:
-                cached_key = db_key
-            else:
-                cached_token = get_cached_token(root_key)
-                if cached_token:
-                    cached_key = root_key
-            if cached_token is not None and cached_key is not None:
+            if cached_token is not None:
                 try:
                     await db.authenticate(cached_token)
                 except Exception:
-                    invalidate_token(cached_key)
+                    invalidate_token(db_key)
                     raise
             else:
                 try:
@@ -203,9 +199,19 @@ async def db_connection():
                         "authentication" in str(db_signin_err).lower()
                         or "namespace" in str(db_signin_err).lower()
                     ):
-                        token = await db.signin({"username": username, "password": password})
-                        if token:
-                            store_token(root_key, token)
+                        cached_root = get_cached_token(root_key)
+                        if cached_root is not None:
+                            try:
+                                await db.authenticate(cached_root)
+                            except Exception:
+                                invalidate_token(root_key)
+                                raise
+                        else:
+                            token = await db.signin(
+                                {"username": username, "password": password}
+                            )
+                            if token:
+                                store_token(root_key, token)
                     else:
                         raise
 

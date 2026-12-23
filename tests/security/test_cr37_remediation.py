@@ -190,7 +190,12 @@ def test_cr37_01_post_commit_read_and_adjacent_file_create_with_backend_stub(
         ) -> list[Any]:
             if "ROLLBACK_REFUSED_VERSION_EXISTS" in sql:
                 self.rollback_tx_calls += 1
-            return [True]
+                return [True]
+            if "SELECT" in sql and "FROM $lrid" in sql:
+                return []
+            if "UPDATE $lrid SET" in sql:
+                return [{"id": "system_state:lease"}]
+            return []
 
         def run_transaction(self, sql: str, params: dict[str, Any] | None = None) -> list[Any]:
             if "CREATE $rid CONTENT $data" in sql:

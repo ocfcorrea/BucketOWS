@@ -177,6 +177,16 @@
       `intact` se não houver pendências); nunca publicar/reivindicar intenções antigas. Listar e classificar
       os candidatos históricos com `python -m open_notebook.cli.maintenance reconcile-restored` (sem IDs,
       dry-run) registrando IDs, epoch e revisão observados, sem exigir `outbox.pending_count=0`.
+      **Identificar e aprovar uploads históricos esgotados (não listados por `reconcile-restored`):** antes da
+      Fase C, consulte somente leitura o SurrealDB (console administrativo ou `surreal sql --endpoint ... --namespace
+      ... --database ... --user ...`) para localizar jobs de upload históricos em `error` com tentativas
+      esgotadas, que não aparecem na listagem dry-run:
+      `SELECT id, document_id, document_version_id, payload.library_id AS library_id, restore_epoch, attempts,
+      max_attempts, error_message FROM processing_job WHERE (restore_epoch ?? 1) < <epoch_vigente> AND status =
+      'error' AND attempts >= max_attempts AND job_type IN ['ingest_document', 'transcribe_media'];`.
+      Registre na evidência operacional a relação aprovada de `(document_id, library_id, document_version_id)`
+      por operador autorizado antes da Fase C; esses IDs exigem exclusivamente `recover-restored-upload` e não
+      são reconciliados por `reconcile-restored`. Mantenha o isolamento externo durante todo o restore (fases A–D).
     - **Fase B — `leave` controlado (transição real × idempotente):** após a Fase A, confirmar saída para
       `maintenance_state=normal`. Quando o banco restaurado permaneceu em `maintenance` (restore no mesmo
       schema), `python -m open_notebook.cli.maintenance leave` executa **transição real** `maintenance ->
@@ -199,8 +209,14 @@
       --document-id <doc> --library-id <lib> --expected-epoch <epoch> --expected-operation-revision <revisão>
       --username <operador> --password-stdin --reason <motivo>` (ou `--session-token` / `--api-token`,
       validando conta ativa via RBAC sem aceitar `--actor-id` autodeclarado), que preserva o job histórico
-      imutável. Nunca publicar eventos antigos indiscriminadamente; nunca reutilizar uma revisão anterior à
-      Fase B/upgrade.
+      imutável. **Atualize `operation_revision` antes de cada recuperação:** tanto `reconcile-restored` quanto
+      cada `recover-restored-upload` confirmado incrementam `operation_revision`; obtenha a revisão vigente com
+      `python -m open_notebook.cli.maintenance status` antes de cada chamada ou reutilize a revisão retornada
+      pela operação anterior (nunca uma revisão anterior a `reconcile-restored` ou a um upload já recuperado).
+      Se o sucessor falhar/cancelar, aguarde/atualize a revisão e execute uma nova recuperação autorizada; nunca
+      reative o job terminal automaticamente. Nunca publicar eventos antigos indiscriminadamente; nunca
+      reutilizar uma revisão anterior à Fase B/upgrade e preserve o isolamento externo durante toda a
+      recuperação até a Fase E.
     - **Fase D — validação final antes da liberação:** aguardar a publicação normal das intenções
       reconciliadas e confirmar `outbox.pending_count == 0` em `/api/v1/admin/audit/outbox`; executar uma
       **nova** verificação `POST /api/v1/admin/audit/chain-verify` (execução atual, distinta da evidência

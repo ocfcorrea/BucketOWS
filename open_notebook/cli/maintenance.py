@@ -44,15 +44,27 @@ def _backend():
 
 
 def _build_operator_auth(backend) -> AuthService:
-    enc_key = os.environ.get("OPEN_NOTEBOOK_ENCRYPTION_KEY") or ""
-    session_secret = os.environ.get("SESSION_SECRET") or ""
+    from open_notebook.security.secrets import get_secret_provider
+
+    provider = get_secret_provider()
+    enc_key = provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY") or ""
+    session_secret = provider.get_secret("SESSION_SECRET") or ""
     if not enc_key or not session_secret:
         raise RuntimeError(
-            "OPEN_NOTEBOOK_ENCRYPTION_KEY e SESSION_SECRET obrigatórios para autenticar o operador."
+            "OPEN_NOTEBOOK_ENCRYPTION_KEY e SESSION_SECRET obrigatórios para autenticar o "
+            "operador (via provedor de segredos do runtime: ambiente, arquivo *_FILE ou OpenBao)."
         )
+    prev_keys = provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")
+    active_key_id = provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID") or None
     pdp = PolicyDecisionPoint(backend=backend)
     audit = AuditLogger(backend=backend)
-    cipher = SecretCipher(KeyRing.from_master_secret(enc_key))
+    cipher = SecretCipher(
+        KeyRing.from_env(
+            active_secret=enc_key,
+            active_key_id=active_key_id,
+            previous_raw=prev_keys,
+        )
+    )
     return AuthService(
         pdp=pdp,
         audit=audit,
@@ -67,25 +79,74 @@ def _authenticate_cli_operator(
 ) -> Tuple[AuthService, str, Optional[Set[str]], Optional[Tuple[str, str]]]:
     """Autentica criptograficamente o operador do recover-restored-upload.
 
-    Recusa qualquer tentativa de autodeclaração por ``--actor-id`` sem credencial ou
-    em desacordo com o token/sessão/usuário autenticado.
+    Precedência inequívoca: credencial explícita na linha de comando (uma única
+    modalidade entre --api-token, --session-token ou senha) vence variáveis de
+    ambiente herdadas. Sem credencial explícita, aceita apenas uma modalidade do
+    ambiente (BUCKETOWS_OPERATOR_API_TOKEN, BUCKETOWS_OPERATOR_SESSION_TOKEN ou
+    BUCKETOWS_OPERATOR_PASSWORD); combinações ambíguas são recusadas. Recusa
+    qualquer tentativa de autodeclaração por ``--actor-id`` sem credencial ou em
+    desacordo com o token/sessão/usuário autenticado; nunca registra tokens/senhas.
     """
     auth = _build_operator_auth(backend)
     claimed_actor = str(getattr(args, "actor_id", None) or "").strip()
-    api_token = str(
-        getattr(args, "api_token", None)
-        or os.environ.get("BUCKETOWS_OPERATOR_API_TOKEN")
-        or ""
-    ).strip()
-    session_token = str(
-        getattr(args, "session_token", None)
-        or os.environ.get("BUCKETOWS_OPERATOR_SESSION_TOKEN")
-        or ""
-    ).strip()
-    username = str(getattr(args, "username", None) or "").strip()
+    explicit_api = str(getattr(args, "api_token", None) or "").strip()
+    explicit_session = str(getattr(args, "session_token", None) or "").strip()
+    explicit_username = str(getattr(args, "username", None) or "").strip()
+    password_stdin_flag = bool(getattr(args, "password_stdin", False))
     totp_code = str(getattr(args, "totp_code", None) or "").strip() or None
+    explicit_password = bool(
+        explicit_username or password_stdin_flag or totp_code is not None
+    )
+    explicit_methods: list[str] = []
+    if explicit_api:
+        explicit_methods.append("--api-token")
+    if explicit_session:
+        explicit_methods.append("--session-token")
+    if explicit_password:
+        explicit_methods.append("--username/--password-stdin/--totp-code")
+    if len(explicit_methods) > 1:
+        raise PermissionError(
+            "Combinação ambígua de credenciais explícitas ("
+            + ", ".join(explicit_methods)
+            + "); informe apenas uma modalidade de autenticação."
+        )
 
-    if api_token:
+    method = ""
+    api_token = ""
+    session_token = ""
+    if explicit_api:
+        method, api_token = "api", explicit_api
+    elif explicit_session:
+        method, session_token = "session", explicit_session
+    elif explicit_password:
+        method = "password"
+    else:
+        env_api = str(os.environ.get("BUCKETOWS_OPERATOR_API_TOKEN") or "").strip()
+        env_session = str(
+            os.environ.get("BUCKETOWS_OPERATOR_SESSION_TOKEN") or ""
+        ).strip()
+        env_password = str(os.environ.get("BUCKETOWS_OPERATOR_PASSWORD") or "")
+        env_methods: list[str] = []
+        if env_api:
+            env_methods.append("BUCKETOWS_OPERATOR_API_TOKEN")
+        if env_session:
+            env_methods.append("BUCKETOWS_OPERATOR_SESSION_TOKEN")
+        if env_password:
+            env_methods.append("BUCKETOWS_OPERATOR_PASSWORD")
+        if len(env_methods) > 1:
+            raise PermissionError(
+                "Combinação ambígua de credenciais no ambiente ("
+                + ", ".join(env_methods)
+                + "); defina apenas uma modalidade ou selecione explicitamente via flag."
+            )
+        if env_api:
+            method, api_token = "api", env_api
+        elif env_session:
+            method, session_token = "session", env_session
+        else:
+            method = "password"
+
+    if method == "api":
         svc, tok = auth.authenticate_api_token(api_token)
         if claimed_actor and claimed_actor != svc.id:
             raise PermissionError(
@@ -93,7 +154,7 @@ def _authenticate_cli_operator(
             )
         return auth, svc.id, set(svc.scopes) & set(tok.scopes), None
 
-    if session_token:
+    if method == "session":
         user, _sess = auth.authenticate_session(session_token)
         if claimed_actor and claimed_actor != user.id:
             raise PermissionError(
@@ -102,7 +163,7 @@ def _authenticate_cli_operator(
         return auth, user.id, None, None
 
     password = ""
-    if getattr(args, "password_stdin", False):
+    if password_stdin_flag:
         password = sys.stdin.readline().rstrip("\r\n")
     elif os.environ.get("BUCKETOWS_OPERATOR_PASSWORD"):
         password = str(os.environ.get("BUCKETOWS_OPERATOR_PASSWORD") or "")
@@ -115,6 +176,7 @@ def _authenticate_cli_operator(
             "ou senha (--username + --password-stdin / BUCKETOWS_OPERATOR_PASSWORD)."
         )
 
+    username = explicit_username
     if not username:
         if claimed_actor:
             user_row = backend.get_by_id(claimed_actor, table="user")
