@@ -65,22 +65,26 @@ Fontes consultadas: 9 threads inline não resolvidos do PR #37 (`review 64725634
 
 ---
 
-## 4. Validações finais (a executar após o commit funcional final)
+## 4. Validações finais (commit funcional `ef9e371`)
 
-> Resultados finais consolidados no fechamento desta entrega; este documento é atualizado antes do commit documental final.
+Todas as validações abaixo foram executadas localmente após a última alteração funcional (`ef9e371` — `fix(stabilization): reforca fencing de leases, recuperacao RBAC e autenticacao CLI`); alterações posteriores restringem-se a documentação/relatório.
 
 | Validação | Resultado |
 |---|---|
-| Ruff (escopo CI + novos arquivos) | _pendente de consolidação_ |
-| Mypy (escopo CI) | _pendente de consolidação_ |
-| pip-audit estrito | **BLOCKED (exit 1)** — `pillow 13.0.0 / CVE-2026-137940`; `pillow>=13.1.0` ausente no PyPI (`latest=13.0.0`) |
-| Backend não-E2E/segurança com jq | _pendente de consolidação_ |
-| Integração Memory | _pendente de consolidação_ |
-| Integração RocksDB | _pendente de consolidação_ |
-| Estresse completo Memory/RocksDB | _pendente de consolidação_ |
-| Estresse direcionado reserva/lease expirado Memory/RocksDB | _pendente de consolidação_ |
-| E2E Coolify afetado | _pendente de consolidação_ |
-| Validadores docs/schema/YAML/Compose | _pendente de consolidação_ |
+| Ruff (escopo CI + arquivos novos/testes) | **PASS** — `All checks passed!` |
+| Mypy (escopo CI) | **PASS** — `Success: no issues found in 75 source files` (também validado o cliente `repository.py` explicitamente: `6 source files` sem erros) |
+| `pip-audit` estrito | **BLOCKED (exit 1)** — `pillow 13.0.0 / CVE-2026-137940`; `pillow>=13.1.0` ausente no PyPI (`latest=13.0.0`); sem `--ignore-vuln` e sem afrouxar o gate |
+| Backend não-E2E/segurança com `jq 1.7.1` real | **PASS** — `1069 passed, 1 warning` (`161,24s`; warning de depreciação pydantic de dependência `surreal_commands`) |
+| Suíte de segurança completa isolada | **PASS** — `255 passed, 1 warning` (`113,82s`) |
+| Integração SurrealDB v2.7.0 Memory | **PASS** — `85 passed, 4 skipped` (`219,17s`); 4 skips são os testes opt-in de estresse |
+| Integração SurrealDB v2.7.0 RocksDB | **PASS** — `85 passed, 4 skipped` (`224,12s`); 4 skips são os testes opt-in de estresse |
+| Estresse completo + direcionado Memory | **PASS** — `4 passed` (`127,15s`): 2 de concorrência geral + 2 direcionados de reserva concorrente/lease expirado |
+| Estresse completo + direcionado RocksDB | **PASS** — `4 passed` (`86,24s`) |
+| E2E Coolify afetado (`test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore`) | **PASS** — `1 passed, 2 deselected` (`322,88s`; warning de decodificação cp1252 no leitor de subprocesso do host Windows, sem efeito no contrato) |
+| Documentação/schema/YAML/Compose | **PASS** — `validate_docs.py`: 53 documentos sem links/env quebrados; `tests/test_docs_integrity.py`: `2 passed`; `validate_compose.py`: 16 Compose + 2 workflows; setup/Coolify schema sincronizado `69+17`; `docker compose config --quiet`: `16/16` |
+| Frontend | Não alterado nesta remediação (nenhum arquivo em `frontend/` mudou); CI do PR já registrava `Frontend Lint, Testes e Build = success` |
+
+**Observações:** o bloqueio externo de `pillow` mantém o veredito global `CR37-REMEDIATION-03: BLOCKED` apesar de todas as correções/validações locais aplicáveis terem passado; não houve push, merge, deploy ou alteração de produção/Coolify. A consulta ao PyPI foi refeita em 2026-12-23 (`https://pypi.org/pypi/pillow/json`: `latest=13.0.0`, `13.1.0` ausente; `pip-audit` exit `1`).
 
 ---
 
