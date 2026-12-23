@@ -993,3 +993,83 @@ async def test_cr37_04_cli_authenticates_runtime_mfa_with_provider_key_id(
         auth.revoke_session_by_id(session[0], session[1], actor_id=actor)
     finally:
         await _drop_db(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ciphertext_key", ["k2", "k0"])
+async def test_cr37_05_runtime_and_cli_login_with_legacy_openbao_mfa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ciphertext_key: str
+) -> None:
+    import argparse
+    import io
+    import json
+    import sys
+
+    import httpx
+    import pyotp
+
+    from open_notebook.auth.service import AuthenticationFailure
+    from open_notebook.cli.maintenance import _authenticate_cli_operator
+    from open_notebook.security.secrets import (
+        OpenBaoSecretProvider,
+        SecretConfigurationError,
+    )
+
+    legacy = json.loads(
+        (Path(__file__).parents[1] / "fixtures/cr37_legacy_crypto.json").read_text(encoding="utf-8")
+    )
+    db = f"bucketows_cr3705_mfa_{uuid.uuid4().hex[:8]}"
+    try:
+        await _prepare_db(db, monkeypatch)
+        backend = _backend(db)
+        previous = json.dumps({"k0": legacy["historical_secret"]})
+        monkeypatch.setenv("SECRET_PROVIDER", "openbao")
+        monkeypatch.setenv("OPENBAO_ADDR", "https://openbao.invalid")
+        monkeypatch.setenv("OPENBAO_TOKEN", "token-ficticio-cr37-05")
+        monkeypatch.setenv("OPENBAO_ALLOW_ENV_FALLBACK", "false")
+        monkeypatch.setenv("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID", "k2")
+        monkeypatch.setenv("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS", previous)
+        values = {
+            "OPEN_NOTEBOOK_ENCRYPTION_KEY": legacy["active_secret"],
+            "SESSION_SECRET": "sessao-ficticia-cr37-05-0123456789",
+        }
+
+        def mock_client(_provider: OpenBaoSecretProvider) -> httpx.Client:
+            return httpx.Client(transport=httpx.MockTransport(
+                lambda _request: httpx.Response(200, json={"data": {"data": values}})
+            ), follow_redirects=False)
+
+        monkeypatch.setattr(OpenBaoSecretProvider, "_make_client", mock_client)
+        users_before = backend.query("SELECT id FROM user;")
+        with pytest.raises(SecretConfigurationError, match="OPEN_NOTEBOOK_ENCRYPTION_KEY_ID"):
+            BucketOWSRuntime(storage_root=str(tmp_path / "blocked"), backend=backend, persist=True)
+        assert backend.query("SELECT id FROM user;") == users_before
+
+        values.update({"OPEN_NOTEBOOK_ENCRYPTION_KEY_ID": "k2",
+                       "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS": previous})
+        rt = BucketOWSRuntime(storage_root=str(tmp_path / "compatible"), backend=backend, persist=True)
+        password = "SenhaSinteticaCR3705Segura!"
+        user = rt.auth.create_user(username=legacy["username"], full_name="Operador legado", password=password)
+        ciphertext = legacy["ciphertexts"][ciphertext_key]
+        rt.auth.users.patch(user.id, {"totp_secret_encrypted": ciphertext, "mfa_enabled": True})
+
+        with pytest.raises(AuthenticationFailure, match="MFA"):
+            rt.auth.login_local(username=user.username, password=password)
+        code = pyotp.TOTP(legacy["totp_secret"]).now()
+        authenticated, _raw, session = rt.auth.login_local(
+            username=user.username, password=password, totp_code=code,
+        )
+        assert authenticated.id == user.id
+        rt.auth.revoke_session_by_id(user.id, session.id, actor_id=user.id)
+        monkeypatch.setattr(sys, "stdin", io.StringIO(password + "\n"))
+        cli_auth, actor, scopes, temp_session = _authenticate_cli_operator(
+            backend, argparse.Namespace(username=user.username, password_stdin=True,
+                                        totp_code=pyotp.TOTP(legacy["totp_secret"]).now())
+        )
+        assert actor == user.id and scopes is None and temp_session is not None
+        assert rt.keyring.active_key_id == cli_auth.cipher.keyring.active_key_id == "k2"
+        assert set(rt.keyring.keys) == {"k0", "k2"}
+        assert rt.auth.users[user.id].totp_secret_encrypted == ciphertext
+        cli_auth.revoke_session_by_id(temp_session[0], temp_session[1], actor_id=actor)
+    finally:
+        await _drop_db(db, monkeypatch)

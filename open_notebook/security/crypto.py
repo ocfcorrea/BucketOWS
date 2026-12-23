@@ -12,7 +12,11 @@ from typing import Dict, Optional
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from open_notebook.security.secrets import SecretProvider
+from open_notebook.security.secrets import (
+    OpenBaoSecretProvider,
+    SecretConfigurationError,
+    SecretProvider,
+)
 from open_notebook.utils.encryption import decrypt_value as legacy_decrypt_value
 
 AES_GCM_PREFIX = "aesgcmv1"
@@ -166,12 +170,39 @@ class KeyRing:
 
     @classmethod
     def from_secret_provider(cls, *, active_secret: str, provider: SecretProvider) -> "KeyRing":
-        """Resolve a configuração versionada pela mesma fonte da chave ativa."""
-        return cls.from_env(
-            active_secret=active_secret,
-            active_key_id=provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID") or "k1",
-            previous_raw=provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS") or "",
-        )
+        """Valida a identidade legada sem contornar a política do provedor."""
+        id_name = "OPEN_NOTEBOOK_ENCRYPTION_KEY_ID"
+        previous_name = "OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS"
+        provider_id = provider.get_secret(id_name)
+        provider_previous = provider.get_secret(previous_name)
+        legacy_id = os.environ.get(id_name)
+        legacy_previous = os.environ.get(previous_name)
+
+        try:
+            kid = _validate_key_id(provider_id or "k1", id_name)
+            # O runtime anterior selecionava o ID diretamente do ambiente.
+            if legacy_id is not None and _validate_key_id(legacy_id or "k1", id_name) != kid:
+                raise SecretConfigurationError(
+                    f"Configuração incompatível de {id_name}: alinhe o identificador legado "
+                    "com o provedor antes do upgrade, sem trocar a identidade criptográfica."
+                )
+            previous = parse_previous_encryption_keys_raw(provider_previous or "", active_key_id=kid)
+            # O runtime anterior recorria ao ambiente se o provedor não entregasse
+            # as chaves anteriores. No OpenBao estrito, elas precisam estar no KV.
+            strict_openbao = isinstance(provider, OpenBaoSecretProvider) and not provider.allow_env_fallback
+            if legacy_previous and (provider_previous is None or strict_openbao):
+                legacy = parse_previous_encryption_keys_raw(legacy_previous, active_key_id=kid)
+                if any(previous.get(key) != secret for key, secret in legacy.items()):
+                    raise SecretConfigurationError(
+                        f"Configuração incompatível de {previous_name}: preserve as chaves "
+                        "históricas no provedor antes do upgrade."
+                    )
+        except ValueError:
+            raise SecretConfigurationError(
+                f"Configuração criptográfica inválida em {id_name} ou {previous_name}."
+            ) from None
+
+        return cls.from_master_secret(active_secret, kid, previous_secrets=previous or None)
 
     @classmethod
     def from_env(

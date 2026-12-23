@@ -54,14 +54,14 @@ def _build_operator_auth(backend) -> AuthService:
             "OPEN_NOTEBOOK_ENCRYPTION_KEY e SESSION_SECRET obrigatórios para autenticar o "
             "operador (via provedor de segredos do runtime: ambiente, arquivo *_FILE ou OpenBao)."
         )
-    pdp = PolicyDecisionPoint(backend=backend)
-    audit = AuditLogger(backend=backend)
     cipher = SecretCipher(
         KeyRing.from_secret_provider(
             active_secret=enc_key,
             provider=provider,
         )
     )
+    pdp = PolicyDecisionPoint(backend=backend)
+    audit = AuditLogger(backend=backend)
     return AuthService(
         pdp=pdp,
         audit=audit,
