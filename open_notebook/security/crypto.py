@@ -12,6 +12,7 @@ from typing import Dict, Optional
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from open_notebook.security.secrets import SecretProvider
 from open_notebook.utils.encryption import decrypt_value as legacy_decrypt_value
 
 AES_GCM_PREFIX = "aesgcmv1"
@@ -162,6 +163,15 @@ class KeyRing:
         self.keys[clean_id] = derive_aes256_key(master_secret, clean_id)
         if make_active:
             self.active_key_id = clean_id
+
+    @classmethod
+    def from_secret_provider(cls, *, active_secret: str, provider: SecretProvider) -> "KeyRing":
+        """Resolve a configuração versionada pela mesma fonte da chave ativa."""
+        return cls.from_env(
+            active_secret=active_secret,
+            active_key_id=provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID") or "k1",
+            previous_raw=provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS") or "",
+        )
 
     @classmethod
     def from_env(

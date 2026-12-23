@@ -957,3 +957,41 @@ async def test_cr37_03_queue_recovery_lost_response_after_commit_is_idempotent(
         assert len(backend.query("SELECT id FROM processing_job;") or []) == 2
     finally:
         await _drop_db(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_cr37_04_cli_authenticates_runtime_mfa_with_provider_key_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import argparse
+    import io
+    import sys
+
+    import pyotp
+
+    from open_notebook.cli.maintenance import _authenticate_cli_operator
+
+    db = f"bucketows_cr3704_mfa_{uuid.uuid4().hex[:8]}"
+    try:
+        await _prepare_db(db, monkeypatch)
+        key_id_file = tmp_path / "key_id"
+        key_id_file.write_text("k2\n", encoding="utf-8")
+        monkeypatch.setenv("SECRET_PROVIDER", "environment")
+        monkeypatch.setenv("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID_FILE", str(key_id_file))
+        monkeypatch.delenv("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID", raising=False)
+        rt = _runtime(tmp_path, db, "mfa")
+        backend = rt.backend
+        assert backend is not None
+        sup, _lib = _setup(rt, db[-6:])
+        raw, encrypted, _uri = rt.auth.totp.enroll(sup.username)
+        rt.auth.users.patch(sup.id, {"totp_secret_encrypted": encrypted, "mfa_enabled": True})
+        monkeypatch.setattr(sys, "stdin", io.StringIO("FraseCR3703Segura2026!\n"))
+        auth, actor, scopes, session = _authenticate_cli_operator(
+            backend, argparse.Namespace(username=sup.username, password_stdin=True,
+                                        totp_code=pyotp.TOTP(raw).now())
+        )
+        assert actor == sup.id and scopes is None and session is not None
+        assert rt.keyring.active_key_id == auth.cipher.keyring.active_key_id == "k2"
+        auth.revoke_session_by_id(session[0], session[1], actor_id=actor)
+    finally:
+        await _drop_db(db, monkeypatch)

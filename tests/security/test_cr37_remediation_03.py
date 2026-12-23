@@ -398,7 +398,10 @@ def test_cr37_03_cli_build_operator_auth_uses_provider_files_and_previous_key_mf
     prev_file.write_text(prev_json + "\n", encoding="utf-8")
 
     monkeypatch.setenv("SECRET_PROVIDER", "environment")
-    monkeypatch.setenv("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID", "k2")
+    key_id_file = tmp_path / "key_id"
+    key_id_file.write_text("k2\n", encoding="utf-8")
+    monkeypatch.setenv("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID_FILE", str(key_id_file))
+    monkeypatch.delenv("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID", raising=False)
     monkeypatch.setenv("OPEN_NOTEBOOK_ENCRYPTION_KEY_FILE", str(enc_file))
     monkeypatch.setenv("SESSION_SECRET_FILE", str(session_file))
     monkeypatch.setenv("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS_FILE", str(prev_file))
@@ -415,6 +418,12 @@ def test_cr37_03_cli_build_operator_auth_uses_provider_files_and_previous_key_mf
         username="operator", totp_secret_encrypted=old_token, mfa_enabled=True
     )
     assert auth.totp.verify_code(fake_user, pyotp.TOTP(totp_raw).now()) is True
+    runtime = _runtime(tmp_path, monkeypatch, "key_interop")
+    runtime_token = runtime.cipher.encrypt(totp_raw, context="totp:operator")
+    fake_user.totp_secret_encrypted = runtime_token
+    assert runtime.keyring.active_key_id == auth.cipher.keyring.active_key_id == "k2"
+    assert auth.totp.verify_code(fake_user, pyotp.TOTP(totp_raw).now()) is True
+
 
     # OpenBao/outro provedor: a CLI consome exclusivamente get_secret_provider().
     requested: list[str] = []

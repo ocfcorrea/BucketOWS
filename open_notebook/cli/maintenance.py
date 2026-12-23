@@ -54,15 +54,12 @@ def _build_operator_auth(backend) -> AuthService:
             "OPEN_NOTEBOOK_ENCRYPTION_KEY e SESSION_SECRET obrigatórios para autenticar o "
             "operador (via provedor de segredos do runtime: ambiente, arquivo *_FILE ou OpenBao)."
         )
-    prev_keys = provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")
-    active_key_id = provider.get_secret("OPEN_NOTEBOOK_ENCRYPTION_KEY_ID") or None
     pdp = PolicyDecisionPoint(backend=backend)
     audit = AuditLogger(backend=backend)
     cipher = SecretCipher(
-        KeyRing.from_env(
+        KeyRing.from_secret_provider(
             active_secret=enc_key,
-            active_key_id=active_key_id,
-            previous_raw=prev_keys,
+            provider=provider,
         )
     )
     return AuthService(
@@ -324,7 +321,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_recover_upload.add_argument(
         "--password-stdin",
         action="store_true",
-        help="Lê a senha do operador via stdin sem eco.",
+        help="Lê a senha do operador via stdin; forneça por canal protegido.",
     )
     p_recover_upload.add_argument(
         "--totp-code",
