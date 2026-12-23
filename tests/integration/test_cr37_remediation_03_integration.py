@@ -827,7 +827,7 @@ async def test_cr37_03_queue_recovery_generations_preserve_history_and_retry(
         assert res3_done["reused_existing_job"] is True
         assert len(backend.query("SELECT id FROM processing_job;") or []) == 4
 
-        # resume-upload localiza sucessor terminal e cria nova geração preservando histórico.
+        # resume-upload recusa sucessor terminal; recuperacao autorizada cria nova geracao.
         backend.query(
             """
             UPDATE $j3 SET status = 'error', attempts = 3, max_attempts = 3,
@@ -839,21 +839,54 @@ async def test_cr37_03_queue_recovery_generations_preserve_history_and_retry(
                 "drid": to_record_id("document", doc.id),
             },
         )
-        resumed = rt.queue.resume_upload_document(
-            document_id=doc.id, version_id=doc.current_version_id
-        )
+        from open_notebook.processing.queue import JobAdmissionBlockedError
+
+        with pytest.raises(JobAdmissionBlockedError, match="recover-restored-upload"):
+            rt.queue.resume_upload_document(document_id=doc.id, version_id=doc.current_version_id)
+        assert len(backend.query("SELECT id FROM processing_job;") or []) == 4
+
+        # A observou g3 terminal; B cria g4 antes de A prosseguir. A não cria g5.
+        list_current = rt.queue._list_current_epoch_recovery_jobs
+        concurrent: dict[str, Any] = {}
+
+        def _interleave_recovery(**kwargs: Any) -> Any:
+            snapshot = list_current(**kwargs)
+            concurrent.update(_recover(13))
+            return snapshot
+
+        with monkeypatch.context() as race_fault:
+            race_fault.setattr(rt.queue, "_list_current_epoch_recovery_jobs", _interleave_recovery)
+            with pytest.raises(JobAdmissionBlockedError, match="recover-restored-upload"):
+                rt.queue.resume_upload_document(document_id=doc.id, version_id=doc.current_version_id)
+        resumed = concurrent
         job4 = resumed["job_id"]
         assert job4 != job3
         assert resumed["job_status"] == "pending"
         assert resumed["reused_existing_job"] is False
         assert resumed["recovery_generation"] == 4
         assert len(backend.query("SELECT id FROM processing_job;") or []) == 5
-        assert _outbox_count() == 3
+        assert _outbox_count() == 4
         resumed2 = rt.queue.resume_upload_document(
             document_id=doc.id, version_id=doc.current_version_id
         )
         assert resumed2["job_id"] == job4
         assert resumed2["reused_existing_job"] is True
+        assert len(backend.query("SELECT id FROM processing_job;") or []) == 5
+        # Cancelamento entre a leitura de resume-upload e a admissão genérica.
+        original_run_tx = backend.run_transaction
+        def _cancel_before_admission(sql: str, params: Any = None) -> Any:
+            if "ADMISSION_IDEMPOTENCY_CONFLICT" in sql and "RECOVER_HIERARCHY_CHANGED" not in sql:
+                backend.query(
+                    "UPDATE $job SET status = 'cancelled', error_message = 'corrida';",
+                    {"job": to_record_id("processing_job", job4)},
+                )
+            return original_run_tx(sql, params)
+
+        monkeypatch.setattr(backend, "run_transaction", _cancel_before_admission)
+        with pytest.raises(JobAdmissionBlockedError, match="recover-restored-upload"):
+            rt.queue.resume_upload_document(document_id=doc.id, version_id=doc.current_version_id)
+        monkeypatch.setattr(backend, "run_transaction", original_run_tx)
+        assert backend.get_by_id(job4, table="processing_job")["status"] == "cancelled"
         assert len(backend.query("SELECT id FROM processing_job;") or []) == 5
         old_jobs = backend.query(
             "SELECT id, status, restore_epoch FROM processing_job WHERE restore_epoch = 1;"

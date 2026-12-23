@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import shlex
 import threading
@@ -26,6 +27,8 @@ from uuid import uuid4
 from pydantic import BaseModel, Field
 
 from open_notebook.database.state_store import (
+    DistributedLeaseLock,
+    DistributedLockConflictError,
     PersistentModelMap,
     SurrealBackend,
     SurrealTransactionError,
@@ -533,6 +536,12 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                     )
                 if self._job_restore_epoch(existing) != current_epoch:
                     raise self._historical_epoch_error(existing, current_epoch)
+                if ":restored_recovery:" in idempotency_key and existing.status in (
+                    JobStatus.ERROR, JobStatus.CANCELLED, JobStatus.BLOCKED_BY_SECURITY
+                ):
+                    raise JobAdmissionBlockedError(
+                        "Recuperação terminal preservada; utilize recover-restored-upload."
+                    )
                 if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                     if not (
                         validate_document_in_tx
@@ -590,6 +599,12 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                         )
                     if self._job_restore_epoch(existing) != current_epoch:
                         raise self._historical_epoch_error(existing, current_epoch)
+                    if ":restored_recovery:" in idempotency_key and existing.status in (
+                        JobStatus.ERROR, JobStatus.CANCELLED, JobStatus.BLOCKED_BY_SECURITY
+                    ):
+                        raise JobAdmissionBlockedError(
+                            "Recuperação terminal preservada; utilize recover-restored-upload."
+                        )
                     if existing.status not in (JobStatus.ERROR, JobStatus.CANCELLED):
                         return existing
                 if attempt < 3:
@@ -771,61 +786,11 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
                         document_version_id=canonical_version_id,
                     ),
                 }
-            # Sucessor terminal (falhou/cancelado): preserva o job anterior e cria
-            # uma nova geração de recuperação com chave própria, sem reativação.
-            old_job_id = ""
-            if isinstance(existing_recovery.payload, dict):
-                old_job_id = str(
-                    existing_recovery.payload.get("recovered_from_job_id") or ""
-                )
-            if not old_job_id:
-                raise RuntimeError(
-                    "Job de recuperação terminal sem referência ao job histórico; "
-                    "retomada recusada sem perder auditoria."
-                )
-            recovery_base = f"{recovery_prefix}{old_job_id}"
-            prior_generations = self._list_recovery_jobs_for_base(
-                base=recovery_base,
-                current_epoch=cur_epoch,
-                document_id=canonical_doc_id,
-                document_version_id=canonical_version_id,
+            raise JobAdmissionBlockedError(
+                "Sucessor de restore terminal preservado; execute "
+                "python -m open_notebook.cli.maintenance recover-restored-upload "
+                "com operador autenticado e autorização vigente."
             )
-            next_generation = max(
-                (gen for gen, _job in prior_generations), default=1
-            ) + 1
-            next_key = f"{recovery_base}:g{next_generation}"
-            next_payload = dict(existing_recovery.payload or spec["payload"])
-            next_payload["previous_recovery_job_id"] = existing_recovery.id
-            next_payload["recovery_generation"] = next_generation
-            new_recovery_job = self.reconcile_upload_admission(
-                job_type=spec["job_type"],
-                document_id=canonical_doc_id,
-                document_version_id=canonical_version_id,
-                actor_id=existing_recovery.actor_id,
-                idempotency_key=next_key,
-                payload=next_payload,
-                validate_document_in_tx=True,
-            )
-            return {
-                "operation_id": next_key,
-                "document_id": canonical_doc_id,
-                "document_version_id": canonical_version_id,
-                "version_id": canonical_version_id,
-                "idempotency_key": next_key,
-                "job_id": new_recovery_job.id,
-                "job_status": new_recovery_job.status.value,
-                "job_type": new_recovery_job.job_type,
-                "actor_id": new_recovery_job.actor_id,
-                "restore_epoch": self._job_restore_epoch(new_recovery_job),
-                "operation_revision": int(new_recovery_job.operation_revision or 0),
-                "reused_existing_job": False,
-                "previous_recovery_job_id": existing_recovery.id,
-                "recovery_generation": next_generation,
-                "recovery_command": upload_recovery_command(
-                    document_id=canonical_doc_id,
-                    document_version_id=canonical_version_id,
-                ),
-            }
         existing_before = self._find_by_idempotency(spec["idempotency_key"])
         if existing_before is not None and self._job_restore_epoch(existing_before) != cur_epoch:
             rt_row = self.backend.get_by_id("system_state:runtime", table="system_state")
@@ -1271,19 +1236,25 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
             document_version_id=canonical_version_id,
         )
         active_recoveries = [
-            job
-            for _gen, job in prior_recoveries
+            (gen, job)
+            for gen, job in prior_recoveries
             if job.status in (JobStatus.PENDING, JobStatus.RUNNING, JobStatus.PAUSED)
+        ]
+        if len(active_recoveries) > 1:
+            raise MaintenanceStateConflict(
+                "Há mais de uma recuperação ativa para a mesma origem; investigação obrigatória."
+            )
+        completed_recoveries = [
+            (gen, job) for gen, job in prior_recoveries
+            if job.status in (JobStatus.COMPLETED, JobStatus.COMPLETED_WITH_WARNINGS)
         ]
         latest_recovery = prior_recoveries[-1][1] if prior_recoveries else None
         reuse_recovery: Optional[ProcessingJob] = None
+        reused_generation = 0
         if active_recoveries:
-            reuse_recovery = active_recoveries[-1]
-        elif latest_recovery is not None and latest_recovery.status in (
-            JobStatus.COMPLETED,
-            JobStatus.COMPLETED_WITH_WARNINGS,
-        ):
-            reuse_recovery = latest_recovery
+            reused_generation, reuse_recovery = active_recoveries[0]
+        elif completed_recoveries:
+            reused_generation, reuse_recovery = completed_recoveries[-1]
         max_generation = max(
             (gen for gen, _job in prior_recoveries), default=0
         )
@@ -1292,7 +1263,7 @@ IF $maint_ok != true {{ THROW "JOB_OPERATION_AUTHORITY_LOST"; }};
         if reuse_recovery is not None:
             rec_idem = reuse_recovery.idempotency_key
             previous_recovery_job_id = None
-            recovery_generation = max_generation or 1
+            recovery_generation = reused_generation
         else:
             rec_idem = (
                 recovery_base
@@ -1479,6 +1450,21 @@ IF ($old.status ?? '') != 'error' OR ($old.attempts ?? 0) < ($old.max_attempts ?
     THROW "RECOVER_JOB_NOT_EXHAUSTED";
 };
 
+LET $recovery_lock = (SELECT * FROM $recovery_lock_rid LIMIT 1);
+IF array::len($recovery_lock) != 1
+   OR $recovery_lock[0].lock_state != 'active'
+   OR $recovery_lock[0].owner_token != $recovery_lock_owner
+   OR $recovery_lock[0].fencing_token != $recovery_lock_fence
+   OR $recovery_lock[0].expires_at <= time::now() {
+    THROW "RECOVER_LOCK_LOST";
+};
+LET $fenced_lock = (UPDATE $recovery_lock_rid SET version = (version ?? 0) + 1
+    WHERE lock_state = 'active' AND owner_token = $recovery_lock_owner
+      AND fencing_token = $recovery_lock_fence AND expires_at > time::now() RETURN AFTER);
+IF array::len($fenced_lock) != 1 { THROW "RECOVER_LOCK_LOST"; };
+IF string::concat($old.id) != $expected_old_job_id {
+    THROW "RECOVER_HISTORICAL_JOB_MISSING";
+};
 LET $existing_rec = (SELECT * FROM processing_job WHERE idempotency_key = $rec_idem LIMIT 1);
 LET $tx_out = IF array::len($existing_rec) == 1 THEN {
     LET $cur_rec = $existing_rec[0];
@@ -1507,15 +1493,23 @@ LET $tx_out = IF array::len($existing_rec) == 1 THEN {
     IF $allow_create != true {
         THROW "RECOVER_EXISTING_MISSING";
     };
-    LET $active_rec = (
-        SELECT count() AS c FROM processing_job
-        WHERE string::starts_with(idempotency_key ?? '', $recovery_base)
+    LET $prior_rec = (
+        SELECT id, status, idempotency_key FROM processing_job
+        WHERE (idempotency_key = $recovery_base
+          OR string::starts_with(idempotency_key ?? '', string::concat($recovery_base, ':g')))
           AND (restore_epoch ?? 1) = $epoch
-          AND status IN ['pending', 'running', 'paused']
-        GROUP ALL
     );
-    LET $active_rec_count = IF array::len($active_rec) > 0 THEN ($active_rec[0].c ?? 0) ELSE 0 END;
-    IF $active_rec_count > 0 { THROW "RECOVER_ACTIVE_RECOVERY_EXISTS"; };
+    IF array::len($prior_rec) != $expected_prior_count {
+        THROW "RECOVER_TERMINAL_CHANGED";
+    };
+    LET $blocking_rec = (SELECT id FROM processing_job
+        WHERE (idempotency_key = $recovery_base
+          OR string::starts_with(idempotency_key ?? '', string::concat($recovery_base, ':g')))
+          AND (restore_epoch ?? 1) = $epoch
+          AND status IN ['pending', 'running', 'paused', 'completed', 'completed_with_warnings']);
+    IF array::len($blocking_rec) > 0 {
+        THROW "RECOVER_ACTIVE_RECOVERY_EXISTS";
+    };
     LET $new_rev = (($rt[0].operation_revision ?? 0) + 1);
     UPSERT $rec_rid CONTENT $rec_data;
     LET $inserted = (UPDATE $rec_rid SET
@@ -1570,13 +1564,32 @@ RETURN $tx_out;
             "rec_data": rec_data,
             "recovery_base": recovery_base,
             "allow_create": bool(allow_create),
+            "expected_prior_count": len(prior_recoveries),
+            "expected_old_job_id": old_job.id,
             "now": now,
             **hierarchy_params,
             **audit_params,
         }
+        recovery_lock = DistributedLeaseLock(
+            backend=self.backend,
+            table="backup_lock",
+            record_key="upload_recovery_" + hashlib.sha256(recovery_base.encode()).hexdigest(),
+        )
+        holder = f"upload-recovery-{uuid4().hex}"
         result: Any = None
         for attempt in range(4):
             try:
+                lease = recovery_lock.acquire(holder=holder, ttl_seconds=120)
+            except DistributedLockConflictError as exc:
+                raise MaintenanceStateConflict(
+                    "Recuperação concorrente em andamento; consulte a revisão vigente e repita."
+                ) from exc
+            try:
+                tx_params.update(
+                    recovery_lock_rid=recovery_lock.rid,
+                    recovery_lock_owner=lease.owner_token,
+                    recovery_lock_fence=lease.fencing_token,
+                )
                 result = self.backend.run_transaction(tx_sql, tx_params)
                 break
             except SurrealTransactionError as exc:
@@ -1606,6 +1619,7 @@ RETURN $tx_out;
                     exc.has_marker("RECOVER_TERMINAL_CHANGED")
                     or exc.has_marker("RECOVER_ACTIVE_RECOVERY_EXISTS")
                     or exc.has_marker("RECOVER_EXISTING_MISSING")
+                    or exc.has_marker("RECOVER_LOCK_LOST")
                 ):
                     raise MaintenanceStateConflict(
                         "Estado de recuperação alterado concorrentemente; releia e repita."
@@ -1695,6 +1709,15 @@ RETURN $tx_out;
                     "recovery_generation": int(recovery_generation),
                     "previous_recovery_job_id": previous_recovery_job_id,
                 }
+            finally:
+                try:
+                    recovery_lock.release(
+                        holder=holder,
+                        owner_token=lease.owner_token,
+                        fencing_token=lease.fencing_token,
+                    )
+                except Exception:
+                    pass
         payload_out = result[0] if result and isinstance(result[0], dict) else {}
         recovered_job_id = str(payload_out.get("job_id") or rec_rid)
         stored = self.jobs.get(recovered_job_id)
@@ -1732,6 +1755,8 @@ RETURN $tx_out;
         payload: Optional[Dict[str, Any]] = None,
         validate_document_in_tx: bool = False,
     ) -> ProcessingJob:
+        if self.backend is None and ":restored_recovery:" in idempotency_key:
+            raise JobAdmissionBlockedError("Recuperação de restore exige admissão autorizada persistente.")
         job = ProcessingJob(
             job_type=job_type,
             document_id=document_id,
@@ -1826,6 +1851,12 @@ IF array::len($idem_jobs) > 0 {
         THROW "ADMISSION_BLOCKED_HISTORICAL_EPOCH";
     };
 };
+IF string::contains($idem, ':restored_recovery:') {
+    IF array::len($idem_jobs) != 1 OR
+       NOT ($idem_jobs[0].status IN ['pending', 'running', 'paused', 'completed', 'completed_with_warnings']) {
+        THROW "RECOVER_REQUIRES_AUTHORIZED_ADMISSION";
+    };
+};
 """
                 + doc_validation_sql
                 + """
@@ -1850,6 +1881,9 @@ LET $tx_out = IF array::len($active_candidates) == 1 THEN {
         restore_epoch: ($existing_active.restore_epoch ?? $cur_epoch)
     };
 } ELSE {
+    IF string::contains($idem, ':restored_recovery:') {
+        THROW "RECOVER_REQUIRES_AUTHORIZED_ADMISSION";
+    };
     LET $replaceable_ids = (
         SELECT VALUE id FROM processing_job
         WHERE idempotency_key = $idem
@@ -1912,6 +1946,10 @@ RETURN $tx_out;
                     if exc.has_marker("ADMISSION_BLOCKED_BACKUP"):
                         raise JobAdmissionBlockedError(
                             "Admissão de novo job bloqueada: janela de backup/quiesce ativa."
+                        ) from exc
+                    if exc.has_marker("RECOVER_REQUIRES_AUTHORIZED_ADMISSION"):
+                        raise JobAdmissionBlockedError(
+                            "Recuperação de restore exige recover-restored-upload autorizado."
                         ) from exc
                     if exc.has_marker("ADMISSION_BLOCKED_HISTORICAL_EPOCH"):
                         existing_hist = self._find_by_idempotency(idempotency_key)
