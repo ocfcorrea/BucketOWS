@@ -99,6 +99,46 @@ class UploadCompensationIndeterminateError(VaultIntegrityError):
     """Resultado da compensação desconhecido (possível commit sem confirmação)."""
 
 
+_FILE_SHA_GUARD_LEASE_SECONDS = 15
+
+
+class _PreparedCopyRequired(RuntimeError):
+    """Sinaliza que a cópia física deve ser preparada fora da trava por SHA."""
+
+
+class _FileShaGuardLease:
+    """Renova e valida a autoridade da trava CAS por SHA antes de mutações."""
+
+    def __init__(
+        self,
+        *,
+        lock: Any,
+        holder: str,
+        owner_token: str,
+        fencing_token: int,
+    ) -> None:
+        self._lock = lock
+        self._holder = holder
+        self._owner_token = owner_token
+        self._fencing_token = fencing_token
+
+    def ensure_owned(self) -> None:
+        from open_notebook.database.state_store import DistributedLockConflictError
+
+        try:
+            self._lock.renew(
+                holder=self._holder,
+                ttl_seconds=_FILE_SHA_GUARD_LEASE_SECONDS,
+                owner_token=self._owner_token,
+                fencing_token=self._fencing_token,
+            )
+        except DistributedLockConflictError as exc:
+            raise UploadLeaseLostError(
+                "Autoridade da trava distribuída por SHA-256 expirou ou foi perdida; "
+                "mutação do Vault recusada."
+            ) from exc
+
+
 class PrivacyPolicy(BaseModel):
     local_only: bool = True
     external_query_allowed: bool = False
@@ -1229,12 +1269,19 @@ RETURN $tx_out;
         )
 
     @contextmanager
-    def _file_sha_distributed_guard(self, sha256: str) -> Iterator[None]:
+    def _file_sha_distributed_guard(
+        self, sha256: str
+    ) -> Iterator[Optional[_FileShaGuardLease]]:
         """Serializa alterações concorrentes do mesmo SHA-256 via trava CAS distribuída.
 
         Necessário também para a engine ``memory`` do SurrealDB v2.7.0 usada na CI,
         na qual transações concorrentes com ``UPDATE ... WHERE version = $ver``
         podem cometer em sobreposição sem lançar conflito serializável.
+
+        O TTL de 15 segundos cobre apenas seções críticas curtas de banco; trabalhos
+        demorados de hash/cópia física ficam fora da trava. ``ensure_owned()`` renova
+        e valida a autoridade antes das mutações; se o lease expirar ou for assumido
+        por outro titular, a mutação falha fechada em vez de prosseguir sem fencing.
         """
         from open_notebook.database.state_store import (
             DistributedLeaseLock,
@@ -1242,12 +1289,12 @@ RETURN $tx_out;
         )
 
         if not isinstance(self.backend, SurrealBackend) or not sha256:
-            yield
+            yield None
             return
 
         clean_sha = "".join(ch for ch in sha256.lower() if ch in "0123456789abcdef")[:32]
         if not clean_sha:
-            yield
+            yield None
             return
 
         lock = DistributedLeaseLock(
@@ -1260,7 +1307,9 @@ RETURN $tx_out;
         last_exc: Optional[Exception] = None
         for attempt in range(80):
             try:
-                lease = lock.acquire(holder=holder, ttl_seconds=15)
+                lease = lock.acquire(
+                    holder=holder, ttl_seconds=_FILE_SHA_GUARD_LEASE_SECONDS
+                )
                 break
             except DistributedLockConflictError as exc:
                 last_exc = exc
@@ -1270,8 +1319,14 @@ RETURN $tx_out;
             raise RuntimeError(
                 f"Falha ao adquirir trava distribuída de arquivo para SHA '{clean_sha[:12]}': {last_exc}"
             )
+        guard_lease = _FileShaGuardLease(
+            lock=lock,
+            holder=holder,
+            owner_token=lease.owner_token,
+            fencing_token=lease.fencing_token,
+        )
         try:
-            yield
+            yield guard_lease
         finally:
             try:
                 lock.release(
@@ -1281,6 +1336,39 @@ RETURN $tx_out;
                 )
             except Exception:
                 pass
+
+    def _upload_original_precheck(self, sha256: str) -> Tuple[bool, Optional[str]]:
+        """Verifica fora da trava se há cópia física a preparar/validar.
+
+        Retorna ``(precisa_copia, storage_key_validada)``. O hash de original em
+        ``pending_delete`` e a eventual cópia para ``originals`` ocorrem fora da
+        trava distribuída para não bloquear uploads concorrentes do mesmo SHA.
+        """
+        assert self.backend is not None
+        from open_notebook.database.state_store import _normalize_from_surreal
+
+        rows = self.backend.query_with_retry(
+            "SELECT * FROM file_object WHERE sha256 = $sha LIMIT 1;",
+            {"sha": sha256},
+            idempotent=True,
+        )
+        if not rows or not isinstance(rows[0], dict):
+            return True, None
+        existing = StoredFileMetadata.model_validate(_normalize_from_surreal(rows[0]))
+        if existing.quarantine_status == QuarantineStatus.APPROVED.value:
+            target = self.storage.resolve_safe_path("originals", existing.storage_key)
+            return (False, existing.storage_key) if target.exists() else (True, None)
+        if existing.quarantine_status == QuarantineStatus.PENDING_DELETE.value:
+            target = self.storage.resolve_safe_path("originals", existing.storage_key)
+            try:
+                if target.exists() and self.storage.compute_sha256(target) == sha256:
+                    return False, existing.storage_key
+            except OSError:
+                pass
+            return True, None
+        if existing.quarantine_status == QuarantineStatus.DELETING.value:
+            return True, None
+        return False, None
 
     def _reserve_or_promote_file_object(
         self,
@@ -1370,15 +1458,44 @@ RETURN $tx_out;
                     )
                 return file_obj
 
-        with self._file_sha_distributed_guard(sha256):
-            return self._reserve_or_promote_file_object_surreal(
-                q_path=q_path,
-                sha256=sha256,
-                content_size=content_size,
-                mime_type=mime_type,
-                lease_id=lease_id,
-                lease_seconds=lease_seconds,
+        assert self.backend is not None
+        prepared_copy: List[str] = []
+        force_copy = False
+        try:
+            for _attempt in range(4):
+                needs_copy, verified_target_key = self._upload_original_precheck(sha256)
+                if (needs_copy or force_copy) and not prepared_copy:
+                    prepared_key, _ = self.storage.copy_quarantine_to_original(
+                        q_path, sha256
+                    )
+                    prepared_copy.append(prepared_key)
+                force_copy = False
+                try:
+                    with self._file_sha_distributed_guard(sha256) as guard_lease:
+                        return self._reserve_or_promote_file_object_surreal(
+                            q_path=q_path,
+                            sha256=sha256,
+                            content_size=content_size,
+                            mime_type=mime_type,
+                            lease_id=lease_id,
+                            lease_seconds=lease_seconds,
+                            prepared_copy=prepared_copy,
+                            guard_lease=guard_lease,
+                            verified_target_key=verified_target_key,
+                        )
+                except _PreparedCopyRequired:
+                    force_copy = True
+                    continue
+            raise RuntimeError(
+                "Não foi possível preparar a cópia física fora da trava por SHA após "
+                "mudanças concorrentes de estado do arquivo."
             )
+        finally:
+            if prepared_copy:
+                try:
+                    self.storage.delete_original_if_unreferenced(prepared_copy[0], 0)
+                except Exception:
+                    pass
 
     def _reserve_or_promote_file_object_surreal(
         self,
@@ -1389,6 +1506,9 @@ RETURN $tx_out;
         mime_type: str,
         lease_id: Optional[str] = None,
         lease_seconds: int = 120,
+        prepared_copy: Optional[List[str]] = None,
+        guard_lease: Optional[_FileShaGuardLease] = None,
+        verified_target_key: Optional[str] = None,
     ) -> StoredFileMetadata:
         assert self.backend is not None
         from open_notebook.database.state_store import (
@@ -1403,8 +1523,22 @@ RETURN $tx_out;
         lrid = to_record_id("system_state", lease_id)
         lkey = str(lease_id)
         lease_until = datetime.now(timezone.utc) + timedelta(seconds=max(15, int(lease_seconds)))
+        available_prepared = prepared_copy if prepared_copy is not None else []
+
+        def _ensure_guard() -> None:
+            if guard_lease is not None:
+                guard_lease.ensure_owned()
+
+        def _take_prepared_copy_or_raise() -> str:
+            if available_prepared:
+                return available_prepared.pop()
+            raise _PreparedCopyRequired(
+                "Estado do arquivo exige cópia física ainda não preparada fora da trava por SHA."
+            )
 
         def _reraise_lease_marker(exc: Exception) -> None:
+            if isinstance(exc, UploadLeaseLostError):
+                raise exc
             if isinstance(exc, SurrealTransactionError):
                 if exc.has_marker("UPLOAD_LEASE_LOST"):
                     raise UploadLeaseLostError(
@@ -1462,6 +1596,7 @@ RETURN $tx_out;
             assert self.backend is not None
             for _att in range(4):
                 try:
+                    _ensure_guard()
                     raw = self.backend.run_transaction(tx_sql, tx_params)
                     if isinstance(raw, list):
                         return [r for r in raw if isinstance(r, dict)]
@@ -1554,7 +1689,12 @@ RETURN $tx_out;
                     raise VaultIntegrityError(
                         "Arquivo original da reserva ausente/divergente e sem cópia em quarentena para reparo."
                     )
-                new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                new_key = _take_prepared_copy_or_raise()
+                try:
+                    _ensure_guard()
+                except Exception:
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    raise
                 repaired = self.backend.query_with_retry(
                     """
                     UPDATE $rid SET
@@ -1586,6 +1726,7 @@ RETURN $tx_out;
 
         last_conflict = "conflito concorrente de file_object"
         for _ in range(12):
+            _ensure_guard()
             existing_lease = _existing_lease_reservation()
             if existing_lease is not None:
                 return existing_lease
@@ -1638,7 +1779,12 @@ RETURN $tx_out;
                         file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
                         target = self.storage.resolve_safe_path("originals", file_obj.storage_key)
                         if not target.exists():
-                            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                            new_key = _take_prepared_copy_or_raise()
+                            try:
+                                _ensure_guard()
+                            except Exception:
+                                self.storage.delete_original_if_unreferenced(new_key, 0)
+                                raise
                             repaired = self.backend.query_with_retry(
                                 "UPDATE $rid SET storage_key = $nk, version = (version ?? 1) + 1 RETURN AFTER;",
                                 {"rid": frid, "nk": new_key},
@@ -1653,8 +1799,12 @@ RETURN $tx_out;
                 if existing.quarantine_status == QuarantineStatus.PENDING_DELETE.value:
                     new_key = ""
                     target = self.storage.resolve_safe_path("originals", existing.storage_key)
-                    if not target.exists() or self.storage.compute_sha256(target) != sha256:
-                        new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                    target_verified = (
+                        target.exists()
+                        and verified_target_key == existing.storage_key
+                    )
+                    if not target_verified:
+                        new_key = _take_prepared_copy_or_raise()
                     if new_key:
                         set_clause = (
                             "storage_key = $nk,\n            size_bytes = $sz,\n"
@@ -1739,22 +1889,30 @@ RETURN $tx_out;
                     ):
                         file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
                         target_after = self.storage.resolve_safe_path("originals", file_obj.storage_key)
-                        if not target_after.exists() or self.storage.compute_sha256(target_after) != sha256:
-                            if not new_key:
-                                repair_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
-                                repaired = self.backend.query_with_retry(
-                                    """
-                                    UPDATE $rid SET
-                                        storage_key = $nk,
-                                        size_bytes = $sz,
-                                        mime_type = $mime,
-                                        version = (version ?? 1) + 1
-                                    RETURN AFTER;
-                                    """,
-                                    {"rid": frid, "nk": repair_key, "sz": content_size, "mime": mime_type},
+                        if not target_after.exists():
+                            if new_key:
+                                raise VaultIntegrityError(
+                                    f"Original recém-promovido ausente após reserva: {file_obj.storage_key}."
                                 )
-                                if len(repaired) == 1 and isinstance(repaired[0], dict):
-                                    file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(repaired[0]))
+                            repair_key = _take_prepared_copy_or_raise()
+                            try:
+                                _ensure_guard()
+                            except Exception:
+                                self.storage.delete_original_if_unreferenced(repair_key, 0)
+                                raise
+                            repaired = self.backend.query_with_retry(
+                                """
+                                UPDATE $rid SET
+                                    storage_key = $nk,
+                                    size_bytes = $sz,
+                                    mime_type = $mime,
+                                    version = (version ?? 1) + 1
+                                RETURN AFTER;
+                                """,
+                                {"rid": frid, "nk": repair_key, "sz": content_size, "mime": mime_type},
+                            )
+                            if len(repaired) == 1 and isinstance(repaired[0], dict):
+                                file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(repaired[0]))
                         q_path.unlink(missing_ok=True)
                         return file_obj
                     if new_key:
@@ -1763,8 +1921,9 @@ RETURN $tx_out;
                     continue
 
                 if existing.quarantine_status == QuarantineStatus.DELETING.value:
-                    # Nunca reutiliza storage_key sob exclusão física ativa: promove cópia nova com UUID único
-                    new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                    # Nunca reutiliza storage_key sob exclusão física ativa: usa cópia com UUID único
+                    # preparada fora da trava por SHA.
+                    new_key = _take_prepared_copy_or_raise()
                     deleting_sql = _lease_gate_sql(
                         "storage_key = $nk,\n            size_bytes = $sz,\n"
                         "            mime_type = $mime,\n            ref_count = 1,\n"
@@ -1837,8 +1996,9 @@ RETURN $tx_out;
                     f"Estado inválido de file_object durante upload: {existing.quarantine_status}"
                 )
 
-            # Nenhum registro existente para o SHA-256: promove cópia isolada e executa CREATE exclusivo
-            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+            # Nenhum registro existente para o SHA-256: usa cópia isolada preparada
+            # fora da trava e executa CREATE exclusivo.
+            new_key = _take_prepared_copy_or_raise()
             candidate = StoredFileMetadata(
                 sha256=sha256,
                 storage_key=new_key,
@@ -1854,6 +2014,7 @@ RETURN $tx_out;
             cand_rid = to_record_id("file_object", candidate.id)
             cand_frid_str = str(cand_rid)
             try:
+                _ensure_guard()
                 created_raw = self.backend.run_transaction(
                     f"""
                     BEGIN TRANSACTION;
@@ -1900,7 +2061,14 @@ RETURN $tx_out;
                     else []
                 )
             except Exception as exc:
-                _reraise_lease_marker(exc)
+                if isinstance(exc, UploadLeaseLostError):
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    raise
+                try:
+                    _reraise_lease_marker(exc)
+                except Exception:
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    raise
                 low = str(exc).lower()
                 is_conflict = any(
                     marker in low
@@ -2709,10 +2877,12 @@ LET $tx_out = IF array::len($cur_rows) != 1 THEN {
 COMMIT TRANSACTION;
 RETURN $tx_out;
 """
-            with self._file_sha_distributed_guard(sha_guard):
+            with self._file_sha_distributed_guard(sha_guard) as guard_lease:
                 last_exc: Optional[Exception] = None
                 for attempt in range(8):
                     try:
+                        if guard_lease is not None:
+                            guard_lease.ensure_owned()
                         rows = self.backend.run_transaction(
                             sql, {"frid": frid, "require_operational": require_operational}
                         )

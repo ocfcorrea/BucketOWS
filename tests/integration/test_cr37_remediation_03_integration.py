@@ -13,6 +13,7 @@ import socket
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -1071,5 +1072,283 @@ async def test_cr37_05_runtime_and_cli_login_with_legacy_openbao_mfa(
         assert set(rt.keyring.keys) == {"k0", "k2"}
         assert rt.auth.users[user.id].totp_secret_encrypted == ciphertext
         cli_auth.revoke_session_by_id(temp_session[0], temp_session[1], actor_id=actor)
+    finally:
+        await _drop_db(db, monkeypatch)
+
+
+def _lock_rid(sha256: str) -> Any:
+    return to_record_id("backup_lock", f"file_sha_{sha256[:32]}")
+
+
+def _iso_dt(value: Any) -> datetime:
+    return value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+
+
+@pytest.mark.asyncio
+async def test_cr37_09_vault_slow_copy_same_sha_concurrent_uploads_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = f"bucketows_cr3709_slow_{uuid.uuid4().hex[:8]}"
+    try:
+        await _prepare_db(db, monkeypatch)
+        vault_root = tmp_path / f"vault_cr3709_slow_{uuid.uuid4().hex[:8]}"
+        rt_a = BucketOWSRuntime(
+            storage_root=str(vault_root), backend=_backend(db), persist=True
+        )
+        backend = rt_a.backend
+        assert backend is not None
+        sup, lib = _setup(rt_a, db[-6:])
+        rt_b = BucketOWSRuntime(
+            storage_root=str(vault_root), backend=_backend(db), persist=True
+        )
+        content = f"conteudo-copia-lenta-dedup-{uuid.uuid4().hex}".encode("utf-8")
+        sha = hashlib.sha256(content).hexdigest()
+        entered = threading.Event()
+        release = threading.Event()
+        orig_copy = rt_a.storage.copy_quarantine_to_original
+        calls = {"n": 0}
+
+        def _slow_copy(q_path: Path, expected_sha: str) -> tuple[str, Path]:
+            if calls["n"] == 0:
+                calls["n"] += 1
+                entered.set()
+                assert release.wait(timeout=15.0)
+            return orig_copy(q_path, expected_sha)
+
+        monkeypatch.setattr(rt_a.storage, "copy_quarantine_to_original", _slow_copy)
+
+        def _upload(rt: BucketOWSRuntime, filename: str) -> Any:
+            return rt.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename=filename,
+                content=content,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_a = pool.submit(_upload, rt_a, "lento_a.txt")
+            assert entered.wait(timeout=10.0)
+            fut_b = pool.submit(_upload, rt_b, "lento_b.txt")
+            # A cópia física lenta de A está fora da trava: B conclui sem esperar por ela.
+            doc_b, _ = fut_b.result(timeout=15.0)
+            assert not fut_a.done()
+            release.set()
+            doc_a, _ = fut_a.result(timeout=20.0)
+
+        assert doc_a.id != doc_b.id
+        rows = backend.query(
+            "SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha}
+        )
+        assert len(rows) == 1
+        fobj = rows[0]
+        fobj_id = str(fobj["id"])
+        assert fobj["quarantine_status"] == "approved"
+        assert int(fobj["ref_count"]) == 2
+        phys = rt_a.storage.resolve_safe_path("originals", str(fobj["storage_key"]))
+        assert phys.exists() and rt_a.storage.compute_sha256(phys) == sha
+        originals = sorted(
+            p.resolve()
+            for p in rt_a.storage.subdir("originals").rglob("*")
+            if p.is_file()
+        )
+        assert originals == [phys.resolve()]
+        assert list(rt_a.storage.subdir("quarantine").iterdir()) == []
+        versions = backend.query(
+            "SELECT id, document_id, file_object_id FROM document_version WHERE file_object_id = $frid;",
+            {"frid": to_record_id("file_object", fobj_id)},
+        )
+        assert len(versions) == 2
+        for doc in (doc_a, doc_b):
+            data, _ = rt_a.library.read_document_bytes(
+                actor_id=sup.id, document_id=doc.id, for_download=True
+            )
+            assert data == content
+        leases = backend.query(
+            "SELECT * FROM system_state WHERE state IN ['upload_reserved', 'upload_committed'];"
+        )
+        assert leases == []
+        lock_row = backend.get_by_id(f"backup_lock:file_sha_{sha[:32]}", table="backup_lock")
+        assert lock_row is not None and lock_row["lock_state"] == "released"
+    finally:
+        await _drop_db(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_cr37_09_vault_sha_guard_ttl_renewal_expiry_and_fencing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = f"bucketows_cr3709_guard_{uuid.uuid4().hex[:8]}"
+    try:
+        await _prepare_db(db, monkeypatch)
+        vault_root = tmp_path / f"vault_cr3709_guard_{uuid.uuid4().hex[:8]}"
+        rt_a = BucketOWSRuntime(
+            storage_root=str(vault_root), backend=_backend(db), persist=True
+        )
+        backend = rt_a.backend
+        assert backend is not None
+        _setup(rt_a, db[-6:])
+        rt_b = BucketOWSRuntime(
+            storage_root=str(vault_root), backend=_backend(db), persist=True
+        )
+        sha = hashlib.sha256(f"guard-ttl-{uuid.uuid4().hex}".encode("utf-8")).hexdigest()
+        lock_id = f"backup_lock:file_sha_{sha[:32]}"
+
+        ctx_a = rt_a.library._file_sha_distributed_guard(sha)
+        lease_a = ctx_a.__enter__()
+        assert lease_a is not None
+        exited_a = False
+        try:
+            row = backend.get_by_id(lock_id, table="backup_lock")
+            assert row is not None and row["lock_state"] == "active"
+            ttl = (_iso_dt(row["expires_at"]) - _iso_dt(row["acquired_at"])).total_seconds()
+            assert 12.0 <= ttl <= 18.0
+            old_version = int(row["version"])
+            old_exp = _iso_dt(row["expires_at"])
+            old_fence = int(row["fencing_token"])
+
+            # Renovação explícita antes de mutações estende a validade sem trocar fencing.
+            lease_a.ensure_owned()
+            renewed = backend.get_by_id(lock_id, table="backup_lock")
+            assert renewed is not None
+            assert int(renewed["version"]) == old_version + 1
+            assert _iso_dt(renewed["expires_at"]) > old_exp
+            assert int(renewed["fencing_token"]) == old_fence
+
+            # Operação além dos 15s: lease expira e B assume com fencing superior.
+            backend.query(
+                "UPDATE $rid SET expires_at = time::now() - 1s, version = (version ?? 1) + 1;",
+                {"rid": _lock_rid(sha)},
+            )
+            ctx_b = rt_b.library._file_sha_distributed_guard(sha)
+            lease_b = ctx_b.__enter__()
+            assert lease_b is not None
+            try:
+                row_b = backend.get_by_id(lock_id, table="backup_lock")
+                assert row_b is not None and row_b["lock_state"] == "active"
+                assert int(row_b["fencing_token"]) == old_fence + 1
+                new_owner = row_b["owner_token"]
+                assert new_owner and new_owner != renewed["owner_token"]
+                with pytest.raises(UploadLeaseLostError):
+                    lease_a.ensure_owned()
+
+                # A liberação tardia de A não pode limpar a trava ativa de B.
+                ctx_a.__exit__(None, None, None)
+                exited_a = True
+                still_b = backend.get_by_id(lock_id, table="backup_lock")
+                assert still_b is not None and still_b["lock_state"] == "active"
+                assert still_b["owner_token"] == new_owner
+                assert int(still_b["fencing_token"]) == old_fence + 1
+                lease_b.ensure_owned()
+            finally:
+                ctx_b.__exit__(None, None, None)
+            final_row = backend.get_by_id(lock_id, table="backup_lock")
+            assert final_row is not None and final_row["lock_state"] == "released"
+        finally:
+            if not exited_a:
+                ctx_a.__exit__(None, None, None)
+    finally:
+        await _drop_db(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_cr37_09_vault_stale_sha_guard_upload_fails_closed_and_cleans_resources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = f"bucketows_cr3709_stale_{uuid.uuid4().hex[:8]}"
+    try:
+        await _prepare_db(db, monkeypatch)
+        vault_root = tmp_path / f"vault_cr3709_stale_{uuid.uuid4().hex[:8]}"
+        rt_a = BucketOWSRuntime(
+            storage_root=str(vault_root), backend=_backend(db), persist=True
+        )
+        backend = rt_a.backend
+        assert backend is not None
+        sup, lib = _setup(rt_a, db[-6:])
+        rt_b = BucketOWSRuntime(
+            storage_root=str(vault_root), backend=_backend(db), persist=True
+        )
+        content = f"conteudo-autoridade-perdida-{uuid.uuid4().hex}".encode("utf-8")
+        sha = hashlib.sha256(content).hexdigest()
+        entered = threading.Event()
+        release = threading.Event()
+        original_reserve = rt_a.library._reserve_or_promote_file_object_surreal
+
+        def _paused_reserve(**kwargs: Any) -> Any:
+            entered.set()
+            assert release.wait(timeout=15.0)
+            return original_reserve(**kwargs)
+
+        monkeypatch.setattr(
+            rt_a.library, "_reserve_or_promote_file_object_surreal", _paused_reserve
+        )
+
+        def _upload_a() -> Any:
+            return rt_a.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename="stale_a.txt",
+                content=content,
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut_a = pool.submit(_upload_a)
+            assert entered.wait(timeout=10.0)
+            active_lock = backend.get_by_id(
+                f"backup_lock:file_sha_{sha[:32]}", table="backup_lock"
+            )
+            assert active_lock is not None and active_lock["lock_state"] == "active"
+            # Simula operação acima do TTL de 15s; B assume a trava expirada.
+            backend.query(
+                "UPDATE $rid SET expires_at = time::now() - 1s, version = (version ?? 1) + 1;",
+                {"rid": _lock_rid(sha)},
+            )
+            doc_b, _ = rt_b.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename="sobrevivente_b.txt",
+                content=content,
+            )
+            release.set()
+            with pytest.raises(UploadLeaseLostError):
+                fut_a.result(timeout=20.0)
+
+        rows = backend.query(
+            "SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha}
+        )
+        assert len(rows) == 1
+        fobj = rows[0]
+        assert fobj["quarantine_status"] == "approved"
+        assert int(fobj["ref_count"]) == 1
+        phys = rt_a.storage.resolve_safe_path("originals", str(fobj["storage_key"]))
+        assert phys.exists() and rt_a.storage.compute_sha256(phys) == sha
+        originals = sorted(
+            p.resolve()
+            for p in rt_a.storage.subdir("originals").rglob("*")
+            if p.is_file()
+        )
+        assert originals == [phys.resolve()]
+        assert list(rt_a.storage.subdir("quarantine").iterdir()) == []
+        docs = backend.query(
+            "SELECT id FROM document WHERE library_id = $lid;",
+            {"lid": to_record_id("library", lib.id)},
+        )
+        assert [str(row["id"]) for row in docs] == [doc_b.id]
+        versions = backend.query(
+            "SELECT id, document_id, file_object_id FROM document_version WHERE file_object_id = $frid;",
+            {"frid": to_record_id("file_object", str(fobj["id"]))},
+        )
+        assert len(versions) == 1 and str(versions[0]["document_id"]) == doc_b.id
+        leases = backend.query(
+            "SELECT * FROM system_state WHERE state IN ['upload_reserved', 'upload_committed'];"
+        )
+        assert leases == []
+        lock_row = backend.get_by_id(
+            f"backup_lock:file_sha_{sha[:32]}", table="backup_lock"
+        )
+        assert lock_row is not None and lock_row["lock_state"] == "released"
+        data, _ = rt_b.library.read_document_bytes(
+            actor_id=sup.id, document_id=doc_b.id, for_download=True
+        )
+        assert data == content
     finally:
         await _drop_db(db, monkeypatch)
