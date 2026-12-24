@@ -2,6 +2,8 @@
 
 > **Veredito:** **NÃO APTO PARA MERGE (`BLOCKED_EXTERNAL_DEPENDENCY`)** — os dois achados vigentes do CodeRabbit (exposição de tokens em argumentos da CLI e inconsistência documental sobre push/bloqueio) e o nitpick de cobertura de provedor legado foram corrigidos e validados; o `pip-audit` obrigatório permanece em exit `1` exclusivamente por `pillow 13.0.0 / CVE-2026-137940`, sem versão oficial corrigida publicada.
 >
+> **Nota histórica (CR37-FINAL-09):** relatório do ciclo encerrado em `020258a`; o parser da CLI e a trava por SHA foram endurecidos em `docs/audits/CR37-FINAL-09.md`, com `pip-audit` ainda bloqueado por Pillow.
+>
 > **Data:** 2026-12-23
 > **Branch local:** `fix/release-stabilization` (PR #37)
 > **HEAD remoto de referência:** `ed24535ee8735b11ae130fd2f546aa71a4fc2843`

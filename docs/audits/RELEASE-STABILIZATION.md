@@ -1,6 +1,8 @@
 # RELEASE-STABILIZATION — Estabilização da Release (PR #30 e Dependabot)
 
-> **Veredito vigente (CR37-FINAL-08):** **NÃO APTO PARA MERGE / `BLOCKED_EXTERNAL_DEPENDENCY`** — tokens de sessão/API removidos dos argumentos da CLI e recebidos apenas por stdin/prompt sem eco ou ambiente protegido (`f8be51cefd9a779d85dc864240bbbc4af86c550e`), orientação de push alinhada e cobertura de provedor legado ampliada; `pip-audit` permanece bloqueado por `pillow 13.0.0 / CVE-2026-137940` sem versão oficial corrigida. Consulte `docs/audits/CR37-FINAL-08.md`.
+> **Veredito vigente (CR37-FINAL-09):** **NÃO APTO PARA MERGE / `BLOCKED_EXTERNAL_DEPENDENCY`** — parser da CLI sem eco de abreviações/argumentos desconhecidos (`2a8e725bded4655c5e4e1f087b66aa775185a1b6`), trava por SHA com cópia física fora da seção crítica e renovação/fencing fail-closed (`bfa0e3153c8fd6fce25163eff7313f0eac3b9e69`); `pip-audit` permanece bloqueado por `pillow 13.0.0 / CVE-2026-137940` sem versão oficial corrigida. Consulte `docs/audits/CR37-FINAL-09.md`.
+>
+> **Veredito histórico (CR37-FINAL-08):** **NÃO APTO PARA MERGE / `BLOCKED_EXTERNAL_DEPENDENCY`** — tokens de sessão/API removidos dos argumentos da CLI e recebidos apenas por stdin/prompt sem eco ou ambiente protegido (`f8be51cefd9a779d85dc864240bbbc4af86c550e`), orientação de push alinhada e cobertura de provedor legado ampliada; `pip-audit` permanece bloqueado por `pillow 13.0.0 / CVE-2026-137940` sem versão oficial corrigida. Consulte `docs/audits/CR37-FINAL-08.md`.
 >
 > **Veredito histórico (CR37-FINAL-07):** **NÃO APTO PARA MERGE / `BLOCKED_EXTERNAL_DEPENDENCY`** — procedência das chaves corrigida (`182fa2da6bd9c4c6146cdb421aa438f734fc2954`), mas `pip-audit` permanece bloqueado por `pillow 13.0.0 / CVE-2026-137940` sem versão oficial corrigida. Consulte `docs/audits/CR37-FINAL-07.md`.
 >

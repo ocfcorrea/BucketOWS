@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased] — 2026-12-24 (`CR37-FINAL-09`)
+
+- **Parser da CLI sem eco de credenciais:** `_NoEchoArgumentParser` desabilita `allow_abbrev` em root e subparsers e substitui erros do `argparse` por mensagem JSON estática; abreviações, opções desconhecidas e argumentos malformados não reproduzem mais valores em stdout/stderr, mantendo exit `2`, ajuda e autenticação protegida por stdin/prompt/ambiente. Regressões com credenciais fictícias em `tests/security/test_cr37_remediation_03.py`.
+- **Trava por SHA fora do hash/cópia física:** `_upload_original_precheck` prepara a cópia de `originals` fora de `_file_sha_distributed_guard`; a seção protegida cobre apenas coordenação transacional curta, sem `copy_quarantine_to_original`. Uploads concorrentes do mesmo SHA não falham mais durante cópia lenta do primeiro. A trava mantém TTL de 15 s e ganhou `ensure_owned()` para renovar/validar titularidade e fencing antes de mutações; expiração ou perda de autoridade falha fechada com `UploadLeaseLostError` e liberação tardia não limpa trava de novo titular. Três regressões Memory/RocksDB e stress concorrente adicionados.
+- **Bloqueio externo Pillow mantido:** `pillow 13.0.0 / CVE-2026-137940` permanece sem versão corrigida publicada no PyPI (`latest=13.0.0`, `13.1.0` ausente); lockfile e gate inalterados; `pip-audit` continua exit `1`. Evidências, riscos residuais e veredito **NÃO APTO PARA MERGE** em `docs/audits/CR37-FINAL-09.md`.
+
 ## [Unreleased] — 2026-12-23 (`CR37-FINAL-08`)
 
 - **CLI `recover-restored-upload` sem tokens em argumentos:** removidas as opções `--api-token`/`--session-token`; tentativas antigas são recusadas com exit `2` sem autenticação e sem refletir o segredo. Tokens são recebidos por `--api-token-stdin`/`--session-token-stdin` (stdin; prompt sem eco em terminal interativo) ou variáveis `BUCKETOWS_OPERATOR_*` em canal protegido, preservando precedência inequívoca, recusa de ambiguidades, RBAC/escopos, anti-impersonação, revogação da sessão temporária e fail-closed. Runbooks e mensagem da fila atualizados; regressões de CLI/segurança e cobertura de provedor legado sem `get_secret_with_source` adicionadas.
