@@ -16,7 +16,7 @@ import getpass
 import json
 import os
 import sys
-from typing import Optional, Sequence, Set, Tuple
+from typing import Any, NoReturn, Optional, Sequence, Set, Tuple
 
 from open_notebook.auth.rbac import PolicyDecisionPoint
 from open_notebook.auth.service import AuthenticationFailure, AuthService
@@ -72,6 +72,30 @@ def _build_operator_auth(backend) -> AuthService:
 
 
 _LEGACY_TOKEN_FLAGS = ("--api-token", "--session-token")
+
+
+class _NoEchoArgumentParser(argparse.ArgumentParser):
+    """Parser que desabilita abreviações e nunca ecoa argumentos em erros."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
+
+    def error(self, message: str) -> NoReturn:
+        print(
+            json.dumps(
+                {
+                    "error": (
+                        "Argumentos inválidos; use --api-token-stdin, "
+                        "--session-token-stdin, variáveis BUCKETOWS_OPERATOR_* "
+                        "em canal protegido ou autenticação por senha."
+                    )
+                },
+                ensure_ascii=False,
+            ),
+            file=sys.stderr,
+        )
+        self.exit(2)
 
 
 def _contains_legacy_token_flag(argv: Sequence[str]) -> bool:
@@ -269,9 +293,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             file=sys.stderr,
         )
         return 2
-    parser = argparse.ArgumentParser(
+    parser = _NoEchoArgumentParser(
         prog="bucketows-maintenance",
         description="Coordenação de manutenção, downgrade guardado e roll-forward do BucketOWS.",
+        allow_abbrev=False,
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -695,16 +695,75 @@ def test_cr37_03_cli_rejects_token_arguments_without_echoing_secrets(
         "--expected-operation-revision",
         "1",
     ]
+    def _expect_exit_2(args: list[str]) -> None:
+        try:
+            rc = cli_maint.main(args)
+        except SystemExit as exc:
+            assert exc.code == 2
+        else:
+            assert rc == 2
+
     for flag, secret in (
         ("--api-token", "btk_argumento_segredo_unico"),
         ("--session-token", "sess_argumento_segredo_unico"),
+        ("--api-t", "btk_abreviado_segredo_unico"),
+        ("--session-t", "sess_abreviado_segredo_unico"),
+        ("--apitoken", "btk_nome_desconhecido_segredo_unico"),
+        ("--sessiontoken", "sess_nome_desconhecido_segredo_unico"),
     ):
         for tail in ([flag, secret], [f"{flag}={secret}"]):
-            assert cli_maint.main(base_args + tail) == 2
+            _expect_exit_2(base_args + tail)
             captured = capsys.readouterr()
             joined = captured.out + captured.err
             assert secret not in joined
-            assert "removidas" in captured.err
+            assert captured.err.startswith("{\"error\":")
+    assert backend_calls == []
+
+
+def test_cr37_03_cli_parser_rejects_abbreviations_without_echoing_values(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    backend_calls: list[bool] = []
+    monkeypatch.setattr(
+        cli_maint, "_backend", lambda: backend_calls.append(True) or object()
+    )
+    base_args = [
+        "recover-restored-upload",
+        "--document-id",
+        "document:doc",
+        "--library-id",
+        "library:lib",
+        "--expected-epoch",
+        "1",
+        "--expected-operation-revision",
+        "1",
+    ]
+    for tail, secret in (
+        (
+            ["--api-t=btk_tolerante_segredo_nao_ecoar"],
+            "btk_tolerante_segredo_nao_ecoar",
+        ),
+        (
+            ["--session-t", "sess_tolerante_segredo_nao_ecoar"],
+            "sess_tolerante_segredo_nao_ecoar",
+        ),
+        (
+            ["--apitoken=btk_desconhecido_segredo_nao_ecoar"],
+            "btk_desconhecido_segredo_nao_ecoar",
+        ),
+        (
+            ["--document-i=document:segredo_nao_ecoar"],
+            "document:segredo_nao_ecoar",
+        ),
+    ):
+        with pytest.raises(SystemExit) as exc_invalid:
+            cli_maint.main(base_args + tail)
+        assert exc_invalid.value.code == 2
+        captured = capsys.readouterr()
+        joined = captured.out + captured.err
+        assert secret not in joined
+        assert "Argumentos inválidos" in captured.err
+        assert "usage:" not in joined
     assert backend_calls == []
 
 
