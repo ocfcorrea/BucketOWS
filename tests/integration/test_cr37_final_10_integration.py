@@ -30,12 +30,17 @@ import pytest
 from api.v1.runtime import BucketOWSRuntime
 from open_notebook.auth.models import RoleAssignment
 from open_notebook.database.async_migrate import AsyncMigrationManager
-from open_notebook.database.state_store import SurrealBackend, to_record_id
+from open_notebook.database.state_store import (
+    SurrealBackend,
+    _normalize_from_surreal,
+    to_record_id,
+)
 from open_notebook.vault.library import (
     LibraryKind,
     UploadLeaseLostError,
     _FileShaGuardLease,
 )
+from open_notebook.vault.storage import StoredFileMetadata
 
 SURREAL_HOST = "127.0.0.1"
 SURREAL_PORT = int(os.environ.get("INT_SURREAL_PORT", "18000"))
@@ -198,7 +203,8 @@ async def test_f10_01_corrupt_approved_transition_and_storage_key_change_repaire
         read_2, _ = rt.library.read_document_bytes(actor_id=sup.id, document_id=doc2.id, for_download=True)
         assert read_1 == content and read_2 == content
         assert hashlib.sha256(read_2).hexdigest() == sha
-        orig_path_1.unlink(missing_ok=True)
+        # A cópia anterior corrompida fica aguardando o mecanismo durável (não é excluída manualmente no teste)
+        assert orig_path_1.exists()
 
         # 2. Original inexistente -> upload prepara nova cópia fora da trava e repara
         repaired_path = rt.storage.resolve_safe_path("originals", repaired_key)
@@ -237,7 +243,17 @@ async def test_f10_01_corrupt_approved_transition_and_storage_key_change_repaire
         assert int(fobj_after_eio["ref_count"]) == 4
         read_4, _ = rt.library.read_document_bytes(actor_id=sup.id, document_id=doc4.id, for_download=True)
         assert read_4 == content
-        rt.storage.resolve_safe_path("originals", key_3).unlink(missing_ok=True)
+        assert rt.storage.resolve_safe_path("originals", key_3).exists()
+        # Mecanismo real limpa originais substituídos (orig_key_1 e key_3) sem deixar órfãos
+        assert rt.library.cleanup_pending_unlinks() == 2
+        assert not orig_path_1.exists()
+        assert not rt.storage.resolve_safe_path("originals", key_3).exists()
+        assert (
+            rt.storage.reconcile(
+                [StoredFileMetadata.model_validate(_normalize_from_surreal(fobj_after_eio))]
+            )["orphans"]
+            == []
+        )
 
         # 4. Transição concorrente APPROVED -> PENDING_DELETE entre pré-check e trava com arquivo corrompido
         orig_precheck = rt.library._upload_original_precheck
@@ -247,8 +263,8 @@ async def test_f10_01_corrupt_approved_transition_and_storage_key_change_repaire
             res = orig_precheck(target_sha)
             if target_sha == sha and not flipped_pd["done"]:
                 flipped_pd["done"] = True
-                # Simula troca de estado e corrupção entre pré-check e entrada na trava
-                rt.storage.resolve_safe_path("originals", key_4).write_bytes(b"PD-CORROMPIDO")
+                # Simula troca de estado e corrupção entre pré-check e entrada na trava via SQL bruto
+                rt.storage.resolve_safe_path("originals", key_4).unlink(missing_ok=True)
                 bad_pd_key = f"pd_corrupt_{uuid.uuid4().hex}.bin"
                 (vault_root / "originals" / bad_pd_key).write_bytes(b"PD-OUTRA-CHAVE-RUIM")
                 backend.query(
@@ -280,8 +296,15 @@ async def test_f10_01_corrupt_approved_transition_and_storage_key_change_repaire
         assert read_5 == content
         assert _active_upload_leases(backend) == []
         assert _quarantine_files(vault_root) == []
-        # Nenhuma cópia órfã extra promovida além das chaves de teste manipuladas manualmente
+        # Mecanismo real limpa a cópia pending_delete corrompida substituída (bad_pd_key)
+        assert rt.library.cleanup_pending_unlinks() == 1
         assert rt.storage.resolve_safe_path("originals", final_key).exists()
+        assert (
+            rt.storage.reconcile(
+                [StoredFileMetadata.model_validate(_normalize_from_surreal(fobj_after_flip))]
+            )["orphans"]
+            == []
+        )
 
         # 5. Uploads concorrentes do mesmo SHA + checagem de versão/ref_count/leitura/órfãos/leases
         conc_content = f"conteudo-conc-f10-01-{uuid.uuid4().hex}".encode("utf-8")
@@ -321,6 +344,378 @@ async def test_f10_01_corrupt_approved_transition_and_storage_key_change_repaire
         assert _quarantine_files(vault_root) == []
         conc_path = rt.storage.resolve_safe_path("originals", conc_key)
         assert conc_path.exists() and rt.storage.compute_sha256(conc_path) == conc_sha
+        all_fobjs = backend.query("SELECT * FROM file_object;") or []
+        known_objs = [
+            StoredFileMetadata.model_validate(_normalize_from_surreal(r))
+            for r in all_fobjs
+            if isinstance(r, dict)
+        ]
+        assert rt.storage.reconcile(known_objs)["orphans"] == []
+    finally:
+        await _drop_db(db, monkeypatch)
+
+
+@pytest.mark.asyncio
+async def test_f10_04_durable_cleanup_of_replaced_originals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR37-F11: limpeza durável/recuperável de originais substituídos sem apagar arquivos referenciados."""
+    db = f"bucketows_cr3711_repclean_{uuid.uuid4().hex[:8]}"
+    vault_root = tmp_path / f"vault_cr3711_repclean_{uuid.uuid4().hex[:8]}"
+    try:
+        await _prepare_db(db, monkeypatch)
+        rt = _runtime(tmp_path, db, vault_root)
+        backend = rt.backend
+        assert backend is not None
+        sup, lib = _setup(rt, db[-6:])
+
+        def _active_markers(target_key: str | None = None) -> list[dict[str, Any]]:
+            rows = (
+                backend.query(
+                    "SELECT * FROM system_state WHERE state IN ['replaced_original_pending_unlink', 'replaced_original_deleting'];"
+                )
+                or []
+            )
+            if target_key is None:
+                return list(rows)
+            return [r for r in rows if str(r.get("value") or "") == target_key]
+
+        # 1. Substituição confirmada em APPROVED (corrupção) e PENDING_DELETE (corrupção)
+        c_app = f"cr3711-approved-replace-{uuid.uuid4().hex}".encode("utf-8")
+        sha_app = hashlib.sha256(c_app).hexdigest()
+        doc_a1, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="a1.txt", content=c_app
+        )
+        fobj_a = backend.query("SELECT * FROM file_object WHERE sha256 = $s;", {"s": sha_app})[0]
+        old_key_a = str(fobj_a["storage_key"])
+        rt.storage.resolve_safe_path("originals", old_key_a).write_bytes(b"CORRUPT-APPROVED")
+        doc_a2, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="a2.txt", content=c_app
+        )
+        fobj_a2 = backend.get_by_id(str(fobj_a["id"]), table="file_object")
+        assert fobj_a2 is not None
+        new_key_a = str(fobj_a2["storage_key"])
+        assert new_key_a != old_key_a
+        assert len(_active_markers(old_key_a)) == 1
+        assert rt.storage.resolve_safe_path("originals", old_key_a).exists()
+        assert rt.library.cleanup_pending_unlinks() == 1
+        assert not rt.storage.resolve_safe_path("originals", old_key_a).exists()
+        assert rt.storage.resolve_safe_path("originals", new_key_a).exists()
+        assert _active_markers(old_key_a) == []
+        assert rt.library.read_document_bytes(actor_id=sup.id, document_id=doc_a1.id, for_download=True)[0] == c_app
+        assert rt.library.read_document_bytes(actor_id=sup.id, document_id=doc_a2.id, for_download=True)[0] == c_app
+
+        # PENDING_DELETE com arquivo corrompido
+        c_pd = f"cr3711-pd-replace-{uuid.uuid4().hex}".encode("utf-8")
+        sha_pd = hashlib.sha256(c_pd).hexdigest()
+        doc_p1, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="p1.txt", content=c_pd
+        )
+        orig_clean = rt.library.cleanup_pending_unlinks
+        monkeypatch.setattr(rt.library, "cleanup_pending_unlinks", lambda **kw: 0)
+        rt.library.soft_delete_document(actor_id=sup.id, document_id=doc_p1.id)
+        rt.library.purge_document(actor_id=sup.id, document_id=doc_p1.id, confirmed=True)
+        monkeypatch.setattr(rt.library, "cleanup_pending_unlinks", orig_clean)
+        fobj_pd = backend.query("SELECT * FROM file_object WHERE sha256 = $s;", {"s": sha_pd})[0]
+        old_key_pd = str(fobj_pd["storage_key"])
+        rt.storage.resolve_safe_path("originals", old_key_pd).write_bytes(b"CORRUPT-PD")
+        doc_p2, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="p2.txt", content=c_pd
+        )
+        fobj_pd2 = backend.get_by_id(str(fobj_pd["id"]), table="file_object")
+        assert fobj_pd2 is not None
+        assert str(fobj_pd2["storage_key"]) != old_key_pd
+        assert len(_active_markers(old_key_pd)) == 1
+        assert rt.library.cleanup_pending_unlinks() == 1
+        assert not rt.storage.resolve_safe_path("originals", old_key_pd).exists()
+        assert rt.library.read_document_bytes(actor_id=sup.id, document_id=doc_p2.id, for_download=True)[0] == c_pd
+
+        # DELETING cujo worker morreu antes do unlink físico em disco
+        monkeypatch.setattr(rt.library, "cleanup_pending_unlinks", lambda **kw: 0)
+        rt.library.soft_delete_document(actor_id=sup.id, document_id=doc_p2.id)
+        rt.library.purge_document(actor_id=sup.id, document_id=doc_p2.id, confirmed=True)
+        monkeypatch.setattr(rt.library, "cleanup_pending_unlinks", orig_clean)
+        fobj_pd3 = backend.get_by_id(str(fobj_pd["id"]), table="file_object")
+        assert fobj_pd3 is not None
+        old_key_del = str(fobj_pd3["storage_key"])
+        backend.query(
+            """
+            UPDATE $frid SET
+                quarantine_status = 'deleting',
+                delete_claim_token = 'del:crash-antes-unlink',
+                delete_claim_expires_at = time::now() + 60s,
+                version = (version ?? 1) + 1;
+            """,
+            {"frid": to_record_id("file_object", str(fobj_pd["id"]))},
+        )
+        doc_p3, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="p3_deleting.txt", content=c_pd
+        )
+        fobj_del_after = backend.get_by_id(str(fobj_pd["id"]), table="file_object")
+        assert fobj_del_after is not None and str(fobj_del_after["storage_key"]) != old_key_del
+        assert len(_active_markers(old_key_del)) == 1
+        assert rt.storage.resolve_safe_path("originals", old_key_del).exists()
+        assert rt.library.cleanup_pending_unlinks() == 1
+        assert not rt.storage.resolve_safe_path("originals", old_key_del).exists()
+        assert _active_markers(old_key_del) == []
+        assert rt.library.read_document_bytes(actor_id=sup.id, document_id=doc_p3.id, for_download=True)[0] == c_pd
+
+        # 2. Recuperação após interrupção do processo (claim expirado + falha de unlink + marcador órfão)
+        rt.storage.resolve_safe_path("originals", new_key_a).write_bytes(b"CORRUPT-CRASH-REC")
+        rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="a3_crash.txt", content=c_app
+        )
+        crash_markers = _active_markers(new_key_a)
+        assert len(crash_markers) == 1
+        crash_rec_key = str(crash_markers[0]["key"])
+        crash_rrid = to_record_id("system_state", crash_rec_key)
+        # Claim ativo impede outro worker
+        backend.query(
+            """
+            UPDATE $rrid SET
+                state = 'replaced_original_deleting',
+                owner = 'repdel:worker-morto',
+                finished_at = time::now() + 120s,
+                version = (version ?? 1) + 1;
+            """,
+            {"rrid": crash_rrid},
+        )
+        assert rt.library.cleanup_pending_unlinks() == 0
+        assert rt.storage.resolve_safe_path("originals", new_key_a).exists()
+        # Falha simulada no unlink reverte marcador e permite retomada após recuperação
+        backend.query(
+            "UPDATE $rrid SET finished_at = time::now() - 2s;",
+            {"rrid": crash_rrid},
+        )
+        orig_del = rt.storage.delete_original_if_unreferenced
+
+        def _fail_unlink_once(key: str, ref_c: int) -> bool:
+            if key == new_key_a:
+                raise OSError("EACCES simulado no unlink")
+            return orig_del(key, ref_c)
+
+        monkeypatch.setattr(rt.storage, "delete_original_if_unreferenced", _fail_unlink_once)
+        assert rt.library.cleanup_pending_unlinks() == 0
+        monkeypatch.setattr(rt.storage, "delete_original_if_unreferenced", orig_del)
+        reverted = backend.get_by_id(crash_rec_key, table="system_state")
+        assert reverted is not None
+        assert reverted["state"] == "replaced_original_pending_unlink"
+        assert reverted.get("owner") is None
+        assert "EACCES" in str(reverted.get("last_error") or "")
+        # Novo runtime recupera após reinício
+        rt_restarted = _runtime(tmp_path, db, vault_root)
+        assert rt_restarted.library.cleanup_pending_unlinks() == 1
+        assert not rt.storage.resolve_safe_path("originals", new_key_a).exists()
+        assert _active_markers(new_key_a) == []
+        # Crash APÓS unlink físico e ANTES de remover o marcador: remove marcador expirado sem erro
+        stale_done_key = f"replaced_orig_postunlink_{uuid.uuid4().hex}"
+        backend.query(
+            """
+            CREATE $rrid SET
+                key = $rkey,
+                state = 'replaced_original_deleting',
+                value = $gone,
+                details = {file_object_id: $fid, sha256: $sha, new_storage_key: 'other'},
+                owner = 'repdel:crash-pos-unlink',
+                started_at = time::now() - 10s,
+                finished_at = time::now() - 2s,
+                version = 1,
+                updated_at = time::now();
+            """,
+            {
+                "rrid": to_record_id("system_state", stale_done_key),
+                "rkey": stale_done_key,
+                "gone": f"{sha_app[:2]}/{uuid.uuid4().hex}",
+                "fid": str(fobj_a["id"]),
+                "sha": sha_app,
+            },
+        )
+        assert rt_restarted.library.cleanup_pending_unlinks() == 0
+        assert backend.get_by_id(stale_done_key, table="system_state") is None
+
+        # 3. Preservação de arquivos ainda referenciados (marcador inválido/conflitante nunca apaga ativo)
+        active_key = str(backend.get_by_id(str(fobj_a["id"]), table="file_object")["storage_key"])  # type: ignore[index]
+        bogus_key = f"replaced_orig_bogus_{uuid.uuid4().hex}"
+        backend.query(
+            """
+            CREATE $rrid SET
+                key = $rkey,
+                state = 'replaced_original_pending_unlink',
+                value = $ak,
+                details = {file_object_id: $fid, sha256: $sha, new_storage_key: 'other'},
+                owner = NONE,
+                started_at = time::now(),
+                finished_at = NONE,
+                version = 1,
+                updated_at = time::now();
+            """,
+            {
+                "rrid": to_record_id("system_state", bogus_key),
+                "rkey": bogus_key,
+                "ak": active_key,
+                "fid": str(fobj_a["id"]),
+                "sha": sha_app,
+            },
+        )
+        assert rt.library.cleanup_pending_unlinks() == 0
+        assert rt.storage.resolve_safe_path("originals", active_key).exists()
+        assert rt.library.read_document_bytes(actor_id=sup.id, document_id=doc_a1.id, for_download=True)[0] == c_app
+        backend.query("DELETE $rrid;", {"rrid": to_record_id("system_state", bogus_key)})
+
+        # 4. Perda de resposta após commit em reparo (_fenced_repair_file_object) e tx revertida/indeterminada
+        c_lost = f"cr3711-lost-repair-{uuid.uuid4().hex}".encode("utf-8")
+        sha_lost = hashlib.sha256(c_lost).hexdigest()
+        doc_l1, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="l1.txt", content=c_lost
+        )
+        fobj_l = backend.query("SELECT * FROM file_object WHERE sha256 = $s;", {"s": sha_lost})[0]
+        lost_fobj_id = str(fobj_l["id"])
+        lost_old_key = str(fobj_l["storage_key"])
+
+        # 4a. Transação revertida antes do commit NÃO cria marcador nem apaga old_key
+        orig_run_tx = backend.run_transaction
+        rt.storage.resolve_safe_path("originals", lost_old_key).write_bytes(b"CORRUPT-LOST")
+        l_sha_lock = to_record_id("backup_lock", f"file_sha_{sha_lost[:32]}")
+        aborted_once = {"fired": False}
+
+        def _abort_repair_tx(sql: str, params: Any = None) -> Any:
+            if "UPLOAD_LEASE_MISMATCH" in sql and not aborted_once["fired"]:
+                aborted_once["fired"] = True
+                backend.query("DELETE $lrid;", {"lrid": l_sha_lock})
+            return orig_run_tx(sql, params)
+
+        monkeypatch.setattr(backend, "run_transaction", _abort_repair_tx)
+        with pytest.raises(UploadLeaseLostError):
+            rt.library.upload_document(
+                actor_id=sup.id, library_id=lib.id, filename="l_abort.txt", content=c_lost
+            )
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
+        assert aborted_once["fired"] is True
+        assert _active_markers(lost_old_key) == []
+        assert rt.storage.resolve_safe_path("originals", lost_old_key).exists()
+
+        # 4b. Resultado verdadeiramente indeterminado (tx e probe falham): preserva AMBAS as cópias
+        indet_fired = {"fired": False}
+        indet_new_keys: list[str] = []
+        orig_qwr = backend.query_with_retry
+        orig_copy = rt.storage.copy_quarantine_to_original
+
+        def _track_copy(qp: Path, target_sha: str) -> tuple[str, Path]:
+            k, sz = orig_copy(qp, target_sha)
+            if target_sha == sha_lost:
+                indet_new_keys.append(k)
+            return k, sz
+
+        def _indet_tx_and_probe_tx(sql: str, params: Any = None) -> Any:
+            if "UPLOAD_LEASE_MISMATCH" in sql and not indet_fired["fired"]:
+                indet_fired["fired"] = True
+                raise ConnectionError("timeout indeterminado na tx")
+            return orig_run_tx(sql, params)
+
+        def _indet_probe(sql: str, params: Any = None, **kw: Any) -> Any:
+            if indet_fired["fired"] and "SELECT * FROM $rid LIMIT 1" in sql:
+                raise ConnectionError("probe também falhou (indeterminado)")
+            return orig_qwr(sql, params, **kw)
+
+        monkeypatch.setattr(rt.storage, "copy_quarantine_to_original", _track_copy)
+        monkeypatch.setattr(backend, "run_transaction", _indet_tx_and_probe_tx)
+        monkeypatch.setattr(backend, "query_with_retry", _indet_probe)
+        with pytest.raises(ConnectionError):
+            rt.library.upload_document(
+                actor_id=sup.id, library_id=lib.id, filename="l_indet.txt", content=c_lost
+            )
+        monkeypatch.setattr(rt.storage, "copy_quarantine_to_original", orig_copy)
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
+        monkeypatch.setattr(backend, "query_with_retry", orig_qwr)
+        assert len(indet_new_keys) == 1
+        assert rt.storage.resolve_safe_path("originals", lost_old_key).exists()
+        assert rt.storage.resolve_safe_path("originals", indet_new_keys[0]).exists()
+        assert _active_markers(lost_old_key) == []
+        # Remove cópia preparada não confirmada do teste de indeterminação para validação limpa ao final
+        rt.storage.delete_original_if_unreferenced(indet_new_keys[0], 0)
+
+        # 4c. Commit efetivo com perda de resposta no reparo (_lease_gate_sql / _fenced_repair_file_object)
+        lost_resp_fired = {"fired": False}
+
+        def _lose_resp_after_commit(sql: str, params: Any = None) -> Any:
+            res = orig_run_tx(sql, params)
+            if "replaced_original_pending_unlink" in sql and not lost_resp_fired["fired"]:
+                lost_resp_fired["fired"] = True
+                raise ConnectionError("perda de resposta após substituição confirmada")
+            return res
+
+        monkeypatch.setattr(backend, "run_transaction", _lose_resp_after_commit)
+        doc_l2, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="l2_lost_ok.txt", content=c_lost
+        )
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
+        assert lost_resp_fired["fired"] is True
+        fobj_l2 = backend.get_by_id(lost_fobj_id, table="file_object")
+        assert fobj_l2 is not None
+        lost_committed_key = str(fobj_l2["storage_key"])
+        assert lost_committed_key != lost_old_key
+        assert len(_active_markers(lost_old_key)) == 1
+        assert rt.library.cleanup_pending_unlinks() == 1
+        assert not rt.storage.resolve_safe_path("originals", lost_old_key).exists()
+        assert rt.library.read_document_bytes(actor_id=sup.id, document_id=doc_l1.id, for_download=True)[0] == c_lost
+        assert rt.library.read_document_bytes(actor_id=sup.id, document_id=doc_l2.id, for_download=True)[0] == c_lost
+
+        # 5. Concorrência: dois cleanups concorrentes removem exatamente 1x sem afetar o novo ativo
+        rt.storage.resolve_safe_path("originals", lost_committed_key).write_bytes(b"CORRUPT-CONC")
+        doc_l3, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="l3_conc.txt", content=c_lost
+        )
+        rt_w1 = _runtime(tmp_path, db, vault_root)
+        rt_w2 = _runtime(tmp_path, db, vault_root)
+        entered_unlink = threading.Event()
+        allow_unlink = threading.Event()
+        orig_del_w1 = rt_w1.storage.delete_original_if_unreferenced
+
+        def _paused_unlink_w1(key: str, ref_c: int) -> bool:
+            if key == lost_committed_key:
+                entered_unlink.set()
+                assert allow_unlink.wait(timeout=15.0)
+            return orig_del_w1(key, ref_c)
+
+        monkeypatch.setattr(rt_w1.storage, "delete_original_if_unreferenced", _paused_unlink_w1)
+        counts: list[int] = []
+        errs: list[BaseException] = []
+        cnt_lock = threading.Lock()
+
+        def _run_c(worker_rt: BucketOWSRuntime) -> int:
+            try:
+                c = worker_rt.library.cleanup_pending_unlinks()
+                with cnt_lock:
+                    counts.append(c)
+                return c
+            except BaseException as exc:
+                with cnt_lock:
+                    errs.append(exc)
+                raise
+            finally:
+                if worker_rt.backend is not None:
+                    worker_rt.backend.reset_connection()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_run_c, rt_w1)
+            assert entered_unlink.wait(timeout=15.0)
+            f2 = pool.submit(_run_c, rt_w2)
+            assert f2.result(timeout=15.0) == 0
+            allow_unlink.set()
+            f1.result(timeout=15.0)
+        assert errs == []
+        assert sum(counts) == 1
+        assert rt.library.read_document_bytes(actor_id=sup.id, document_id=doc_l3.id, for_download=True)[0] == c_lost
+
+        # Zero marcadores pendentes e zero originais órfãos no Vault ao final
+        assert _active_markers() == []
+        all_fobjs_final = backend.query("SELECT * FROM file_object;") or []
+        known_final = [
+            StoredFileMetadata.model_validate(_normalize_from_surreal(r))
+            for r in all_fobjs_final
+            if isinstance(r, dict)
+        ]
+        assert rt.storage.reconcile(known_final)["orphans"] == []
     finally:
         await _drop_db(db, monkeypatch)
 

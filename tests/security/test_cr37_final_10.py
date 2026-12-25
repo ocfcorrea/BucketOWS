@@ -279,24 +279,119 @@ async def test_f10_03_worker_processes_jobs_even_when_reconciliation_fails_or_sk
     assert "reconcile_attempt" in events
     assert events.count("job") >= 2
 
-    # 2. Backup quiesce e maintenance ativos impedem a execução da reconciliação
-    for backup_active, maint_active in ((True, False), (False, True)):
+    # 2. Backup quiesce e maintenance ativos são consultados antes da reconciliação
+    #    e impedem a execução quando ativos; quando inativos, reconciliação executa.
+    for backup_active, maint_active, expected_reconcile in (
+        (True, False, False),
+        (False, True, False),
+        (False, False, True),
+    ):
         worker.library.reconcile_abandoned_upload_reservations.reset_mock()
         worker.library.reconcile_abandoned_upload_reservations.side_effect = None
+        worker.library.reconcile_abandoned_upload_reservations.return_value = {
+            "scanned": 0,
+            "failed": 0,
+            "next_cursor": None,
+            "stopped_early": False,
+        }
         seen_jobs = 0
+        barrier_calls: List[str] = []
 
-        async def _single_job() -> bool:
+        async def _two_jobs() -> bool:
             nonlocal seen_jobs
             seen_jobs += 1
-            registered_handlers[int(signal.SIGTERM)](signal.SIGTERM, None)
+            if seen_jobs >= 2:
+                registered_handlers[int(signal.SIGTERM)](signal.SIGTERM, None)
             return True
 
-        worker.process_one_job = _single_job  # type: ignore[method-assign]
-        worker._is_backup_quiesce_active = lambda b=backup_active: b  # type: ignore[method-assign]
-        worker._mutations_blocked_by_maintenance = lambda m=maint_active: m  # type: ignore[method-assign]
+        def _check_backup(b: bool = backup_active) -> bool:
+            barrier_calls.append("backup")
+            return b
+
+        def _check_maint(m: bool = maint_active) -> bool:
+            barrier_calls.append("maintenance")
+            return m
+
+        worker.process_one_job = _two_jobs  # type: ignore[method-assign]
+        worker._is_backup_quiesce_active = _check_backup  # type: ignore[method-assign]
+        worker._mutations_blocked_by_maintenance = _check_maint  # type: ignore[method-assign]
         await worker.run_forever(poll_interval=0.01)
-        assert seen_jobs == 1
-        worker.library.reconcile_abandoned_upload_reservations.assert_not_called()
+        assert seen_jobs == 2
+        assert "backup" in barrier_calls
+        if not backup_active:
+            assert "maintenance" in barrier_calls
+        else:
+            assert "maintenance" not in barrier_calls
+        if expected_reconcile:
+            worker.library.reconcile_abandoned_upload_reservations.assert_called_once()
+        else:
+            worker.library.reconcile_abandoned_upload_reservations.assert_not_called()
 
     monkeypatch.setattr(signal, "signal", orig_signal)
     _ = asyncio
+
+
+def test_f10_04_memory_replaced_originals_durable_cleanup_and_referenced_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR37-F11: modo em memória registra originais substituídos e preserva arquivos referenciados."""
+    svc, storage = _make_library(tmp_path, backend=None)
+    content = b"conteudo-memoria-f11-04"
+    sha = hashlib.sha256(content).hexdigest()
+    q_dir = storage.subdir("quarantine")
+
+    # Reserva inicial
+    q1 = q_dir / "q1.bin"
+    q1.write_bytes(content)
+    fobj_1 = svc._reserve_or_promote_file_object(
+        q_path=q1, sha256=sha, content_size=len(content), mime_type="text/plain"
+    )
+    key_1 = fobj_1.storage_key
+
+    # Ausência em APPROVED -> promove nova cópia e registra key_1 para limpeza
+    storage.resolve_safe_path("originals", key_1).unlink()
+    q2 = q_dir / "q2.bin"
+    q2.write_bytes(content)
+    fobj_2 = svc._reserve_or_promote_file_object(
+        q_path=q2, sha256=sha, content_size=len(content), mime_type="text/plain"
+    )
+    key_2 = fobj_2.storage_key
+    assert key_2 != key_1
+
+    # DELETING -> promove nova cópia e registra key_2 para limpeza
+    fobj_2.quarantine_status = "deleting"
+    fobj_2.ref_count = 0
+    q3 = q_dir / "q3.bin"
+    q3.write_bytes(content)
+    fobj_3 = svc._reserve_or_promote_file_object(
+        q_path=q3, sha256=sha, content_size=len(content), mime_type="text/plain"
+    )
+    key_3 = fobj_3.storage_key
+    assert key_3 != key_2
+    assert storage.resolve_safe_path("originals", key_2).exists()
+
+    # Recusa apagar se marcado por engano algo ainda referenciado em file_object
+    svc._pending_replaced_unlinks.add(key_3)
+    # Em OSError durante unlink, preserva pendência para retentativa
+    orig_del = storage.delete_original_if_unreferenced
+    failed_once = {"done": False}
+
+    def _fail_key2_once(k: str, rc: int) -> bool:
+        if k == key_2 and not failed_once["done"]:
+            failed_once["done"] = True
+            raise OSError("EIO simulado")
+        return orig_del(k, rc)
+
+    monkeypatch.setattr(storage, "delete_original_if_unreferenced", _fail_key2_once)
+    assert svc.cleanup_pending_unlinks() == 0
+    assert failed_once["done"] is True
+    assert storage.resolve_safe_path("originals", key_2).exists()
+    monkeypatch.setattr(storage, "delete_original_if_unreferenced", orig_del)
+
+    # Na retentativa limpa apenas key_2 e preserva key_3 ativo (ainda referenciado)
+    assert svc.cleanup_pending_unlinks() == 1
+    assert not storage.resolve_safe_path("originals", key_2).exists()
+    assert storage.resolve_safe_path("originals", key_3).exists()
+    assert key_1 not in svc._pending_replaced_unlinks
+    assert key_2 not in svc._pending_replaced_unlinks
+    assert storage.reconcile([fobj_3])["orphans"] == []
