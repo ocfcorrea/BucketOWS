@@ -1637,7 +1637,8 @@ RETURN $out;
         self, prep: _PreparedOriginal, *, lease_seconds: int
     ) -> None:
         """Renova e confirma titularidade ativa da cópia preparada antes da transação de adoção."""
-        assert self.backend is not None
+        if not isinstance(self.backend, SurrealBackend):
+            return
         from open_notebook.database.state_store import to_record_id
 
         prid = to_record_id("system_state", prep.record_key)
@@ -2115,6 +2116,22 @@ RETURN $tx_out;
             if guard_lease is not None:
                 guard_lease.ensure_owned()
 
+        def _probe_record_by_rid(target_rid: Any) -> Optional[List[Any]]:
+            assert self.backend is not None
+            try:
+                if isinstance(self.backend, SurrealBackend):
+                    return self.backend.query_with_retry(
+                        "SELECT * FROM $rid LIMIT 1;",
+                        {"rid": target_rid},
+                        idempotent=True,
+                    )
+                return self.backend.query(
+                    "SELECT * FROM $rid LIMIT 1;",
+                    {"rid": target_rid},
+                )
+            except Exception:
+                return None
+
         def _take_prepared_copy_or_raise() -> _PreparedOriginal:
             if available_prepared:
                 prep_cand = available_prepared.pop()
@@ -2262,14 +2279,7 @@ RETURN $upd[0];
                     _reraise_lease_marker(exc)
                     raise VaultIntegrityError(failure_message) from exc
                 # Resultado ambíguo: consulta estado persistido antes de autorizar descarte.
-                try:
-                    probe = self.backend.query_with_retry(
-                        "SELECT * FROM $rid LIMIT 1;",
-                        {"rid": frid},
-                        idempotent=True,
-                    )
-                except Exception:
-                    probe = None
+                probe = _probe_record_by_rid(frid)
                 if isinstance(probe, list):
                     if (
                         len(probe) == 1
@@ -2584,14 +2594,7 @@ RETURN $tx_out;
                     except Exception as exc:
                         _reraise_lease_marker(exc)
                         if approve_prep is not None:
-                            try:
-                                probe = self.backend.query_with_retry(
-                                    "SELECT * FROM $rid LIMIT 1;",
-                                    {"rid": frid},
-                                    idempotent=True,
-                                )
-                            except Exception:
-                                probe = None
+                            probe = _probe_record_by_rid(frid)
                             if not isinstance(probe, list):
                                 # Resultado desconhecido: preserva ambas as cópias e a obrigação em system_state.
                                 approve_prep.indeterminate = True
@@ -2718,14 +2721,7 @@ RETURN $tx_out;
                     except Exception as exc:
                         _reraise_lease_marker(exc)
                         if pd_prep is not None:
-                            try:
-                                probe = self.backend.query_with_retry(
-                                    "SELECT * FROM $rid LIMIT 1;",
-                                    {"rid": frid},
-                                    idempotent=True,
-                                )
-                            except Exception:
-                                probe = None
+                            probe = _probe_record_by_rid(frid)
                             if (
                                 isinstance(probe, list)
                                 and len(probe) == 1
@@ -2822,14 +2818,7 @@ RETURN $tx_out;
                         raise
                     except Exception as exc:
                         _reraise_lease_marker(exc)
-                        try:
-                            probe = self.backend.query_with_retry(
-                                "SELECT * FROM $rid LIMIT 1;",
-                                {"rid": frid},
-                                idempotent=True,
-                            )
-                        except Exception:
-                            probe = None
+                        probe = _probe_record_by_rid(frid)
                         if isinstance(probe, list):
                             if (
                                 len(probe) == 1
@@ -2953,14 +2942,7 @@ RETURN $tx_out;
                         continue
                     raise
                 # Falha ambígua de transporte: verifica antes de autorizar descarte ou reutilização.
-                try:
-                    probe = self.backend.query_with_retry(
-                        "SELECT * FROM $rid LIMIT 1;",
-                        {"rid": cand_rid},
-                        idempotent=True,
-                    )
-                except Exception:
-                    probe = None
+                probe = _probe_record_by_rid(cand_rid)
                 if isinstance(probe, list):
                     if (
                         len(probe) == 1
@@ -2991,14 +2973,7 @@ RETURN $tx_out;
                 create_prep.adopted = True
                 q_path.unlink(missing_ok=True)
                 return StoredFileMetadata.model_validate(_normalize_from_surreal(created[0]))
-            try:
-                probe = self.backend.query_with_retry(
-                    "SELECT * FROM $rid LIMIT 1;",
-                    {"rid": cand_rid},
-                    idempotent=True,
-                )
-            except Exception:
-                probe = None
+            probe = _probe_record_by_rid(cand_rid)
             if (
                 isinstance(probe, list)
                 and len(probe) == 1
