@@ -1217,6 +1217,7 @@ async def purge_document(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     _ensure_writable(rt)
+    had_doc = rt.library.documents.get(document_id) is not None
     try:
         rt.library.purge_document(
             actor_id=actor.actor_id,
@@ -1232,6 +1233,13 @@ async def purge_document(
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        if had_doc and rt.library.documents.get(document_id) is None:
+            try:
+                rt.rag.remove_document_index(document_id)
+            except Exception:
+                pass
+        raise
 
 
 @router.get("/transcripts/{document_id}")

@@ -3453,26 +3453,56 @@ RETURN $tx_out;
         *,
         lease_seconds: int = 60,
         raise_on_unlink_error: bool = False,
+        target_file_object_ids: Optional[Set[str]] = None,
     ) -> int:
-        """Executa limpeza física sob reivindicação exclusiva persistente (`deleting` e originais substituídos)."""
+        """Executa limpeza física sob reivindicação exclusiva persistente (`deleting` e originais substituídos).
+
+        Quando ``target_file_object_ids`` é informado (ex.: limpeza estrita ao final de
+        ``purge_document``), restringe a execução exclusivamente aos ``file_object`` do
+        documento excluído, impedindo que falhas de E/S de outros documentos ou de
+        marcadores globais interrompam a operação corrente.
+        """
         removed = 0
+        if target_file_object_ids is not None and not target_file_object_ids:
+            return 0
         if self.backend is not None:
             from open_notebook.database.state_store import (
                 _normalize_from_surreal,
+                to_record_id,
             )
 
             try:
-                candidates = self.backend.query(
-                    """
-                    SELECT * FROM file_object
-                    WHERE quarantine_status IN ['pending_delete', 'deleting']
-                      AND ref_count = 0;
-                    """
-                )
+                if target_file_object_ids is not None:
+                    target_rids = [
+                        to_record_id("file_object", fid)
+                        for fid in sorted(target_file_object_ids)
+                        if str(fid).strip()
+                    ]
+                    if not target_rids:
+                        return 0
+                    candidates = self.backend.query(
+                        """
+                        SELECT * FROM file_object
+                        WHERE id IN $target_rids
+                          AND quarantine_status IN ['pending_delete', 'deleting']
+                          AND ref_count = 0;
+                        """,
+                        {"target_rids": target_rids},
+                    )
+                else:
+                    candidates = self.backend.query(
+                        """
+                        SELECT * FROM file_object
+                        WHERE quarantine_status IN ['pending_delete', 'deleting']
+                          AND ref_count = 0;
+                        """
+                    )
             except Exception:
+                if raise_on_unlink_error and target_file_object_ids is not None:
+                    raise
                 return 0
 
-            for raw_row in candidates:
+            for raw_row in candidates or []:
                 if not isinstance(raw_row, dict):
                     continue
                 fobj = StoredFileMetadata.model_validate(_normalize_from_surreal(raw_row))
@@ -3481,6 +3511,9 @@ RETURN $tx_out;
                     lease_seconds=lease_seconds,
                     raise_on_unlink_error=raise_on_unlink_error,
                 )
+
+            if target_file_object_ids is not None:
+                return removed
 
             try:
                 replaced_rows = self.backend.query(
@@ -3492,22 +3525,31 @@ RETURN $tx_out;
             except Exception:
                 return removed
 
-            for raw_rep in replaced_rows:
+            for raw_rep in replaced_rows or []:
                 if not isinstance(raw_rep, dict):
                     continue
+                # Limpeza de originais substituídos é sempre oportunista/recuperável:
+                # falhas são auditadas e preservadas em last_error sem abortar o lote.
                 removed += self._cleanup_single_replaced_original_surreal(
                     row=_normalize_from_surreal(raw_rep),
                     lease_seconds=lease_seconds,
-                    raise_on_unlink_error=raise_on_unlink_error,
+                    raise_on_unlink_error=False,
                 )
             return removed
 
+        scoped_ids = (
+            {str(fid) for fid in target_file_object_ids if str(fid).strip()}
+            if target_file_object_ids is not None
+            else None
+        )
         now = datetime.now(timezone.utc)
         while True:
             claimed: Optional[Tuple[str, str, str, str]] = None
             with self._file_ref_lock:
                 referenced_ids = {v.file_object_id for v in self.versions.values()}
                 for fobj in list(self.file_objects_by_id.values()):
+                    if scoped_ids is not None and fobj.id not in scoped_ids:
+                        continue
                     if int(fobj.ref_count) > 0 or fobj.id in referenced_ids:
                         continue
                     can_claim = (
@@ -3567,6 +3609,9 @@ RETURN $tx_out;
                         self.file_objects_by_sha.pop(f_sha, None)
             removed += 1
 
+        if scoped_ids is not None:
+            return removed
+
         for rep_key in list(self._pending_replaced_unlinks):
             with self._file_ref_lock:
                 if any(
@@ -3592,8 +3637,6 @@ RETURN $tx_out;
                     outcome="denied",
                     reason=f"Falha ao remover cópia substituída '{rep_key}': {exc}",
                 )
-                if raise_on_unlink_error:
-                    raise
                 continue
             with self._file_ref_lock:
                 self._pending_replaced_unlinks.discard(rep_key)
@@ -4033,15 +4076,14 @@ RETURN $tx_out;
                     )
                 )
 
-            # Drena eventuais limpezas físicas pendentes de tentativas anteriores interrompidas
-            self.cleanup_pending_unlinks()
-
+            purged_file_object_ids: Set[str] = set()
             for ver_id in list(doc.version_ids):
                 ver = self.versions.get(ver_id)
                 if not ver:
                     continue
                 fobj = self.file_objects_by_id.get(ver.file_object_id)
                 if fobj:
+                    purged_file_object_ids.add(fobj.id)
                     if self.backend is not None:
                         from open_notebook.database.state_store import (
                             to_record_id,
@@ -4109,9 +4151,34 @@ RETURN $tx_out;
                 else:
                     self.versions.pop(ver_id, None)
 
-            # Remove metadado do documento antes de executar a fila durável de unlink físico
+            # Remove metadado do documento e chunks persistidos antes do unlink estrito
+            # restrito exclusivamente aos file_object deste documento.
             self.documents.pop(document_id, None)
-            self.cleanup_pending_unlinks(raise_on_unlink_error=True)
+            if self.backend is not None:
+                try:
+                    self.backend.delete_where(
+                        "extracted_chunk",
+                        "document_id",
+                        document_id,
+                        target_table="document",
+                    )
+                except Exception:
+                    pass
+            try:
+                self.cleanup_pending_unlinks(
+                    raise_on_unlink_error=True,
+                    target_file_object_ids=purged_file_object_ids,
+                )
+            except Exception as exc:
+                self.audit.record(
+                    action="documents.purge",
+                    resource_type="document",
+                    resource_id=document_id,
+                    outcome="failure",
+                    actor_id=actor_id,
+                    reason=f"Metadados removidos com tombstone, mas limpeza física falhou: {exc}",
+                )
+                raise
 
             self.audit.record(
                 action="documents.purge",
