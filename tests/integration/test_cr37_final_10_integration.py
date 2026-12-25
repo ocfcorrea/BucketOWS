@@ -631,8 +631,28 @@ async def test_f10_04_durable_cleanup_of_replaced_originals(
         assert rt.storage.resolve_safe_path("originals", lost_old_key).exists()
         assert rt.storage.resolve_safe_path("originals", indet_new_keys[0]).exists()
         assert _active_markers(lost_old_key) == []
-        # Remove cópia preparada não confirmada do teste de indeterminação para validação limpa ao final
-        rt.storage.delete_original_if_unreferenced(indet_new_keys[0], 0)
+        # CR37-FINAL-12: a cópia preparada do resultado indeterminado possui obrigação durável
+        # em system_state; enquanto vigente é preservada, e após expirar é limpa pelo mecanismo real.
+        prep_indet_rows = backend.query(
+            "SELECT * FROM system_state WHERE state = 'prepared_original_active' AND value = $v;",
+            {"v": indet_new_keys[0]},
+        )
+        assert isinstance(prep_indet_rows, list) and len(prep_indet_rows) == 1
+        still_active_summary = rt.library.reconcile_pending_file_unlinks(
+            require_operational=False
+        )
+        assert still_active_summary["removed"] == 0
+        assert rt.storage.resolve_safe_path("originals", indet_new_keys[0]).exists()
+        backend.query(
+            "UPDATE system_state SET finished_at = time::now() - 2s WHERE state = 'prepared_original_active' AND value = $v;",
+            {"v": indet_new_keys[0]},
+        )
+        expired_summary = rt.library.reconcile_pending_file_unlinks(
+            require_operational=False
+        )
+        assert expired_summary["removed"] == 1
+        assert not rt.storage.resolve_safe_path("originals", indet_new_keys[0]).exists()
+        assert rt.storage.resolve_safe_path("originals", lost_old_key).exists()
 
         # 4c. Commit efetivo com perda de resposta no reparo (_lease_gate_sql / _fenced_repair_file_object)
         lost_resp_fired = {"fired": False}
@@ -751,7 +771,7 @@ async def test_f10_02_atomic_fencing_blocks_stale_holder_after_ensure_owned_gap(
         #    Com fencing atômico (lock_guard_sql), A é barrado por SHA_GUARD_LOCK_LOST sem tocar file_object.
         orig_ensure = _FileShaGuardLease.ensure_owned
         orig_run_tx = backend.run_transaction
-        steal_state = {"done": False, "b_owner": None, "b_fence": None, "b_ctx": None}
+        steal_state: dict[str, Any] = {"done": False, "b_owner": None, "b_fence": None, "b_ctx": None}
 
         def _ensure_then_steal(self_lease: _FileShaGuardLease) -> None:
             orig_ensure(self_lease)
@@ -792,7 +812,7 @@ async def test_f10_02_atomic_fencing_blocks_stale_holder_after_ensure_owned_gap(
         assert str(fobj_unchanged["storage_key"]) == base_key
 
         # 2. Mesmo cenário em reconcile_file_object_references: perda da trava após ensure_owned()
-        steal_rec = {"done": False, "b_ctx": None}
+        steal_rec: dict[str, Any] = {"done": False, "b_ctx": None}
 
         def _ensure_then_steal_rec(self_lease: _FileShaGuardLease) -> None:
             orig_ensure(self_lease)

@@ -4059,7 +4059,7 @@ RETURN $tx_out;
         raw_cursor: Optional[str] = (
             self._last_unlink_reconcile_cursor
             if after_cursor is _UNSET_CURSOR
-            else (str(after_cursor).strip() or None)
+            else (None if after_cursor is None else (str(after_cursor).strip() or None))
         )
         if raw_cursor is None:
             start_phase = "s"
