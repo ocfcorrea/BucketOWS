@@ -6,6 +6,7 @@ import random
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -121,7 +122,7 @@ class _OriginalVerificationRequired(RuntimeError):
 
 
 class _FileShaGuardLease:
-    """Renova e valida a autoridade da trava CAS por SHA antes e dentro de mutações."""
+    """Renova e valida a autoridade da trava CAS por SHA ou registro antes e dentro de mutações."""
 
     def __init__(
         self,
@@ -130,11 +131,15 @@ class _FileShaGuardLease:
         holder: str,
         owner_token: str,
         fencing_token: int,
+        param_prefix: str = "sha_lock",
+        error_marker: str = "SHA_GUARD_LOCK_LOST",
     ) -> None:
         self._lock = lock
         self._holder = holder
         self._owner_token = owner_token
         self._fencing_token = fencing_token
+        self._param_prefix = param_prefix
+        self._error_marker = error_marker
 
     def ensure_owned(self) -> None:
         from open_notebook.database.state_store import DistributedLockConflictError
@@ -155,39 +160,56 @@ class _FileShaGuardLease:
     def lock_guard_sql(self) -> str:
         """Trecho SurrealQL para validar e versionar a trava atomicamente na transação."""
         holder_field = getattr(self._lock, "holder_field", "holder")
+        p = self._param_prefix
+        marker = self._error_marker
         return (
-            "LET $sha_lock = (SELECT * FROM $sha_lock_rid LIMIT 1);\n"
-            "IF array::len($sha_lock) != 1\n"
-            "   OR ($sha_lock[0].lock_state ?? '') != 'active'\n"
-            f"   OR ($sha_lock[0].{holder_field} ?? '') != $sha_lock_holder\n"
-            "   OR ($sha_lock[0].owner_token ?? '') != $sha_lock_owner\n"
-            "   OR ($sha_lock[0].fencing_token ?? -1) != $sha_lock_fence\n"
-            "   OR ($sha_lock[0].expires_at ?? NONE) == NONE\n"
-            "   OR $sha_lock[0].expires_at <= time::now() {\n"
-            '    THROW "SHA_GUARD_LOCK_LOST";\n'
+            f"LET ${p} = (SELECT * FROM ${p}_rid LIMIT 1);\n"
+            f"IF array::len(${p}) != 1\n"
+            f"   OR (${p}[0].lock_state ?? '') != 'active'\n"
+            f"   OR (${p}[0].{holder_field} ?? '') != ${p}_holder\n"
+            f"   OR (${p}[0].owner_token ?? '') != ${p}_owner\n"
+            f"   OR (${p}[0].fencing_token ?? -1) != ${p}_fence\n"
+            f"   OR (${p}[0].expires_at ?? NONE) == NONE\n"
+            f"   OR ${p}[0].expires_at <= time::now() {{\n"
+            f'    THROW "{marker}";\n'
             "};\n"
-            "LET $sha_lock_bump = (\n"
-            "    UPDATE $sha_lock_rid SET\n"
+            f"LET ${p}_bump = (\n"
+            f"    UPDATE ${p}_rid SET\n"
             "        version = (version ?? 0) + 1\n"
             "    WHERE lock_state = 'active'\n"
-            f"      AND {holder_field} = $sha_lock_holder\n"
-            "      AND owner_token = $sha_lock_owner\n"
-            "      AND fencing_token = $sha_lock_fence\n"
+            f"      AND {holder_field} = ${p}_holder\n"
+            f"      AND owner_token = ${p}_owner\n"
+            f"      AND fencing_token = ${p}_fence\n"
             "      AND expires_at > time::now()\n"
             "    RETURN AFTER\n"
             ");\n"
-            "IF array::len($sha_lock_bump) != 1 {\n"
-            '    THROW "SHA_GUARD_LOCK_LOST";\n'
+            f"IF array::len(${p}_bump) != 1 {{\n"
+            f'    THROW "{marker}";\n'
             "};\n"
         )
 
     def lock_params(self) -> Dict[str, Any]:
+        p = self._param_prefix
         return {
-            "sha_lock_rid": self._lock.rid,
-            "sha_lock_holder": self._holder,
-            "sha_lock_owner": self._owner_token,
-            "sha_lock_fence": self._fencing_token,
+            f"{p}_rid": self._lock.rid,
+            f"{p}_holder": self._holder,
+            f"{p}_owner": self._owner_token,
+            f"{p}_fence": self._fencing_token,
         }
+
+
+@dataclass
+class _PreparedOriginal:
+    """Rastreia responsabilidade durável de cópia física preparada em originals/."""
+
+    record_key: str
+    storage_key: str
+    owner_token: str
+    sha256: str
+    upload_lease_id: Optional[str] = None
+    adopted: bool = False
+    indeterminate: bool = False
+    discarded: bool = False
 
 
 class PrivacyPolicy(BaseModel):
@@ -1393,6 +1415,445 @@ RETURN $tx_out;
             except Exception:
                 pass
 
+    @contextmanager
+    def _prepared_record_distributed_guard(
+        self, record_key: str
+    ) -> Iterator[Optional[_FileShaGuardLease]]:
+        """Serializa descarte/limpeza de uma obrigação individual de cópia preparada."""
+        from open_notebook.database.state_store import (
+            DistributedLeaseLock,
+            DistributedLockConflictError,
+        )
+
+        if not isinstance(self.backend, SurrealBackend) or not record_key:
+            yield None
+            return
+
+        clean_key = "".join(
+            ch for ch in record_key if ch.isalnum() or ch == "_"
+        )[:64]
+        if not clean_key:
+            yield None
+            return
+
+        lock = DistributedLeaseLock(
+            backend=self.backend,
+            table="backup_lock",
+            record_key=f"prep_{clean_key}",
+        )
+        holder = f"vault-prep-{uuid4().hex}"
+        lease = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(40):
+            try:
+                lease = lock.acquire(
+                    holder=holder, ttl_seconds=_FILE_SHA_GUARD_LEASE_SECONDS
+                )
+                break
+            except DistributedLockConflictError as exc:
+                last_exc = exc
+                time.sleep(
+                    min(0.05, 0.008 + 0.004 * (attempt % 6))
+                    + random.uniform(0.0, 0.005)
+                )
+                continue
+        if lease is None:
+            raise RuntimeError(
+                f"Falha ao adquirir trava distribuída da cópia preparada '{clean_key}': {last_exc}"
+            )
+        guard_lease = _FileShaGuardLease(
+            lock=lock,
+            holder=holder,
+            owner_token=lease.owner_token,
+            fencing_token=lease.fencing_token,
+            param_prefix="prep_lock",
+            error_marker="PREP_GUARD_LOCK_LOST",
+        )
+        try:
+            yield guard_lease
+        finally:
+            try:
+                lock.release(
+                    holder=holder,
+                    owner_token=lease.owner_token,
+                    fencing_token=lease.fencing_token,
+                )
+            except Exception:
+                pass
+
+    def _cleanup_idle_prepared_lock(self, record_key: str) -> None:
+        if not isinstance(self.backend, SurrealBackend) or not record_key:
+            return
+        from open_notebook.database.state_store import to_record_id
+
+        clean_key = "".join(
+            ch for ch in record_key if ch.isalnum() or ch == "_"
+        )[:64]
+        if not clean_key:
+            return
+        try:
+            self.backend.query(
+                "DELETE $lrid WHERE lock_state = 'idle';",
+                {"lrid": to_record_id("backup_lock", f"prep_{clean_key}")},
+            )
+        except Exception:
+            pass
+
+    def _create_prepared_original(
+        self,
+        *,
+        q_path: Path,
+        sha256: str,
+        upload_lease_id: Optional[str],
+        lease_seconds: int,
+        tracked_out: List[_PreparedOriginal],
+    ) -> _PreparedOriginal:
+        """Registra obrigação durável em system_state ANTES de criar bytes físicos em originals/."""
+        assert self.backend is not None
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            to_record_id,
+        )
+
+        storage_key = self.storage.allocate_original_key(sha256)
+        record_key = f"prep_orig_{uuid4().hex}"
+        owner_token = f"prep:{uuid4().hex}"
+        prep_ttl = max(60, int(lease_seconds))
+        lease_until = datetime.now(timezone.utc) + timedelta(seconds=prep_ttl)
+        prid = to_record_id("system_state", record_key)
+        reg_sql = """
+BEGIN TRANSACTION;
+LET $existing = (SELECT * FROM $prid LIMIT 1);
+LET $out = IF array::len($existing) == 1 THEN {
+    IF string::concat($existing[0].owner ?? '') != $powner
+       OR string::concat($existing[0].value ?? '') != $skey {
+        THROW "PREPARED_ORIGINAL_ID_CONFLICT";
+    };
+    RETURN $existing[0];
+} ELSE {
+    LET $created = (
+        CREATE $prid SET
+            key = $pkey,
+            state = 'prepared_original_active',
+            value = $skey,
+            details = {
+                sha256: $sha,
+                upload_lease_id: $ulease
+            },
+            owner = $powner,
+            started_at = time::now(),
+            finished_at = $until,
+            version = 1,
+            updated_at = time::now()
+        RETURN AFTER
+    );
+    RETURN $created[0];
+} END;
+COMMIT TRANSACTION;
+RETURN $out;
+"""
+        reg_params = {
+            "prid": prid,
+            "pkey": record_key,
+            "skey": storage_key,
+            "sha": sha256,
+            "ulease": str(upload_lease_id or ""),
+            "powner": owner_token,
+            "until": lease_until,
+        }
+        last_exc: Optional[Exception] = None
+        for attempt in range(6):
+            try:
+                self.backend.run_transaction(reg_sql, reg_params)
+                last_exc = None
+                break
+            except SurrealTransactionError as exc:
+                if exc.has_marker("PREPARED_ORIGINAL_ID_CONFLICT"):
+                    raise
+                last_exc = exc
+                if attempt < 5:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+            except (ConnectionError, TimeoutError) as exc:
+                last_exc = exc
+                if attempt < 5:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+
+        prep = _PreparedOriginal(
+            record_key=record_key,
+            storage_key=storage_key,
+            owner_token=owner_token,
+            sha256=sha256,
+            upload_lease_id=upload_lease_id,
+        )
+        # Registra no rastreador local imediatamente após o commit persistente e ANTES
+        # de gravar bytes em originals/, cobrindo falhas ou interrupções durante a cópia.
+        tracked_out.append(prep)
+
+        with self.storage.preallocated_original_key(storage_key):
+            actual_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+
+        if actual_key != storage_key:
+            try:
+                upd = self.backend.query_with_retry(
+                    """
+                    UPDATE $prid SET
+                        value = $actual_key,
+                        version = (version ?? 1) + 1,
+                        updated_at = time::now()
+                    WHERE key = $pkey
+                      AND state = 'prepared_original_active'
+                      AND owner = $powner
+                    RETURN AFTER;
+                    """,
+                    {
+                        "prid": prid,
+                        "pkey": record_key,
+                        "powner": owner_token,
+                        "actual_key": actual_key,
+                    },
+                    idempotent=True,
+                )
+                if len(upd) != 1:
+                    raise UploadLeaseLostError(
+                        "Não foi possível vincular chave física efetiva à obrigação da cópia preparada."
+                    )
+                prep.storage_key = actual_key
+            except BaseException:
+                try:
+                    self.storage.delete_prepared_original_artifacts(actual_key)
+                except Exception:
+                    pass
+                raise
+        return prep
+
+    def _renew_prepared_original_lease(
+        self, prep: _PreparedOriginal, *, lease_seconds: int
+    ) -> None:
+        """Renova e confirma titularidade ativa da cópia preparada antes da transação de adoção."""
+        assert self.backend is not None
+        from open_notebook.database.state_store import to_record_id
+
+        prid = to_record_id("system_state", prep.record_key)
+        lease_until = datetime.now(timezone.utc) + timedelta(
+            seconds=max(60, int(lease_seconds))
+        )
+        rows = self.backend.query_with_retry(
+            """
+            UPDATE $prid SET
+                finished_at = $until,
+                version = (version ?? 1) + 1,
+                updated_at = time::now()
+            WHERE key = $pkey
+              AND state = 'prepared_original_active'
+              AND owner = $powner
+              AND value = $skey
+              AND finished_at != NONE
+              AND finished_at > time::now()
+            RETURN AFTER;
+            """,
+            {
+                "prid": prid,
+                "pkey": prep.record_key,
+                "powner": prep.owner_token,
+                "skey": prep.storage_key,
+                "until": lease_until,
+            },
+            idempotent=True,
+        )
+        if len(rows) != 1 or not isinstance(rows[0], dict):
+            prep.discarded = True
+            raise UploadLeaseLostError(
+                "Autoridade da cópia física preparada expirou ou foi reivindicada para limpeza; "
+                "adoção recusada."
+            )
+
+    def _discard_prepared_original(
+        self, prep: _PreparedOriginal, *, lease_seconds: int = 60
+    ) -> bool:
+        """Descarta de forma segura cópia preparada comprovadamente não adotada fora da trava por SHA."""
+        if self.backend is None or prep.adopted or prep.indeterminate or prep.discarded:
+            return False
+        from open_notebook.database.state_store import to_record_id
+
+        prid = to_record_id("system_state", prep.record_key)
+        claim_token = f"prepdel:{uuid4().hex}"
+        lease_until = datetime.now(timezone.utc) + timedelta(
+            seconds=max(5, int(lease_seconds))
+        )
+        try:
+            with self._prepared_record_distributed_guard(prep.record_key) as prep_guard:
+                prep_lock_sql = (
+                    prep_guard.lock_guard_sql() if prep_guard is not None else ""
+                )
+                prep_lock_params = (
+                    prep_guard.lock_params() if prep_guard is not None else {}
+                )
+                if prep_guard is not None:
+                    prep_guard.ensure_owned()
+                claim_rows = self.backend.run_transaction(
+                    "BEGIN TRANSACTION;\n"
+                    + prep_lock_sql
+                    + """
+LET $refs = (
+    SELECT count() AS c FROM file_object
+    WHERE storage_key = $target_key
+    GROUP ALL
+);
+LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+LET $tx_out = IF $ref_total > 0 THEN {
+    DELETE $prid
+    WHERE key = $pkey
+      AND state = 'prepared_original_active'
+      AND owner = $powner;
+    RETURN {status: 'already_referenced'};
+} ELSE {
+    LET $claimed = (
+        UPDATE $prid SET
+            state = 'prepared_original_deleting',
+            owner = $ctok,
+            finished_at = $lease,
+            version = (version ?? 1) + 1,
+            updated_at = time::now()
+        WHERE key = $pkey
+          AND state = 'prepared_original_active'
+          AND owner = $powner
+        RETURN AFTER
+    );
+    IF array::len($claimed) != 1 {
+        RETURN {status: 'not_claimable'};
+    };
+    RETURN {status: 'claimed'};
+} END;
+COMMIT TRANSACTION;
+RETURN $tx_out;
+""",
+                    {
+                        "prid": prid,
+                        "pkey": prep.record_key,
+                        "powner": prep.owner_token,
+                        "target_key": prep.storage_key,
+                        "ctok": claim_token,
+                        "lease": lease_until,
+                        **prep_lock_params,
+                    },
+                )
+                status = (
+                    str(claim_rows[0].get("status") or "")
+                    if isinstance(claim_rows, list)
+                    and len(claim_rows) == 1
+                    and isinstance(claim_rows[0], dict)
+                    else ""
+                )
+                if status != "claimed":
+                    prep.discarded = True
+                    if status == "already_referenced":
+                        self._cleanup_idle_prepared_lock(prep.record_key)
+                    return False
+        except Exception as exc:
+            # Fail-closed: sem confirmação do banco, preserva bytes e marcador persistente
+            # para reconciliação posterior pelo worker após expiração do lease.
+            logger.warning(
+                "Não foi possível confirmar descarte imediato da cópia preparada '{}' ({}); "
+                "preservada para reconciliação durável.",
+                prep.record_key,
+                exc,
+            )
+            return False
+
+        try:
+            removed = self.storage.delete_prepared_original_artifacts(prep.storage_key)
+        except Exception as exc:
+            try:
+                with self._prepared_record_distributed_guard(prep.record_key) as prep_guard:
+                    prep_lock_sql = (
+                        prep_guard.lock_guard_sql() if prep_guard is not None else ""
+                    )
+                    prep_lock_params = (
+                        prep_guard.lock_params() if prep_guard is not None else {}
+                    )
+                    if prep_guard is not None:
+                        prep_guard.ensure_owned()
+                    self.backend.query_with_retry(
+                        "BEGIN TRANSACTION;\n"
+                        + prep_lock_sql
+                        + """
+                        UPDATE $prid SET
+                            state = 'prepared_original_pending_unlink',
+                            owner = NONE,
+                            finished_at = NONE,
+                            last_error = $err,
+                            version = (version ?? 1) + 1,
+                            updated_at = time::now()
+                        WHERE key = $pkey
+                          AND state = 'prepared_original_deleting'
+                          AND owner = $ctok;
+                        COMMIT TRANSACTION;
+                        """,
+                        {
+                            "prid": prid,
+                            "pkey": prep.record_key,
+                            "ctok": claim_token,
+                            "err": str(exc)[:500],
+                            **prep_lock_params,
+                        },
+                    )
+            except Exception:
+                pass
+            self.audit.record(
+                action="vault.cleanup.unlink_failed",
+                resource_type="file_object",
+                resource_id=prep.record_key,
+                outcome="denied",
+                reason=f"Falha ao remover cópia física preparada '{prep.storage_key}': {exc}",
+            )
+            prep.discarded = True
+            return False
+
+        try:
+            with self._prepared_record_distributed_guard(prep.record_key) as prep_guard:
+                prep_lock_sql = (
+                    prep_guard.lock_guard_sql() if prep_guard is not None else ""
+                )
+                prep_lock_params = (
+                    prep_guard.lock_params() if prep_guard is not None else {}
+                )
+                if prep_guard is not None:
+                    prep_guard.ensure_owned()
+                self.backend.query_with_retry(
+                    "BEGIN TRANSACTION;\n"
+                    + prep_lock_sql
+                    + """
+                    DELETE $prid
+                    WHERE key = $pkey
+                      AND state = 'prepared_original_deleting'
+                      AND owner = $ctok
+                    RETURN BEFORE;
+                    COMMIT TRANSACTION;
+                    """,
+                    {
+                        "prid": prid,
+                        "pkey": prep.record_key,
+                        "ctok": claim_token,
+                        **prep_lock_params,
+                    },
+                )
+            self._cleanup_idle_prepared_lock(prep.record_key)
+        except Exception as exc:
+            logger.warning(
+                "Cópia preparada '{}' removida fisicamente, mas confirmação persistente falhou ({}); "
+                "reconciliação posterior concluirá o marcador idempotentemente.",
+                prep.record_key,
+                exc,
+            )
+        prep.discarded = True
+        return removed
+
     def _verify_original_integrity(self, storage_key: str, sha256: str) -> bool:
         """Valida confinamento, existência, leitura e SHA-256 de um original no Vault."""
         if not storage_key:
@@ -1534,7 +1995,8 @@ RETURN $tx_out;
                 return file_obj
 
         assert self.backend is not None
-        prepared_copy: List[str] = []
+        all_prepared: List[_PreparedOriginal] = []
+        available_prepared: List[_PreparedOriginal] = []
         verified_keys: Set[str] = set()
         corrupt_keys: Set[str] = set()
         force_copy = False
@@ -1545,16 +2007,24 @@ RETURN $tx_out;
                     needs_copy, verified_target_key = self._upload_original_precheck(sha256)
                     if verified_target_key:
                         verified_keys.add(verified_target_key)
-                    if (needs_copy or force_copy) and not prepared_copy:
-                        prepared_key, _ = self.storage.copy_quarantine_to_original(
-                            q_path, sha256
+                    if (needs_copy or force_copy) and not available_prepared:
+                        prep = self._create_prepared_original(
+                            q_path=q_path,
+                            sha256=sha256,
+                            upload_lease_id=lease_id,
+                            lease_seconds=lease_seconds,
+                            tracked_out=all_prepared,
                         )
-                        prepared_copy.append(prepared_key)
-                elif force_copy and not prepared_copy:
-                    prepared_key, _ = self.storage.copy_quarantine_to_original(
-                        q_path, sha256
+                        available_prepared.append(prep)
+                elif force_copy and not available_prepared:
+                    prep = self._create_prepared_original(
+                        q_path=q_path,
+                        sha256=sha256,
+                        upload_lease_id=lease_id,
+                        lease_seconds=lease_seconds,
+                        tracked_out=all_prepared,
                     )
-                    prepared_copy.append(prepared_key)
+                    available_prepared.append(prep)
                 force_copy = False
                 skip_precheck = False
                 try:
@@ -1566,7 +2036,7 @@ RETURN $tx_out;
                             mime_type=mime_type,
                             lease_id=lease_id,
                             lease_seconds=lease_seconds,
-                            prepared_copy=prepared_copy,
+                            prepared_originals=available_prepared,
                             guard_lease=guard_lease,
                             verified_keys=verified_keys,
                             corrupt_keys=corrupt_keys,
@@ -1590,11 +2060,15 @@ RETURN $tx_out;
                 "mudanças concorrentes de estado do arquivo."
             )
         finally:
-            if prepared_copy:
-                try:
-                    self.storage.delete_original_if_unreferenced(prepared_copy[0], 0)
-                except Exception:
-                    pass
+            for prep_item in reversed(all_prepared):
+                if (
+                    not prep_item.adopted
+                    and not prep_item.indeterminate
+                    and not prep_item.discarded
+                ):
+                    self._discard_prepared_original(
+                        prep_item, lease_seconds=lease_seconds
+                    )
 
     def _reserve_or_promote_file_object_surreal(
         self,
@@ -1605,6 +2079,7 @@ RETURN $tx_out;
         mime_type: str,
         lease_id: Optional[str] = None,
         lease_seconds: int = 120,
+        prepared_originals: Optional[List[_PreparedOriginal]] = None,
         prepared_copy: Optional[List[str]] = None,
         guard_lease: Optional[_FileShaGuardLease] = None,
         verified_keys: Optional[Set[str]] = None,
@@ -1619,12 +2094,15 @@ RETURN $tx_out;
             to_record_id,
         )
 
+        _ = prepared_copy
         if not lease_id:
             lease_id = f"upload_lease_{uuid4().hex}"
         lrid = to_record_id("system_state", lease_id)
         lkey = str(lease_id)
         lease_until = datetime.now(timezone.utc) + timedelta(seconds=max(15, int(lease_seconds)))
-        available_prepared = prepared_copy if prepared_copy is not None else []
+        available_prepared = (
+            prepared_originals if prepared_originals is not None else []
+        )
         verified_set: Set[str] = set(verified_keys) if verified_keys is not None else set()
         if verified_target_key:
             verified_set.add(verified_target_key)
@@ -1636,12 +2114,51 @@ RETURN $tx_out;
             if guard_lease is not None:
                 guard_lease.ensure_owned()
 
-        def _take_prepared_copy_or_raise() -> str:
+        def _take_prepared_copy_or_raise() -> _PreparedOriginal:
             if available_prepared:
-                return available_prepared.pop()
+                prep_cand = available_prepared.pop()
+                self._renew_prepared_original_lease(
+                    prep_cand, lease_seconds=lease_seconds
+                )
+                return prep_cand
             raise _PreparedCopyRequired(
                 "Estado do arquivo exige cópia física ainda não preparada fora da trava por SHA."
             )
+
+        def _prep_sql_params(prep_obj: _PreparedOriginal) -> Dict[str, Any]:
+            return {
+                "prep_rid": to_record_id("system_state", prep_obj.record_key),
+                "prep_key": prep_obj.record_key,
+                "prep_owner": prep_obj.owner_token,
+            }
+
+        prep_validate_sql = """
+LET $prep_rows = (SELECT * FROM $prep_rid LIMIT 1);
+IF array::len($prep_rows) != 1 {
+    THROW "PREPARED_ORIGINAL_LEASE_LOST";
+};
+LET $prep_doc = $prep_rows[0];
+IF string::concat($prep_doc.key ?? '') != $prep_key
+   OR ($prep_doc.state ?? '') != 'prepared_original_active'
+   OR string::concat($prep_doc.owner ?? '') != $prep_owner
+   OR string::concat($prep_doc.value ?? '') != $nk
+   OR ($prep_doc.finished_at ?? NONE) == NONE
+   OR $prep_doc.finished_at <= time::now() {
+    THROW "PREPARED_ORIGINAL_LEASE_LOST";
+};
+"""
+        prep_delete_sql = """
+LET $consumed_prep = (
+    DELETE $prep_rid
+    WHERE key = $prep_key
+      AND state = 'prepared_original_active'
+      AND owner = $prep_owner
+    RETURN BEFORE
+);
+IF array::len($consumed_prep) != 1 {
+    THROW "PREPARED_ORIGINAL_LEASE_LOST";
+};
+"""
 
         def _reraise_lease_marker(exc: Exception) -> None:
             if isinstance(exc, UploadLeaseLostError):
@@ -1651,6 +2168,11 @@ RETURN $tx_out;
                     raise UploadLeaseLostError(
                         "Autoridade da trava distribuída por SHA-256 expirou ou foi perdida; "
                         "mutação do Vault recusada."
+                    ) from exc
+                if exc.has_marker("PREPARED_ORIGINAL_LEASE_LOST"):
+                    raise UploadLeaseLostError(
+                        "Autoridade da cópia física preparada expirou, divergiu ou foi reivindicada "
+                        "para limpeza; adoção recusada."
                     ) from exc
                 if exc.has_marker("UPLOAD_LEASE_LOST"):
                     raise UploadLeaseLostError(
@@ -1666,15 +2188,17 @@ RETURN $tx_out;
             frid: Any,
             expected_key: str,
             expected_version: int,
-            new_key: str,
+            prep: _PreparedOriginal,
             failure_message: str,
         ) -> StoredFileMetadata:
             assert self.backend is not None
+            new_key = prep.storage_key
             replaced_key = f"replaced_orig_{uuid4().hex}"
             replaced_rid = to_record_id("system_state", replaced_key)
             repair_sql = (
                 "BEGIN TRANSACTION;\n"
                 + sha_lock_sql
+                + prep_validate_sql
                 + """
 LET $upd = (
     UPDATE $rid SET
@@ -1691,6 +2215,9 @@ LET $upd = (
 IF array::len($upd) != 1 {
     THROW "FILE_REPAIR_CONFLICT";
 };
+"""
+                + prep_delete_sql
+                + """
 IF $expected_key != '' AND $nk != '' AND $expected_key != $nk {
     CREATE $replaced_rid SET
         key = $replaced_key,
@@ -1721,6 +2248,7 @@ RETURN $upd[0];
                 "replaced_rid": replaced_rid,
                 "replaced_key": replaced_key,
                 "sha": sha256,
+                **_prep_sql_params(prep),
                 **sha_lock_params,
             }
             try:
@@ -1728,16 +2256,11 @@ RETURN $upd[0];
                 rows_raw = self.backend.run_transaction(repair_sql, repair_params)
             except Exception as exc:
                 if isinstance(exc, UploadLeaseLostError):
-                    self.storage.delete_original_if_unreferenced(new_key, 0)
                     raise
-                if isinstance(exc, SurrealTransactionError) and (
-                    exc.has_marker("SHA_GUARD_LOCK_LOST")
-                    or exc.has_marker("FILE_REPAIR_CONFLICT")
-                ):
-                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                if isinstance(exc, SurrealTransactionError):
                     _reraise_lease_marker(exc)
                     raise VaultIntegrityError(failure_message) from exc
-                # Resultado ambíguo: só remove new_key se o banco confirmar que não aponta para ele.
+                # Resultado ambíguo: consulta estado persistido antes de autorizar descarte.
                 try:
                     probe = self.backend.query_with_retry(
                         "SELECT * FROM $rid LIMIT 1;",
@@ -1755,10 +2278,14 @@ RETURN $upd[0];
                         == QuarantineStatus.APPROVED.value
                         and int(probe[0].get("ref_count") or 0) >= 1
                     ):
+                        prep.adopted = True
                         return StoredFileMetadata.model_validate(
                             _normalize_from_surreal(probe[0])
                         )
-                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                else:
+                    # tx e probe falharam: preserva bytes e obrigação em system_state
+                    # para reconciliação autoritativa após expiração do lease.
+                    prep.indeterminate = True
                 raise
             rows = (
                 [r for r in rows_raw if isinstance(r, dict)]
@@ -1766,11 +2293,18 @@ RETURN $upd[0];
                 else []
             )
             if len(rows) != 1:
-                self.storage.delete_original_if_unreferenced(new_key, 0)
                 raise VaultIntegrityError(failure_message)
+            prep.adopted = True
             return StoredFileMetadata.model_validate(_normalize_from_surreal(rows[0]))
 
-        def _lease_gate_sql(update_set: str, where_clause: str) -> str:
+        def _lease_gate_sql(
+            update_set: str,
+            where_clause: str,
+            *,
+            consume_prepared: bool = False,
+        ) -> str:
+            check_prep_block = prep_validate_sql if consume_prepared else ""
+            del_prep_block = prep_delete_sql if consume_prepared else ""
             return f"""
 BEGIN TRANSACTION;
 {sha_lock_sql}
@@ -1789,6 +2323,7 @@ LET $tx_out = IF array::len($lease_rows) > 0 THEN {{
     LET $cur = (SELECT * FROM $rid LIMIT 1);
     RETURN IF array::len($cur) == 1 THEN $cur[0] ELSE NONE END;
 }} ELSE {{
+    {check_prep_block}
     LET $prev_rows = (SELECT storage_key FROM $rid WHERE {where_clause} LIMIT 1);
     LET $prev_key = IF array::len($prev_rows) == 1 THEN string::concat($prev_rows[0].storage_key ?? '') ELSE '' END;
     LET $upd = (
@@ -1798,6 +2333,7 @@ LET $tx_out = IF array::len($lease_rows) > 0 THEN {{
         RETURN AFTER
     );
     IF array::len($upd) == 1 {{
+        {del_prep_block}
         CREATE $lrid SET
             key = $lkey,
             state = 'upload_reserved',
@@ -1949,12 +2485,12 @@ RETURN $tx_out;
                     raise VaultIntegrityError(
                         "Arquivo original da reserva ausente/divergente e sem cópia em quarentena para reparo."
                     )
-                new_key = _take_prepared_copy_or_raise()
+                repair_prep = _take_prepared_copy_or_raise()
                 file_obj = _fenced_repair_file_object(
                     frid=frid_existing,
                     expected_key=file_obj.storage_key,
                     expected_version=int(file_obj.version or 1),
-                    new_key=new_key,
+                    prep=repair_prep,
                     failure_message=(
                         "Falha ao confirmar reparo do original da reserva após resposta perdida."
                     ),
@@ -1989,7 +2525,7 @@ RETURN $tx_out;
                         and target_existing.exists()
                         and target_existing.is_file()
                     )
-                    approve_new_key = ""
+                    approve_prep: Optional[_PreparedOriginal] = None
                     if not existing_verified:
                         if (
                             existing.storage_key not in corrupt_set
@@ -1997,8 +2533,8 @@ RETURN $tx_out;
                             and target_existing.is_file()
                         ):
                             raise _OriginalVerificationRequired(existing.storage_key)
-                        approve_new_key = _take_prepared_copy_or_raise()
-                    if approve_new_key:
+                        approve_prep = _take_prepared_copy_or_raise()
+                    if approve_prep is not None:
                         approve_set = (
                             "storage_key = $nk,\n            size_bytes = $sz,\n"
                             "            mime_type = $mime,\n"
@@ -2007,7 +2543,7 @@ RETURN $tx_out;
                         )
                         approve_params: Dict[str, Any] = {
                             "rid": frid,
-                            "nk": approve_new_key,
+                            "nk": approve_prep.storage_key,
                             "sz": content_size,
                             "mime": mime_type,
                             "ver": cur_ver,
@@ -2015,6 +2551,7 @@ RETURN $tx_out;
                             "lkey": lkey,
                             "frid_str": frid_str,
                             "lease_until": lease_until,
+                            **_prep_sql_params(approve_prep),
                         }
                     else:
                         approve_set = (
@@ -2031,20 +2568,21 @@ RETURN $tx_out;
                     approve_sql = _lease_gate_sql(
                         approve_set,
                         "quarantine_status = 'approved'\n          AND ref_count >= 1\n          AND delete_claim_token = NONE\n          AND (version ?? 1) = $ver",
+                        consume_prepared=approve_prep is not None,
                     )
                     try:
                         upd_rows = _run_file_reserve_tx(approve_sql, approve_params)
-                    except UploadLeaseLostError:
-                        if approve_new_key:
-                            self.storage.delete_original_if_unreferenced(approve_new_key, 0)
+                    except (UploadLeaseLostError, VaultIntegrityError):
                         raise
-                    except VaultIntegrityError:
-                        if approve_new_key:
-                            self.storage.delete_original_if_unreferenced(approve_new_key, 0)
-                        raise
+                    except SurrealTransactionError as exc:
+                        _reraise_lease_marker(exc)
+                        if approve_prep is not None:
+                            available_prepared.append(approve_prep)
+                        last_conflict = "conflito transacional ao reservar file_object approved"
+                        continue
                     except Exception as exc:
                         _reraise_lease_marker(exc)
-                        if approve_new_key:
+                        if approve_prep is not None:
                             try:
                                 probe = self.backend.query_with_retry(
                                     "SELECT * FROM $rid LIMIT 1;",
@@ -2054,14 +2592,24 @@ RETURN $tx_out;
                             except Exception:
                                 probe = None
                             if not isinstance(probe, list):
-                                # Resultado desconhecido: preserva ambas as cópias e falha fechado.
+                                # Resultado desconhecido: preserva ambas as cópias e a obrigação em system_state.
+                                approve_prep.indeterminate = True
                                 raise
                             if (
                                 len(probe) == 1
                                 and isinstance(probe[0], dict)
-                                and str(probe[0].get("storage_key") or "") != approve_new_key
+                                and str(probe[0].get("storage_key") or "")
+                                == approve_prep.storage_key
+                                and str(probe[0].get("quarantine_status") or "")
+                                == QuarantineStatus.APPROVED.value
+                                and int(probe[0].get("ref_count") or 0) >= 1
                             ):
-                                self.storage.delete_original_if_unreferenced(approve_new_key, 0)
+                                approve_prep.adopted = True
+                                q_path.unlink(missing_ok=True)
+                                return StoredFileMetadata.model_validate(
+                                    _normalize_from_surreal(probe[0])
+                                )
+                            available_prepared.append(approve_prep)
                         last_conflict = "conflito transacional ao reservar file_object approved"
                         continue
                     if (
@@ -2073,32 +2621,34 @@ RETURN $tx_out;
                         and int(upd_rows[0].get("ref_count") or 0) >= 2
                         and upd_rows[0].get("delete_claim_token") is None
                     ):
+                        if approve_prep is not None:
+                            approve_prep.adopted = True
                         file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
                         target = self.storage.resolve_safe_path("originals", file_obj.storage_key)
                         if not target.exists() or not target.is_file():
-                            if approve_new_key:
+                            if approve_prep is not None:
                                 raise VaultIntegrityError(
                                     f"Original recém-promovido ausente após reserva: {file_obj.storage_key}."
                                 )
-                            repair_key = _take_prepared_copy_or_raise()
+                            repair_prep = _take_prepared_copy_or_raise()
                             file_obj = _fenced_repair_file_object(
                                 frid=frid,
                                 expected_key=file_obj.storage_key,
                                 expected_version=int(file_obj.version or 1),
-                                new_key=repair_key,
+                                prep=repair_prep,
                                 failure_message=(
                                     "Falha ao confirmar reparo transacional do original approved."
                                 ),
                             )
                         q_path.unlink(missing_ok=True)
                         return file_obj
-                    if approve_new_key:
-                        self.storage.delete_original_if_unreferenced(approve_new_key, 0)
+                    if approve_prep is not None:
+                        available_prepared.append(approve_prep)
                     last_conflict = "UPDATE de incremento ref_count não confirmou reserva"
                     continue
 
                 if existing.quarantine_status == QuarantineStatus.PENDING_DELETE.value:
-                    new_key = ""
+                    pd_prep: Optional[_PreparedOriginal] = None
                     target = self.storage.resolve_safe_path("originals", existing.storage_key)
                     target_verified = (
                         existing.storage_key in verified_set
@@ -2112,8 +2662,8 @@ RETURN $tx_out;
                             and target.is_file()
                         ):
                             raise _OriginalVerificationRequired(existing.storage_key)
-                        new_key = _take_prepared_copy_or_raise()
-                    if new_key:
+                        pd_prep = _take_prepared_copy_or_raise()
+                    if pd_prep is not None:
                         set_clause = (
                             "storage_key = $nk,\n            size_bytes = $sz,\n"
                             "            mime_type = $mime,\n            ref_count = 1,\n"
@@ -2122,9 +2672,9 @@ RETURN $tx_out;
                             "            delete_claim_expires_at = NONE,\n"
                             "            version = (version ?? 1) + 1"
                         )
-                        params = {
+                        params: Dict[str, Any] = {
                             "rid": frid,
-                            "nk": new_key,
+                            "nk": pd_prep.storage_key,
                             "sz": content_size,
                             "mime": mime_type,
                             "ver": cur_ver,
@@ -2132,6 +2682,7 @@ RETURN $tx_out;
                             "lkey": lkey,
                             "frid_str": frid_str,
                             "lease_until": lease_until,
+                            **_prep_sql_params(pd_prep),
                         }
                     else:
                         set_clause = (
@@ -2151,21 +2702,21 @@ RETURN $tx_out;
                     pending_sql = _lease_gate_sql(
                         set_clause,
                         "quarantine_status = 'pending_delete'\n          AND ref_count = 0\n          AND delete_claim_token = NONE\n          AND (version ?? 1) = $ver",
+                        consume_prepared=pd_prep is not None,
                     )
                     try:
                         upd_rows = _run_file_reserve_tx(pending_sql, params)
-                    except UploadLeaseLostError:
-                        if new_key:
-                            self.storage.delete_original_if_unreferenced(new_key, 0)
+                    except (UploadLeaseLostError, VaultIntegrityError):
                         raise
-                    except VaultIntegrityError:
-                        if new_key:
-                            self.storage.delete_original_if_unreferenced(new_key, 0)
-                        raise
+                    except SurrealTransactionError as exc:
+                        _reraise_lease_marker(exc)
+                        if pd_prep is not None:
+                            available_prepared.append(pd_prep)
+                        last_conflict = "conflito ao recuperar registro pending_delete"
+                        continue
                     except Exception as exc:
                         _reraise_lease_marker(exc)
-                        probe = None
-                        if new_key:
+                        if pd_prep is not None:
                             try:
                                 probe = self.backend.query_with_retry(
                                     "SELECT * FROM $rid LIMIT 1;",
@@ -2174,21 +2725,30 @@ RETURN $tx_out;
                                 )
                             except Exception:
                                 probe = None
-                            if isinstance(probe, list) and len(probe) == 1 and isinstance(probe[0], dict):
+                            if (
+                                isinstance(probe, list)
+                                and len(probe) == 1
+                                and isinstance(probe[0], dict)
+                            ):
                                 if (
                                     str(probe[0].get("quarantine_status") or "")
                                     == QuarantineStatus.APPROVED.value
                                     and int(probe[0].get("ref_count") or 0) >= 1
-                                    and str(probe[0].get("storage_key") or "") == new_key
+                                    and str(probe[0].get("storage_key") or "")
+                                    == pd_prep.storage_key
                                 ):
+                                    pd_prep.adopted = True
                                     q_path.unlink(missing_ok=True)
                                     return StoredFileMetadata.model_validate(
                                         _normalize_from_surreal(probe[0])
                                     )
-                                self.storage.delete_original_if_unreferenced(new_key, 0)
+                                available_prepared.append(pd_prep)
                             elif not isinstance(probe, list):
-                                # Resultado desconhecido do probe: preserva ambas as cópias e falha fechado.
+                                # Resultado desconhecido do probe: preserva ambas as cópias e obrigação.
+                                pd_prep.indeterminate = True
                                 raise
+                            else:
+                                available_prepared.append(pd_prep)
                         last_conflict = "conflito ao recuperar registro pending_delete"
                         continue
                     if (
@@ -2197,34 +2757,37 @@ RETURN $tx_out;
                         and str(upd_rows[0].get("quarantine_status") or "") == QuarantineStatus.APPROVED.value
                         and int(upd_rows[0].get("ref_count") or 0) == 1
                     ):
+                        if pd_prep is not None:
+                            pd_prep.adopted = True
                         file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
                         target_after = self.storage.resolve_safe_path("originals", file_obj.storage_key)
                         if not target_after.exists() or not target_after.is_file():
-                            if new_key:
+                            if pd_prep is not None:
                                 raise VaultIntegrityError(
                                     f"Original recém-promovido ausente após reserva: {file_obj.storage_key}."
                                 )
-                            repair_key = _take_prepared_copy_or_raise()
+                            repair_prep = _take_prepared_copy_or_raise()
                             file_obj = _fenced_repair_file_object(
                                 frid=frid,
                                 expected_key=file_obj.storage_key,
                                 expected_version=int(file_obj.version or 1),
-                                new_key=repair_key,
+                                prep=repair_prep,
                                 failure_message=(
                                     "Falha ao confirmar reparo transacional do original pending_delete."
                                 ),
                             )
                         q_path.unlink(missing_ok=True)
                         return file_obj
-                    if new_key:
-                        self.storage.delete_original_if_unreferenced(new_key, 0)
+                    if pd_prep is not None:
+                        available_prepared.append(pd_prep)
                     last_conflict = "conflito ao recuperar registro pending_delete"
                     continue
 
                 if existing.quarantine_status == QuarantineStatus.DELETING.value:
                     # Nunca reutiliza storage_key sob exclusão física ativa: usa cópia com UUID único
-                    # preparada fora da trava por SHA.
-                    new_key = _take_prepared_copy_or_raise()
+                    # preparada e registrada fora da trava por SHA.
+                    del_prep = _take_prepared_copy_or_raise()
+                    del_new_key = del_prep.storage_key
                     deleting_sql = _lease_gate_sql(
                         "storage_key = $nk,\n            size_bytes = $sz,\n"
                         "            mime_type = $mime,\n            ref_count = 1,\n"
@@ -2233,13 +2796,14 @@ RETURN $tx_out;
                         "            delete_claim_expires_at = NONE,\n"
                         "            version = (version ?? 1) + 1",
                         "quarantine_status = 'deleting'\n          AND (version ?? 1) = $ver",
+                        consume_prepared=True,
                     )
                     try:
                         upd_rows = _run_file_reserve_tx(
                             deleting_sql,
                             {
                                 "rid": frid,
-                                "nk": new_key,
+                                "nk": del_new_key,
                                 "sz": content_size,
                                 "mime": mime_type,
                                 "ver": cur_ver,
@@ -2247,20 +2811,21 @@ RETURN $tx_out;
                                 "lkey": lkey,
                                 "frid_str": frid_str,
                                 "lease_until": lease_until,
+                                **_prep_sql_params(del_prep),
                             },
                         )
-                    except UploadLeaseLostError:
-                        self.storage.delete_original_if_unreferenced(new_key, 0)
+                    except (UploadLeaseLostError, VaultIntegrityError):
                         raise
-                    except VaultIntegrityError:
-                        self.storage.delete_original_if_unreferenced(new_key, 0)
+                    except SurrealTransactionError as exc:
+                        _reraise_lease_marker(exc)
                         raise
                     except Exception as exc:
                         _reraise_lease_marker(exc)
-                        # Só remove new_key se o banco confirmar que o registro NÃO aponta para new_key.
                         try:
-                            probe = self.backend.query(
-                                "SELECT * FROM $rid LIMIT 1;", {"rid": frid}
+                            probe = self.backend.query_with_retry(
+                                "SELECT * FROM $rid LIMIT 1;",
+                                {"rid": frid},
+                                idempotent=True,
                             )
                         except Exception:
                             probe = None
@@ -2268,28 +2833,31 @@ RETURN $tx_out;
                             if (
                                 len(probe) == 1
                                 and isinstance(probe[0], dict)
-                                and str(probe[0].get("storage_key") or "") == new_key
+                                and str(probe[0].get("storage_key") or "") == del_new_key
                                 and str(probe[0].get("quarantine_status") or "")
                                 == QuarantineStatus.APPROVED.value
                                 and int(probe[0].get("ref_count") or 0) >= 1
                             ):
+                                del_prep.adopted = True
                                 q_path.unlink(missing_ok=True)
                                 return StoredFileMetadata.model_validate(
                                     _normalize_from_surreal(probe[0])
                                 )
-                            self.storage.delete_original_if_unreferenced(new_key, 0)
+                        else:
+                            del_prep.indeterminate = True
                         raise
                     if (
                         len(upd_rows) == 1
                         and isinstance(upd_rows[0], dict)
-                        and str(upd_rows[0].get("storage_key") or "") == new_key
+                        and str(upd_rows[0].get("storage_key") or "") == del_new_key
                         and str(upd_rows[0].get("quarantine_status") or "") == QuarantineStatus.APPROVED.value
                         and int(upd_rows[0].get("ref_count") or 0) == 1
                     ):
+                        del_prep.adopted = True
                         q_path.unlink(missing_ok=True)
                         return StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
-                    # Outro processo concluiu DELETE ou venceu o CAS: remove cópia não referenciada e reitera
-                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    # Outro processo concluiu DELETE ou venceu o CAS: reutiliza cópia preparada ativa
+                    available_prepared.append(del_prep)
                     last_conflict = "conflito ao substituir registro em deleting"
                     continue
 
@@ -2298,8 +2866,9 @@ RETURN $tx_out;
                 )
 
             # Nenhum registro existente para o SHA-256: usa cópia isolada preparada
-            # fora da trava e executa CREATE exclusivo.
-            new_key = _take_prepared_copy_or_raise()
+            # fora da trava e executa CREATE exclusivo com consumo atômico da obrigação.
+            create_prep = _take_prepared_copy_or_raise()
+            new_key = create_prep.storage_key
             candidate = StoredFileMetadata(
                 sha256=sha256,
                 storage_key=new_key,
@@ -2331,8 +2900,10 @@ RETURN $tx_out;
                         LET $cur = (SELECT * FROM $rid LIMIT 1);
                         RETURN IF array::len($cur) == 1 THEN $cur[0] ELSE NONE END;
                     }} ELSE {{
+                        {prep_validate_sql}
                         LET $created = (CREATE $rid CONTENT $data RETURN AFTER);
                         IF array::len($created) == 1 {{
+                            {prep_delete_sql}
                             CREATE $lrid SET
                                 key = $lkey,
                                 state = 'upload_reserved',
@@ -2350,11 +2921,13 @@ RETURN $tx_out;
                     """,
                     {
                         "rid": cand_rid,
+                        "nk": new_key,
                         "data": payload,
                         "lrid": lrid,
                         "lkey": lkey,
                         "frid_str": cand_frid_str,
                         "lease_until": lease_until,
+                        **_prep_sql_params(create_prep),
                         **sha_lock_params,
                     },
                 )
@@ -2365,22 +2938,25 @@ RETURN $tx_out;
                 )
             except Exception as exc:
                 if isinstance(exc, UploadLeaseLostError):
-                    self.storage.delete_original_if_unreferenced(new_key, 0)
                     raise
-                try:
-                    _reraise_lease_marker(exc)
-                except Exception:
-                    self.storage.delete_original_if_unreferenced(new_key, 0)
-                    raise
+                _reraise_lease_marker(exc)
                 low = str(exc).lower()
                 is_conflict = any(
                     marker in low
                     for marker in ("already contains", "already exists", "unique", "idx_file_object_sha", "conflict")
                 )
-                # Verifica antes de apagar new_key: em perda de resposta pós-commit o registro já existe.
+                if isinstance(exc, SurrealTransactionError):
+                    if is_conflict:
+                        available_prepared.append(create_prep)
+                        last_conflict = str(exc)
+                        continue
+                    raise
+                # Falha ambígua de transporte: verifica antes de autorizar descarte ou reutilização.
                 try:
-                    probe = self.backend.query(
-                        "SELECT * FROM $rid LIMIT 1;", {"rid": cand_rid}
+                    probe = self.backend.query_with_retry(
+                        "SELECT * FROM $rid LIMIT 1;",
+                        {"rid": cand_rid},
+                        idempotent=True,
                     )
                 except Exception:
                     probe = None
@@ -2392,30 +2968,17 @@ RETURN $tx_out;
                         and str(probe[0].get("storage_key") or "") == new_key
                         and int(probe[0].get("ref_count") or 0) >= 1
                     ):
+                        create_prep.adopted = True
                         q_path.unlink(missing_ok=True)
                         return StoredFileMetadata.model_validate(
                             _normalize_from_surreal(probe[0])
                         )
-                    self.storage.delete_original_if_unreferenced(new_key, 0)
-                elif is_conflict:
-                    # Conflito de índice único: o INSERT concorrente venceu antes deste candidato.
-                    # Se outro registro por sha256 já existe com outra chave, new_key pode ser limpo.
-                    try:
-                        by_sha = self.backend.query(
-                            "SELECT id, storage_key FROM file_object WHERE sha256 = $sha LIMIT 1;",
-                            {"sha": sha256},
-                        )
-                        if (
-                            isinstance(by_sha, list)
-                            and len(by_sha) == 1
-                            and str(by_sha[0].get("storage_key") or "") != new_key
-                        ):
-                            self.storage.delete_original_if_unreferenced(new_key, 0)
-                    except Exception:
-                        pass
-                if is_conflict:
-                    last_conflict = str(exc)
-                    continue
+                    if is_conflict:
+                        available_prepared.append(create_prep)
+                        last_conflict = str(exc)
+                        continue
+                    raise
+                create_prep.indeterminate = True
                 raise
 
             if (
@@ -2424,11 +2987,14 @@ RETURN $tx_out;
                 and str(created[0].get("sha256") or "") == sha256
                 and str(created[0].get("storage_key") or "") == new_key
             ):
+                create_prep.adopted = True
                 q_path.unlink(missing_ok=True)
                 return StoredFileMetadata.model_validate(_normalize_from_surreal(created[0]))
             try:
-                probe = self.backend.query(
-                    "SELECT * FROM $rid LIMIT 1;", {"rid": cand_rid}
+                probe = self.backend.query_with_retry(
+                    "SELECT * FROM $rid LIMIT 1;",
+                    {"rid": cand_rid},
+                    idempotent=True,
                 )
             except Exception:
                 probe = None
@@ -2440,10 +3006,15 @@ RETURN $tx_out;
                 and str(probe[0].get("storage_key") or "") == new_key
                 and int(probe[0].get("ref_count") or 0) >= 1
             ):
+                create_prep.adopted = True
                 q_path.unlink(missing_ok=True)
                 return StoredFileMetadata.model_validate(_normalize_from_surreal(probe[0]))
-            if isinstance(probe, list):
-                self.storage.delete_original_if_unreferenced(new_key, 0)
+            if not isinstance(probe, list):
+                create_prep.indeterminate = True
+                raise RuntimeError(
+                    "Resultado indeterminado ao confirmar CREATE de file_object."
+                )
+            available_prepared.append(create_prep)
             last_conflict = "CREATE de file_object não retornou confirmação"
 
         q_path.unlink(missing_ok=True)
@@ -3535,6 +4106,29 @@ RETURN $tx_out;
                     lease_seconds=lease_seconds,
                     raise_on_unlink_error=False,
                 )
+
+            try:
+                prepared_rows = self.backend.query(
+                    """
+                    SELECT * FROM system_state
+                    WHERE state = 'prepared_original_pending_unlink'
+                       OR (
+                            state IN ['prepared_original_active', 'prepared_original_deleting']
+                            AND finished_at != NONE
+                            AND finished_at <= time::now()
+                       );
+                    """
+                )
+            except Exception:
+                return removed
+
+            for raw_prep in prepared_rows or []:
+                if not isinstance(raw_prep, dict):
+                    continue
+                removed += self._cleanup_single_prepared_original_surreal(
+                    row=_normalize_from_surreal(raw_prep),
+                    lease_seconds=lease_seconds,
+                )
             return removed
 
         scoped_ids = (
@@ -4042,6 +4636,294 @@ RETURN $tx_out;
             )
         return 1 if deleted else 0
 
+    def _cleanup_single_prepared_original_surreal(
+        self,
+        *,
+        row: Dict[str, Any],
+        lease_seconds: int,
+        require_operational: bool = False,
+    ) -> int:
+        """Executa limpeza durável de cópia preparada não adotada/expirada em system_state."""
+        assert self.backend is not None
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            to_record_id,
+        )
+
+        rec_key = str(
+            row.get("key") or str(row.get("id") or "").split(":", 1)[-1]
+        ).strip()
+        if not rec_key:
+            return 0
+        target_key = str(row.get("value") or "").strip()
+        details_raw = row.get("details")
+        details: Dict[str, Any] = details_raw if isinstance(details_raw, dict) else {}
+        sha256 = str(details.get("sha256") or "").strip()
+        if not sha256 and "/" in target_key:
+            sha256 = target_key.split("/", 1)[0]
+
+        prid = to_record_id("system_state", rec_key)
+        claim_token = f"prepdel:{uuid4().hex}"
+        lease_until = datetime.now(timezone.utc) + timedelta(
+            seconds=max(5, int(lease_seconds))
+        )
+        op_guard_sql = """
+                    IF $require_operational {
+                        LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+                        LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+                        IF array::len($mt) != 1 OR $mt[0].state != 'normal'
+                           OR (array::len($bl) = 1 AND $bl[0].lock_state IN ['active', 'pending']
+                               AND $bl[0].expires_at > time::now()) {
+                            THROW "FILE_CLEANUP_BLOCKED";
+                        };
+                    };
+"""
+
+        with self._file_sha_distributed_guard(sha256) as sha_guard:
+            with self._prepared_record_distributed_guard(rec_key) as prep_guard:
+                sha_lock_sql = (
+                    sha_guard.lock_guard_sql() if sha_guard is not None else ""
+                )
+                sha_lock_params = (
+                    sha_guard.lock_params() if sha_guard is not None else {}
+                )
+                prep_lock_sql = (
+                    prep_guard.lock_guard_sql() if prep_guard is not None else ""
+                )
+                prep_lock_params = (
+                    prep_guard.lock_params() if prep_guard is not None else {}
+                )
+                try:
+                    if sha_guard is not None:
+                        sha_guard.ensure_owned()
+                    if prep_guard is not None:
+                        prep_guard.ensure_owned()
+                    if not target_key:
+                        self.backend.run_transaction(
+                            "BEGIN TRANSACTION;\n"
+                            + sha_lock_sql
+                            + prep_lock_sql
+                            + op_guard_sql
+                            + """
+                            DELETE $prid
+                            WHERE key = $pkey
+                              AND (
+                                (state = 'prepared_original_pending_unlink' AND owner = NONE)
+                                OR (
+                                    state IN ['prepared_original_active', 'prepared_original_deleting']
+                                    AND finished_at != NONE
+                                    AND finished_at <= time::now()
+                                )
+                              )
+                            RETURN BEFORE;
+                            COMMIT TRANSACTION;
+                            """,
+                            {
+                                "prid": prid,
+                                "pkey": rec_key,
+                                "require_operational": require_operational,
+                                **sha_lock_params,
+                                **prep_lock_params,
+                            },
+                        )
+                        self._cleanup_idle_prepared_lock(rec_key)
+                        return 0
+
+                    self.backend.run_transaction(
+                        "BEGIN TRANSACTION;\n"
+                        + sha_lock_sql
+                        + prep_lock_sql
+                        + op_guard_sql
+                        + """
+                        LET $refs = (
+                            SELECT count() AS c FROM file_object
+                            WHERE storage_key = $target_key
+                            GROUP ALL
+                        );
+                        LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+                        IF $ref_total > 0 {
+                            THROW "PREPARED_ORIGINAL_STILL_REFERENCED";
+                        };
+                        LET $claimed = (
+                            UPDATE $prid SET
+                                state = 'prepared_original_deleting',
+                                owner = $ctok,
+                                finished_at = $lease,
+                                version = (version ?? 1) + 1,
+                                updated_at = time::now()
+                            WHERE key = $pkey
+                              AND (
+                                (state = 'prepared_original_pending_unlink' AND owner = NONE)
+                                OR (
+                                    state IN ['prepared_original_active', 'prepared_original_deleting']
+                                    AND finished_at != NONE
+                                    AND finished_at <= time::now()
+                                )
+                              )
+                            RETURN AFTER
+                        );
+                        IF array::len($claimed) != 1 {
+                            THROW "PREPARED_CLAIM_CONFLICT";
+                        };
+                        COMMIT TRANSACTION;
+                        RETURN $claimed[0];
+                        """,
+                        {
+                            "prid": prid,
+                            "pkey": rec_key,
+                            "target_key": target_key,
+                            "ctok": claim_token,
+                            "lease": lease_until,
+                            "require_operational": require_operational,
+                            **sha_lock_params,
+                            **prep_lock_params,
+                        },
+                    )
+                except SurrealTransactionError as exc:
+                    if require_operational and exc.has_marker("FILE_CLEANUP_BLOCKED"):
+                        raise
+                    if exc.has_marker("PREPARED_ORIGINAL_STILL_REFERENCED"):
+                        self.audit.record(
+                            action="vault.cleanup.prepared_still_referenced",
+                            resource_type="file_object",
+                            resource_id=rec_key,
+                            outcome="denied",
+                            reason=f"Cópia preparada '{target_key}' está referenciada por file_object; unlink recusado.",
+                        )
+                    return 0
+                except Exception as exc:
+                    if "PREPARED_ORIGINAL_STILL_REFERENCED" in str(exc):
+                        self.audit.record(
+                            action="vault.cleanup.prepared_still_referenced",
+                            resource_type="file_object",
+                            resource_id=rec_key,
+                            outcome="denied",
+                            reason=f"Cópia preparada '{target_key}' está referenciada por file_object; unlink recusado.",
+                        )
+                    return 0
+
+                verified = self.backend.get_by_id(rec_key, table="system_state")
+                if not isinstance(verified, dict):
+                    return 0
+                if (
+                    str(verified.get("state") or "") != "prepared_original_deleting"
+                    or str(verified.get("owner") or "") != claim_token
+                ):
+                    return 0
+
+                ref_probe = self.backend.query_with_retry(
+                    "SELECT count() AS c FROM file_object WHERE storage_key = $target_key GROUP ALL;",
+                    {"target_key": target_key},
+                    idempotent=True,
+                )
+                if (
+                    isinstance(ref_probe, list)
+                    and len(ref_probe) > 0
+                    and isinstance(ref_probe[0], dict)
+                    and int(ref_probe[0].get("c") or 0) > 0
+                ):
+                    return 0
+
+        try:
+            deleted = self.storage.delete_prepared_original_artifacts(target_key)
+        except Exception as exc:
+            with self._file_sha_distributed_guard(sha256) as sha_guard:
+                with self._prepared_record_distributed_guard(rec_key) as prep_guard:
+                    sha_lock_sql = (
+                        sha_guard.lock_guard_sql() if sha_guard is not None else ""
+                    )
+                    sha_lock_params = (
+                        sha_guard.lock_params() if sha_guard is not None else {}
+                    )
+                    prep_lock_sql = (
+                        prep_guard.lock_guard_sql() if prep_guard is not None else ""
+                    )
+                    prep_lock_params = (
+                        prep_guard.lock_params() if prep_guard is not None else {}
+                    )
+                    try:
+                        if sha_guard is not None:
+                            sha_guard.ensure_owned()
+                        if prep_guard is not None:
+                            prep_guard.ensure_owned()
+                        self.backend.query_with_retry(
+                            "BEGIN TRANSACTION;\n"
+                            + sha_lock_sql
+                            + prep_lock_sql
+                            + """
+                            UPDATE $prid SET
+                                state = 'prepared_original_pending_unlink',
+                                owner = NONE,
+                                finished_at = NONE,
+                                last_error = $err,
+                                version = (version ?? 1) + 1,
+                                updated_at = time::now()
+                            WHERE key = $pkey
+                              AND state = 'prepared_original_deleting'
+                              AND owner = $ctok;
+                            COMMIT TRANSACTION;
+                            """,
+                            {
+                                "prid": prid,
+                                "pkey": rec_key,
+                                "ctok": claim_token,
+                                "err": str(exc)[:500],
+                                **sha_lock_params,
+                                **prep_lock_params,
+                            },
+                        )
+                    except Exception:
+                        pass
+            self.audit.record(
+                action="vault.cleanup.unlink_failed",
+                resource_type="file_object",
+                resource_id=rec_key,
+                outcome="denied",
+                reason=f"Falha ao remover cópia física preparada '{target_key}': {exc}",
+            )
+            return 0
+
+        with self._file_sha_distributed_guard(sha256) as sha_guard:
+            with self._prepared_record_distributed_guard(rec_key) as prep_guard:
+                sha_lock_sql = (
+                    sha_guard.lock_guard_sql() if sha_guard is not None else ""
+                )
+                sha_lock_params = (
+                    sha_guard.lock_params() if sha_guard is not None else {}
+                )
+                prep_lock_sql = (
+                    prep_guard.lock_guard_sql() if prep_guard is not None else ""
+                )
+                prep_lock_params = (
+                    prep_guard.lock_params() if prep_guard is not None else {}
+                )
+                if sha_guard is not None:
+                    sha_guard.ensure_owned()
+                if prep_guard is not None:
+                    prep_guard.ensure_owned()
+                self.backend.query_with_retry(
+                    "BEGIN TRANSACTION;\n"
+                    + sha_lock_sql
+                    + prep_lock_sql
+                    + """
+                    DELETE $prid
+                    WHERE key = $pkey
+                      AND state = 'prepared_original_deleting'
+                      AND owner = $ctok
+                    RETURN BEFORE;
+                    COMMIT TRANSACTION;
+                    """,
+                    {
+                        "prid": prid,
+                        "pkey": rec_key,
+                        "ctok": claim_token,
+                        **sha_lock_params,
+                        **prep_lock_params,
+                    },
+                )
+        self._cleanup_idle_prepared_lock(rec_key)
+        return 1 if deleted else 0
+
     def purge_document(
         self,
         *,
@@ -4268,6 +5150,172 @@ RETURN $tx_out;
             "orphan_versions": sorted(orphan_versions),
             "missing_file_objects": sorted(set(missing_file_objects)),
             "file_ref_count_mismatches": ref_count_mismatches,
+        }
+
+    def inventory_physical_originals(self) -> Dict[str, Any]:
+        """Inventário somente leitura (`dry-run`) do ciclo de vida físico em originals/ (CR37-F12-05).
+
+        Diferencia sem mutações ou exclusões destrutivas:
+        - originais ativos referenciados por ``file_object``;
+        - originais em ``file_object`` pendente/em exclusão (`pending_delete` / `deleting`);
+        - cópias preparadas ativas (`prepared_original_active` com lease vigente);
+        - obrigações recuperáveis de limpeza (`replaced_original_*`, `prepared_original_*` expiradas/pendentes);
+        - atividade concorrente transitória detectada entre snapshots pré e pós-varredura;
+        - órfãos históricos não rastreados (ex.: anteriores à CR37-FINAL-12).
+        """
+        def _canonical_target_key(rel_posix: str) -> Tuple[str, bool]:
+            parts = rel_posix.split("/")
+            leaf = parts[-1]
+            if leaf.startswith(".") and leaf.endswith(".part") and len(leaf) > 6:
+                base_leaf = leaf[1:-5]
+                prefix = "/".join(parts[:-1])
+                return (f"{prefix}/{base_leaf}" if prefix else base_leaf), True
+            return rel_posix, False
+
+        def _snapshot_metadata() -> Tuple[Set[str], Set[str], Set[str], Set[str]]:
+            ref_active: Set[str] = set()
+            ref_pending_del: Set[str] = set()
+            prep_active: Set[str] = set()
+            obligations: Set[str] = set()
+            if self.backend is not None:
+                from open_notebook.database.state_store import _normalize_from_surreal
+
+                fobj_rows = (
+                    self.backend.query_with_retry(
+                        "SELECT * FROM file_object;", idempotent=True
+                    )
+                    or []
+                )
+                for raw in fobj_rows:
+                    if not isinstance(raw, dict):
+                        continue
+                    norm = _normalize_from_surreal(raw)
+                    skey = str(norm.get("storage_key") or "").strip()
+                    if not skey:
+                        continue
+                    qstat = str(norm.get("quarantine_status") or "")
+                    rcount = int(norm.get("ref_count") or 0)
+                    if rcount == 0 and qstat in (
+                        QuarantineStatus.PENDING_DELETE.value,
+                        QuarantineStatus.DELETING.value,
+                    ):
+                        ref_pending_del.add(skey)
+                    else:
+                        ref_active.add(skey)
+
+                state_rows = (
+                    self.backend.query_with_retry(
+                        """
+                        SELECT *,
+                            (finished_at != NONE AND finished_at > time::now()) AS lease_active
+                        FROM system_state
+                        WHERE state IN [
+                            'replaced_original_pending_unlink',
+                            'replaced_original_deleting',
+                            'prepared_original_active',
+                            'prepared_original_pending_unlink',
+                            'prepared_original_deleting'
+                        ];
+                        """,
+                        idempotent=True,
+                    )
+                    or []
+                )
+                for raw_st in state_rows:
+                    if not isinstance(raw_st, dict):
+                        continue
+                    norm_st = _normalize_from_surreal(raw_st)
+                    skey = str(norm_st.get("value") or "").strip()
+                    if not skey:
+                        continue
+                    st_name = str(norm_st.get("state") or "")
+                    if st_name == "prepared_original_active" and bool(
+                        norm_st.get("lease_active")
+                    ):
+                        prep_active.add(skey)
+                    else:
+                        obligations.add(skey)
+            else:
+                with self._file_ref_lock:
+                    for fobj in self.file_objects_by_id.values():
+                        if int(fobj.ref_count) == 0 and fobj.quarantine_status in (
+                            QuarantineStatus.PENDING_DELETE.value,
+                            QuarantineStatus.DELETING.value,
+                        ):
+                            ref_pending_del.add(fobj.storage_key)
+                        else:
+                            ref_active.add(fobj.storage_key)
+                    obligations.update(self._pending_replaced_unlinks)
+            return ref_active, ref_pending_del, prep_active, obligations
+
+        pre_active, pre_pending_del, pre_prep_active, pre_obligations = (
+            _snapshot_metadata()
+        )
+        orig_root = self.storage.subdir("originals").resolve()
+        disk_entries: List[str] = []
+        for path in orig_root.rglob("*"):
+            if path.is_file():
+                disk_entries.append(path.relative_to(orig_root).as_posix())
+        disk_entries.sort()
+        post_active, post_pending_del, post_prep_active, post_obligations = (
+            _snapshot_metadata()
+        )
+
+        referenced_files: List[str] = []
+        pending_file_object_unlinks: List[str] = []
+        active_prepared_files: List[str] = []
+        recoverable_obligation_files: List[str] = []
+        transient_concurrent_files: List[str] = []
+        untracked_historical_orphans: List[str] = []
+
+        all_known_pre = (
+            pre_active | pre_pending_del | pre_prep_active | pre_obligations
+        )
+        for rel_entry in disk_entries:
+            base_key, is_part = _canonical_target_key(rel_entry)
+            if not is_part and base_key in (pre_active | post_active):
+                referenced_files.append(rel_entry)
+            elif not is_part and base_key in (pre_pending_del | post_pending_del):
+                pending_file_object_unlinks.append(rel_entry)
+            elif base_key in (pre_prep_active | post_prep_active):
+                active_prepared_files.append(rel_entry)
+            elif base_key in (pre_obligations | post_obligations):
+                recoverable_obligation_files.append(rel_entry)
+            elif not (orig_root / rel_entry).exists():
+                transient_concurrent_files.append(rel_entry)
+            elif base_key not in all_known_pre and base_key in (
+                post_active | post_pending_del | post_prep_active | post_obligations
+            ):
+                transient_concurrent_files.append(rel_entry)
+            else:
+                untracked_historical_orphans.append(rel_entry)
+
+        on_disk_base_keys = {
+            _canonical_target_key(rel_entry)[0]
+            for rel_entry in disk_entries
+            if not _canonical_target_key(rel_entry)[1]
+        }
+        missing_referenced = sorted(
+            key
+            for key in (pre_active & post_active)
+            if key not in on_disk_base_keys
+        )
+
+        return {
+            "dry_run": True,
+            "persistence_mode": (
+                "surrealdb"
+                if self.backend is not None
+                else "in_memory_non_persistent"
+            ),
+            "total_physical_files": len(disk_entries),
+            "referenced_by_file_object": referenced_files,
+            "pending_file_object_unlink": pending_file_object_unlinks,
+            "active_prepared_originals": active_prepared_files,
+            "recoverable_unlink_obligations": recoverable_obligation_files,
+            "transient_concurrent_activity": transient_concurrent_files,
+            "untracked_historical_orphans": untracked_historical_orphans,
+            "missing_referenced_originals": missing_referenced,
         }
 
     def authorized_document_ids(

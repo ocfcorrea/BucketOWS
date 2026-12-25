@@ -7,10 +7,11 @@ import os
 import shutil
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Set
+from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Set
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -141,6 +142,7 @@ class VaultStorage:
         except ValueError:
             max_conc = 2
         self._integrity_sem = threading.BoundedSemaphore(max_conc)
+        self._prealloc_local = threading.local()
         self.rehash_count = 0
         self.ensure_layout()
 
@@ -582,10 +584,44 @@ class VaultStorage:
             final_path.unlink(missing_ok=True)
             raise
 
+    def allocate_original_key(self, expected_sha256: str) -> str:
+        """Aloca chave opaca única e não reutilizável em originals/<prefix>/<uuid>."""
+        clean_sha = "".join(
+            ch
+            for ch in (expected_sha256 or "").strip().lower()
+            if ch in "0123456789abcdef"
+        )
+        if len(clean_sha) < 2:
+            raise ValueError(
+                "Hash SHA-256 inválido para alocação de chave em originals."
+            )
+        storage_key = f"{clean_sha[:2]}/{uuid4().hex}"
+        dest = self.resolve_safe_path("originals", storage_key)
+        if dest.exists():
+            storage_key = f"{clean_sha[:2]}/{uuid4().hex}"
+            self.resolve_safe_path("originals", storage_key)
+        return storage_key
+
+    @contextmanager
+    def preallocated_original_key(self, storage_key: str) -> Iterator[None]:
+        """Injeta chave pré-registrada para a próxima chamada local de copy_quarantine_to_original."""
+        prev = getattr(self._prealloc_local, "storage_key", None)
+        self._prealloc_local.storage_key = storage_key
+        try:
+            yield
+        finally:
+            self._prealloc_local.storage_key = prev
+
     def copy_quarantine_to_original(
-        self, quarantine_path: Path, expected_sha256: str
+        self,
+        quarantine_path: Path,
+        expected_sha256: str,
+        *,
+        storage_key: Optional[str] = None,
     ) -> tuple[str, Path]:
         """Copia atomicamente arquivo validado da quarentena para originals/<prefix>/<uuid> mantendo a origem."""
+        preallocated = getattr(self._prealloc_local, "storage_key", None)
+        self._prealloc_local.storage_key = None
         resolved_q = quarantine_path.resolve()
         q_root = self.subdir("quarantine").resolve()
         resolved_q_key = self._resolved_path_key(resolved_q)
@@ -599,8 +635,21 @@ class VaultStorage:
         if actual_sha != expected_sha256:
             raise IntegrityMismatchError("Hash SHA-256 divergiu antes da promoção para originals.")
 
-        storage_key = f"{actual_sha[:2]}/{uuid4().hex}"
-        dest = self.resolve_safe_path("originals", storage_key)
+        chosen_key = (storage_key or preallocated or "").strip()
+        if chosen_key:
+            if not chosen_key.startswith(f"{actual_sha[:2]}/"):
+                raise ValueError(
+                    "Prefixo da chave pré-alocada diverge do SHA-256 validado."
+                )
+            dest = self.resolve_safe_path("originals", chosen_key)
+            if dest.exists():
+                raise FileExistsError(
+                    f"Chave pré-alocada já existe fisicamente em originals: {chosen_key}"
+                )
+            final_storage_key = chosen_key
+        else:
+            final_storage_key = f"{actual_sha[:2]}/{uuid4().hex}"
+            dest = self.resolve_safe_path("originals", final_storage_key)
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp_dest = dest.parent / f".{dest.name}.part"
         try:
@@ -610,7 +659,7 @@ class VaultStorage:
                 os.link(resolved_q, tmp_dest)
                 os.replace(tmp_dest, dest)
                 self._restrict_file_mode(dest)
-                return storage_key, dest
+                return final_storage_key, dest
             except OSError:
                 tmp_dest.unlink(missing_ok=True)
             self.assert_writable(incoming_bytes=resolved_q.stat().st_size, area="originals")
@@ -621,10 +670,23 @@ class VaultStorage:
                 os.fsync(dst.fileno())
             os.replace(tmp_dest, dest)
             self._restrict_file_mode(dest)
-            return storage_key, dest
+            return final_storage_key, dest
         except BaseException:
             tmp_dest.unlink(missing_ok=True)
             raise
+
+    def delete_prepared_original_artifacts(self, storage_key: str) -> bool:
+        """Remove destino final e artefato parcial (.part) de cópia preparada não adotada."""
+        dest = self.resolve_safe_path("originals", storage_key)
+        tmp_dest = dest.parent / f".{dest.name}.part"
+        removed = False
+        if tmp_dest.exists():
+            tmp_dest.unlink()
+            removed = True
+        if dest.exists():
+            dest.unlink()
+            removed = True
+        return removed
 
     def promote_to_original(self, quarantine_path: Path, expected_sha256: str) -> tuple[str, Path]:
         """Move atomicamente arquivo validado da quarentena para originals/<prefix>/<uuid>."""
