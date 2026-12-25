@@ -472,12 +472,28 @@ class VaultStorage:
             )
         return usage
 
+    @staticmethod
+    def _normalize_windows_long_path(path: Path) -> Path:
+        text = str(path)
+        if os.name == "nt":
+            if text.startswith("\\\\?\\UNC\\"):
+                text = "\\\\" + text[8:]
+            elif text.startswith("\\\\?\\"):
+                text = text[4:]
+        return Path(text)
+
+    @classmethod
+    def _resolved_path_key(cls, path: Path) -> str:
+        return os.path.normcase(str(cls._normalize_windows_long_path(path)))
+
     def resolve_safe_path(self, area: str, relative_key: str) -> Path:
         base = self.subdir(area).resolve()
         candidate = (base / relative_key).resolve()
-        if candidate != base and not str(candidate).startswith(str(base) + os.sep):
+        base_key = self._resolved_path_key(base)
+        candidate_key = self._resolved_path_key(candidate)
+        if candidate_key != base_key and not candidate_key.startswith(base_key + os.sep):
             raise ValueError("Path traversal detectado no acesso ao vault.")
-        return candidate
+        return self._normalize_windows_long_path(candidate)
 
     def write_quarantine_atomic(self, content: bytes) -> tuple[Path, str]:
         """Grava upload em quarentena de forma atômica e calcula SHA-256."""
@@ -572,7 +588,9 @@ class VaultStorage:
         """Copia atomicamente arquivo validado da quarentena para originals/<prefix>/<uuid> mantendo a origem."""
         resolved_q = quarantine_path.resolve()
         q_root = self.subdir("quarantine").resolve()
-        if not str(resolved_q).startswith(str(q_root) + os.sep):
+        resolved_q_key = self._resolved_path_key(resolved_q)
+        q_root_key = self._resolved_path_key(q_root)
+        if not resolved_q_key.startswith(q_root_key + os.sep):
             raise ValueError("Arquivo fora da pasta de quarentena.")
         if not resolved_q.exists():
             raise FileNotFoundError("Arquivo em quarentena não encontrado.")
@@ -612,7 +630,9 @@ class VaultStorage:
         """Move atomicamente arquivo validado da quarentena para originals/<prefix>/<uuid>."""
         resolved_q = quarantine_path.resolve()
         q_root = self.subdir("quarantine").resolve()
-        if not str(resolved_q).startswith(str(q_root) + os.sep):
+        resolved_q_key = self._resolved_path_key(resolved_q)
+        q_root_key = self._resolved_path_key(q_root)
+        if not resolved_q_key.startswith(q_root_key + os.sep):
             raise ValueError("Arquivo fora da pasta de quarentena.")
         if not resolved_q.exists():
             raise FileNotFoundError("Arquivo em quarentena não encontrado.")

@@ -10,6 +10,8 @@ import asyncio
 import os
 import signal
 import socket
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, List, Optional
@@ -517,9 +519,11 @@ class BucketOWSWorker:
 
     async def run_forever(self, *, poll_interval: float = 1.5) -> None:
         stop_event = asyncio.Event()
+        thread_stop = threading.Event()
 
         def _stop(*_args: Any) -> None:
             stop_event.set()
+            thread_stop.set()
 
         for sig in (signal.SIGTERM, signal.SIGINT):
             try:
@@ -535,11 +539,42 @@ class BucketOWSWorker:
 
         logger.info("Worker {} pronto e aguardando tarefas persistidas...", self.worker_id)
         self._touch_healthcheck()
+        next_reservation_reconciliation = 0.0
         while not stop_event.is_set():
             try:
                 self._touch_healthcheck()
                 did_work = await self.process_one_job()
-                if not did_work:
+                if not stop_event.is_set() and time.monotonic() >= next_reservation_reconciliation:
+                    next_reservation_reconciliation = time.monotonic() + 60.0
+                    try:
+                        if not await asyncio.to_thread(self._is_backup_quiesce_active) and not await asyncio.to_thread(self._mutations_blocked_by_maintenance):
+                            summary = await asyncio.to_thread(
+                                self.library.reconcile_abandoned_upload_reservations,
+                                stop_event=thread_stop,
+                            )
+                            if isinstance(summary, dict):
+                                if summary.get("scanned") or summary.get("failed"):
+                                    logger.info(
+                                        "Reconciliação de reservas expiradas: scanned={} reconciled={} in_flight={} deleting_locked={} failed={} next_cursor={}",
+                                        summary.get("scanned", 0),
+                                        summary.get("reconciled", 0),
+                                        summary.get("in_flight", 0),
+                                        summary.get("deleting_locked", 0),
+                                        summary.get("failed", 0),
+                                        summary.get("next_cursor"),
+                                    )
+                                if summary.get("next_cursor") is not None or summary.get("stopped_early"):
+                                    next_reservation_reconciliation = time.monotonic() + max(
+                                        1.0, min(5.0, poll_interval)
+                                    )
+                    except Exception as rec_exc:
+                        logger.warning(
+                            "Falha na reconciliação limitada de reservas expiradas no worker {}: {}",
+                            self.worker_id,
+                            rec_exc,
+                        )
+                        next_reservation_reconciliation = time.monotonic() + 15.0
+                if not did_work and not stop_event.is_set():
                     await asyncio.sleep(poll_interval)
             except Exception as exc:
                 logger.error("Falha no loop do worker {}: {}", self.worker_id, exc)

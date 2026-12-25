@@ -2,13 +2,27 @@
 
 from __future__ import annotations
 
+import random
 import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Literal, MutableMapping, Optional, Set, Tuple
+from typing import (
+    Any,
+    Dict,
+    Iterator,
+    List,
+    Literal,
+    MutableMapping,
+    Optional,
+    Set,
+    Tuple,
+)
 from uuid import uuid4
 
+from loguru import logger
 from pydantic import BaseModel, Field
 
 from open_notebook.auth.models import PermissionCatalog, ScopeType
@@ -49,12 +63,131 @@ class VaultIntegrityError(ValueError):
     """Violação de invariante estrutural entre biblioteca, diretório, documento ou arquivo."""
 
 
+class UploadLeaseLostError(VaultIntegrityError):
+    """Reserva de upload perdeu autoridade (lease inexistente, expirado, consumido ou divergente)."""
+
+
+class UploadPersistenceIndeterminateError(RuntimeError):
+    """Resultado observado da persistência e reconciliação da reserva do upload."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        document_id: str,
+        version_id: Optional[str],
+        file_object_id: str,
+        document_state: str = "unknown",
+        persisted_confirmed: bool = False,
+        recovery_command: Optional[str] = None,
+        reservation_reconciliation_required: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.document_id = document_id
+        self.version_id = version_id
+        self.file_object_id = file_object_id
+        self.document_state = document_state
+        self.persisted_confirmed = persisted_confirmed
+        self.recovery_command = recovery_command
+        self.reservation_reconciliation_required = reservation_reconciliation_required
+
+
 class UploadCompensationBlockedError(VaultIntegrityError):
     """Compensação recusada de forma confirmada porque existe job correspondente."""
 
 
 class UploadCompensationIndeterminateError(VaultIntegrityError):
     """Resultado da compensação desconhecido (possível commit sem confirmação)."""
+
+
+_FILE_SHA_GUARD_LEASE_SECONDS = 15
+DEFAULT_RECONCILE_BATCH_SIZE = 10
+DEFAULT_RECONCILE_MAX_SECONDS = 5.0
+_UNSET_CURSOR: Any = object()
+
+
+class _PreparedCopyRequired(RuntimeError):
+    """Sinaliza que a cópia física deve ser preparada fora da trava por SHA."""
+
+
+class _OriginalVerificationRequired(RuntimeError):
+    """Sinaliza que o hash do original deve ser verificado fora da trava por SHA."""
+
+    def __init__(self, storage_key: str) -> None:
+        super().__init__(
+            f"Verificação SHA-256 fora da trava necessária para '{storage_key}'."
+        )
+        self.storage_key = storage_key
+
+
+class _FileShaGuardLease:
+    """Renova e valida a autoridade da trava CAS por SHA antes e dentro de mutações."""
+
+    def __init__(
+        self,
+        *,
+        lock: Any,
+        holder: str,
+        owner_token: str,
+        fencing_token: int,
+    ) -> None:
+        self._lock = lock
+        self._holder = holder
+        self._owner_token = owner_token
+        self._fencing_token = fencing_token
+
+    def ensure_owned(self) -> None:
+        from open_notebook.database.state_store import DistributedLockConflictError
+
+        try:
+            self._lock.renew(
+                holder=self._holder,
+                ttl_seconds=_FILE_SHA_GUARD_LEASE_SECONDS,
+                owner_token=self._owner_token,
+                fencing_token=self._fencing_token,
+            )
+        except DistributedLockConflictError as exc:
+            raise UploadLeaseLostError(
+                "Autoridade da trava distribuída por SHA-256 expirou ou foi perdida; "
+                "mutação do Vault recusada."
+            ) from exc
+
+    def lock_guard_sql(self) -> str:
+        """Trecho SurrealQL para validar e versionar a trava atomicamente na transação."""
+        holder_field = getattr(self._lock, "holder_field", "holder")
+        return (
+            "LET $sha_lock = (SELECT * FROM $sha_lock_rid LIMIT 1);\n"
+            "IF array::len($sha_lock) != 1\n"
+            "   OR ($sha_lock[0].lock_state ?? '') != 'active'\n"
+            f"   OR ($sha_lock[0].{holder_field} ?? '') != $sha_lock_holder\n"
+            "   OR ($sha_lock[0].owner_token ?? '') != $sha_lock_owner\n"
+            "   OR ($sha_lock[0].fencing_token ?? -1) != $sha_lock_fence\n"
+            "   OR ($sha_lock[0].expires_at ?? NONE) == NONE\n"
+            "   OR $sha_lock[0].expires_at <= time::now() {\n"
+            '    THROW "SHA_GUARD_LOCK_LOST";\n'
+            "};\n"
+            "LET $sha_lock_bump = (\n"
+            "    UPDATE $sha_lock_rid SET\n"
+            "        version = (version ?? 0) + 1\n"
+            "    WHERE lock_state = 'active'\n"
+            f"      AND {holder_field} = $sha_lock_holder\n"
+            "      AND owner_token = $sha_lock_owner\n"
+            "      AND fencing_token = $sha_lock_fence\n"
+            "      AND expires_at > time::now()\n"
+            "    RETURN AFTER\n"
+            ");\n"
+            "IF array::len($sha_lock_bump) != 1 {\n"
+            '    THROW "SHA_GUARD_LOCK_LOST";\n'
+            "};\n"
+        )
+
+    def lock_params(self) -> Dict[str, Any]:
+        return {
+            "sha_lock_rid": self._lock.rid,
+            "sha_lock_holder": self._holder,
+            "sha_lock_owner": self._owner_token,
+            "sha_lock_fence": self._fencing_token,
+        }
 
 
 class PrivacyPolicy(BaseModel):
@@ -180,6 +313,9 @@ class LibraryService:
         self.audit = audit
         self.backend = backend
         self._file_ref_lock = threading.RLock()
+        self._inflight_file_reservations: Dict[str, int] = {}
+        self._pending_replaced_unlinks: Set[str] = set()
+        self._last_reconcile_cursor: Optional[str] = None
 
         self.libraries: MutableMapping[str, Library] = PersistentModelMap(
             table="library", model_cls=Library, backend=backend
@@ -464,36 +600,110 @@ class LibraryService:
             return existing_doc
         return None
 
-    def _rollback_file_reservation(self, file_object_id: str) -> None:
-        """Compensa uma reserva de file_object se a criação da DocumentVersion falhar."""
+    def _rollback_file_reservation(
+        self,
+        file_object_id: str,
+        *,
+        version_id: Optional[str] = None,
+        lease_id: Optional[str] = None,
+    ) -> bool:
+        """Compensa uma reserva de file_object somente quando nenhuma versão associada existe.
+
+        Retorna ``True`` se houve compensação e ``False`` se recusada (ex.: versão
+        já persistida no banco) ou falha de comunicação.
+        """
         if self.backend is not None:
             from open_notebook.database.state_store import to_record_id
 
+            if not lease_id:
+                return False
             try:
-                self.backend.query_with_retry(
-                    """
+                frid = to_record_id("file_object", file_object_id)
+                vrid = to_record_id("document_version", version_id) if version_id else None
+                lrid = to_record_id("system_state", lease_id)
+                frid_str = str(frid)
+                from open_notebook.database.state_store import SurrealTransactionError
+
+                last_exc: Optional[Exception] = None
+                for attempt in range(4):
+                    try:
+                        rows = self.backend.run_transaction(
+                            """
                     BEGIN TRANSACTION;
-                    LET $cur = (SELECT ref_count, quarantine_status FROM $rid)[0];
-                    IF $cur != NONE AND $cur.quarantine_status == 'approved' AND $cur.ref_count >= 1 {
-                        LET $next_ref = $cur.ref_count - 1;
-                        UPDATE $rid SET
-                            ref_count = $next_ref,
-                            quarantine_status = IF $next_ref == 0 THEN 'pending_delete' ELSE 'approved' END,
-                            delete_claim_token = IF $next_ref == 0 THEN NONE ELSE delete_claim_token END,
-                            delete_claim_expires_at = IF $next_ref == 0 THEN NONE ELSE delete_claim_expires_at END,
-                            version = (version ?? 1) + 1
-                        WHERE ref_count == $cur.ref_count AND quarantine_status = 'approved'
-                        RETURN AFTER;
+                    LET $existing_ver = IF $vrid != NONE { (SELECT id FROM $vrid LIMIT 1) } ELSE { [] };
+                    IF array::len($existing_ver) > 0 {
+                        THROW "ROLLBACK_REFUSED_VERSION_EXISTS";
                     };
+                    LET $lease_rows = (SELECT * FROM $lrid LIMIT 1);
+                    LET $lease_ok = (
+                        array::len($lease_rows) == 1
+                        AND string::concat($lease_rows[0].key ?? '') == $lkey
+                        AND string::concat($lease_rows[0].value ?? '') == $frid_str
+                        AND string::concat($lease_rows[0].owner ?? '') == $lkey
+                        AND ($lease_rows[0].state ?? '') == 'upload_reserved'
+                        AND ($lease_rows[0].finished_at ?? NONE) != NONE
+                        AND $lease_rows[0].finished_at > time::now()
+                    );
+                    LET $tx_out = IF $lease_ok != true THEN {
+                        false
+                    } ELSE {
+                        LET $cur = (SELECT ref_count, quarantine_status FROM $frid)[0];
+                        LET $did_update = IF $cur != NONE AND $cur.quarantine_status == 'approved' AND $cur.ref_count >= 1 {
+                            LET $next_ref = $cur.ref_count - 1;
+                            UPDATE $frid SET
+                                ref_count = $next_ref,
+                                quarantine_status = IF $next_ref == 0 THEN 'pending_delete' ELSE 'approved' END,
+                                delete_claim_token = IF $next_ref == 0 THEN NONE ELSE delete_claim_token END,
+                                delete_claim_expires_at = IF $next_ref == 0 THEN NONE ELSE delete_claim_expires_at END,
+                                version = (version ?? 1) + 1
+                            WHERE ref_count == $cur.ref_count AND quarantine_status = 'approved';
+                            DELETE $lrid WHERE key = $lkey AND string::concat(value ?? '') = $frid_str AND state = 'upload_reserved';
+                            true
+                        } ELSE {
+                            DELETE $lrid WHERE key = $lkey AND string::concat(value ?? '') = $frid_str AND state = 'upload_reserved';
+                            false
+                        };
+                        $did_update
+                    } END;
                     COMMIT TRANSACTION;
+                    RETURN $tx_out;
                     """,
-                    {"rid": to_record_id("file_object", file_object_id)},
-                )
+                            {
+                                "frid": frid,
+                                "vrid": vrid,
+                                "lrid": lrid,
+                                "lkey": str(lease_id),
+                                "frid_str": frid_str,
+                            },
+                        )
+                        return bool(rows and rows[0] is True)
+                    except SurrealTransactionError as exc:
+                        last_exc = exc
+                        if attempt < 3 and (
+                            exc.has_marker("read or write conflict")
+                            or exc.has_marker("can be retried")
+                            or exc.has_marker("transaction conflict")
+                        ):
+                            time.sleep(0.01 * (attempt + 1))
+                            continue
+                        return False
+                    except Exception:
+                        return False
+                if last_exc is not None:
+                    return False
+                return False
             except Exception:
-                pass
-            return
+                return False
 
         with self._file_ref_lock:
+            if version_id and version_id in self.versions:
+                return False
+            if lease_id:
+                cur_inflight = int(self._inflight_file_reservations.get(file_object_id, 0))
+                if cur_inflight > 1:
+                    self._inflight_file_reservations[file_object_id] = cur_inflight - 1
+                else:
+                    self._inflight_file_reservations.pop(file_object_id, None)
             fobj = self.file_objects_by_id.get(file_object_id)
             if fobj and fobj.ref_count >= 1:
                 fobj.ref_count -= 1
@@ -503,6 +713,88 @@ class LibraryService:
                     fobj.delete_claim_expires_at = None
                 fobj.version += 1
                 self.file_objects_by_id[fobj.id] = fobj
+                return True
+        return False
+
+    def _release_upload_lease(
+        self, file_object_id: str, lease_id: Optional[str]
+    ) -> None:
+        """Libera o marcador de upload em andamento sem alterar ``ref_count``."""
+        if not lease_id:
+            return
+        if self.backend is None:
+            with self._file_ref_lock:
+                cur_inflight = int(self._inflight_file_reservations.get(file_object_id, 0))
+                if cur_inflight > 1:
+                    self._inflight_file_reservations[file_object_id] = cur_inflight - 1
+                else:
+                    self._inflight_file_reservations.pop(file_object_id, None)
+            return
+        from open_notebook.database.state_store import to_record_id
+
+        try:
+            lrid = to_record_id("system_state", lease_id)
+            frid = to_record_id("file_object", file_object_id)
+            self.backend.query(
+                """
+                DELETE $lrid WHERE key = $lkey
+                  AND string::concat(value ?? '') = $frid_str
+                  AND (owner ?? '') = $lkey
+                  AND state IN ['upload_reserved', 'upload_committed'];
+                """,
+                {"lrid": lrid, "lkey": str(lease_id), "frid_str": str(frid)},
+            )
+        except Exception:
+            pass
+
+    def _renew_upload_lease(
+        self,
+        file_object_id: str,
+        lease_id: Optional[str],
+        *,
+        lease_seconds: int = 120,
+    ) -> bool:
+        """Renova lease ativo somente se ainda pertencer a este gravador e não tiver expirado."""
+        if not lease_id:
+            raise UploadLeaseLostError(
+                "Reserva de upload sem lease de autoridade; operação recusada."
+            )
+        if self.backend is None:
+            return True
+        from open_notebook.database.state_store import to_record_id
+
+        lrid = to_record_id("system_state", lease_id)
+        frid = to_record_id("file_object", file_object_id)
+        lease_until = datetime.now(timezone.utc) + timedelta(
+            seconds=max(15, int(lease_seconds))
+        )
+        rows = self.backend.query_with_retry(
+            """
+            UPDATE $lrid SET
+                finished_at = $until,
+                version = (version ?? 1) + 1,
+                updated_at = time::now()
+            WHERE key = $lkey
+              AND string::concat(value ?? '') = $frid_str
+              AND string::concat(owner ?? '') = $lkey
+              AND state = 'upload_reserved'
+              AND finished_at != NONE
+              AND finished_at > time::now()
+            RETURN AFTER;
+            """,
+            {
+                "lrid": lrid,
+                "lkey": str(lease_id),
+                "frid_str": str(frid),
+                "until": lease_until,
+            },
+            idempotent=True,
+        )
+        if len(rows) != 1 or not isinstance(rows[0], dict):
+            raise UploadLeaseLostError(
+                "Autoridade do lease de upload expirada, ausente ou divergente; renovação recusada."
+            )
+        return True
 
     def rollback_uploaded_document(
         self,
@@ -668,6 +960,482 @@ class LibraryService:
             return "absent"
         return "unknown"
 
+    def _inspect_persisted_upload_state(
+        self,
+        *,
+        document_id: str,
+        version_id: str,
+        is_version_append: bool,
+    ) -> str:
+        """Verifica se a versão recém-submetida existe no armazenamento persistente.
+
+        Retorna ``present``, ``absent`` ou ``unknown``. Em apêndice de versão sobre
+        documento existente, ``absent`` exige ausência explícita da nova versão mesmo
+        que o documento base já exista.
+        """
+        if self.backend is None:
+            ver = self.versions.get(version_id)
+            if ver is not None:
+                return "present"
+            doc = self.documents.get(document_id)
+            if is_version_append:
+                if doc is None or version_id not in (doc.version_ids or []):
+                    return "absent"
+                return "unknown"
+            if doc is None:
+                return "absent"
+            return "unknown"
+
+        from open_notebook.database.state_store import to_record_id
+
+        try:
+            drid = to_record_id("document", document_id)
+            vrid = to_record_id("document_version", version_id)
+            ver_rows = self.backend.query(
+                "SELECT id, document_id FROM $rid LIMIT 1;", {"rid": vrid}
+            )
+            if ver_rows and isinstance(ver_rows[0], dict):
+                return "present"
+            doc_rows = self.backend.query(
+                "SELECT id, version_ids FROM $rid LIMIT 1;", {"rid": drid}
+            )
+            if is_version_append:
+                if not doc_rows:
+                    return "absent"
+                vids = [str(v) for v in (doc_rows[0].get("version_ids") or [])]
+                if str(vrid) not in vids and version_id not in vids:
+                    return "absent"
+                return "unknown"
+            if not doc_rows:
+                return "absent"
+            return "unknown"
+        except Exception:
+            return "unknown"
+
+    def _run_upload_persistence_tx(
+        self,
+        backend: SurrealBackend,
+        sql: str,
+        params: Dict[str, Any],
+    ) -> Any:
+        """Executa transação idempotente de upload com retry de conflito/resposta perdida.
+
+        A própria transação verifica existência de documento/versão antes de escrever,
+        portanto repetir após conflito abortado ou resposta perdida após commit não
+        duplica registros nem sobrescreve conteúdo concorrente.
+        """
+        from open_notebook.database.state_store import SurrealTransactionError
+
+        attempts = 16
+        for attempt in range(attempts):
+            try:
+                return backend.run_transaction(sql, params)
+            except Exception as exc:
+                if isinstance(exc, SurrealTransactionError):
+                    if exc.has_marker("UPLOAD_LEASE_LOST") or exc.has_marker(
+                        "UPLOAD_LEASE_MISMATCH"
+                    ):
+                        lease_err = UploadLeaseLostError(
+                            "Autoridade do lease de upload perdida ou divergente; "
+                            "persistência do documento/versão recusada sem escrita."
+                        )
+                        setattr(lease_err, "tx_rolled_back", True)
+                        raise lease_err from exc
+                    if exc.has_marker("UPLOAD_FILE_INVALID"):
+                        file_err = VaultIntegrityError(
+                            "Arquivo reservado não está elegível (ausente, liberado para "
+                            "exclusão ou divergente); persistência recusada sem escrita."
+                        )
+                        setattr(file_err, "tx_rolled_back", True)
+                        raise file_err from exc
+                    if exc.has_marker("UPLOAD_DOCUMENT_MISSING") or exc.has_marker(
+                        "UPLOAD_DOCUMENT_DELETED"
+                    ):
+                        doc_err = VaultIntegrityError(
+                            "Documento foi removido durante o upload da nova versão."
+                        )
+                        setattr(doc_err, "tx_rolled_back", True)
+                        raise doc_err from exc
+                    if exc.has_marker("UPLOAD_RECORD_INCOMPLETE") or exc.has_marker(
+                        "UPLOAD_VERSION_INCONSISTENT"
+                    ):
+                        inconsistent_err = VaultIntegrityError(
+                            "Persistência do upload ficou inconsistente; operação abortada."
+                        )
+                        setattr(inconsistent_err, "tx_rolled_back", True)
+                        raise inconsistent_err from exc
+                message = str(exc).lower()
+                retryable = isinstance(exc, (ConnectionError, TimeoutError)) or any(
+                    token in message
+                    for token in (
+                        "read or write conflict",
+                        "can be retried",
+                        "transaction conflict",
+                        "serialization",
+                        "deadlock",
+                        "closed",
+                        "broken pipe",
+                        "connection",
+                        "eof",
+                        "timeout",
+                    )
+                )
+                if attempt + 1 < attempts and retryable:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
+        raise AssertionError("Retry de persistência de upload esgotado sem exceção.")
+
+    def _persist_new_document_version_atomic(
+        self,
+        backend: SurrealBackend,
+        *,
+        doc: Document,
+        version: DocumentVersion,
+        now: datetime,
+        lease_id: Optional[str] = None,
+    ) -> None:
+        from open_notebook.database.state_store import _prepare_payload, to_record_id
+
+        if not lease_id:
+            raise UploadLeaseLostError(
+                "Persistência de upload recusada: lease de reserva obrigatório ausente."
+            )
+        drid = to_record_id("document", doc.id)
+        vrid = to_record_id("document_version", version.id)
+        frid = to_record_id("file_object", version.file_object_id)
+        lrid = to_record_id("system_state", lease_id)
+        sql = """
+BEGIN TRANSACTION;
+LET $lease_rows = (SELECT * FROM $lrid LIMIT 1);
+IF array::len($lease_rows) != 1 { THROW "UPLOAD_LEASE_LOST"; };
+LET $lease = $lease_rows[0];
+IF string::concat($lease.key ?? '') != $lkey
+   OR string::concat($lease.value ?? '') != $frid_str
+   OR string::concat($lease.owner ?? '') != $lkey {
+    THROW "UPLOAD_LEASE_MISMATCH";
+};
+LET $lease_state = ($lease.state ?? '');
+LET $tx_out = IF $lease_state == 'upload_committed' THEN {
+    IF string::concat($lease.details.committed_version_id ?? '') != $vrid_str
+       OR string::concat($lease.details.file_object_id ?? '') != $frid_str {
+        THROW "UPLOAD_LEASE_MISMATCH";
+    };
+    LET $comm_doc = (SELECT id FROM $drid LIMIT 1);
+    LET $comm_ver = (SELECT id, document_id, file_object_id FROM $vrid LIMIT 1);
+    IF array::len($comm_doc) != 1 OR array::len($comm_ver) != 1 {
+        THROW "UPLOAD_RECORD_INCOMPLETE";
+    };
+    IF string::concat($comm_ver[0].document_id ?? '') != $drid_str
+       OR string::concat($comm_ver[0].file_object_id ?? '') != $frid_str {
+        THROW "UPLOAD_VERSION_INCONSISTENT";
+    };
+    RETURN {status: 'ok', idempotent: true};
+} ELSE IF $lease_state == 'upload_reserved' THEN {
+    IF ($lease.finished_at ?? NONE) == NONE OR $lease.finished_at <= time::now() {
+        THROW "UPLOAD_LEASE_LOST";
+    };
+    LET $frows = (SELECT ref_count, quarantine_status, delete_claim_token, sha256 FROM $frid LIMIT 1);
+    IF array::len($frows) != 1
+       OR (($frows[0].quarantine_status ?? '') != 'approved')
+       OR (($frows[0].ref_count ?? 0) < 1)
+       OR $frows[0].delete_claim_token != NONE
+       OR string::concat($frows[0].sha256 ?? '') != $sha_str {
+        THROW "UPLOAD_FILE_INVALID";
+    };
+    LET $existing_doc = (SELECT id FROM $drid LIMIT 1);
+    LET $existing_ver = (SELECT id, document_id, file_object_id FROM $vrid LIMIT 1);
+    IF array::len($existing_doc) == 1 AND array::len($existing_ver) == 1 {
+        // Reentrada idempotente após commit confirmado: registros já existem.
+        IF string::concat($existing_ver[0].document_id ?? '') != $drid_str
+           OR string::concat($existing_ver[0].file_object_id ?? '') != $frid_str {
+            THROW "UPLOAD_VERSION_INCONSISTENT";
+        };
+    } ELSE IF array::len($existing_doc) == 0 AND array::len($existing_ver) == 0 {
+        UPSERT $drid CONTENT $ddata;
+        UPSERT $vrid CONTENT $vdata;
+    } ELSE {
+        THROW "UPLOAD_RECORD_INCOMPLETE";
+    };
+    LET $leased = (
+        UPDATE $lrid SET
+            state = 'upload_committed',
+            details = {
+                file_object_id: $frid_str,
+                committed_version_id: $vrid_str,
+                committed_at: time::now()
+            },
+            version = (version ?? 1) + 1,
+            updated_at = time::now()
+        WHERE state = 'upload_reserved'
+          AND string::concat(value ?? '') = $frid_str
+        RETURN AFTER
+    );
+    IF array::len($leased) != 1 { THROW "UPLOAD_LEASE_LOST"; };
+    RETURN {status: 'ok'};
+} ELSE {
+    THROW "UPLOAD_LEASE_LOST";
+} END;
+COMMIT TRANSACTION;
+RETURN $tx_out;
+"""
+        self._run_upload_persistence_tx(
+            backend,
+            sql,
+            {
+                "drid": drid,
+                "vrid": vrid,
+                "frid": frid,
+                "lrid": lrid,
+                "lkey": str(lease_id),
+                "frid_str": str(frid),
+                "drid_str": str(drid),
+                "vrid_str": str(vrid),
+                "sha_str": str(version.sha256),
+                "ddata": _prepare_payload("document", doc.model_dump(mode="python")),
+                "vdata": _prepare_payload(
+                    "document_version", version.model_dump(mode="python")
+                ),
+                "now": now,
+            },
+        )
+
+    def _append_document_version_atomic(
+        self,
+        backend: SurrealBackend,
+        *,
+        document_id: str,
+        version: DocumentVersion,
+        now: datetime,
+        lease_id: Optional[str] = None,
+    ) -> None:
+        from open_notebook.database.state_store import _prepare_payload, to_record_id
+
+        if not lease_id:
+            raise UploadLeaseLostError(
+                "Persistência de upload recusada: lease de reserva obrigatório ausente."
+            )
+        drid = to_record_id("document", document_id)
+        vrid = to_record_id("document_version", version.id)
+        frid = to_record_id("file_object", version.file_object_id)
+        lrid = to_record_id("system_state", lease_id)
+        sql = """
+BEGIN TRANSACTION;
+LET $lease_rows = (SELECT * FROM $lrid LIMIT 1);
+IF array::len($lease_rows) != 1 { THROW "UPLOAD_LEASE_LOST"; };
+LET $lease = $lease_rows[0];
+IF string::concat($lease.key ?? '') != $lkey
+   OR string::concat($lease.value ?? '') != $frid_str
+   OR string::concat($lease.owner ?? '') != $lkey {
+    THROW "UPLOAD_LEASE_MISMATCH";
+};
+LET $lease_state = ($lease.state ?? '');
+LET $tx_out = IF $lease_state == 'upload_committed' THEN {
+    IF string::concat($lease.details.committed_version_id ?? '') != $vrid_str
+       OR string::concat($lease.details.file_object_id ?? '') != $frid_str {
+        THROW "UPLOAD_LEASE_MISMATCH";
+    };
+    LET $comm_doc = (SELECT id, version_ids FROM $drid LIMIT 1);
+    LET $comm_ver = (SELECT id, document_id, file_object_id FROM $vrid LIMIT 1);
+    IF array::len($comm_doc) != 1 OR array::len($comm_ver) != 1 {
+        THROW "UPLOAD_RECORD_INCOMPLETE";
+    };
+    IF string::concat($comm_ver[0].document_id ?? '') != $drid_str
+       OR string::concat($comm_ver[0].file_object_id ?? '') != $frid_str
+       OR string::concat($vrid) NOT IN ($comm_doc[0].version_ids ?? []) {
+        THROW "UPLOAD_VERSION_INCONSISTENT";
+    };
+    RETURN {status: 'ok', idempotent: true};
+} ELSE IF $lease_state == 'upload_reserved' THEN {
+    IF ($lease.finished_at ?? NONE) == NONE OR $lease.finished_at <= time::now() {
+        THROW "UPLOAD_LEASE_LOST";
+    };
+    LET $frows = (SELECT ref_count, quarantine_status, delete_claim_token, sha256 FROM $frid LIMIT 1);
+    IF array::len($frows) != 1
+       OR (($frows[0].quarantine_status ?? '') != 'approved')
+       OR (($frows[0].ref_count ?? 0) < 1)
+       OR $frows[0].delete_claim_token != NONE
+       OR string::concat($frows[0].sha256 ?? '') != $sha_str {
+        THROW "UPLOAD_FILE_INVALID";
+    };
+    LET $docs = (SELECT * FROM $drid LIMIT 1);
+    IF array::len($docs) != 1 { THROW "UPLOAD_DOCUMENT_MISSING"; };
+    LET $d = $docs[0];
+    IF $d.deleted_at != NONE { THROW "UPLOAD_DOCUMENT_DELETED"; };
+    LET $existing_ver = (SELECT id, document_id, file_object_id FROM $vrid LIMIT 1);
+    IF array::len($existing_ver) == 0 {
+        LET $vids = ($d.version_ids ?? []);
+        LET $next = array::len($vids) + 1;
+        UPSERT $vrid CONTENT $vdata;
+        UPDATE $vrid SET version_number = $next;
+        UPDATE $drid SET
+            version_ids = array::concat($vids, [string::concat($vrid)]),
+            current_version_id = string::concat($vrid),
+            updated_at = $now;
+    } ELSE {
+        IF string::concat($existing_ver[0].document_id ?? '') != $drid_str
+           OR string::concat($existing_ver[0].file_object_id ?? '') != $frid_str
+           OR string::concat($vrid) NOT IN ($d.version_ids ?? []) {
+            THROW "UPLOAD_VERSION_INCONSISTENT";
+        };
+    };
+    LET $leased = (
+        UPDATE $lrid SET
+            state = 'upload_committed',
+            details = {
+                file_object_id: $frid_str,
+                committed_version_id: $vrid_str,
+                committed_at: time::now()
+            },
+            version = (version ?? 1) + 1,
+            updated_at = time::now()
+        WHERE state = 'upload_reserved'
+          AND string::concat(value ?? '') = $frid_str
+        RETURN AFTER
+    );
+    IF array::len($leased) != 1 { THROW "UPLOAD_LEASE_LOST"; };
+    RETURN {status: 'ok'};
+} ELSE {
+    THROW "UPLOAD_LEASE_LOST";
+} END;
+COMMIT TRANSACTION;
+RETURN $tx_out;
+"""
+        self._run_upload_persistence_tx(
+            backend,
+            sql,
+            {
+                "drid": drid,
+                "vrid": vrid,
+                "frid": frid,
+                "lrid": lrid,
+                "lkey": str(lease_id),
+                "frid_str": str(frid),
+                "drid_str": str(drid),
+                "vrid_str": str(vrid),
+                "sha_str": str(version.sha256),
+                "vdata": _prepare_payload(
+                    "document_version", version.model_dump(mode="python")
+                ),
+                "now": now,
+            },
+        )
+
+    @contextmanager
+    def _file_sha_distributed_guard(
+        self, sha256: str
+    ) -> Iterator[Optional[_FileShaGuardLease]]:
+        """Serializa alterações concorrentes do mesmo SHA-256 via trava CAS distribuída.
+
+        Necessário também para a engine ``memory`` do SurrealDB v2.7.0 usada na CI,
+        na qual transações concorrentes com ``UPDATE ... WHERE version = $ver``
+        podem cometer em sobreposição sem lançar conflito serializável.
+
+        O TTL de 15 segundos cobre apenas seções críticas curtas de banco; trabalhos
+        demorados de hash/cópia física ficam fora da trava (incluindo verificação de
+        ``approved``, ``pending_delete`` e reentrada por lease existente). ``ensure_owned()``
+        renova e valida a autoridade antes das mutações, e ``lock_guard_sql()`` reaplica
+        titularidade, ``owner_token``, ``fencing_token`` e validade atomicamente dentro da
+        própria transação (com incremento de ``version`` na trava), falhando fechada com
+        ``UploadLeaseLostError`` se o lease expirar ou for assumido por outro titular.
+        """
+        from open_notebook.database.state_store import (
+            DistributedLeaseLock,
+            DistributedLockConflictError,
+        )
+
+        if not isinstance(self.backend, SurrealBackend) or not sha256:
+            yield None
+            return
+
+        clean_sha = "".join(ch for ch in sha256.lower() if ch in "0123456789abcdef")[:32]
+        if not clean_sha:
+            yield None
+            return
+
+        lock = DistributedLeaseLock(
+            backend=self.backend,
+            table="backup_lock",
+            record_key=f"file_sha_{clean_sha}",
+        )
+        holder = f"vault-file-{uuid4().hex}"
+        lease = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(80):
+            try:
+                lease = lock.acquire(
+                    holder=holder, ttl_seconds=_FILE_SHA_GUARD_LEASE_SECONDS
+                )
+                break
+            except DistributedLockConflictError as exc:
+                last_exc = exc
+                time.sleep(min(0.05, 0.008 + 0.004 * (attempt % 6)) + random.uniform(0.0, 0.005))
+                continue
+        if lease is None:
+            raise RuntimeError(
+                f"Falha ao adquirir trava distribuída de arquivo para SHA '{clean_sha[:12]}': {last_exc}"
+            )
+        guard_lease = _FileShaGuardLease(
+            lock=lock,
+            holder=holder,
+            owner_token=lease.owner_token,
+            fencing_token=lease.fencing_token,
+        )
+        try:
+            yield guard_lease
+        finally:
+            try:
+                lock.release(
+                    holder=holder,
+                    owner_token=lease.owner_token,
+                    fencing_token=lease.fencing_token,
+                )
+            except Exception:
+                pass
+
+    def _verify_original_integrity(self, storage_key: str, sha256: str) -> bool:
+        """Valida confinamento, existência, leitura e SHA-256 de um original no Vault."""
+        if not storage_key:
+            return False
+        target = self.storage.resolve_safe_path("originals", storage_key)
+        try:
+            return (
+                target.exists()
+                and target.is_file()
+                and self.storage.compute_sha256(target) == sha256
+            )
+        except OSError:
+            return False
+
+    def _upload_original_precheck(self, sha256: str) -> Tuple[bool, Optional[str]]:
+        """Verifica fora da trava se há cópia física a preparar/validar.
+
+        Retorna ``(precisa_copia, storage_key_validada)``. Tanto no ramo ``approved``
+        quanto em ``pending_delete``, ``storage_key_validada`` só é devolvida após
+        confirmar existência, leitura e igualdade exata do SHA-256 fora da trava.
+        """
+        assert self.backend is not None
+        from open_notebook.database.state_store import _normalize_from_surreal
+
+        rows = self.backend.query_with_retry(
+            "SELECT * FROM file_object WHERE sha256 = $sha LIMIT 1;",
+            {"sha": sha256},
+            idempotent=True,
+        )
+        if not rows or not isinstance(rows[0], dict):
+            return True, None
+        existing = StoredFileMetadata.model_validate(_normalize_from_surreal(rows[0]))
+        if existing.quarantine_status in (
+            QuarantineStatus.APPROVED.value,
+            QuarantineStatus.PENDING_DELETE.value,
+        ):
+            if self._verify_original_integrity(existing.storage_key, sha256):
+                return False, existing.storage_key
+            return True, None
+        if existing.quarantine_status == QuarantineStatus.DELETING.value:
+            return True, None
+        return False, None
+
     def _reserve_or_promote_file_object(
         self,
         *,
@@ -675,6 +1443,8 @@ class LibraryService:
         sha256: str,
         content_size: int,
         mime_type: str,
+        lease_id: Optional[str] = None,
+        lease_seconds: int = 120,
     ) -> StoredFileMetadata:
         """Coordena deduplicação, reserva de referência e promoção sem corrida com exclusão física."""
         if self.backend is None:
@@ -684,19 +1454,29 @@ class LibraryService:
                     if existing_obj.quarantine_status == QuarantineStatus.APPROVED.value and existing_obj.ref_count >= 1:
                         target = self.storage.resolve_safe_path("originals", existing_obj.storage_key)
                         if not target.exists():
+                            old_key = existing_obj.storage_key
                             new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
                             existing_obj.storage_key = new_key
+                            if old_key and old_key != new_key:
+                                self._pending_replaced_unlinks.add(old_key)
                         q_path.unlink(missing_ok=True)
                         existing_obj.ref_count += 1
                         existing_obj.version += 1
                         self.file_objects_by_id[existing_obj.id] = existing_obj
                         self.file_objects_by_sha[sha256] = existing_obj
+                        if lease_id:
+                            self._inflight_file_reservations[existing_obj.id] = (
+                                int(self._inflight_file_reservations.get(existing_obj.id, 0)) + 1
+                            )
                         return existing_obj
                     if existing_obj.quarantine_status == QuarantineStatus.PENDING_DELETE.value and existing_obj.delete_claim_token is None:
                         target = self.storage.resolve_safe_path("originals", existing_obj.storage_key)
                         if not target.exists() or self.storage.compute_sha256(target) != sha256:
+                            old_key = existing_obj.storage_key
                             new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
                             existing_obj.storage_key = new_key
+                            if old_key and old_key != new_key:
+                                self._pending_replaced_unlinks.add(old_key)
                         q_path.unlink(missing_ok=True)
                         existing_obj.ref_count = 1
                         existing_obj.quarantine_status = QuarantineStatus.APPROVED.value
@@ -705,11 +1485,18 @@ class LibraryService:
                         existing_obj.version += 1
                         self.file_objects_by_id[existing_obj.id] = existing_obj
                         self.file_objects_by_sha[sha256] = existing_obj
+                        if lease_id:
+                            self._inflight_file_reservations[existing_obj.id] = (
+                                int(self._inflight_file_reservations.get(existing_obj.id, 0)) + 1
+                            )
                         return existing_obj
                     if existing_obj.quarantine_status == QuarantineStatus.DELETING.value:
+                        old_key = existing_obj.storage_key
                         new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
                         q_path.unlink(missing_ok=True)
                         existing_obj.storage_key = new_key
+                        if old_key and old_key != new_key:
+                            self._pending_replaced_unlinks.add(old_key)
                         existing_obj.size_bytes = content_size
                         existing_obj.mime_type = mime_type
                         existing_obj.ref_count = 1
@@ -719,6 +1506,10 @@ class LibraryService:
                         existing_obj.version += 1
                         self.file_objects_by_id[existing_obj.id] = existing_obj
                         self.file_objects_by_sha[sha256] = existing_obj
+                        if lease_id:
+                            self._inflight_file_reservations[existing_obj.id] = (
+                                int(self._inflight_file_reservations.get(existing_obj.id, 0)) + 1
+                            )
                         return existing_obj
                     raise VaultIntegrityError(
                         f"Estado inválido de file_object durante upload: {existing_obj.quarantine_status}"
@@ -736,77 +1527,670 @@ class LibraryService:
                 )
                 self.file_objects_by_id[file_obj.id] = file_obj
                 self.file_objects_by_sha[sha256] = file_obj
+                if lease_id:
+                    self._inflight_file_reservations[file_obj.id] = (
+                        int(self._inflight_file_reservations.get(file_obj.id, 0)) + 1
+                    )
                 return file_obj
 
+        assert self.backend is not None
+        prepared_copy: List[str] = []
+        verified_keys: Set[str] = set()
+        corrupt_keys: Set[str] = set()
+        force_copy = False
+        skip_precheck = False
+        try:
+            for _attempt in range(6):
+                if not skip_precheck:
+                    needs_copy, verified_target_key = self._upload_original_precheck(sha256)
+                    if verified_target_key:
+                        verified_keys.add(verified_target_key)
+                    if (needs_copy or force_copy) and not prepared_copy:
+                        prepared_key, _ = self.storage.copy_quarantine_to_original(
+                            q_path, sha256
+                        )
+                        prepared_copy.append(prepared_key)
+                elif force_copy and not prepared_copy:
+                    prepared_key, _ = self.storage.copy_quarantine_to_original(
+                        q_path, sha256
+                    )
+                    prepared_copy.append(prepared_key)
+                force_copy = False
+                skip_precheck = False
+                try:
+                    with self._file_sha_distributed_guard(sha256) as guard_lease:
+                        return self._reserve_or_promote_file_object_surreal(
+                            q_path=q_path,
+                            sha256=sha256,
+                            content_size=content_size,
+                            mime_type=mime_type,
+                            lease_id=lease_id,
+                            lease_seconds=lease_seconds,
+                            prepared_copy=prepared_copy,
+                            guard_lease=guard_lease,
+                            verified_keys=verified_keys,
+                            corrupt_keys=corrupt_keys,
+                        )
+                except _OriginalVerificationRequired as ver_exc:
+                    if self._verify_original_integrity(ver_exc.storage_key, sha256):
+                        verified_keys.add(ver_exc.storage_key)
+                        corrupt_keys.discard(ver_exc.storage_key)
+                    else:
+                        corrupt_keys.add(ver_exc.storage_key)
+                        verified_keys.discard(ver_exc.storage_key)
+                        force_copy = True
+                    skip_precheck = True
+                    continue
+                except _PreparedCopyRequired:
+                    force_copy = True
+                    skip_precheck = True
+                    continue
+            raise RuntimeError(
+                "Não foi possível preparar a cópia física fora da trava por SHA após "
+                "mudanças concorrentes de estado do arquivo."
+            )
+        finally:
+            if prepared_copy:
+                try:
+                    self.storage.delete_original_if_unreferenced(prepared_copy[0], 0)
+                except Exception:
+                    pass
+
+    def _reserve_or_promote_file_object_surreal(
+        self,
+        *,
+        q_path: Path,
+        sha256: str,
+        content_size: int,
+        mime_type: str,
+        lease_id: Optional[str] = None,
+        lease_seconds: int = 120,
+        prepared_copy: Optional[List[str]] = None,
+        guard_lease: Optional[_FileShaGuardLease] = None,
+        verified_keys: Optional[Set[str]] = None,
+        corrupt_keys: Optional[Set[str]] = None,
+        verified_target_key: Optional[str] = None,
+    ) -> StoredFileMetadata:
+        assert self.backend is not None
         from open_notebook.database.state_store import (
+            SurrealTransactionError,
             _normalize_from_surreal,
             _prepare_payload,
             to_record_id,
         )
 
+        if not lease_id:
+            lease_id = f"upload_lease_{uuid4().hex}"
+        lrid = to_record_id("system_state", lease_id)
+        lkey = str(lease_id)
+        lease_until = datetime.now(timezone.utc) + timedelta(seconds=max(15, int(lease_seconds)))
+        available_prepared = prepared_copy if prepared_copy is not None else []
+        verified_set: Set[str] = set(verified_keys) if verified_keys is not None else set()
+        if verified_target_key:
+            verified_set.add(verified_target_key)
+        corrupt_set: Set[str] = set(corrupt_keys) if corrupt_keys is not None else set()
+        sha_lock_sql = guard_lease.lock_guard_sql() if guard_lease is not None else ""
+        sha_lock_params = guard_lease.lock_params() if guard_lease is not None else {}
+
+        def _ensure_guard() -> None:
+            if guard_lease is not None:
+                guard_lease.ensure_owned()
+
+        def _take_prepared_copy_or_raise() -> str:
+            if available_prepared:
+                return available_prepared.pop()
+            raise _PreparedCopyRequired(
+                "Estado do arquivo exige cópia física ainda não preparada fora da trava por SHA."
+            )
+
+        def _reraise_lease_marker(exc: Exception) -> None:
+            if isinstance(exc, UploadLeaseLostError):
+                raise exc
+            if isinstance(exc, SurrealTransactionError):
+                if exc.has_marker("SHA_GUARD_LOCK_LOST"):
+                    raise UploadLeaseLostError(
+                        "Autoridade da trava distribuída por SHA-256 expirou ou foi perdida; "
+                        "mutação do Vault recusada."
+                    ) from exc
+                if exc.has_marker("UPLOAD_LEASE_LOST"):
+                    raise UploadLeaseLostError(
+                        "Lease de reserva expirado/ausente durante a reserva do arquivo."
+                    ) from exc
+                if exc.has_marker("UPLOAD_LEASE_MISMATCH"):
+                    raise VaultIntegrityError(
+                        "Lease de reserva diverge do arquivo_object/titular; reserva recusada."
+                    ) from exc
+
+        def _fenced_repair_file_object(
+            *,
+            frid: Any,
+            expected_key: str,
+            expected_version: int,
+            new_key: str,
+            failure_message: str,
+        ) -> StoredFileMetadata:
+            assert self.backend is not None
+            replaced_key = f"replaced_orig_{uuid4().hex}"
+            replaced_rid = to_record_id("system_state", replaced_key)
+            repair_sql = (
+                "BEGIN TRANSACTION;\n"
+                + sha_lock_sql
+                + """
+LET $upd = (
+    UPDATE $rid SET
+        storage_key = $nk,
+        size_bytes = $sz,
+        mime_type = $mime,
+        version = (version ?? 1) + 1
+    WHERE quarantine_status = 'approved'
+      AND ref_count >= 1
+      AND (version ?? 1) = $ver
+      AND storage_key = $expected_key
+    RETURN AFTER
+);
+IF array::len($upd) != 1 {
+    THROW "FILE_REPAIR_CONFLICT";
+};
+IF $expected_key != '' AND $nk != '' AND $expected_key != $nk {
+    CREATE $replaced_rid SET
+        key = $replaced_key,
+        state = 'replaced_original_pending_unlink',
+        value = $expected_key,
+        details = {
+            file_object_id: string::concat($rid),
+            sha256: $sha,
+            new_storage_key: $nk,
+        },
+        owner = NONE,
+        started_at = time::now(),
+        finished_at = NONE,
+        version = 1,
+        updated_at = time::now();
+};
+COMMIT TRANSACTION;
+RETURN $upd[0];
+"""
+            )
+            repair_params: Dict[str, Any] = {
+                "rid": frid,
+                "nk": new_key,
+                "sz": content_size,
+                "mime": mime_type,
+                "ver": int(expected_version),
+                "expected_key": expected_key,
+                "replaced_rid": replaced_rid,
+                "replaced_key": replaced_key,
+                "sha": sha256,
+                **sha_lock_params,
+            }
+            try:
+                _ensure_guard()
+                rows_raw = self.backend.run_transaction(repair_sql, repair_params)
+            except Exception as exc:
+                if isinstance(exc, UploadLeaseLostError):
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    raise
+                if isinstance(exc, SurrealTransactionError) and (
+                    exc.has_marker("SHA_GUARD_LOCK_LOST")
+                    or exc.has_marker("FILE_REPAIR_CONFLICT")
+                ):
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    _reraise_lease_marker(exc)
+                    raise VaultIntegrityError(failure_message) from exc
+                # Resultado ambíguo: só remove new_key se o banco confirmar que não aponta para ele.
+                try:
+                    probe = self.backend.query_with_retry(
+                        "SELECT * FROM $rid LIMIT 1;",
+                        {"rid": frid},
+                        idempotent=True,
+                    )
+                except Exception:
+                    probe = None
+                if isinstance(probe, list):
+                    if (
+                        len(probe) == 1
+                        and isinstance(probe[0], dict)
+                        and str(probe[0].get("storage_key") or "") == new_key
+                        and str(probe[0].get("quarantine_status") or "")
+                        == QuarantineStatus.APPROVED.value
+                        and int(probe[0].get("ref_count") or 0) >= 1
+                    ):
+                        return StoredFileMetadata.model_validate(
+                            _normalize_from_surreal(probe[0])
+                        )
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                raise
+            rows = (
+                [r for r in rows_raw if isinstance(r, dict)]
+                if isinstance(rows_raw, list)
+                else []
+            )
+            if len(rows) != 1:
+                self.storage.delete_original_if_unreferenced(new_key, 0)
+                raise VaultIntegrityError(failure_message)
+            return StoredFileMetadata.model_validate(_normalize_from_surreal(rows[0]))
+
+        def _lease_gate_sql(update_set: str, where_clause: str) -> str:
+            return f"""
+BEGIN TRANSACTION;
+{sha_lock_sql}
+LET $lease_rows = (SELECT * FROM $lrid LIMIT 1);
+LET $tx_out = IF array::len($lease_rows) > 0 THEN {{
+    IF string::concat($lease_rows[0].key ?? '') != $lkey
+       OR string::concat($lease_rows[0].value ?? '') != $frid_str
+       OR (($lease_rows[0].owner ?? '') != '' AND string::concat($lease_rows[0].owner ?? '') != $lkey)
+       OR NOT (($lease_rows[0].state ?? '') IN ['upload_reserved', 'upload_committed']) {{
+        THROW "UPLOAD_LEASE_MISMATCH";
+    }};
+    IF ($lease_rows[0].state ?? '') == 'upload_reserved'
+       AND (($lease_rows[0].finished_at ?? NONE) == NONE OR $lease_rows[0].finished_at <= time::now()) {{
+        THROW "UPLOAD_LEASE_LOST";
+    }};
+    LET $cur = (SELECT * FROM $rid LIMIT 1);
+    RETURN IF array::len($cur) == 1 THEN $cur[0] ELSE NONE END;
+}} ELSE {{
+    LET $prev_rows = (SELECT storage_key FROM $rid WHERE {where_clause} LIMIT 1);
+    LET $prev_key = IF array::len($prev_rows) == 1 THEN string::concat($prev_rows[0].storage_key ?? '') ELSE '' END;
+    LET $upd = (
+        UPDATE $rid SET
+            {update_set}
+        WHERE {where_clause}
+        RETURN AFTER
+    );
+    IF array::len($upd) == 1 {{
+        CREATE $lrid SET
+            key = $lkey,
+            state = 'upload_reserved',
+            value = $frid_str,
+            owner = $lkey,
+            started_at = time::now(),
+            finished_at = $lease_until,
+            version = 1,
+            updated_at = time::now();
+        LET $next_key = string::concat($upd[0].storage_key ?? '');
+        IF $prev_key != '' AND $next_key != '' AND $prev_key != $next_key {{
+            CREATE $replaced_rid SET
+                key = $replaced_key,
+                state = 'replaced_original_pending_unlink',
+                value = $prev_key,
+                details = {{
+                    file_object_id: $frid_str,
+                    sha256: $sha,
+                    new_storage_key: $next_key,
+                }},
+                owner = NONE,
+                started_at = time::now(),
+                finished_at = NONE,
+                version = 1,
+                updated_at = time::now();
+        }};
+    }};
+    RETURN IF array::len($upd) == 1 THEN $upd[0] ELSE NONE END;
+}} END;
+COMMIT TRANSACTION;
+RETURN $tx_out;
+"""
+
+        def _run_file_reserve_tx(
+            tx_sql: str, tx_params: Dict[str, Any]
+        ) -> List[Dict[str, Any]]:
+            assert self.backend is not None
+            for _att in range(4):
+                replaced_key = f"replaced_orig_{uuid4().hex}"
+                merged_params = {
+                    **tx_params,
+                    **sha_lock_params,
+                    "replaced_rid": to_record_id("system_state", replaced_key),
+                    "replaced_key": replaced_key,
+                    "sha": sha256,
+                }
+                try:
+                    _ensure_guard()
+                    raw = self.backend.run_transaction(tx_sql, merged_params)
+                    if isinstance(raw, list):
+                        return [r for r in raw if isinstance(r, dict)]
+                    return []
+                except SurrealTransactionError as tx_exc:
+                    _reraise_lease_marker(tx_exc)
+                    msg = str(tx_exc).lower()
+                    if _att < 3 and any(
+                        tok in msg
+                        for tok in (
+                            "read or write conflict",
+                            "can be retried",
+                            "transaction conflict",
+                            "serialization",
+                            "deadlock",
+                        )
+                    ):
+                        time.sleep(0.01 * (_att + 1))
+                        continue
+                    raise
+            return []
+
+        def _existing_lease_reservation() -> Optional[StoredFileMetadata]:
+            """Reconhece reserva já confirmada pelo lease_id (resposta perdida após commit)."""
+            assert self.backend is not None
+            lease_rows = self.backend.query_with_retry(
+                """
+                SELECT *,
+                    (finished_at != NONE AND finished_at > time::now()) AS lease_active
+                FROM $lrid LIMIT 1;
+                """,
+                {"lrid": lrid},
+                idempotent=True,
+            )
+            if not lease_rows:
+                return None
+            lease_row = lease_rows[0]
+            if not isinstance(lease_row, dict):
+                raise VaultIntegrityError("Registro de lease de upload inválido.")
+            if str(lease_row.get("key") or "") != lkey:
+                raise VaultIntegrityError(
+                    "Lease de upload pertence a outra operação; reserva recusada."
+                )
+            owner = str(lease_row.get("owner") or "")
+            if owner and owner != lkey:
+                raise VaultIntegrityError(
+                    "Titularidade do lease de upload divergente; reserva recusada."
+                )
+            lease_state = str(lease_row.get("state") or "")
+            if lease_state not in ("upload_reserved", "upload_committed"):
+                raise UploadLeaseLostError(
+                    f"Lease de upload em estado não autorizado ('{lease_state}'); reserva recusada."
+                )
+            if lease_state == "upload_reserved" and not bool(lease_row.get("lease_active")):
+                raise UploadLeaseLostError(
+                    "Lease de upload expirado; reserva não pode ser renovada/repetida sem autoridade."
+                )
+            frid_value = str(lease_row.get("value") or "")
+            try:
+                frid_existing = to_record_id("file_object", frid_value)
+            except ValueError as exc:
+                raise VaultIntegrityError(
+                    f"Lease de upload referencia file_object inválido: {frid_value!r}."
+                ) from exc
+            row_existing = self.backend.get_by_id(
+                str(frid_existing), table="file_object"
+            )
+            if not isinstance(row_existing, dict):
+                raise VaultIntegrityError(
+                    f"Lease de upload aponta para file_object inexistente '{frid_existing}'."
+                )
+            file_obj = StoredFileMetadata.model_validate(
+                _normalize_from_surreal(row_existing)
+            )
+            if file_obj.sha256 != sha256:
+                raise VaultIntegrityError(
+                    "Lease de upload pertence a file_object de outro SHA-256; reserva recusada."
+                )
+            if (
+                file_obj.quarantine_status != QuarantineStatus.APPROVED.value
+                or int(file_obj.ref_count or 0) < 1
+            ):
+                raise UploadLeaseLostError(
+                    "Reserva de upload não está mais elegível no file_object "
+                    f"(status={file_obj.quarantine_status}, ref_count={file_obj.ref_count})."
+                )
+            target = self.storage.resolve_safe_path("originals", file_obj.storage_key)
+            target_ok = (
+                file_obj.storage_key in verified_set
+                and target.exists()
+                and target.is_file()
+            )
+            if not target_ok:
+                if (
+                    file_obj.storage_key not in corrupt_set
+                    and target.exists()
+                    and target.is_file()
+                ):
+                    raise _OriginalVerificationRequired(file_obj.storage_key)
+                if not q_path.exists():
+                    raise VaultIntegrityError(
+                        "Arquivo original da reserva ausente/divergente e sem cópia em quarentena para reparo."
+                    )
+                new_key = _take_prepared_copy_or_raise()
+                file_obj = _fenced_repair_file_object(
+                    frid=frid_existing,
+                    expected_key=file_obj.storage_key,
+                    expected_version=int(file_obj.version or 1),
+                    new_key=new_key,
+                    failure_message=(
+                        "Falha ao confirmar reparo do original da reserva após resposta perdida."
+                    ),
+                )
+            q_path.unlink(missing_ok=True)
+            return file_obj
+
         last_conflict = "conflito concorrente de file_object"
         for _ in range(12):
-            found_rows = self.backend.query(
+            _ensure_guard()
+            existing_lease = _existing_lease_reservation()
+            if existing_lease is not None:
+                return existing_lease
+            found_rows = self.backend.query_with_retry(
                 "SELECT * FROM file_object WHERE sha256 = $sha LIMIT 1;",
                 {"sha": sha256},
+                idempotent=True,
             )
             if found_rows and isinstance(found_rows[0], dict):
                 existing = StoredFileMetadata.model_validate(_normalize_from_surreal(found_rows[0]))
                 frid = to_record_id("file_object", existing.id)
                 cur_ver = int(existing.version or 1)
+                frid_str = str(frid)
 
                 if existing.quarantine_status == QuarantineStatus.APPROVED.value:
-                    upd_rows = self.backend.query_with_retry(
-                        """
-                        UPDATE $rid SET
-                            ref_count = ref_count + 1,
-                            version = (version ?? 1) + 1
-                        WHERE quarantine_status = 'approved'
-                          AND ref_count >= 1
-                          AND delete_claim_token = NONE
-                        RETURN AFTER;
-                        """,
-                        {"rid": frid},
+                    previous_ref_count = int(existing.ref_count or 0)
+                    target_existing = self.storage.resolve_safe_path(
+                        "originals", existing.storage_key
                     )
+                    existing_verified = (
+                        existing.storage_key in verified_set
+                        and target_existing.exists()
+                        and target_existing.is_file()
+                    )
+                    approve_new_key = ""
+                    if not existing_verified:
+                        if (
+                            existing.storage_key not in corrupt_set
+                            and target_existing.exists()
+                            and target_existing.is_file()
+                        ):
+                            raise _OriginalVerificationRequired(existing.storage_key)
+                        approve_new_key = _take_prepared_copy_or_raise()
+                    if approve_new_key:
+                        approve_set = (
+                            "storage_key = $nk,\n            size_bytes = $sz,\n"
+                            "            mime_type = $mime,\n"
+                            "            ref_count = ref_count + 1,\n"
+                            "            version = (version ?? 1) + 1"
+                        )
+                        approve_params: Dict[str, Any] = {
+                            "rid": frid,
+                            "nk": approve_new_key,
+                            "sz": content_size,
+                            "mime": mime_type,
+                            "ver": cur_ver,
+                            "lrid": lrid,
+                            "lkey": lkey,
+                            "frid_str": frid_str,
+                            "lease_until": lease_until,
+                        }
+                    else:
+                        approve_set = (
+                            "ref_count = ref_count + 1,\n            version = (version ?? 1) + 1"
+                        )
+                        approve_params = {
+                            "rid": frid,
+                            "ver": cur_ver,
+                            "lrid": lrid,
+                            "lkey": lkey,
+                            "frid_str": frid_str,
+                            "lease_until": lease_until,
+                        }
+                    approve_sql = _lease_gate_sql(
+                        approve_set,
+                        "quarantine_status = 'approved'\n          AND ref_count >= 1\n          AND delete_claim_token = NONE\n          AND (version ?? 1) = $ver",
+                    )
+                    try:
+                        upd_rows = _run_file_reserve_tx(approve_sql, approve_params)
+                    except UploadLeaseLostError:
+                        if approve_new_key:
+                            self.storage.delete_original_if_unreferenced(approve_new_key, 0)
+                        raise
+                    except VaultIntegrityError:
+                        if approve_new_key:
+                            self.storage.delete_original_if_unreferenced(approve_new_key, 0)
+                        raise
+                    except Exception as exc:
+                        _reraise_lease_marker(exc)
+                        if approve_new_key:
+                            try:
+                                probe = self.backend.query_with_retry(
+                                    "SELECT * FROM $rid LIMIT 1;",
+                                    {"rid": frid},
+                                    idempotent=True,
+                                )
+                            except Exception:
+                                probe = None
+                            if not isinstance(probe, list):
+                                # Resultado desconhecido: preserva ambas as cópias e falha fechado.
+                                raise
+                            if (
+                                len(probe) == 1
+                                and isinstance(probe[0], dict)
+                                and str(probe[0].get("storage_key") or "") != approve_new_key
+                            ):
+                                self.storage.delete_original_if_unreferenced(approve_new_key, 0)
+                        last_conflict = "conflito transacional ao reservar file_object approved"
+                        continue
                     if (
                         len(upd_rows) == 1
                         and isinstance(upd_rows[0], dict)
                         and str(upd_rows[0].get("quarantine_status") or "") == QuarantineStatus.APPROVED.value
+                        and int(upd_rows[0].get("version") or 0) == cur_ver + 1
+                        and int(upd_rows[0].get("ref_count") or 0) == previous_ref_count + 1
                         and int(upd_rows[0].get("ref_count") or 0) >= 2
                         and upd_rows[0].get("delete_claim_token") is None
                     ):
                         file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
                         target = self.storage.resolve_safe_path("originals", file_obj.storage_key)
-                        if not target.exists():
-                            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
-                            repaired = self.backend.query_with_retry(
-                                "UPDATE $rid SET storage_key = $nk, version = (version ?? 1) + 1 RETURN AFTER;",
-                                {"rid": frid, "nk": new_key},
+                        if not target.exists() or not target.is_file():
+                            if approve_new_key:
+                                raise VaultIntegrityError(
+                                    f"Original recém-promovido ausente após reserva: {file_obj.storage_key}."
+                                )
+                            repair_key = _take_prepared_copy_or_raise()
+                            file_obj = _fenced_repair_file_object(
+                                frid=frid,
+                                expected_key=file_obj.storage_key,
+                                expected_version=int(file_obj.version or 1),
+                                new_key=repair_key,
+                                failure_message=(
+                                    "Falha ao confirmar reparo transacional do original approved."
+                                ),
                             )
-                            if len(repaired) == 1 and isinstance(repaired[0], dict):
-                                file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(repaired[0]))
                         q_path.unlink(missing_ok=True)
                         return file_obj
+                    if approve_new_key:
+                        self.storage.delete_original_if_unreferenced(approve_new_key, 0)
                     last_conflict = "UPDATE de incremento ref_count não confirmou reserva"
                     continue
 
                 if existing.quarantine_status == QuarantineStatus.PENDING_DELETE.value:
-                    upd_rows = self.backend.query_with_retry(
-                        """
-                        UPDATE $rid SET
-                            ref_count = 1,
-                            quarantine_status = 'approved',
-                            delete_claim_token = NONE,
-                            delete_claim_expires_at = NONE,
-                            version = (version ?? 1) + 1
-                        WHERE quarantine_status = 'pending_delete'
-                          AND ref_count = 0
-                          AND delete_claim_token = NONE
-                          AND (version ?? 1) = $ver
-                        RETURN AFTER;
-                        """,
-                        {"rid": frid, "ver": cur_ver},
+                    new_key = ""
+                    target = self.storage.resolve_safe_path("originals", existing.storage_key)
+                    target_verified = (
+                        existing.storage_key in verified_set
+                        and target.exists()
+                        and target.is_file()
                     )
+                    if not target_verified:
+                        if (
+                            existing.storage_key not in corrupt_set
+                            and target.exists()
+                            and target.is_file()
+                        ):
+                            raise _OriginalVerificationRequired(existing.storage_key)
+                        new_key = _take_prepared_copy_or_raise()
+                    if new_key:
+                        set_clause = (
+                            "storage_key = $nk,\n            size_bytes = $sz,\n"
+                            "            mime_type = $mime,\n            ref_count = 1,\n"
+                            "            quarantine_status = 'approved',\n"
+                            "            delete_claim_token = NONE,\n"
+                            "            delete_claim_expires_at = NONE,\n"
+                            "            version = (version ?? 1) + 1"
+                        )
+                        params = {
+                            "rid": frid,
+                            "nk": new_key,
+                            "sz": content_size,
+                            "mime": mime_type,
+                            "ver": cur_ver,
+                            "lrid": lrid,
+                            "lkey": lkey,
+                            "frid_str": frid_str,
+                            "lease_until": lease_until,
+                        }
+                    else:
+                        set_clause = (
+                            "ref_count = 1,\n            quarantine_status = 'approved',\n"
+                            "            delete_claim_token = NONE,\n"
+                            "            delete_claim_expires_at = NONE,\n"
+                            "            version = (version ?? 1) + 1"
+                        )
+                        params = {
+                            "rid": frid,
+                            "ver": cur_ver,
+                            "lrid": lrid,
+                            "lkey": lkey,
+                            "frid_str": frid_str,
+                            "lease_until": lease_until,
+                        }
+                    pending_sql = _lease_gate_sql(
+                        set_clause,
+                        "quarantine_status = 'pending_delete'\n          AND ref_count = 0\n          AND delete_claim_token = NONE\n          AND (version ?? 1) = $ver",
+                    )
+                    try:
+                        upd_rows = _run_file_reserve_tx(pending_sql, params)
+                    except UploadLeaseLostError:
+                        if new_key:
+                            self.storage.delete_original_if_unreferenced(new_key, 0)
+                        raise
+                    except VaultIntegrityError:
+                        if new_key:
+                            self.storage.delete_original_if_unreferenced(new_key, 0)
+                        raise
+                    except Exception as exc:
+                        _reraise_lease_marker(exc)
+                        probe = None
+                        if new_key:
+                            try:
+                                probe = self.backend.query_with_retry(
+                                    "SELECT * FROM $rid LIMIT 1;",
+                                    {"rid": frid},
+                                    idempotent=True,
+                                )
+                            except Exception:
+                                probe = None
+                            if isinstance(probe, list) and len(probe) == 1 and isinstance(probe[0], dict):
+                                if (
+                                    str(probe[0].get("quarantine_status") or "")
+                                    == QuarantineStatus.APPROVED.value
+                                    and int(probe[0].get("ref_count") or 0) >= 1
+                                    and str(probe[0].get("storage_key") or "") == new_key
+                                ):
+                                    q_path.unlink(missing_ok=True)
+                                    return StoredFileMetadata.model_validate(
+                                        _normalize_from_surreal(probe[0])
+                                    )
+                                self.storage.delete_original_if_unreferenced(new_key, 0)
+                            elif not isinstance(probe, list):
+                                # Resultado desconhecido do probe: preserva ambas as cópias e falha fechado.
+                                raise
+                        last_conflict = "conflito ao recuperar registro pending_delete"
+                        continue
                     if (
                         len(upd_rows) == 1
                         and isinstance(upd_rows[0], dict)
@@ -814,56 +2198,86 @@ class LibraryService:
                         and int(upd_rows[0].get("ref_count") or 0) == 1
                     ):
                         file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(upd_rows[0]))
-                        target = self.storage.resolve_safe_path("originals", file_obj.storage_key)
-                        if not target.exists() or self.storage.compute_sha256(target) != sha256:
-                            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
-                            repaired = self.backend.query_with_retry(
-                                """
-                                UPDATE $rid SET
-                                    storage_key = $nk,
-                                    size_bytes = $sz,
-                                    mime_type = $mime,
-                                    version = (version ?? 1) + 1
-                                RETURN AFTER;
-                                """,
-                                {"rid": frid, "nk": new_key, "sz": content_size, "mime": mime_type},
+                        target_after = self.storage.resolve_safe_path("originals", file_obj.storage_key)
+                        if not target_after.exists() or not target_after.is_file():
+                            if new_key:
+                                raise VaultIntegrityError(
+                                    f"Original recém-promovido ausente após reserva: {file_obj.storage_key}."
+                                )
+                            repair_key = _take_prepared_copy_or_raise()
+                            file_obj = _fenced_repair_file_object(
+                                frid=frid,
+                                expected_key=file_obj.storage_key,
+                                expected_version=int(file_obj.version or 1),
+                                new_key=repair_key,
+                                failure_message=(
+                                    "Falha ao confirmar reparo transacional do original pending_delete."
+                                ),
                             )
-                            if len(repaired) == 1 and isinstance(repaired[0], dict):
-                                file_obj = StoredFileMetadata.model_validate(_normalize_from_surreal(repaired[0]))
                         q_path.unlink(missing_ok=True)
                         return file_obj
+                    if new_key:
+                        self.storage.delete_original_if_unreferenced(new_key, 0)
                     last_conflict = "conflito ao recuperar registro pending_delete"
                     continue
 
                 if existing.quarantine_status == QuarantineStatus.DELETING.value:
-                    # Nunca reutiliza storage_key sob exclusão física ativa: promove cópia nova com UUID único
-                    new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+                    # Nunca reutiliza storage_key sob exclusão física ativa: usa cópia com UUID único
+                    # preparada fora da trava por SHA.
+                    new_key = _take_prepared_copy_or_raise()
+                    deleting_sql = _lease_gate_sql(
+                        "storage_key = $nk,\n            size_bytes = $sz,\n"
+                        "            mime_type = $mime,\n            ref_count = 1,\n"
+                        "            quarantine_status = 'approved',\n"
+                        "            delete_claim_token = NONE,\n"
+                        "            delete_claim_expires_at = NONE,\n"
+                        "            version = (version ?? 1) + 1",
+                        "quarantine_status = 'deleting'\n          AND (version ?? 1) = $ver",
+                    )
                     try:
-                        upd_rows = self.backend.query_with_retry(
-                            """
-                            UPDATE $rid SET
-                                storage_key = $nk,
-                                size_bytes = $sz,
-                                mime_type = $mime,
-                                ref_count = 1,
-                                quarantine_status = 'approved',
-                                delete_claim_token = NONE,
-                                delete_claim_expires_at = NONE,
-                                version = (version ?? 1) + 1
-                            WHERE quarantine_status = 'deleting'
-                              AND (version ?? 1) = $ver
-                            RETURN AFTER;
-                            """,
+                        upd_rows = _run_file_reserve_tx(
+                            deleting_sql,
                             {
                                 "rid": frid,
                                 "nk": new_key,
                                 "sz": content_size,
                                 "mime": mime_type,
                                 "ver": cur_ver,
+                                "lrid": lrid,
+                                "lkey": lkey,
+                                "frid_str": frid_str,
+                                "lease_until": lease_until,
                             },
                         )
-                    except Exception:
+                    except UploadLeaseLostError:
                         self.storage.delete_original_if_unreferenced(new_key, 0)
+                        raise
+                    except VaultIntegrityError:
+                        self.storage.delete_original_if_unreferenced(new_key, 0)
+                        raise
+                    except Exception as exc:
+                        _reraise_lease_marker(exc)
+                        # Só remove new_key se o banco confirmar que o registro NÃO aponta para new_key.
+                        try:
+                            probe = self.backend.query(
+                                "SELECT * FROM $rid LIMIT 1;", {"rid": frid}
+                            )
+                        except Exception:
+                            probe = None
+                        if isinstance(probe, list):
+                            if (
+                                len(probe) == 1
+                                and isinstance(probe[0], dict)
+                                and str(probe[0].get("storage_key") or "") == new_key
+                                and str(probe[0].get("quarantine_status") or "")
+                                == QuarantineStatus.APPROVED.value
+                                and int(probe[0].get("ref_count") or 0) >= 1
+                            ):
+                                q_path.unlink(missing_ok=True)
+                                return StoredFileMetadata.model_validate(
+                                    _normalize_from_surreal(probe[0])
+                                )
+                            self.storage.delete_original_if_unreferenced(new_key, 0)
                         raise
                     if (
                         len(upd_rows) == 1
@@ -883,8 +2297,9 @@ class LibraryService:
                     f"Estado inválido de file_object durante upload: {existing.quarantine_status}"
                 )
 
-            # Nenhum registro existente para o SHA-256: promove cópia isolada e executa CREATE exclusivo
-            new_key, _ = self.storage.copy_quarantine_to_original(q_path, sha256)
+            # Nenhum registro existente para o SHA-256: usa cópia isolada preparada
+            # fora da trava e executa CREATE exclusivo.
+            new_key = _take_prepared_copy_or_raise()
             candidate = StoredFileMetadata(
                 sha256=sha256,
                 storage_key=new_key,
@@ -897,18 +2312,108 @@ class LibraryService:
                 version=1,
             )
             payload = _prepare_payload("file_object", candidate.model_dump(mode="python"))
+            cand_rid = to_record_id("file_object", candidate.id)
+            cand_frid_str = str(cand_rid)
             try:
-                created = self.backend.query(
-                    "CREATE $rid CONTENT $data RETURN AFTER;",
-                    {"rid": to_record_id("file_object", candidate.id), "data": payload},
+                _ensure_guard()
+                created_raw = self.backend.run_transaction(
+                    f"""
+                    BEGIN TRANSACTION;
+                    {sha_lock_sql}
+                    LET $lease_rows = (SELECT * FROM $lrid LIMIT 1);
+                    LET $tx_out = IF array::len($lease_rows) > 0 THEN {{
+                        IF string::concat($lease_rows[0].key ?? '') != $lkey
+                           OR string::concat($lease_rows[0].value ?? '') != $frid_str
+                           OR (($lease_rows[0].owner ?? '') != '' AND string::concat($lease_rows[0].owner ?? '') != $lkey)
+                           OR NOT (($lease_rows[0].state ?? '') IN ['upload_reserved', 'upload_committed']) {{
+                            THROW "UPLOAD_LEASE_MISMATCH";
+                        }};
+                        LET $cur = (SELECT * FROM $rid LIMIT 1);
+                        RETURN IF array::len($cur) == 1 THEN $cur[0] ELSE NONE END;
+                    }} ELSE {{
+                        LET $created = (CREATE $rid CONTENT $data RETURN AFTER);
+                        IF array::len($created) == 1 {{
+                            CREATE $lrid SET
+                                key = $lkey,
+                                state = 'upload_reserved',
+                                value = $frid_str,
+                                owner = $lkey,
+                                started_at = time::now(),
+                                finished_at = $lease_until,
+                                version = 1,
+                                updated_at = time::now();
+                        }};
+                        RETURN IF array::len($created) == 1 THEN $created[0] ELSE NONE END;
+                    }} END;
+                    COMMIT TRANSACTION;
+                    RETURN $tx_out;
+                    """,
+                    {
+                        "rid": cand_rid,
+                        "data": payload,
+                        "lrid": lrid,
+                        "lkey": lkey,
+                        "frid_str": cand_frid_str,
+                        "lease_until": lease_until,
+                        **sha_lock_params,
+                    },
+                )
+                created = (
+                    [r for r in created_raw if isinstance(r, dict)]
+                    if isinstance(created_raw, list)
+                    else []
                 )
             except Exception as exc:
-                self.storage.delete_original_if_unreferenced(new_key, 0)
+                if isinstance(exc, UploadLeaseLostError):
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    raise
+                try:
+                    _reraise_lease_marker(exc)
+                except Exception:
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                    raise
                 low = str(exc).lower()
-                if any(
+                is_conflict = any(
                     marker in low
                     for marker in ("already contains", "already exists", "unique", "idx_file_object_sha", "conflict")
-                ):
+                )
+                # Verifica antes de apagar new_key: em perda de resposta pós-commit o registro já existe.
+                try:
+                    probe = self.backend.query(
+                        "SELECT * FROM $rid LIMIT 1;", {"rid": cand_rid}
+                    )
+                except Exception:
+                    probe = None
+                if isinstance(probe, list):
+                    if (
+                        len(probe) == 1
+                        and isinstance(probe[0], dict)
+                        and str(probe[0].get("sha256") or "") == sha256
+                        and str(probe[0].get("storage_key") or "") == new_key
+                        and int(probe[0].get("ref_count") or 0) >= 1
+                    ):
+                        q_path.unlink(missing_ok=True)
+                        return StoredFileMetadata.model_validate(
+                            _normalize_from_surreal(probe[0])
+                        )
+                    self.storage.delete_original_if_unreferenced(new_key, 0)
+                elif is_conflict:
+                    # Conflito de índice único: o INSERT concorrente venceu antes deste candidato.
+                    # Se outro registro por sha256 já existe com outra chave, new_key pode ser limpo.
+                    try:
+                        by_sha = self.backend.query(
+                            "SELECT id, storage_key FROM file_object WHERE sha256 = $sha LIMIT 1;",
+                            {"sha": sha256},
+                        )
+                        if (
+                            isinstance(by_sha, list)
+                            and len(by_sha) == 1
+                            and str(by_sha[0].get("storage_key") or "") != new_key
+                        ):
+                            self.storage.delete_original_if_unreferenced(new_key, 0)
+                    except Exception:
+                        pass
+                if is_conflict:
                     last_conflict = str(exc)
                     continue
                 raise
@@ -921,7 +2426,24 @@ class LibraryService:
             ):
                 q_path.unlink(missing_ok=True)
                 return StoredFileMetadata.model_validate(_normalize_from_surreal(created[0]))
-            self.storage.delete_original_if_unreferenced(new_key, 0)
+            try:
+                probe = self.backend.query(
+                    "SELECT * FROM $rid LIMIT 1;", {"rid": cand_rid}
+                )
+            except Exception:
+                probe = None
+            if (
+                isinstance(probe, list)
+                and len(probe) == 1
+                and isinstance(probe[0], dict)
+                and str(probe[0].get("sha256") or "") == sha256
+                and str(probe[0].get("storage_key") or "") == new_key
+                and int(probe[0].get("ref_count") or 0) >= 1
+            ):
+                q_path.unlink(missing_ok=True)
+                return StoredFileMetadata.model_validate(_normalize_from_surreal(probe[0]))
+            if isinstance(probe, list):
+                self.storage.delete_original_if_unreferenced(new_key, 0)
             last_conflict = "CREATE de file_object não retornou confirmação"
 
         q_path.unlink(missing_ok=True)
@@ -995,27 +2517,84 @@ class LibraryService:
             return doc, verdict
 
         # Deduplicação e reserva persistente coordenada por SHA-256 (FIX-02)
+        lease_id = f"upload_lease_{uuid4().hex}"
         try:
             file_obj = self._reserve_or_promote_file_object(
                 q_path=q_path,
                 sha256=sha256,
                 content_size=content_size,
                 mime_type=verdict.detected_mime,
+                lease_id=lease_id,
             )
         except Exception:
             q_path.unlink(missing_ok=True)
             raise
 
+        tx_stage = "not_executed"
+        persisted_confirmed = False
+        doc_id_for_state: Optional[str] = None
+        ver_id_for_state: Optional[str] = None
+        is_version_append = bool(existing_document_id)
         try:
+            now = datetime.now(timezone.utc)
             if existing_document_id:
                 doc = self.documents[existing_document_id]
+                doc_id_for_state = doc.id
                 self._require(
                     actor_id,
                     PermissionCatalog.DOCUMENTS_MANAGE_VERSIONS,
                     self.document_node(doc.id),
                     token_scopes=token_scopes,
                 )
-                next_num = len(doc.version_ids) + 1
+                ver = DocumentVersion(
+                    document_id=doc.id,
+                    version_number=0,
+                    file_object_id=file_obj.id,
+                    sha256=sha256,
+                    size_bytes=content_size,
+                    mime_type=verdict.detected_mime,
+                    created_by=actor_id,
+                )
+                ver_id_for_state = ver.id
+                if self.backend is None:
+                    tx_stage = "executing"
+                    next_num = len(doc.version_ids) + 1
+                    ver = ver.model_copy(update={"version_number": next_num})
+                    self.versions[ver.id] = ver
+                    doc.version_ids.append(ver.id)
+                    doc.current_version_id = ver.id
+                    doc.updated_at = now
+                    self.documents[doc.id] = doc
+                    tx_stage = "persisted"
+                    persisted_confirmed = True
+                    self._release_upload_lease(file_obj.id, lease_id)
+                else:
+                    self._renew_upload_lease(file_obj.id, lease_id)
+                    with self._file_sha_distributed_guard(sha256):
+                        tx_stage = "executing"
+                        self._append_document_version_atomic(
+                            self.backend,
+                            document_id=doc.id,
+                            version=ver,
+                            now=now,
+                            lease_id=lease_id,
+                        )
+                    tx_stage = "persisted"
+                    persisted_confirmed = True
+                    stored_ver = self.versions.get(ver.id)
+                    if stored_ver is None:
+                        raise VaultIntegrityError(
+                            f"Versão '{ver.id}' não confirmada após upload atômico."
+                        )
+                    ver = stored_ver
+                    next_num = int(ver.version_number)
+                    updated_doc = self.documents.get(doc.id)
+                    if updated_doc is None:
+                        raise VaultIntegrityError(
+                            f"Documento '{doc.id}' não confirmado após upload da versão."
+                        )
+                    doc = updated_doc
+                    self._release_upload_lease(file_obj.id, lease_id)
             else:
                 doc = Document(
                     library_id=library_id,
@@ -1030,26 +2609,133 @@ class LibraryService:
                     quarantine_status=QuarantineStatus.APPROVED,
                     quarantine_reason=verdict.reason,
                 )
+                ver = DocumentVersion(
+                    document_id=doc.id,
+                    version_number=1,
+                    file_object_id=file_obj.id,
+                    sha256=sha256,
+                    size_bytes=content_size,
+                    mime_type=verdict.detected_mime,
+                    created_by=actor_id,
+                )
+                doc_id_for_state = doc.id
+                ver_id_for_state = ver.id
                 next_num = 1
-                self.documents[doc.id] = doc
+                doc.version_ids = [ver.id]
+                doc.current_version_id = ver.id
+                doc.updated_at = now
+                if self.backend is None:
+                    tx_stage = "executing"
+                    self.documents[doc.id] = doc
+                    self.versions[ver.id] = ver
+                    tx_stage = "persisted"
+                    persisted_confirmed = True
+                    self._release_upload_lease(file_obj.id, lease_id)
+                else:
+                    self._renew_upload_lease(file_obj.id, lease_id)
+                    with self._file_sha_distributed_guard(sha256):
+                        tx_stage = "executing"
+                        self._persist_new_document_version_atomic(
+                            self.backend,
+                            doc=doc,
+                            version=ver,
+                            now=now,
+                            lease_id=lease_id,
+                        )
+                    tx_stage = "persisted"
+                    persisted_confirmed = True
+                    self._release_upload_lease(file_obj.id, lease_id)
+        except Exception as exc:
+            def _compensate_reservation() -> bool:
+                try:
+                    with self._file_sha_distributed_guard(sha256):
+                        return self._rollback_file_reservation(
+                            file_obj.id, version_id=ver_id_for_state, lease_id=lease_id
+                        )
+                except Exception:
+                    return False
 
-            ver = DocumentVersion(
-                document_id=doc.id,
-                version_number=next_num,
+            def _recovery_cmd() -> Optional[str]:
+                if not doc_id_for_state:
+                    return None
+                try:
+                    from open_notebook.processing.queue import upload_recovery_command
+
+                    return upload_recovery_command(
+                        document_id=str(doc_id_for_state),
+                        document_version_id=ver_id_for_state,
+                    )
+                except Exception:
+                    return None
+
+            # 1. Transação comprovadamente não executada (falha pré-transação: RBAC, validação, LookupError).
+            if tx_stage == "not_executed":
+                _compensate_reservation()
+                raise
+
+            # 3 e 5. Transação confirmadamente persistida e falha de leitura/confirmação posterior ao commit.
+            if persisted_confirmed:
+                self._release_upload_lease(file_obj.id, lease_id)
+                raise UploadPersistenceIndeterminateError(
+                    "Upload persistido no repositório, mas a leitura posterior ao commit falhou; "
+                    "reserva do arquivo preservada sem decrementar ref_count.",
+                    document_id=str(doc_id_for_state or ""),
+                    version_id=ver_id_for_state,
+                    file_object_id=file_obj.id,
+                    document_state="present",
+                    persisted_confirmed=True,
+                    recovery_command=_recovery_cmd(),
+                ) from exc
+
+            observed = "unknown"
+            if doc_id_for_state and ver_id_for_state:
+                observed = self._inspect_persisted_upload_state(
+                    document_id=str(doc_id_for_state),
+                    version_id=str(ver_id_for_state),
+                    is_version_append=is_version_append,
+                )
+
+            # A primeira leitura de ausência é provisória: uma tentativa anterior
+            # pode confirmar antes da compensação. Só o consumo confirmado do
+            # lease, seguido de nova leitura de ausência, autoriza esse resultado.
+            compensated = False
+            if observed == "absent" and doc_id_for_state and ver_id_for_state:
+                compensated = _compensate_reservation()
+                after = self._inspect_persisted_upload_state(
+                    document_id=str(doc_id_for_state),
+                    version_id=str(ver_id_for_state),
+                    is_version_append=is_version_append,
+                )
+                if after == "present":
+                    observed = "present"
+                elif not compensated or after != "absent":
+                    observed = "unknown"
+
+            # Preserva as exceções de domínio quando a reversão e ausência foram confirmadas.
+            if (
+                observed == "absent"
+                and isinstance(exc, VaultIntegrityError)
+                and getattr(exc, "tx_rolled_back", False)
+            ):
+                raise
+            if observed == "present":
+                self._release_upload_lease(file_obj.id, lease_id)
+                detail = "Persistência do upload confirmada; retome o processamento sem reenviar o arquivo."
+            elif observed == "absent":
+                detail = "Ausência da versão confirmada após compensação da reserva."
+            else:
+                # Mantém a proteção restante para reconciliação.
+                detail = "Resultado da persistência ainda indeterminado."
+            raise UploadPersistenceIndeterminateError(
+                detail,
+                document_id=str(doc_id_for_state or ""),
+                version_id=ver_id_for_state,
                 file_object_id=file_obj.id,
-                sha256=sha256,
-                size_bytes=content_size,
-                mime_type=verdict.detected_mime,
-                created_by=actor_id,
-            )
-            self.versions[ver.id] = ver
-            doc.version_ids.append(ver.id)
-            doc.current_version_id = ver.id
-            doc.updated_at = datetime.now(timezone.utc)
-            self.documents[doc.id] = doc
-        except Exception:
-            self._rollback_file_reservation(file_obj.id)
-            raise
+                document_state=observed,
+                persisted_confirmed=(observed == "present"),
+                recovery_command=_recovery_cmd() if observed != "absent" else None,
+                reservation_reconciliation_required=not compensated and observed != "present",
+            ) from exc
 
         self.audit.record(
             action="documents.upload",
@@ -1325,18 +3011,454 @@ class LibraryService:
         )
         return doc
 
+    def reconcile_file_object_references(
+        self, file_object_id: str, *, require_operational: bool = False
+    ) -> Dict[str, Any]:
+        """Reconcilia ``ref_count`` e estado de ``file_object`` a partir de versões reais.
+
+        Protege reservas em andamento: enquanto existir lease ativo de upload em curso
+        (``system_state`` com ``state = 'upload_reserved'`` não expirado) para este
+        ``file_object``, não decrementa ``ref_count`` nem move o arquivo para
+        ``pending_delete``. Corrige reservas excedentes apenas quando não há uploads
+        ativos em voo e garante ``approved`` enquanto houver versões associadas.
+        """
+        if self.backend is not None:
+            from open_notebook.database.state_store import (
+                SurrealTransactionError,
+                to_record_id,
+            )
+
+            frid = to_record_id("file_object", file_object_id)
+            cur_row = self.backend.get_by_id(file_object_id, table="file_object")
+            if cur_row is None and not require_operational:
+                return {
+                    "status": "absent",
+                    "file_object_id": f"{frid}",
+                    "reconciled": False,
+                }
+            cur_row = cur_row or {}
+            # Fast-path fail-closed: nunca espera trava/transação enquanto existe lease
+            # ativo deste arquivo; upload em voo permanece protegido sem bloquear a API.
+            active_lease_rows = self.backend.query(
+                """
+                SELECT count() AS c FROM system_state
+                WHERE state = 'upload_reserved'
+                  AND value = string::concat($frid)
+                  AND finished_at != NONE
+                  AND finished_at > time::now()
+                GROUP ALL;
+                """,
+                {"frid": frid},
+            )
+            try:
+                active_leases_now = (
+                    int(active_lease_rows[0].get("c") or 0)
+                    if active_lease_rows and isinstance(active_lease_rows[0], dict)
+                    else 0
+                )
+            except (TypeError, ValueError):
+                active_leases_now = 0
+            if active_leases_now > 0:
+                try:
+                    ref_rows = self.backend.query(
+                        """
+                        SELECT count() AS c FROM document_version
+                        WHERE file_object_id = $frid
+                           OR string::concat(file_object_id ?? '') = string::concat($frid)
+                        GROUP ALL;
+                        """,
+                        {"frid": frid},
+                    )
+                    actual_refs_now = (
+                        int(ref_rows[0].get("c") or 0)
+                        if ref_rows and isinstance(ref_rows[0], dict)
+                        else 0
+                    )
+                except Exception:
+                    actual_refs_now = int(cur_row.get("ref_count") or 0)
+                return {
+                    "status": "upload_in_flight",
+                    "file_object_id": str(frid),
+                    "previous_ref_count": int(cur_row.get("ref_count") or 0),
+                    "actual_refs": actual_refs_now,
+                    "active_upload_leases": active_leases_now,
+                    "quarantine_status": str(cur_row.get("quarantine_status") or ""),
+                    "reconciled": False,
+                }
+            sha_guard = str((cur_row or {}).get("sha256") or "")
+            sql = """
+BEGIN TRANSACTION;
+IF $require_operational {
+    LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+    LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+    IF array::len($mt) != 1 OR $mt[0].state != 'normal'
+       OR (array::len($bl) = 1 AND $bl[0].lock_state IN ['active', 'pending']
+           AND $bl[0].expires_at > time::now()) {
+        THROW "FILE_RECONCILE_BLOCKED";
+    };
+};
+LET $cur_rows = (SELECT * FROM $frid LIMIT 1);
+LET $tx_out = IF array::len($cur_rows) != 1 THEN {
+    DELETE system_state WHERE state = 'upload_reserved' AND value = string::concat($frid)
+      AND finished_at != NONE AND finished_at <= time::now();
+    RETURN {
+        status: 'absent',
+        file_object_id: string::concat($frid),
+        reconciled: false
+    };
+} ELSE {
+    LET $cur = $cur_rows[0];
+    LET $cur_ver = ($cur.version ?? 1);
+    LET $prev_ref = ($cur.ref_count ?? 0);
+    LET $prev_status = ($cur.quarantine_status ?? 'approved');
+    LET $refs = (
+        SELECT count() AS c FROM document_version
+        WHERE file_object_id = $frid
+           OR string::concat(file_object_id ?? '') = string::concat($frid)
+        GROUP ALL
+    );
+    LET $actual = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+    LET $lease_rows = (
+        SELECT count() AS c FROM system_state
+        WHERE state = 'upload_reserved'
+          AND value = string::concat($frid)
+          AND finished_at != NONE
+          AND finished_at > time::now()
+        GROUP ALL
+    );
+    LET $active_leases = IF array::len($lease_rows) > 0 THEN ($lease_rows[0].c ?? 0) ELSE 0 END;
+    RETURN IF $active_leases > 0 THEN {
+        RETURN {
+            status: 'upload_in_flight',
+            file_object_id: string::concat($frid),
+            previous_ref_count: $prev_ref,
+            actual_refs: $actual,
+            active_upload_leases: $active_leases,
+            quarantine_status: $prev_status,
+            reconciled: false
+        };
+    } ELSE IF $prev_status == 'deleting' THEN {
+        // Preserva `deleting` enquanto um unlink antigo puder retomar: nunca converte
+        // para pending_delete nem limpa o claim (evita reutilização do storage_key).
+        RETURN {
+            status: 'deleting_locked',
+            file_object_id: string::concat($frid),
+            previous_ref_count: $prev_ref,
+            actual_refs: $actual,
+            active_upload_leases: 0,
+            quarantine_status: $prev_status,
+            reconciled: false
+        };
+    } ELSE {
+        LET $target_status = IF $actual > 0 THEN 'approved' ELSE 'pending_delete' END;
+        LET $upd = (
+            UPDATE $frid SET
+                ref_count = $actual,
+                quarantine_status = $target_status,
+                delete_claim_token = NONE,
+                delete_claim_expires_at = NONE,
+                version = (version ?? 1) + 1
+            WHERE (version ?? 1) = $cur_ver
+            RETURN AFTER
+        );
+        IF array::len($upd) != 1 {
+            THROW "FILE_RECONCILE_CONFLICT";
+        };
+        DELETE system_state WHERE state = 'upload_reserved' AND value = string::concat($frid)
+          AND finished_at != NONE AND finished_at <= time::now();
+        RETURN {
+            status: 'ok',
+            file_object_id: string::concat($frid),
+            previous_ref_count: $prev_ref,
+            actual_refs: $actual,
+            active_upload_leases: 0,
+            quarantine_status: $target_status,
+            reconciled: ($prev_ref != $actual OR $prev_status != $target_status)
+        };
+    } END;
+} END;
+COMMIT TRANSACTION;
+RETURN $tx_out;
+"""
+            with self._file_sha_distributed_guard(sha_guard) as guard_lease:
+                sha_lock_sql = (
+                    guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                )
+                sha_lock_params = (
+                    guard_lease.lock_params() if guard_lease is not None else {}
+                )
+                fenced_sql = sql.replace(
+                    "BEGIN TRANSACTION;\n",
+                    "BEGIN TRANSACTION;\n" + sha_lock_sql,
+                    1,
+                )
+                last_exc: Optional[Exception] = None
+                for attempt in range(8):
+                    try:
+                        if guard_lease is not None:
+                            guard_lease.ensure_owned()
+                        rows = self.backend.run_transaction(
+                            fenced_sql,
+                            {
+                                "frid": frid,
+                                "require_operational": require_operational,
+                                **sha_lock_params,
+                            },
+                        )
+                        if rows and isinstance(rows[0], dict):
+                            return dict(rows[0])
+                        raise RuntimeError(
+                            f"Reconciliação de referências para '{frid}' sem retorno estruturado."
+                        )
+                    except SurrealTransactionError as exc:
+                        if exc.has_marker("SHA_GUARD_LOCK_LOST"):
+                            raise UploadLeaseLostError(
+                                "Autoridade da trava distribuída por SHA-256 expirou ou foi perdida durante reconciliação."
+                            ) from exc
+                        last_exc = exc
+                        if attempt < 7 and (
+                            exc.has_marker("FILE_RECONCILE_CONFLICT")
+                            or exc.has_marker("read or write conflict")
+                            or exc.has_marker("can be retried")
+                        ):
+                            time.sleep(0.01 * (attempt + 1))
+                            continue
+                        raise
+                raise RuntimeError(
+                    f"Falha ao reconciliar referências de '{file_object_id}' após retries: {last_exc}"
+                )
+
+        with self._file_ref_lock:
+            fobj = self.file_objects_by_id.get(file_object_id)
+            if fobj is None:
+                return {
+                    "status": "absent",
+                    "file_object_id": file_object_id,
+                    "reconciled": False,
+                }
+            prev_ref = int(fobj.ref_count)
+            prev_status = str(fobj.quarantine_status)
+            actual = sum(
+                1 for v in self.versions.values() if v.file_object_id == file_object_id
+            )
+            inflight = int(self._inflight_file_reservations.get(file_object_id, 0))
+            if inflight > 0:
+                return {
+                    "status": "upload_in_flight",
+                    "file_object_id": file_object_id,
+                    "previous_ref_count": prev_ref,
+                    "actual_refs": actual,
+                    "active_upload_leases": inflight,
+                    "quarantine_status": prev_status,
+                    "reconciled": False,
+                }
+            if prev_status == QuarantineStatus.DELETING.value:
+                return {
+                    "status": "deleting_locked",
+                    "file_object_id": file_object_id,
+                    "previous_ref_count": prev_ref,
+                    "actual_refs": actual,
+                    "active_upload_leases": 0,
+                    "quarantine_status": prev_status,
+                    "reconciled": False,
+                }
+            target_status = (
+                QuarantineStatus.APPROVED.value
+                if actual > 0
+                else QuarantineStatus.PENDING_DELETE.value
+            )
+            fobj.ref_count = actual
+            fobj.quarantine_status = target_status
+            fobj.delete_claim_token = None
+            fobj.delete_claim_expires_at = None
+            fobj.version += 1
+            self.file_objects_by_id[fobj.id] = fobj
+            return {
+                "status": "ok",
+                "file_object_id": file_object_id,
+                "previous_ref_count": prev_ref,
+                "actual_refs": actual,
+                "active_upload_leases": 0,
+                "quarantine_status": target_status,
+                "reconciled": (prev_ref != actual or prev_status != target_status),
+            }
+
+    def reconcile_abandoned_upload_reservations(
+        self,
+        *,
+        max_items: int = DEFAULT_RECONCILE_BATCH_SIZE,
+        max_seconds: float = DEFAULT_RECONCILE_MAX_SECONDS,
+        after_file_id: Any = _UNSET_CURSOR,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Dict[str, Any]:
+        """Reconciliador limitado por ciclo para leases expirados de uploads.
+
+        Processa no máximo ``max_items`` objetos ordenados por ``file_id`` (e respeita
+        o orçamento ``max_seconds`` entre itens), isolando falhas por objeto e mantendo
+        cursor rotativo para evitar starvation de objetos posteriores ou bloqueio da
+        fila do worker. Erros de integridade/autorização são registrados explicitamente.
+        """
+        summary: Dict[str, Any] = {
+            "scanned": 0,
+            "reconciled": 0,
+            "in_flight": 0,
+            "deleting_locked": 0,
+            "absent": 0,
+            "failed": 0,
+            "skipped": 0,
+            "errors": [],
+            "blocked": False,
+            "stopped_early": False,
+            "exhausted": True,
+            "next_cursor": None,
+        }
+        if self.backend is None:
+            return summary
+
+        from open_notebook.database.state_store import SurrealTransactionError
+
+        batch_limit = max(1, int(max_items))
+        time_budget = max(0.05, float(max_seconds))
+        cursor: Optional[str] = (
+            self._last_reconcile_cursor
+            if after_file_id is _UNSET_CURSOR
+            else (str(after_file_id).strip() or None)
+        )
+        params: Dict[str, Any] = {"lim": batch_limit + 1}
+        cursor_clause = ""
+        if cursor:
+            cursor_clause = " AND `value` > $after"
+            params["after"] = cursor
+
+        candidates = self.backend.query(
+            f"""
+            SELECT `value` AS file_id FROM system_state
+            WHERE state = 'upload_reserved'
+              AND finished_at != NONE
+              AND finished_at <= time::now(){cursor_clause}
+            GROUP BY file_id
+            ORDER BY file_id ASC
+            LIMIT $lim;
+            """,
+            params,
+        )
+        rows = [r for r in (candidates or []) if isinstance(r, dict)]
+        has_more = len(rows) > batch_limit
+        page = rows[:batch_limit]
+
+        deadline = time.monotonic() + time_budget
+        last_file_id: Optional[str] = cursor
+        for row in page:
+            if stop_event is not None and stop_event.is_set():
+                summary["stopped_early"] = True
+                break
+            if summary["scanned"] > 0 and time.monotonic() >= deadline:
+                summary["stopped_early"] = True
+                break
+            file_id = str(row.get("file_id") or "").strip()
+            if not file_id.startswith("file_object:"):
+                if file_id:
+                    last_file_id = file_id
+                summary["skipped"] += 1
+                continue
+            summary["scanned"] += 1
+            try:
+                res = self.reconcile_file_object_references(
+                    file_id, require_operational=True
+                )
+            except SurrealTransactionError as exc:
+                if exc.has_marker("FILE_RECONCILE_BLOCKED"):
+                    summary["blocked"] = True
+                    summary["scanned"] -= 1
+                    break
+                if file_id:
+                    last_file_id = file_id
+                summary["failed"] += 1
+                summary["errors"].append(
+                    {
+                        "file_object_id": file_id,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    }
+                )
+                logger.warning(
+                    "Falha transitória ao reconciliar reserva expirada de '{}': {}",
+                    file_id,
+                    exc,
+                )
+                continue
+            except (VaultIntegrityError, PermissionError) as exc:
+                if file_id:
+                    last_file_id = file_id
+                summary["failed"] += 1
+                summary["errors"].append(
+                    {
+                        "file_object_id": file_id,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    }
+                )
+                logger.error(
+                    "Erro de integridade/autorização ao reconciliar reserva expirada de '{}': {}",
+                    file_id,
+                    exc,
+                )
+                continue
+            except Exception as exc:
+                if file_id:
+                    last_file_id = file_id
+                summary["failed"] += 1
+                summary["errors"].append(
+                    {
+                        "file_object_id": file_id,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    }
+                )
+                logger.warning(
+                    "Falha ao reconciliar reserva expirada de '{}': {}",
+                    file_id,
+                    exc,
+                )
+                continue
+
+            if file_id:
+                last_file_id = file_id
+            status = str(res.get("status") or "")
+            if status == "upload_in_flight":
+                summary["in_flight"] += 1
+            elif status == "deleting_locked":
+                summary["deleting_locked"] += 1
+            elif status == "absent":
+                summary["absent"] += 1
+            elif res.get("reconciled"):
+                summary["reconciled"] += 1
+
+        if summary["blocked"]:
+            summary["exhausted"] = False
+            summary["next_cursor"] = last_file_id
+        elif summary["stopped_early"] or has_more:
+            summary["exhausted"] = False
+            summary["next_cursor"] = last_file_id
+        else:
+            summary["exhausted"] = True
+            summary["next_cursor"] = None
+
+        if after_file_id is _UNSET_CURSOR:
+            self._last_reconcile_cursor = summary["next_cursor"]
+        return summary
+
     def cleanup_pending_unlinks(
         self,
         *,
         lease_seconds: int = 60,
         raise_on_unlink_error: bool = False,
     ) -> int:
-        """Executa limpeza física sob reivindicação exclusiva persistente (`deleting` + `delete_claim_token`)."""
+        """Executa limpeza física sob reivindicação exclusiva persistente (`deleting` e originais substituídos)."""
         removed = 0
         if self.backend is not None:
             from open_notebook.database.state_store import (
                 _normalize_from_surreal,
-                to_record_id,
             )
 
             try:
@@ -1354,97 +3476,30 @@ class LibraryService:
                 if not isinstance(raw_row, dict):
                     continue
                 fobj = StoredFileMetadata.model_validate(_normalize_from_surreal(raw_row))
-                frid = to_record_id("file_object", fobj.id)
-                claim_token = f"del:{uuid4().hex}"
-                lease_until = datetime.now(timezone.utc) + timedelta(seconds=max(5, int(lease_seconds)))
-                try:
-                    self.backend.query_with_retry(
-                        """
-                        BEGIN TRANSACTION;
-                        LET $refs = (SELECT count() AS c FROM document_version WHERE file_object_id = $frid GROUP ALL);
-                        LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
-                        IF $ref_total > 0 {
-                            THROW "FILE_STILL_REFERENCED";
-                        };
-                        LET $claimed = (
-                            UPDATE $frid SET
-                                quarantine_status = 'deleting',
-                                delete_claim_token = $ctok,
-                                delete_claim_expires_at = $lease,
-                                version = (version ?? 1) + 1
-                            WHERE ref_count = 0
-                              AND (
-                                (quarantine_status = 'pending_delete' AND delete_claim_token = NONE)
-                                OR (quarantine_status = 'deleting' AND delete_claim_expires_at != NONE AND delete_claim_expires_at <= time::now())
-                              )
-                            RETURN AFTER
-                        );
-                        IF array::len($claimed) != 1 {
-                            THROW "DELETE_CLAIM_CONFLICT";
-                        };
-                        COMMIT TRANSACTION;
-                        """,
-                        {"frid": frid, "ctok": claim_token, "lease": lease_until},
-                    )
-                except Exception:
-                    continue
-
-                # Confirma explicitamente propriedade exclusiva da exclusão antes de tocar no disco
-                verified = self.backend.get_by_id(fobj.id, table="file_object")
-                if not isinstance(verified, dict):
-                    continue
-                if (
-                    str(verified.get("quarantine_status") or "") != QuarantineStatus.DELETING.value
-                    or str(verified.get("delete_claim_token") or "") != claim_token
-                    or int(verified.get("ref_count") or 0) != 0
-                ):
-                    continue
-                claimed_storage_key = str(verified.get("storage_key") or "").strip()
-                if not claimed_storage_key:
-                    continue
-
-                try:
-                    self.storage.delete_original_if_unreferenced(claimed_storage_key, 0)
-                except Exception as exc:
-                    # Reverte claim para pending_delete para retomada segura sem perder o registro
-                    try:
-                        self.backend.query_with_retry(
-                            """
-                            UPDATE $frid SET
-                                quarantine_status = 'pending_delete',
-                                delete_claim_token = NONE,
-                                delete_claim_expires_at = NONE,
-                                version = (version ?? 1) + 1
-                            WHERE quarantine_status = 'deleting'
-                              AND delete_claim_token = $ctok;
-                            """,
-                            {"frid": frid, "ctok": claim_token},
-                        )
-                    except Exception:
-                        pass
-                    self.audit.record(
-                        action="vault.cleanup.unlink_failed",
-                        resource_type="file_object",
-                        resource_id=fobj.id,
-                        outcome="denied",
-                        reason=f"Falha ao remover arquivo físico '{claimed_storage_key}': {exc}",
-                    )
-                    if raise_on_unlink_error:
-                        raise
-                    continue
-
-                # Remove metadado somente se o claim exclusivo ainda pertencer a esta execução
-                self.backend.query_with_retry(
-                    """
-                    DELETE $frid
-                    WHERE quarantine_status = 'deleting'
-                      AND delete_claim_token = $ctok
-                      AND ref_count = 0
-                    RETURN BEFORE;
-                    """,
-                    {"frid": frid, "ctok": claim_token},
+                removed += self._cleanup_single_pending_unlink_surreal(
+                    fobj=fobj,
+                    lease_seconds=lease_seconds,
+                    raise_on_unlink_error=raise_on_unlink_error,
                 )
-                removed += 1
+
+            try:
+                replaced_rows = self.backend.query(
+                    """
+                    SELECT * FROM system_state
+                    WHERE state IN ['replaced_original_pending_unlink', 'replaced_original_deleting'];
+                    """
+                )
+            except Exception:
+                return removed
+
+            for raw_rep in replaced_rows:
+                if not isinstance(raw_rep, dict):
+                    continue
+                removed += self._cleanup_single_replaced_original_surreal(
+                    row=_normalize_from_surreal(raw_rep),
+                    lease_seconds=lease_seconds,
+                    raise_on_unlink_error=raise_on_unlink_error,
+                )
             return removed
 
         now = datetime.now(timezone.utc)
@@ -1511,7 +3566,438 @@ class LibraryService:
                     if self.file_objects_by_sha.get(f_sha) is cur:
                         self.file_objects_by_sha.pop(f_sha, None)
             removed += 1
+
+        for rep_key in list(self._pending_replaced_unlinks):
+            with self._file_ref_lock:
+                if any(
+                    obj.storage_key == rep_key
+                    for obj in self.file_objects_by_id.values()
+                ):
+                    self.audit.record(
+                        action="vault.cleanup.replaced_still_referenced",
+                        resource_type="file_object",
+                        resource_id=rep_key,
+                        outcome="denied",
+                        reason=f"Cópia '{rep_key}' ainda referenciada em file_object; unlink recusado.",
+                    )
+                    continue
+            try:
+                if self.storage.delete_original_if_unreferenced(rep_key, 0):
+                    removed += 1
+            except Exception as exc:
+                self.audit.record(
+                    action="vault.cleanup.unlink_failed",
+                    resource_type="file_object",
+                    resource_id=rep_key,
+                    outcome="denied",
+                    reason=f"Falha ao remover cópia substituída '{rep_key}': {exc}",
+                )
+                if raise_on_unlink_error:
+                    raise
+                continue
+            with self._file_ref_lock:
+                self._pending_replaced_unlinks.discard(rep_key)
         return removed
+
+    def _cleanup_single_pending_unlink_surreal(
+        self,
+        *,
+        fobj: StoredFileMetadata,
+        lease_seconds: int,
+        raise_on_unlink_error: bool,
+    ) -> int:
+        """Executa claim e remoção física individual protegida por trava CAS distribuída por SHA-256."""
+        assert self.backend is not None
+        from open_notebook.database.state_store import to_record_id
+
+        frid = to_record_id("file_object", fobj.id)
+        claim_token = f"del:{uuid4().hex}"
+        lease_until = datetime.now(timezone.utc) + timedelta(seconds=max(5, int(lease_seconds)))
+
+        with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
+            sha_lock_sql = (
+                guard_lease.lock_guard_sql() if guard_lease is not None else ""
+            )
+            sha_lock_params = (
+                guard_lease.lock_params() if guard_lease is not None else {}
+            )
+            try:
+                if guard_lease is not None:
+                    guard_lease.ensure_owned()
+                self.backend.query_with_retry(
+                    "BEGIN TRANSACTION;\n"
+                    + sha_lock_sql
+                    + """
+                    LET $refs = (
+                        SELECT count() AS c FROM document_version
+                        WHERE file_object_id = $frid
+                           OR string::concat(file_object_id ?? '') = string::concat($frid)
+                        GROUP ALL
+                    );
+                    LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+                    IF $ref_total > 0 {
+                        THROW "FILE_STILL_REFERENCED";
+                    };
+                    LET $leases = (
+                        SELECT count() AS c FROM system_state
+                        WHERE state = 'upload_reserved'
+                          AND value = string::concat($frid)
+                          AND finished_at != NONE
+                          AND finished_at > time::now()
+                        GROUP ALL
+                    );
+                    LET $lease_total = IF array::len($leases) > 0 THEN ($leases[0].c ?? 0) ELSE 0 END;
+                    IF $lease_total > 0 {
+                        THROW "UPLOAD_IN_FLIGHT";
+                    };
+                    LET $claimed = (
+                        UPDATE $frid SET
+                            quarantine_status = 'deleting',
+                            delete_claim_token = $ctok,
+                            delete_claim_expires_at = $lease,
+                            version = (version ?? 1) + 1
+                        WHERE ref_count = 0
+                          AND (
+                            (quarantine_status = 'pending_delete' AND delete_claim_token = NONE)
+                            OR (quarantine_status = 'deleting' AND delete_claim_expires_at != NONE AND delete_claim_expires_at <= time::now())
+                          )
+                        RETURN AFTER
+                    );
+                    IF array::len($claimed) != 1 {
+                        THROW "DELETE_CLAIM_CONFLICT";
+                    };
+                    COMMIT TRANSACTION;
+                    """,
+                    {
+                        "frid": frid,
+                        "ctok": claim_token,
+                        "lease": lease_until,
+                        **sha_lock_params,
+                    },
+                )
+            except Exception:
+                return 0
+
+            verified = self.backend.get_by_id(fobj.id, table="file_object")
+            if not isinstance(verified, dict):
+                return 0
+            if (
+                str(verified.get("quarantine_status") or "") != QuarantineStatus.DELETING.value
+                or str(verified.get("delete_claim_token") or "") != claim_token
+                or int(verified.get("ref_count") or 0) != 0
+            ):
+                return 0
+            claimed_storage_key = str(verified.get("storage_key") or "").strip()
+            if not claimed_storage_key:
+                return 0
+
+        try:
+            self.storage.delete_original_if_unreferenced(claimed_storage_key, 0)
+        except Exception as exc:
+            with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
+                sha_lock_sql = (
+                    guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                )
+                sha_lock_params = (
+                    guard_lease.lock_params() if guard_lease is not None else {}
+                )
+                try:
+                    if guard_lease is not None:
+                        guard_lease.ensure_owned()
+                    self.backend.query_with_retry(
+                        "BEGIN TRANSACTION;\n"
+                        + sha_lock_sql
+                        + """
+                        UPDATE $frid SET
+                            quarantine_status = 'deleting',
+                            delete_claim_token = NONE,
+                            delete_claim_expires_at = time::now(),
+                            version = (version ?? 1) + 1
+                        WHERE quarantine_status = 'deleting'
+                          AND delete_claim_token = $ctok;
+                        COMMIT TRANSACTION;
+                        """,
+                        {
+                            "frid": frid,
+                            "ctok": claim_token,
+                            **sha_lock_params,
+                        },
+                    )
+                except Exception:
+                    pass
+            self.audit.record(
+                action="vault.cleanup.unlink_failed",
+                resource_type="file_object",
+                resource_id=fobj.id,
+                outcome="denied",
+                reason=f"Falha ao remover arquivo físico '{claimed_storage_key}': {exc}",
+            )
+            if raise_on_unlink_error:
+                raise
+            return 0
+
+        with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
+            sha_lock_sql = (
+                guard_lease.lock_guard_sql() if guard_lease is not None else ""
+            )
+            sha_lock_params = (
+                guard_lease.lock_params() if guard_lease is not None else {}
+            )
+            if guard_lease is not None:
+                guard_lease.ensure_owned()
+            self.backend.query_with_retry(
+                "BEGIN TRANSACTION;\n"
+                + sha_lock_sql
+                + """
+                DELETE $frid
+                WHERE quarantine_status = 'deleting'
+                  AND delete_claim_token = $ctok
+                  AND ref_count = 0
+                RETURN BEFORE;
+                COMMIT TRANSACTION;
+                """,
+                {
+                    "frid": frid,
+                    "ctok": claim_token,
+                    **sha_lock_params,
+                },
+            )
+        return 1
+
+    def _cleanup_single_replaced_original_surreal(
+        self,
+        *,
+        row: Dict[str, Any],
+        lease_seconds: int,
+        raise_on_unlink_error: bool,
+    ) -> int:
+        """Executa limpeza durável e segura de cópia física substituída após commit confirmado."""
+        assert self.backend is not None
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            to_record_id,
+        )
+
+        rec_key = str(row.get("key") or str(row.get("id") or "").split(":", 1)[-1]).strip()
+        if not rec_key:
+            return 0
+        target_key = str(row.get("value") or "").strip()
+        details_raw = row.get("details")
+        details: Dict[str, Any] = details_raw if isinstance(details_raw, dict) else {}
+        sha256 = str(details.get("sha256") or "").strip()
+        file_object_id = str(details.get("file_object_id") or "").strip()
+        if not sha256 and file_object_id:
+            try:
+                fobj_row = self.backend.get_by_id(file_object_id, table="file_object")
+                if isinstance(fobj_row, dict):
+                    sha256 = str(fobj_row.get("sha256") or "").strip()
+            except Exception:
+                pass
+
+        rrid = to_record_id("system_state", rec_key)
+        claim_token = f"repdel:{uuid4().hex}"
+        lease_until = datetime.now(timezone.utc) + timedelta(
+            seconds=max(5, int(lease_seconds))
+        )
+
+        with self._file_sha_distributed_guard(sha256) as guard_lease:
+            sha_lock_sql = (
+                guard_lease.lock_guard_sql() if guard_lease is not None else ""
+            )
+            sha_lock_params = (
+                guard_lease.lock_params() if guard_lease is not None else {}
+            )
+            try:
+                if guard_lease is not None:
+                    guard_lease.ensure_owned()
+                if not target_key:
+                    self.backend.query_with_retry(
+                        "BEGIN TRANSACTION;\n"
+                        + sha_lock_sql
+                        + """
+                        DELETE $rrid
+                        WHERE key = $rkey
+                          AND (
+                            (state = 'replaced_original_pending_unlink' AND owner = NONE)
+                            OR (state = 'replaced_original_deleting' AND finished_at != NONE AND finished_at <= time::now())
+                          )
+                        RETURN BEFORE;
+                        COMMIT TRANSACTION;
+                        """,
+                        {
+                            "rrid": rrid,
+                            "rkey": rec_key,
+                            **sha_lock_params,
+                        },
+                    )
+                    return 0
+
+                self.backend.query_with_retry(
+                    "BEGIN TRANSACTION;\n"
+                    + sha_lock_sql
+                    + """
+                    LET $refs = (
+                        SELECT count() AS c FROM file_object
+                        WHERE storage_key = $target_key
+                        GROUP ALL
+                    );
+                    LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+                    IF $ref_total > 0 {
+                        THROW "REPLACED_ORIGINAL_STILL_REFERENCED";
+                    };
+                    LET $claimed = (
+                        UPDATE $rrid SET
+                            state = 'replaced_original_deleting',
+                            owner = $ctok,
+                            finished_at = $lease,
+                            version = (version ?? 1) + 1,
+                            updated_at = time::now()
+                        WHERE key = $rkey
+                          AND (
+                            (state = 'replaced_original_pending_unlink' AND owner = NONE)
+                            OR (
+                                state = 'replaced_original_deleting'
+                                AND finished_at != NONE
+                                AND finished_at <= time::now()
+                            )
+                          )
+                        RETURN AFTER
+                    );
+                    IF array::len($claimed) != 1 {
+                        THROW "REPLACED_CLAIM_CONFLICT";
+                    };
+                    COMMIT TRANSACTION;
+                    """,
+                    {
+                        "rrid": rrid,
+                        "rkey": rec_key,
+                        "target_key": target_key,
+                        "ctok": claim_token,
+                        "lease": lease_until,
+                        **sha_lock_params,
+                    },
+                )
+            except SurrealTransactionError as exc:
+                if exc.has_marker("REPLACED_ORIGINAL_STILL_REFERENCED"):
+                    self.audit.record(
+                        action="vault.cleanup.replaced_still_referenced",
+                        resource_type="file_object",
+                        resource_id=file_object_id or rec_key,
+                        outcome="denied",
+                        reason=f"Original '{target_key}' ainda referenciado por file_object; unlink recusado.",
+                    )
+                return 0
+            except Exception as exc:
+                if "REPLACED_ORIGINAL_STILL_REFERENCED" in str(exc):
+                    self.audit.record(
+                        action="vault.cleanup.replaced_still_referenced",
+                        resource_type="file_object",
+                        resource_id=file_object_id or rec_key,
+                        outcome="denied",
+                        reason=f"Original '{target_key}' ainda referenciado por file_object; unlink recusado.",
+                    )
+                return 0
+
+            verified = self.backend.get_by_id(rec_key, table="system_state")
+            if not isinstance(verified, dict):
+                return 0
+            if (
+                str(verified.get("state") or "") != "replaced_original_deleting"
+                or str(verified.get("owner") or "") != claim_token
+            ):
+                return 0
+
+            ref_probe = self.backend.query_with_retry(
+                "SELECT count() AS c FROM file_object WHERE storage_key = $target_key GROUP ALL;",
+                {"target_key": target_key},
+                idempotent=True,
+            )
+            if (
+                isinstance(ref_probe, list)
+                and len(ref_probe) > 0
+                and isinstance(ref_probe[0], dict)
+                and int(ref_probe[0].get("c") or 0) > 0
+            ):
+                return 0
+
+        try:
+            deleted = self.storage.delete_original_if_unreferenced(target_key, 0)
+        except Exception as exc:
+            with self._file_sha_distributed_guard(sha256) as guard_lease:
+                sha_lock_sql = (
+                    guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                )
+                sha_lock_params = (
+                    guard_lease.lock_params() if guard_lease is not None else {}
+                )
+                try:
+                    if guard_lease is not None:
+                        guard_lease.ensure_owned()
+                    self.backend.query_with_retry(
+                        "BEGIN TRANSACTION;\n"
+                        + sha_lock_sql
+                        + """
+                        UPDATE $rrid SET
+                            state = 'replaced_original_pending_unlink',
+                            owner = NONE,
+                            finished_at = NONE,
+                            last_error = $err,
+                            version = (version ?? 1) + 1,
+                            updated_at = time::now()
+                        WHERE key = $rkey
+                          AND state = 'replaced_original_deleting'
+                          AND owner = $ctok;
+                        COMMIT TRANSACTION;
+                        """,
+                        {
+                            "rrid": rrid,
+                            "rkey": rec_key,
+                            "ctok": claim_token,
+                            "err": str(exc)[:500],
+                            **sha_lock_params,
+                        },
+                    )
+                except Exception:
+                    pass
+            self.audit.record(
+                action="vault.cleanup.unlink_failed",
+                resource_type="file_object",
+                resource_id=file_object_id or rec_key,
+                outcome="denied",
+                reason=f"Falha ao remover cópia física substituída '{target_key}': {exc}",
+            )
+            if raise_on_unlink_error:
+                raise
+            return 0
+
+        with self._file_sha_distributed_guard(sha256) as guard_lease:
+            sha_lock_sql = (
+                guard_lease.lock_guard_sql() if guard_lease is not None else ""
+            )
+            sha_lock_params = (
+                guard_lease.lock_params() if guard_lease is not None else {}
+            )
+            if guard_lease is not None:
+                guard_lease.ensure_owned()
+            self.backend.query_with_retry(
+                "BEGIN TRANSACTION;\n"
+                + sha_lock_sql
+                + """
+                DELETE $rrid
+                WHERE key = $rkey
+                  AND state = 'replaced_original_deleting'
+                  AND owner = $ctok
+                RETURN BEFORE;
+                COMMIT TRANSACTION;
+                """,
+                {
+                    "rrid": rrid,
+                    "rkey": rec_key,
+                    "ctok": claim_token,
+                    **sha_lock_params,
+                },
+            )
+        return 1 if deleted else 0
 
     def purge_document(
         self,

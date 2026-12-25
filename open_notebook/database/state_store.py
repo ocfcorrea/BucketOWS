@@ -36,6 +36,13 @@ from pydantic import BaseModel
 from surrealdb import RecordID, Surreal  # type: ignore
 from surrealdb.data.types.datetime import Datetime as SurrealDatetime  # type: ignore
 
+from open_notebook.database.session_tokens import (
+    credential_cache_key,
+    get_cached_token,
+    invalidate_token,
+    store_token,
+)
+
 M = TypeVar("M", bound=BaseModel)
 
 
@@ -495,35 +502,95 @@ class SurrealBackend:
 
     def _connect(self) -> Any:
         db = Surreal(self.url)
-        if self.auth_scope == "root":
-            db.signin({"username": self.username, "password": self.password})
-        elif self.auth_scope == "database":
-            db.signin(
-                {
-                    "username": self.username,
-                    "password": self.password,
-                    "namespace": self.namespace,
-                    "database": self.database,
-                }
+
+        def _cache_key(scope: str):
+            return credential_cache_key(
+                url=self.url,
+                username=self.username,
+                password=self.password,
+                scope=scope,
             )
-        else:
+
+        def _authenticate_cached(key) -> bool:
+            token = get_cached_token(key)
+            if not token:
+                return False
             try:
-                db.signin(
-                    {
-                        "username": self.username,
-                        "password": self.password,
-                        "namespace": self.namespace,
-                        "database": self.database,
-                    }
-                )
-            except Exception as exc:
-                msg = str(exc).lower()
-                if "authentication" in msg or "namespace" in msg:
-                    db.signin({"username": self.username, "password": self.password})
+                db.authenticate(token)
+            except Exception:
+                invalidate_token(key, token)
+                raise
+            return True
+
+        try:
+            if self.auth_scope == "root":
+                root_key = _cache_key("root")
+                if not _authenticate_cached(root_key):
+                    token = db.signin({"username": self.username, "password": self.password})
+                    if token:
+                        store_token(root_key, token)
+            elif self.auth_scope == "database":
+                db_key = _cache_key(f"db:{self.namespace}:{self.database}")
+                if not _authenticate_cached(db_key):
+                    token = db.signin(
+                        {
+                            "username": self.username,
+                            "password": self.password,
+                            "namespace": self.namespace,
+                            "database": self.database,
+                        }
+                    )
+                    if token:
+                        store_token(db_key, token)
+            else:
+                db_key = _cache_key(f"db:{self.namespace}:{self.database}")
+                root_key = _cache_key("root")
+                # Modo auto: nunca aceita JWT root em cache antes de tentar o escopo de banco.
+                cached_token = get_cached_token(db_key)
+                if cached_token is not None:
+                    try:
+                        db.authenticate(cached_token)
+                    except Exception:
+                        invalidate_token(db_key, cached_token)
+                        raise
                 else:
-                    raise
-        db.use(self.namespace, self.database)
-        return db
+                    try:
+                        token = db.signin(
+                            {
+                                "username": self.username,
+                                "password": self.password,
+                                "namespace": self.namespace,
+                                "database": self.database,
+                            }
+                        )
+                        if token:
+                            store_token(db_key, token)
+                    except Exception as exc:
+                        msg = str(exc).lower()
+                        if "authentication" in msg or "namespace" in msg:
+                            cached_root = get_cached_token(root_key)
+                            if cached_root is not None:
+                                try:
+                                    db.authenticate(cached_root)
+                                except Exception:
+                                    invalidate_token(root_key, cached_root)
+                                    raise
+                            else:
+                                token = db.signin(
+                                    {"username": self.username, "password": self.password}
+                                )
+                                if token:
+                                    store_token(root_key, token)
+                        else:
+                            raise
+            db.use(self.namespace, self.database)
+            return db
+        except BaseException:
+            try:
+                db.close()
+            except Exception:
+                pass
+            raise
 
     def _get_conn(self) -> Any:
         if self._conn is None:
@@ -686,6 +753,10 @@ class SurrealBackend:
         raw = model.model_dump(mode="python")
         clean = _prepare_payload(table, raw)
         rid = to_record_id(table, record_id)
+        # CONTENT substitui o registro inteiro com o snapshot do chamador. Repetir esse
+        # UPSERT após conflito/resposta perdida pode sobrescrever alterações concorrentes
+        # mais recentes com dados desatualizados; escritas de atualização concorrentes
+        # devem usar transações/CAS específicos (ex.: upload de novas versões).
         self.query("UPSERT $rid CONTENT $data;", {"rid": rid, "data": clean})
 
     def patch_fields(

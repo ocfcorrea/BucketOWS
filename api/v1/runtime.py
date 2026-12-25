@@ -257,12 +257,11 @@ class BucketOWSRuntime:
                 enc_key = enc_key or persisted_enc
                 session_secret = session_secret or persisted_ses
 
-        self.audit = AuditLogger(backend=self.backend)
-        prev_enc_keys = sec_provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")
-        self.keyring = KeyRing.from_env(
+        self.keyring = KeyRing.from_secret_provider(
             active_secret=enc_key,
-            previous_raw=prev_enc_keys,
+            provider=sec_provider,
         )
+        self.audit = AuditLogger(backend=self.backend)
         self.cipher = SecretCipher(self.keyring)
         self.pdp = PolicyDecisionPoint(backend=self.backend)
         self.auth = AuthService(

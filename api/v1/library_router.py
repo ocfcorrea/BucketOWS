@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 from typing import Any, Awaitable, Callable, List, Optional
 from urllib.parse import quote
 
@@ -274,20 +275,22 @@ def _upload_operation_identity(
     document_id: str,
     version_id: Optional[str],
     idempotency_key: str,
+    include_recovery_command: bool = True,
 ) -> dict[str, Any]:
-    from open_notebook.processing.queue import upload_recovery_command
-
-    recovery_command = upload_recovery_command(
-        document_id=document_id, document_version_id=version_id
-    )
-    return {
+    identity: dict[str, Any] = {
         "operation_id": idempotency_key,
         "document_id": document_id,
         "document_version_id": version_id,
         "version_id": version_id,
         "idempotency_key": idempotency_key,
-        "recovery_command": recovery_command,
     }
+    if include_recovery_command:
+        from open_notebook.processing.queue import upload_recovery_command
+
+        identity["recovery_command"] = upload_recovery_command(
+            document_id=document_id, document_version_id=version_id
+        )
+    return identity
 
 
 def _upload_error_response(
@@ -298,11 +301,13 @@ def _upload_error_response(
     idempotency_key: str,
     recovery_required: bool,
     extra: Optional[dict[str, Any]] = None,
+    include_recovery_command: bool = True,
 ) -> JSONResponse:
     operation = _upload_operation_identity(
         document_id=document_id,
         version_id=version_id,
         idempotency_key=idempotency_key,
+        include_recovery_command=include_recovery_command,
     )
     content: dict[str, Any] = {
         "detail": detail,
@@ -431,9 +436,75 @@ async def _run_upload(
         if q_file:
             q_file[0].unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except BaseException:
+    except BaseException as exc:
         if q_file:
             q_file[0].unlink(missing_ok=True)
+        from open_notebook.processing.queue import build_upload_admission_request
+        from open_notebook.vault.library import UploadPersistenceIndeterminateError
+
+        if isinstance(exc, UploadPersistenceIndeterminateError):
+            idem = ""
+            if exc.document_id and exc.version_id:
+                ext = Path(filename).suffix.lstrip(".").lower() or "txt"
+                idem = str(
+                    build_upload_admission_request(
+                        document_id=exc.document_id,
+                        document_version_id=exc.version_id,
+                        document_format=ext,
+                        library_id=library_id,
+                        actor_id=actor.actor_id,
+                    )["idempotency_key"]
+                )
+            document_state = str(exc.document_state or "unknown")
+            if document_state == "absent":
+                reconciliation_required = exc.reservation_reconciliation_required
+                # Ausência confirmada: não há documento/versão para resume-upload.
+                # A reserva de arquivo preservada exige reconciliação separada.
+                return _upload_error_response(
+                    detail=(
+                        "Persistência do upload não confirmou documento nem versão "
+                        "(ausência confirmada no banco). Não há documento/versão a "
+                        "retomar. "
+                        + ("Reserva pendente de reconciliação automática pelo Vault."
+                           if reconciliation_required else "Reserva compensada.")
+                    ),
+                    document_id=exc.document_id,
+                    version_id=exc.version_id,
+                    idempotency_key=idem or f"upload:{exc.document_id}:{exc.version_id or 'pending'}",
+                    recovery_required=False,
+                    include_recovery_command=False,
+                    extra={
+                        "document_state": "absent",
+                        "persisted_confirmed": False,
+                        "file_object_id": exc.file_object_id,
+                        "reservation_reconciliation_required": reconciliation_required,
+                        "reservation_reconciliation": {
+                            "required": reconciliation_required,
+                            "file_object_id": exc.file_object_id,
+                            "operation": "reconcile_file_object_references",
+                        },
+                    },
+                )
+            response = _upload_error_response(
+                detail=(
+                    str(exc) + " Confirme a existência da versão antes de executar a retomada. "
+                    "Não reenvie o arquivo enquanto o resultado estiver indeterminado."
+                    if document_state == "unknown" else str(exc)
+                ),
+                document_id=exc.document_id,
+                version_id=exc.version_id,
+                idempotency_key=idem or f"upload:{exc.document_id}:{exc.version_id or 'pending'}",
+                recovery_required=True,
+                extra={
+                    "document_state": document_state,
+                    "persisted_confirmed": exc.persisted_confirmed,
+                    "file_object_id": exc.file_object_id,
+                    "recovery_command": exc.recovery_command,
+                },
+            )
+            # A recuperação é da operação identificada, não um retry do POST de upload.
+            del response.headers["Retry-After"]
+            return response
         raise
     finally:
         semaphore.release()
