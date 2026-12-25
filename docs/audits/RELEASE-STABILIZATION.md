@@ -1,6 +1,8 @@
 # RELEASE-STABILIZATION — Estabilização da Release (PR #30 e Dependabot)
 
-> **Veredito vigente (CR37-FINAL-11):** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(com ressalva dos riscos residuais pendentes de decisão do mantenedor)* — limpeza durável e recuperável de originais substituídos em `open_notebook/vault/library.py` (`4eabcee`), correção do teste das barreiras no worker em `tests/security/test_cr37_final_10.py` e qualificação documental do TTL de `15 s` / links relativos em `docs/audits/CR37-FINAL-10.md`; `pip-audit` permanece bloqueado por `pillow 13.0.0 / CVE-2026-137940` sem versão corrigida oficial no PyPI. Consulte [CR37-FINAL-11.md](./CR37-FINAL-11.md).
+> **Veredito vigente (CR37-FINAL-12):** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(com ressalva explícita dos riscos residuais pendentes de decisão do mantenedor)* — encerramento estrutural do ciclo de vida físico de arquivos do Vault: isolamento entre `purge_document` estrito e obrigações físicas globais com proteção do índice RAG (`ff108fb`), registro durável `system_state:prep_orig_*` antes da criação física em `originals/` e consumo atômico nas cinco transações de adoção + inventário `dry-run` (`3d19615`/`ffe1c87`), reconciliação periódica limitada `reconcile_pending_file_unlinks` integrada ao `BucketOWSWorker` sob barreiras operacionais (`a407f11`) e regressões completas sem limpeza manual (`92161ff`); `pip-audit` permanece bloqueado exclusivamente por `pillow 13.0.0 / CVE-2026-137940` sem versão oficial corrigida no PyPI. Consulte [CR37-FINAL-12.md](./CR37-FINAL-12.md).
+>
+> **Veredito histórico (CR37-FINAL-11):** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(com ressalva dos riscos residuais pendentes de decisão do mantenedor)* — limpeza durável e recuperável de originais substituídos em `open_notebook/vault/library.py` (`4eabcee`), correção do teste das barreiras no worker em `tests/security/test_cr37_final_10.py` e qualificação documental do TTL de `15 s` / links relativos em `docs/audits/CR37-FINAL-10.md`; qualificado e sucedido por `CR37-FINAL-12`. Consulte [CR37-FINAL-11.md](./CR37-FINAL-11.md).
 >
 > **Veredito histórico (CR37-FINAL-10):** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** — integridade SHA-256 fora da trava, fencing transacional atômico nos reparos e reconciliação limitada no worker (`4812f55`/`b0a8b2a`/`6b09af3`/`951a275`); qualificado em `CR37-FINAL-11`. Consulte [CR37-FINAL-10.md](./CR37-FINAL-10.md).
 >
@@ -282,7 +284,9 @@ A auditoria confirmou que a maior parte das correções de `a1058f4` está corre
 
 ---
 
-## Encerramento técnico vigente (`CR37-FINAL-10`, 2026-12-24)
+## Encerramento técnico histórico (`CR37-FINAL-10`, 2026-12-24)
 
-- **Veredito atual:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** — todos os bloqueadores internos da PR `#37` foram resolvidos e validados localmente (ver `docs/audits/CR37-FINAL-10.md`); permanece exclusivamente o bloqueio externo **`pillow 13.0.0 / CVE-2026-137940`** (`pip-audit` estrito exit `1`, `13.1.0` ausente no PyPI).
-- **Commits locais adicionados sobre `b04b7c3`:** `4812f55` (SHA-256 fora da trava em `approved`/`pending_delete`/reentrada, fencing transacional atômico via `lock_guard_sql()` em todas as mutações protegidas e reconciliação limitada de reservas no worker) e `b0a8b2a` (regressões unitárias e de integração Memory/RocksDB). Sem `git push`, merge, deploy ou alterações em dependências/migrations/workflows.
+> **Registro histórico:** seção referente exclusivamente ao estado da etapa `CR37-FINAL-10`, sucedida por [CR37-FINAL-11.md](./CR37-FINAL-11.md) e pelo encerramento vigente no topo deste documento e em [CR37-FINAL-12.md](./CR37-FINAL-12.md).
+
+- **Veredito histórico da etapa `CR37-FINAL-10`:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** — bloqueadores internos avaliados na `CR37-FINAL-10` validados localmente (ver [CR37-FINAL-10.md](./CR37-FINAL-10.md)), permanecendo o bloqueio externo **`pillow 13.0.0 / CVE-2026-137940`** (`pip-audit` estrito exit `1`, `13.1.0` ausente no PyPI).
+- **Commits locais adicionados naquela etapa sobre `b04b7c3`:** `4812f55` (SHA-256 fora da trava em `approved`/`pending_delete`/reentrada, fencing transacional atômico via `lock_guard_sql()` em todas as mutações protegidas e reconciliação limitada de reservas no worker) e `b0a8b2a` (regressões unitárias e de integração Memory/RocksDB). Sem `git push`, merge, deploy ou alterações em dependências/migrations/workflows.

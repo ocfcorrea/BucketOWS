@@ -1,6 +1,8 @@
-# CR37-FINAL-10 — Encerramento técnico da PR #37
+# CR37-FINAL-10 — Encerramento técnico da PR #37 *(registro histórico)*
 
-> **Veredito:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** — todos os bloqueadores internos da PR #37 (integridade SHA-256 fora da trava, fencing transacional atômico nos reparos/reservas/reconciliação/limpeza, reconciliação limitada de reservas no worker e correções documentais) foram corrigidos, reproduzidos e validados em SurrealDB v2.7.0 (`memory` e `rocksdb`). O único impedimento remanescente para merge é o bloqueio externo **`pillow 13.0.0 / CVE-2026-137940`** (`pip-audit` estrito exit `1`, sem versão oficial `>= 13.1.0` no PyPI).
+> **Nota histórica (atualizada em 2026-12-25):** este documento preserva o registro de auditoria da etapa `CR37-FINAL-10` e foi sucedido por [CR37-FINAL-11.md](./CR37-FINAL-11.md) e pelo fechamento vigente [CR37-FINAL-12.md](./CR37-FINAL-12.md).
+>
+> **Veredito histórico da etapa:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** — todos os bloqueadores internos avaliados na `CR37-FINAL-10` (integridade SHA-256 fora da trava, fencing transacional atômico nos reparos/reservas/reconciliação/limpeza, reconciliação limitada de reservas no worker e correções documentais) foram corrigidos, reproduzidos e validados em SurrealDB v2.7.0 (`memory` e `rocksdb`). O impedimento externo para merge permanece **`pillow 13.0.0 / CVE-2026-137940`** (`pip-audit` estrito exit `1`, sem versão oficial `>= 13.1.0` no PyPI).
 >
 > **Data:** 2026-12-24
 > **Repositório / PR:** `ocfcorrea/BucketOWS` · PR `#37` (`OPEN`, `mergeStateStatus=BLOCKED`)
