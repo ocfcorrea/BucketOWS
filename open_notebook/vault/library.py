@@ -338,6 +338,7 @@ class LibraryService:
         self._inflight_file_reservations: Dict[str, int] = {}
         self._pending_replaced_unlinks: Set[str] = set()
         self._last_reconcile_cursor: Optional[str] = None
+        self._last_unlink_reconcile_cursor: Optional[str] = None
 
         self.libraries: MutableMapping[str, Library] = PersistentModelMap(
             table="library", model_cls=Library, backend=backend
@@ -4019,6 +4020,603 @@ RETURN $tx_out;
             self._last_reconcile_cursor = summary["next_cursor"]
         return summary
 
+    def reconcile_pending_file_unlinks(
+        self,
+        *,
+        max_items: int = DEFAULT_RECONCILE_BATCH_SIZE,
+        max_seconds: float = DEFAULT_RECONCILE_MAX_SECONDS,
+        lease_seconds: int = 60,
+        after_cursor: Any = _UNSET_CURSOR,
+        stop_event: Optional[threading.Event] = None,
+        require_operational: bool = True,
+    ) -> Dict[str, Any]:
+        """Reconciliador periódico limitado para obrigações de limpeza física do Vault (CR37-F12-04).
+
+        Processa de forma paginada, cooperativa e sem starvation:
+        - originais substituídos (`replaced_original_pending_unlink` / `replaced_original_deleting` expirado);
+        - cópias preparadas não adotadas ou expiradas (`prepared_original_*`);
+        - registros `file_object` com `ref_count = 0` em `pending_delete` ou `deleting` expirado.
+
+        Isola falhas de E/S (`OSError`) por item preservando a obrigação para nova tentativa,
+        respeita `stop_event`, orçamento temporal cooperativo e barreiras operacionais
+        (`backup quiesce` e `maintenance`). No modo `backend=None`, opera apenas sobre o
+        estado em memória do processo atual (sem durabilidade após reinício).
+        """
+        summary: Dict[str, Any] = {
+            "scanned": 0,
+            "removed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "errors": [],
+            "blocked": False,
+            "stopped_early": False,
+            "exhausted": True,
+            "next_cursor": None,
+        }
+        batch_limit = max(1, int(max_items))
+        time_budget = max(0.05, float(max_seconds))
+        deadline = time.monotonic() + time_budget
+        raw_cursor: Optional[str] = (
+            self._last_unlink_reconcile_cursor
+            if after_cursor is _UNSET_CURSOR
+            else (str(after_cursor).strip() or None)
+        )
+        if raw_cursor is None:
+            start_phase = "s"
+            s_after: Optional[str] = None
+            f_after: Optional[str] = None
+        elif raw_cursor.startswith("s:"):
+            start_phase = "s"
+            s_after = raw_cursor[2:] or None
+            f_after = None
+        elif raw_cursor.startswith("f:"):
+            start_phase = "f"
+            s_after = None
+            f_after = raw_cursor[2:] or None
+        else:
+            start_phase = "s"
+            s_after = raw_cursor
+            f_after = None
+
+        last_cursor: Optional[str] = raw_cursor
+        has_more = False
+
+        if self.backend is None:
+            now = datetime.now(timezone.utc)
+            run_f = start_phase == "f"
+            if start_phase == "s":
+                with self._file_ref_lock:
+                    rep_keys = sorted(
+                        k
+                        for k in self._pending_replaced_unlinks
+                        if s_after is None or k > s_after
+                    )
+                s_has_more = len(rep_keys) > batch_limit
+                for rep_key in rep_keys[:batch_limit]:
+                    if stop_event is not None and stop_event.is_set():
+                        summary["stopped_early"] = True
+                        break
+                    if summary["scanned"] > 0 and time.monotonic() >= deadline:
+                        summary["stopped_early"] = True
+                        break
+                    item_cursor = f"s:{rep_key}"
+                    summary["scanned"] += 1
+                    with self._file_ref_lock:
+                        still_ref = any(
+                            obj.storage_key == rep_key
+                            for obj in self.file_objects_by_id.values()
+                        )
+                    if still_ref:
+                        self.audit.record(
+                            action="vault.cleanup.replaced_still_referenced",
+                            resource_type="file_object",
+                            resource_id=rep_key,
+                            outcome="denied",
+                            reason=f"Cópia '{rep_key}' ainda referenciada em file_object; unlink recusado.",
+                        )
+                        last_cursor = item_cursor
+                        summary["skipped"] += 1
+                        continue
+                    try:
+                        if self.storage.delete_original_if_unreferenced(rep_key, 0):
+                            summary["removed"] += 1
+                        else:
+                            summary["skipped"] += 1
+                        with self._file_ref_lock:
+                            self._pending_replaced_unlinks.discard(rep_key)
+                        last_cursor = item_cursor
+                    except Exception as exc:
+                        self.audit.record(
+                            action="vault.cleanup.unlink_failed",
+                            resource_type="file_object",
+                            resource_id=rep_key,
+                            outcome="denied",
+                            reason=f"Falha ao remover cópia substituída '{rep_key}': {exc}",
+                        )
+                        last_cursor = item_cursor
+                        summary["failed"] += 1
+                        summary["errors"].append(
+                            {
+                                "obligation_id": rep_key,
+                                "kind": "replaced_original",
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            }
+                        )
+                if summary["stopped_early"] or s_has_more:
+                    has_more = True
+                else:
+                    rem = batch_limit - int(summary["scanned"])
+                    if rem > 0 and not (
+                        summary["scanned"] > 0 and time.monotonic() >= deadline
+                    ):
+                        run_f = True
+                    else:
+                        with self._file_ref_lock:
+                            referenced_ids = {
+                                v.file_object_id for v in self.versions.values()
+                            }
+                            any_f = any(
+                                int(fo.ref_count) == 0
+                                and fo.id not in referenced_ids
+                                and (
+                                    (
+                                        fo.quarantine_status
+                                        == QuarantineStatus.PENDING_DELETE.value
+                                        and fo.delete_claim_token is None
+                                    )
+                                    or (
+                                        fo.quarantine_status
+                                        == QuarantineStatus.DELETING.value
+                                        and fo.delete_claim_expires_at is not None
+                                        and fo.delete_claim_expires_at <= now
+                                    )
+                                )
+                                for fo in self.file_objects_by_id.values()
+                            )
+                        if any_f:
+                            has_more = True
+                            last_cursor = "f:"
+
+            if run_f and not summary["stopped_early"]:
+                f_limit = max(1, batch_limit - int(summary["scanned"]))
+                with self._file_ref_lock:
+                    referenced_ids = {v.file_object_id for v in self.versions.values()}
+                    f_cands = sorted(
+                        (
+                            fo
+                            for fo in self.file_objects_by_id.values()
+                            if (f_after is None or fo.sha256 > f_after)
+                            and int(fo.ref_count) == 0
+                            and fo.id not in referenced_ids
+                            and (
+                                (
+                                    fo.quarantine_status
+                                    == QuarantineStatus.PENDING_DELETE.value
+                                    and fo.delete_claim_token is None
+                                )
+                                or (
+                                    fo.quarantine_status
+                                    == QuarantineStatus.DELETING.value
+                                    and fo.delete_claim_expires_at is not None
+                                    and fo.delete_claim_expires_at <= now
+                                )
+                            )
+                        ),
+                        key=lambda item: item.sha256,
+                    )
+                f_has_more = len(f_cands) > f_limit
+                for cand in f_cands[:f_limit]:
+                    if stop_event is not None and stop_event.is_set():
+                        summary["stopped_early"] = True
+                        break
+                    if summary["scanned"] > 0 and time.monotonic() >= deadline:
+                        summary["stopped_early"] = True
+                        break
+                    item_cursor = f"f:{cand.sha256}"
+                    summary["scanned"] += 1
+                    claim_tok: Optional[str] = None
+                    with self._file_ref_lock:
+                        cur = self.file_objects_by_id.get(cand.id)
+                        referenced_now = {
+                            v.file_object_id for v in self.versions.values()
+                        }
+                        if (
+                            cur is not None
+                            and int(cur.ref_count) == 0
+                            and cur.id not in referenced_now
+                            and (
+                                (
+                                    cur.quarantine_status
+                                    == QuarantineStatus.PENDING_DELETE.value
+                                    and cur.delete_claim_token is None
+                                )
+                                or (
+                                    cur.quarantine_status
+                                    == QuarantineStatus.DELETING.value
+                                    and cur.delete_claim_expires_at is not None
+                                    and cur.delete_claim_expires_at <= now
+                                )
+                            )
+                        ):
+                            claim_tok = f"del:{uuid4().hex}"
+                            cur.quarantine_status = QuarantineStatus.DELETING.value
+                            cur.delete_claim_token = claim_tok
+                            cur.delete_claim_expires_at = now + timedelta(
+                                seconds=max(5, int(lease_seconds))
+                            )
+                            cur.version += 1
+                            self.file_objects_by_id[cur.id] = cur
+                            self.file_objects_by_sha[cur.sha256] = cur
+                    if claim_tok is None:
+                        last_cursor = item_cursor
+                        summary["skipped"] += 1
+                        continue
+                    try:
+                        self.storage.delete_original_if_unreferenced(
+                            cand.storage_key, 0
+                        )
+                    except Exception as exc:
+                        with self._file_ref_lock:
+                            cur_err = self.file_objects_by_id.get(cand.id)
+                            if (
+                                cur_err is not None
+                                and cur_err.delete_claim_token == claim_tok
+                                and cur_err.quarantine_status
+                                == QuarantineStatus.DELETING.value
+                            ):
+                                cur_err.quarantine_status = (
+                                    QuarantineStatus.PENDING_DELETE.value
+                                )
+                                cur_err.delete_claim_token = None
+                                cur_err.delete_claim_expires_at = None
+                                cur_err.version += 1
+                                self.file_objects_by_id[cur_err.id] = cur_err
+                                self.file_objects_by_sha[cur_err.sha256] = cur_err
+                        self.audit.record(
+                            action="vault.cleanup.unlink_failed",
+                            resource_type="file_object",
+                            resource_id=cand.id,
+                            outcome="denied",
+                            reason=f"Falha ao remover arquivo físico '{cand.storage_key}': {exc}",
+                        )
+                        last_cursor = item_cursor
+                        summary["failed"] += 1
+                        summary["errors"].append(
+                            {
+                                "obligation_id": cand.id,
+                                "kind": "file_object",
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    with self._file_ref_lock:
+                        cur_ok = self.file_objects_by_id.get(cand.id)
+                        if (
+                            cur_ok is not None
+                            and cur_ok.quarantine_status
+                            == QuarantineStatus.DELETING.value
+                            and cur_ok.delete_claim_token == claim_tok
+                            and int(cur_ok.ref_count) == 0
+                        ):
+                            self.file_objects_by_id.pop(cand.id, None)
+                            if self.file_objects_by_sha.get(cand.sha256) is cur_ok:
+                                self.file_objects_by_sha.pop(cand.sha256, None)
+                    last_cursor = item_cursor
+                    summary["removed"] += 1
+                if summary["stopped_early"] or f_has_more:
+                    has_more = True
+
+            if summary["stopped_early"] or has_more:
+                summary["exhausted"] = False
+                summary["next_cursor"] = last_cursor
+            else:
+                summary["exhausted"] = True
+                summary["next_cursor"] = None
+            if after_cursor is _UNSET_CURSOR:
+                self._last_unlink_reconcile_cursor = summary["next_cursor"]
+            return summary
+
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            _normalize_from_surreal,
+        )
+
+        if require_operational:
+            try:
+                gate_rows = self.backend.query(
+                    """
+                    RETURN {
+                        mt: (SELECT state FROM system_state:maintenance LIMIT 1),
+                        bl: (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1),
+                        now: time::now()
+                    };
+                    """
+                )
+                if isinstance(gate_rows, list) and len(gate_rows) == 1 and isinstance(
+                    gate_rows[0], dict
+                ):
+                    g = _normalize_from_surreal(gate_rows[0])
+                    mt_list = g.get("mt") if isinstance(g.get("mt"), list) else []
+                    bl_list = g.get("bl") if isinstance(g.get("bl"), list) else []
+                    mt_ok = (
+                        len(mt_list) == 1
+                        and isinstance(mt_list[0], dict)
+                        and str(mt_list[0].get("state") or "") == "normal"
+                    )
+                    bl_active = False
+                    if len(bl_list) == 1 and isinstance(bl_list[0], dict):
+                        bl_state = str(bl_list[0].get("lock_state") or "")
+                        if bl_state in ("active", "pending"):
+                            active_chk = self.backend.query(
+                                "SELECT id FROM backup_lock:singleton WHERE lock_state IN ['active', 'pending'] AND expires_at > time::now() LIMIT 1;"
+                            )
+                            bl_active = bool(active_chk)
+                    if not mt_ok or bl_active:
+                        summary["blocked"] = True
+                        summary["exhausted"] = False
+                        summary["next_cursor"] = last_cursor
+                        if after_cursor is _UNSET_CURSOR:
+                            self._last_unlink_reconcile_cursor = summary["next_cursor"]
+                        return summary
+            except Exception:
+                pass
+
+        run_f_surreal = start_phase == "f"
+        if start_phase == "s":
+            s_params: Dict[str, Any] = {"lim": batch_limit + 1}
+            s_cursor_clause = ""
+            if s_after:
+                s_cursor_clause = " AND key > $after"
+                s_params["after"] = s_after
+            s_candidates = self.backend.query(
+                f"""
+                SELECT * FROM system_state
+                WHERE (
+                    (
+                        state IN ['replaced_original_pending_unlink', 'prepared_original_pending_unlink']
+                        AND owner = NONE
+                    )
+                    OR (
+                        state IN [
+                            'replaced_original_deleting',
+                            'prepared_original_active',
+                            'prepared_original_deleting'
+                        ]
+                        AND finished_at != NONE
+                        AND finished_at <= time::now()
+                    )
+                ){s_cursor_clause}
+                ORDER BY key ASC
+                LIMIT $lim;
+                """,
+                s_params,
+            )
+            s_rows = [
+                _normalize_from_surreal(r)
+                for r in (s_candidates or [])
+                if isinstance(r, dict)
+            ]
+            s_has_more = len(s_rows) > batch_limit
+            for row in s_rows[:batch_limit]:
+                if stop_event is not None and stop_event.is_set():
+                    summary["stopped_early"] = True
+                    break
+                if summary["scanned"] > 0 and time.monotonic() >= deadline:
+                    summary["stopped_early"] = True
+                    break
+                rec_key = str(
+                    row.get("key") or str(row.get("id") or "").split(":", 1)[-1]
+                ).strip()
+                if not rec_key:
+                    summary["skipped"] += 1
+                    continue
+                st_name = str(row.get("state") or "")
+                item_cursor = f"s:{rec_key}"
+                summary["scanned"] += 1
+                try:
+                    if st_name.startswith("replaced_original_"):
+                        res_cnt = self._cleanup_single_replaced_original_surreal(
+                            row=row,
+                            lease_seconds=lease_seconds,
+                            raise_on_unlink_error=True,
+                            require_operational=require_operational,
+                        )
+                    else:
+                        res_cnt = self._cleanup_single_prepared_original_surreal(
+                            row=row,
+                            lease_seconds=lease_seconds,
+                            raise_on_unlink_error=True,
+                            require_operational=require_operational,
+                        )
+                except SurrealTransactionError as exc:
+                    if exc.has_marker("FILE_CLEANUP_BLOCKED"):
+                        summary["blocked"] = True
+                        summary["scanned"] -= 1
+                        break
+                    last_cursor = item_cursor
+                    summary["failed"] += 1
+                    summary["errors"].append(
+                        {
+                            "obligation_id": rec_key,
+                            "kind": st_name,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    logger.warning(
+                        "Falha transacional ao limpar obrigação '{}': {}",
+                        rec_key,
+                        exc,
+                    )
+                    continue
+                except Exception as exc:
+                    last_cursor = item_cursor
+                    summary["failed"] += 1
+                    summary["errors"].append(
+                        {
+                            "obligation_id": rec_key,
+                            "kind": st_name,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    logger.warning(
+                        "Falha isolada ao limpar obrigação '{}': {}",
+                        rec_key,
+                        exc,
+                    )
+                    continue
+
+                last_cursor = item_cursor
+                if res_cnt > 0:
+                    summary["removed"] += res_cnt
+                else:
+                    summary["skipped"] += 1
+
+            if summary["blocked"] or summary["stopped_early"] or s_has_more:
+                has_more = True
+            else:
+                rem = batch_limit - int(summary["scanned"])
+                if rem > 0 and not (
+                    summary["scanned"] > 0 and time.monotonic() >= deadline
+                ):
+                    run_f_surreal = True
+                else:
+                    f_peek = self.backend.query(
+                        """
+                        SELECT sha256 FROM file_object
+                        WHERE ref_count = 0
+                          AND (
+                            (quarantine_status = 'pending_delete' AND delete_claim_token = NONE)
+                            OR (
+                                quarantine_status = 'deleting'
+                                AND delete_claim_expires_at != NONE
+                                AND delete_claim_expires_at <= time::now()
+                            )
+                          )
+                        ORDER BY sha256 ASC
+                        LIMIT 1;
+                        """
+                    )
+                    if f_peek:
+                        has_more = True
+                        last_cursor = "f:"
+
+        if (
+            run_f_surreal
+            and not summary["blocked"]
+            and not summary["stopped_early"]
+        ):
+            f_limit = max(1, batch_limit - int(summary["scanned"]))
+            f_params: Dict[str, Any] = {"lim": f_limit + 1}
+            f_cursor_clause = ""
+            if f_after:
+                f_cursor_clause = " AND sha256 > $after"
+                f_params["after"] = f_after
+            f_candidates = self.backend.query(
+                f"""
+                SELECT * FROM file_object
+                WHERE ref_count = 0
+                  AND (
+                    (quarantine_status = 'pending_delete' AND delete_claim_token = NONE)
+                    OR (
+                        quarantine_status = 'deleting'
+                        AND delete_claim_expires_at != NONE
+                        AND delete_claim_expires_at <= time::now()
+                    )
+                  ){f_cursor_clause}
+                ORDER BY sha256 ASC
+                LIMIT $lim;
+                """,
+                f_params,
+            )
+            f_rows = [
+                _normalize_from_surreal(r)
+                for r in (f_candidates or [])
+                if isinstance(r, dict)
+            ]
+            f_has_more = len(f_rows) > f_limit
+            for raw_f in f_rows[:f_limit]:
+                if stop_event is not None and stop_event.is_set():
+                    summary["stopped_early"] = True
+                    break
+                if summary["scanned"] > 0 and time.monotonic() >= deadline:
+                    summary["stopped_early"] = True
+                    break
+                fobj = StoredFileMetadata.model_validate(raw_f)
+                item_cursor = f"f:{fobj.sha256}"
+                summary["scanned"] += 1
+                try:
+                    res_cnt = self._cleanup_single_pending_unlink_surreal(
+                        fobj=fobj,
+                        lease_seconds=lease_seconds,
+                        raise_on_unlink_error=True,
+                        require_operational=require_operational,
+                    )
+                except SurrealTransactionError as exc:
+                    if exc.has_marker("FILE_CLEANUP_BLOCKED"):
+                        summary["blocked"] = True
+                        summary["scanned"] -= 1
+                        break
+                    last_cursor = item_cursor
+                    summary["failed"] += 1
+                    summary["errors"].append(
+                        {
+                            "obligation_id": fobj.id,
+                            "kind": "file_object",
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    logger.warning(
+                        "Falha transacional ao limpar file_object '{}': {}",
+                        fobj.id,
+                        exc,
+                    )
+                    continue
+                except Exception as exc:
+                    last_cursor = item_cursor
+                    summary["failed"] += 1
+                    summary["errors"].append(
+                        {
+                            "obligation_id": fobj.id,
+                            "kind": "file_object",
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    logger.warning(
+                        "Falha isolada ao limpar file_object '{}': {}",
+                        fobj.id,
+                        exc,
+                    )
+                    continue
+
+                last_cursor = item_cursor
+                if res_cnt > 0:
+                    summary["removed"] += res_cnt
+                else:
+                    summary["skipped"] += 1
+
+            if summary["blocked"] or summary["stopped_early"] or f_has_more:
+                has_more = True
+
+        if summary["blocked"]:
+            summary["exhausted"] = False
+            summary["next_cursor"] = last_cursor
+        elif summary["stopped_early"] or has_more:
+            summary["exhausted"] = False
+            summary["next_cursor"] = last_cursor
+        else:
+            summary["exhausted"] = True
+            summary["next_cursor"] = None
+
+        if after_cursor is _UNSET_CURSOR:
+            self._last_unlink_reconcile_cursor = summary["next_cursor"]
+        return summary
+
     def cleanup_pending_unlinks(
         self,
         *,
@@ -4242,14 +4840,29 @@ RETURN $tx_out;
         fobj: StoredFileMetadata,
         lease_seconds: int,
         raise_on_unlink_error: bool,
+        require_operational: bool = False,
     ) -> int:
         """Executa claim e remoção física individual protegida por trava CAS distribuída por SHA-256."""
         assert self.backend is not None
-        from open_notebook.database.state_store import to_record_id
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            to_record_id,
+        )
 
         frid = to_record_id("file_object", fobj.id)
         claim_token = f"del:{uuid4().hex}"
         lease_until = datetime.now(timezone.utc) + timedelta(seconds=max(5, int(lease_seconds)))
+        op_guard_sql = """
+                    IF $require_operational {
+                        LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+                        LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+                        IF array::len($mt) != 1 OR $mt[0].state != 'normal'
+                           OR (array::len($bl) = 1 AND $bl[0].lock_state IN ['active', 'pending']
+                               AND $bl[0].expires_at > time::now()) {
+                            THROW "FILE_CLEANUP_BLOCKED";
+                        };
+                    };
+"""
 
         with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
             sha_lock_sql = (
@@ -4261,9 +4874,10 @@ RETURN $tx_out;
             try:
                 if guard_lease is not None:
                     guard_lease.ensure_owned()
-                self.backend.query_with_retry(
+                self.backend.run_transaction(
                     "BEGIN TRANSACTION;\n"
                     + sha_lock_sql
+                    + op_guard_sql
                     + """
                     LET $refs = (
                         SELECT count() AS c FROM document_version
@@ -4304,15 +4918,23 @@ RETURN $tx_out;
                         THROW "DELETE_CLAIM_CONFLICT";
                     };
                     COMMIT TRANSACTION;
+                    RETURN $claimed[0];
                     """,
                     {
                         "frid": frid,
                         "ctok": claim_token,
                         "lease": lease_until,
+                        "require_operational": require_operational,
                         **sha_lock_params,
                     },
                 )
-            except Exception:
+            except SurrealTransactionError as exc:
+                if require_operational and exc.has_marker("FILE_CLEANUP_BLOCKED"):
+                    raise
+                return 0
+            except Exception as exc:
+                if require_operational and "FILE_CLEANUP_BLOCKED" in str(exc):
+                    raise SurrealTransactionError(["FILE_CLEANUP_BLOCKED"]) from exc
                 return 0
 
             verified = self.backend.get_by_id(fobj.id, table="file_object")
@@ -4407,6 +5029,7 @@ RETURN $tx_out;
         row: Dict[str, Any],
         lease_seconds: int,
         raise_on_unlink_error: bool,
+        require_operational: bool = False,
     ) -> int:
         """Executa limpeza durável e segura de cópia física substituída após commit confirmado."""
         assert self.backend is not None
@@ -4436,6 +5059,17 @@ RETURN $tx_out;
         lease_until = datetime.now(timezone.utc) + timedelta(
             seconds=max(5, int(lease_seconds))
         )
+        op_guard_sql = """
+                    IF $require_operational {
+                        LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+                        LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+                        IF array::len($mt) != 1 OR $mt[0].state != 'normal'
+                           OR (array::len($bl) = 1 AND $bl[0].lock_state IN ['active', 'pending']
+                               AND $bl[0].expires_at > time::now()) {
+                            THROW "FILE_CLEANUP_BLOCKED";
+                        };
+                    };
+"""
 
         with self._file_sha_distributed_guard(sha256) as guard_lease:
             sha_lock_sql = (
@@ -4448,9 +5082,10 @@ RETURN $tx_out;
                 if guard_lease is not None:
                     guard_lease.ensure_owned()
                 if not target_key:
-                    self.backend.query_with_retry(
+                    self.backend.run_transaction(
                         "BEGIN TRANSACTION;\n"
                         + sha_lock_sql
+                        + op_guard_sql
                         + """
                         DELETE $rrid
                         WHERE key = $rkey
@@ -4464,14 +5099,16 @@ RETURN $tx_out;
                         {
                             "rrid": rrid,
                             "rkey": rec_key,
+                            "require_operational": require_operational,
                             **sha_lock_params,
                         },
                     )
                     return 0
 
-                self.backend.query_with_retry(
+                self.backend.run_transaction(
                     "BEGIN TRANSACTION;\n"
                     + sha_lock_sql
+                    + op_guard_sql
                     + """
                     LET $refs = (
                         SELECT count() AS c FROM file_object
@@ -4504,6 +5141,7 @@ RETURN $tx_out;
                         THROW "REPLACED_CLAIM_CONFLICT";
                     };
                     COMMIT TRANSACTION;
+                    RETURN $claimed[0];
                     """,
                     {
                         "rrid": rrid,
@@ -4511,10 +5149,13 @@ RETURN $tx_out;
                         "target_key": target_key,
                         "ctok": claim_token,
                         "lease": lease_until,
+                        "require_operational": require_operational,
                         **sha_lock_params,
                     },
                 )
             except SurrealTransactionError as exc:
+                if require_operational and exc.has_marker("FILE_CLEANUP_BLOCKED"):
+                    raise
                 if exc.has_marker("REPLACED_ORIGINAL_STILL_REFERENCED"):
                     self.audit.record(
                         action="vault.cleanup.replaced_still_referenced",
@@ -4525,6 +5166,8 @@ RETURN $tx_out;
                     )
                 return 0
             except Exception as exc:
+                if require_operational and "FILE_CLEANUP_BLOCKED" in str(exc):
+                    raise SurrealTransactionError(["FILE_CLEANUP_BLOCKED"]) from exc
                 if "REPLACED_ORIGINAL_STILL_REFERENCED" in str(exc):
                     self.audit.record(
                         action="vault.cleanup.replaced_still_referenced",
@@ -4641,6 +5284,7 @@ RETURN $tx_out;
         *,
         row: Dict[str, Any],
         lease_seconds: int,
+        raise_on_unlink_error: bool = False,
         require_operational: bool = False,
     ) -> int:
         """Executa limpeza durável de cópia preparada não adotada/expirada em system_state."""
@@ -4881,6 +5525,8 @@ RETURN $tx_out;
                 outcome="denied",
                 reason=f"Falha ao remover cópia física preparada '{target_key}': {exc}",
             )
+            if raise_on_unlink_error:
+                raise
             return 0
 
         with self._file_sha_distributed_guard(sha256) as sha_guard:

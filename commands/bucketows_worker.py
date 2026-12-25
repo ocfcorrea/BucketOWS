@@ -546,13 +546,22 @@ class BucketOWSWorker:
                 did_work = await self.process_one_job()
                 if not stop_event.is_set() and time.monotonic() >= next_reservation_reconciliation:
                     next_reservation_reconciliation = time.monotonic() + 60.0
-                    try:
-                        if not await asyncio.to_thread(self._is_backup_quiesce_active) and not await asyncio.to_thread(self._mutations_blocked_by_maintenance):
+                    reconcile_cycle_started = time.monotonic()
+                    reservations_scanned = 0
+                    has_backlog = False
+                    had_error = False
+                    if not await asyncio.to_thread(
+                        self._is_backup_quiesce_active
+                    ) and not await asyncio.to_thread(
+                        self._mutations_blocked_by_maintenance
+                    ):
+                        try:
                             summary = await asyncio.to_thread(
                                 self.library.reconcile_abandoned_upload_reservations,
                                 stop_event=thread_stop,
                             )
                             if isinstance(summary, dict):
+                                reservations_scanned = int(summary.get("scanned", 0) or 0)
                                 if summary.get("scanned") or summary.get("failed"):
                                     logger.info(
                                         "Reconciliação de reservas expiradas: scanned={} reconciled={} in_flight={} deleting_locked={} failed={} next_cursor={}",
@@ -563,16 +572,70 @@ class BucketOWSWorker:
                                         summary.get("failed", 0),
                                         summary.get("next_cursor"),
                                     )
-                                if summary.get("next_cursor") is not None or summary.get("stopped_early"):
-                                    next_reservation_reconciliation = time.monotonic() + max(
-                                        1.0, min(5.0, poll_interval)
+                                if (
+                                    summary.get("next_cursor") is not None
+                                    or summary.get("stopped_early")
+                                ):
+                                    has_backlog = True
+                        except Exception as rec_exc:
+                            had_error = True
+                            logger.warning(
+                                "Falha na reconciliação limitada de reservas expiradas no worker {}: {}",
+                                self.worker_id,
+                                rec_exc,
+                            )
+
+                        if not stop_event.is_set():
+                            from open_notebook.vault.library import (
+                                DEFAULT_RECONCILE_BATCH_SIZE,
+                                DEFAULT_RECONCILE_MAX_SECONDS,
+                            )
+
+                            elapsed = time.monotonic() - reconcile_cycle_started
+                            rem_seconds = DEFAULT_RECONCILE_MAX_SECONDS - elapsed
+                            rem_items = max(
+                                1, DEFAULT_RECONCILE_BATCH_SIZE - reservations_scanned
+                            )
+                            if rem_seconds >= 0.05:
+                                try:
+                                    unlink_summary = await asyncio.to_thread(
+                                        self.library.reconcile_pending_file_unlinks,
+                                        max_items=rem_items,
+                                        max_seconds=rem_seconds,
+                                        stop_event=thread_stop,
                                     )
-                    except Exception as rec_exc:
-                        logger.warning(
-                            "Falha na reconciliação limitada de reservas expiradas no worker {}: {}",
-                            self.worker_id,
-                            rec_exc,
+                                    if isinstance(unlink_summary, dict):
+                                        if unlink_summary.get("scanned") or unlink_summary.get(
+                                            "failed"
+                                        ):
+                                            logger.info(
+                                                "Reconciliação de obrigações físicas de limpeza: scanned={} removed={} skipped={} failed={} next_cursor={}",
+                                                unlink_summary.get("scanned", 0),
+                                                unlink_summary.get("removed", 0),
+                                                unlink_summary.get("skipped", 0),
+                                                unlink_summary.get("failed", 0),
+                                                unlink_summary.get("next_cursor"),
+                                            )
+                                        if (
+                                            unlink_summary.get("next_cursor") is not None
+                                            or unlink_summary.get("stopped_early")
+                                        ):
+                                            has_backlog = True
+                                except Exception as unlink_exc:
+                                    had_error = True
+                                    logger.warning(
+                                        "Falha na reconciliação limitada de limpeza física no worker {}: {}",
+                                        self.worker_id,
+                                        unlink_exc,
+                                    )
+                            else:
+                                has_backlog = True
+
+                    if has_backlog:
+                        next_reservation_reconciliation = time.monotonic() + max(
+                            1.0, min(5.0, poll_interval)
                         )
+                    elif had_error:
                         next_reservation_reconciliation = time.monotonic() + 15.0
                 if not did_work and not stop_event.is_set():
                     await asyncio.sleep(poll_interval)
