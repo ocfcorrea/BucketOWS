@@ -540,6 +540,7 @@ class BucketOWSWorker:
         logger.info("Worker {} pronto e aguardando tarefas persistidas...", self.worker_id)
         self._touch_healthcheck()
         next_reservation_reconciliation = 0.0
+        reconcile_turn = 0
         while not stop_event.is_set():
             try:
                 self._touch_healthcheck()
@@ -547,7 +548,7 @@ class BucketOWSWorker:
                 if not stop_event.is_set() and time.monotonic() >= next_reservation_reconciliation:
                     next_reservation_reconciliation = time.monotonic() + 60.0
                     reconcile_cycle_started = time.monotonic()
-                    reservations_scanned = 0
+                    total_items_used = 0
                     has_backlog = False
                     had_error = False
                     if not await asyncio.to_thread(
@@ -555,48 +556,77 @@ class BucketOWSWorker:
                     ) and not await asyncio.to_thread(
                         self._mutations_blocked_by_maintenance
                     ):
-                        try:
-                            summary = await asyncio.to_thread(
-                                self.library.reconcile_abandoned_upload_reservations,
-                                stop_event=thread_stop,
-                            )
-                            if isinstance(summary, dict):
-                                reservations_scanned = int(summary.get("scanned", 0) or 0)
-                                if summary.get("scanned") or summary.get("failed"):
-                                    logger.info(
-                                        "Reconciliação de reservas expiradas: scanned={} reconciled={} in_flight={} deleting_locked={} failed={} next_cursor={}",
-                                        summary.get("scanned", 0),
-                                        summary.get("reconciled", 0),
-                                        summary.get("in_flight", 0),
-                                        summary.get("deleting_locked", 0),
-                                        summary.get("failed", 0),
-                                        summary.get("next_cursor"),
-                                    )
-                                if (
-                                    summary.get("next_cursor") is not None
-                                    or summary.get("stopped_early")
-                                ):
-                                    has_backlog = True
-                        except Exception as rec_exc:
-                            had_error = True
-                            logger.warning(
-                                "Falha na reconciliação limitada de reservas expiradas no worker {}: {}",
-                                self.worker_id,
-                                rec_exc,
-                            )
+                        from open_notebook.vault.library import (
+                            DEFAULT_RECONCILE_BATCH_SIZE,
+                            DEFAULT_RECONCILE_MAX_SECONDS,
+                        )
 
-                        if not stop_event.is_set():
-                            from open_notebook.vault.library import (
-                                DEFAULT_RECONCILE_BATCH_SIZE,
-                                DEFAULT_RECONCILE_MAX_SECONDS,
-                            )
+                        rag_engine = getattr(self, "rag", None)
+                        phases: list[str] = ["reservations", "unlinks"]
+                        if rag_engine is not None and hasattr(
+                            self.library, "reconcile_pending_rag_cleanups"
+                        ):
+                            phases.append("rag_cleanups")
+                        start_idx = reconcile_turn % len(phases)
+                        ordered_phases = phases[start_idx:] + phases[:start_idx]
+                        reconcile_turn = (start_idx + 1) % len(phases)
 
+                        for phase_idx, phase in enumerate(ordered_phases):
+                            if stop_event.is_set():
+                                break
                             elapsed = time.monotonic() - reconcile_cycle_started
                             rem_seconds = DEFAULT_RECONCILE_MAX_SECONDS - elapsed
-                            rem_items = max(
-                                1, DEFAULT_RECONCILE_BATCH_SIZE - reservations_scanned
-                            )
-                            if rem_seconds >= 0.05:
+                            rem_items = DEFAULT_RECONCILE_BATCH_SIZE - total_items_used
+                            if rem_items <= 0 or rem_seconds < 0.05:
+                                has_backlog = True
+                                break
+
+                            if phase == "reservations":
+                                try:
+                                    if (
+                                        phase_idx == 0
+                                        and rem_items == DEFAULT_RECONCILE_BATCH_SIZE
+                                    ):
+                                        summary = await asyncio.to_thread(
+                                            self.library.reconcile_abandoned_upload_reservations,
+                                            stop_event=thread_stop,
+                                        )
+                                    else:
+                                        summary = await asyncio.to_thread(
+                                            self.library.reconcile_abandoned_upload_reservations,
+                                            max_items=rem_items,
+                                            max_seconds=rem_seconds,
+                                            stop_event=thread_stop,
+                                        )
+                                    if isinstance(summary, dict):
+                                        total_items_used += max(
+                                            0, int(summary.get("scanned", 0) or 0)
+                                        )
+                                        if summary.get("scanned") or summary.get("failed"):
+                                            logger.info(
+                                                "Reconciliação de reservas expiradas: scanned={} reconciled={} in_flight={} deleting_locked={} failed={} next_cursor={}",
+                                                summary.get("scanned", 0),
+                                                summary.get("reconciled", 0),
+                                                summary.get("in_flight", 0),
+                                                summary.get("deleting_locked", 0),
+                                                summary.get("failed", 0),
+                                                summary.get("next_cursor"),
+                                            )
+                                        if summary.get("blocked"):
+                                            break
+                                        if (
+                                            summary.get("next_cursor") is not None
+                                            or summary.get("stopped_early")
+                                        ):
+                                            has_backlog = True
+                                except Exception as rec_exc:
+                                    had_error = True
+                                    logger.warning(
+                                        "Falha na reconciliação limitada de reservas expiradas no worker {}: {}",
+                                        self.worker_id,
+                                        rec_exc,
+                                    )
+                            elif phase == "unlinks":
                                 try:
                                     unlink_summary = await asyncio.to_thread(
                                         self.library.reconcile_pending_file_unlinks,
@@ -605,6 +635,9 @@ class BucketOWSWorker:
                                         stop_event=thread_stop,
                                     )
                                     if isinstance(unlink_summary, dict):
+                                        total_items_used += max(
+                                            0, int(unlink_summary.get("scanned", 0) or 0)
+                                        )
                                         if unlink_summary.get("scanned") or unlink_summary.get(
                                             "failed"
                                         ):
@@ -616,6 +649,8 @@ class BucketOWSWorker:
                                                 unlink_summary.get("failed", 0),
                                                 unlink_summary.get("next_cursor"),
                                             )
+                                        if unlink_summary.get("blocked"):
+                                            break
                                         if (
                                             unlink_summary.get("next_cursor") is not None
                                             or unlink_summary.get("stopped_early")
@@ -628,8 +663,44 @@ class BucketOWSWorker:
                                         self.worker_id,
                                         unlink_exc,
                                     )
-                            else:
-                                has_backlog = True
+                            elif phase == "rag_cleanups" and rag_engine is not None:
+                                try:
+                                    rag_summary = await asyncio.to_thread(
+                                        self.library.reconcile_pending_rag_cleanups,
+                                        rag_engine,
+                                        max_items=rem_items,
+                                        max_seconds=rem_seconds,
+                                        stop_event=thread_stop,
+                                    )
+                                    if isinstance(rag_summary, dict):
+                                        total_items_used += max(
+                                            0, int(rag_summary.get("scanned", 0) or 0)
+                                        )
+                                        if rag_summary.get("scanned") or rag_summary.get(
+                                            "failed"
+                                        ):
+                                            logger.info(
+                                                "Reconciliação de obrigações RAG pendentes: scanned={} removed={} skipped={} failed={} next_cursor={}",
+                                                rag_summary.get("scanned", 0),
+                                                rag_summary.get("removed", 0),
+                                                rag_summary.get("skipped", 0),
+                                                rag_summary.get("failed", 0),
+                                                rag_summary.get("next_cursor"),
+                                            )
+                                        if rag_summary.get("blocked"):
+                                            break
+                                        if (
+                                            rag_summary.get("next_cursor") is not None
+                                            or rag_summary.get("stopped_early")
+                                        ):
+                                            has_backlog = True
+                                except Exception as rag_exc:
+                                    had_error = True
+                                    logger.warning(
+                                        "Falha na reconciliação limitada de limpeza RAG no worker {}: {}",
+                                        self.worker_id,
+                                        rag_exc,
+                                    )
 
                     if has_backlog:
                         next_reservation_reconciliation = time.monotonic() + max(
