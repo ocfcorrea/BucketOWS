@@ -218,6 +218,10 @@ async def test_f13_02_prepared_original_lifecycle_and_all_failure_modes(
         assert captured_keys_1
         assert not rt.storage.resolve_safe_path("originals", captured_keys_1[0]).exists()
         assert rt.library.inventory_physical_originals()["untracked_historical_orphans"] == []
+        # R1-05: trava local em tmp/prep_locks deve ser recolhida após recusa em _publish_guard
+        assert tracked_1 and not (
+            rt.storage.subdir("tmp") / "prep_locks" / f"{tracked_1[0].record_key}.lock"
+        ).exists()
         monkeypatch.setattr(rt.storage, "allocate_original_key", orig_alloc)
         monkeypatch.setattr(rt.storage, "copy_quarantine_to_original", orig_copy)
 
@@ -238,7 +242,7 @@ async def test_f13_02_prepared_original_lifecycle_and_all_failure_modes(
 
             def _restrict_and_reconcile(p: Path) -> None:
                 orig_restrict(p)
-                if not revoked_once[0]:
+                if not revoked_once[0] and "originals" in p.parts:
                     revoked_once[0] = True
                     rows = backend.query(
                         "SELECT key FROM system_state WHERE state = 'prepared_original_active';"
@@ -279,6 +283,9 @@ async def test_f13_02_prepared_original_lifecycle_and_all_failure_modes(
             )
         assert tracked_2 and tracked_2[0].discarded is True
         assert not rt.storage.resolve_safe_path("originals", tracked_2[0].storage_key).exists()
+        assert not (
+            rt.storage.subdir("tmp") / "prep_locks" / f"{tracked_2[0].record_key}.lock"
+        ).exists()
         assert rt.library.inventory_physical_originals()["untracked_historical_orphans"] == []
         monkeypatch.setattr(rt.storage, "copy_quarantine_to_original", orig_copy)
         _ = orig_link
@@ -431,8 +438,9 @@ async def test_f13_02_prepared_original_lifecycle_and_all_failure_modes(
         # Limpa marcador sintético da simulação
         backend.query("DELETE $rid;", {"rid": to_record_id("system_state", orphan_rec_key)})
 
-        # 7. Falha simultânea da transação e da sonda de confirmação -> fail-closed preserva bytes
-        payload_7 = b"f13-02-tx-and-probe-failure"
+        # 7A (R1-09): falha na transação de descarte (após aquisição da trava distribuída) ->
+        #             confirma que run_transaction foi efetivamente alcançada e preserva bytes + marcador.
+        payload_7 = b"f13-02-tx-failure-real"
         sha_7 = hashlib.sha256(payload_7).hexdigest()
         q7 = q_dir / "q7.bin"
         q7.write_bytes(payload_7)
@@ -445,23 +453,64 @@ async def test_f13_02_prepared_original_lifecycle_and_all_failure_modes(
             tracked_out=tracked_7,
         )
         orig_run_tx = backend.run_transaction
-        orig_q_retry = backend.query_with_retry
-        monkeypatch.setattr(
-            backend,
-            "run_transaction",
-            lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("tx dropped")),
-        )
-        monkeypatch.setattr(
-            backend,
-            "query_with_retry",
-            lambda *a, **kw: (_ for _ in ()).throw(ConnectionError("probe dropped")),
-        )
+        discard_tx_calls = 0
+
+        def _fail_discard_tx(sql: str, params: Any = None, *a: Any, **kw: Any) -> Any:
+            nonlocal discard_tx_calls
+            if "prepared_original_deleting" in sql:
+                discard_tx_calls += 1
+                raise ConnectionError("tx dropped during discard claim")
+            return orig_run_tx(sql, params, *a, **kw)
+
+        monkeypatch.setattr(backend, "run_transaction", _fail_discard_tx)
         assert rt.library._discard_prepared_original(prep_7, lease_seconds=60) is False
+        assert discard_tx_calls == 1
         assert rt.storage.resolve_safe_path("originals", prep_7.storage_key).exists()
+        assert backend.get_by_id(prep_7.record_key, table="system_state") is not None
         monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
-        monkeypatch.setattr(backend, "query_with_retry", orig_q_retry)
         assert rt.library._discard_prepared_original(prep_7, lease_seconds=60) is True
         assert not rt.storage.resolve_safe_path("originals", prep_7.storage_key).exists()
+
+        # 7B (R1-09): falha simultânea na transação de confirmação pós-publicação + sonda de
+        #             verificação durante limpeza revogada -> prep.indeterminate=True e bytes preservados.
+        payload_7b = b"f13-02-probe-failure-real"
+        sha_7b = hashlib.sha256(payload_7b).hexdigest()
+        q7b = q_dir / "q7b.bin"
+        q7b.write_bytes(payload_7b)
+        tracked_7b: List[_PreparedOriginal] = []
+        post_tx_calls = 0
+
+        def _fail_post_publish_tx(sql: str, params: Any = None, *a: Any, **kw: Any) -> Any:
+            nonlocal post_tx_calls
+            if "publish_state: 'published'" in sql:
+                post_tx_calls += 1
+                raise ConnectionError("lost connection on post-publish confirm")
+            return orig_run_tx(sql, params, *a, **kw)
+
+        monkeypatch.setattr(backend, "run_transaction", _fail_post_publish_tx)
+        with pytest.raises(ConnectionError, match="post-publish confirm"):
+            rt.library._create_prepared_original(
+                q_path=q7b,
+                sha256=sha_7b,
+                upload_lease_id="lease-f13-02-7b",
+                lease_seconds=60,
+                tracked_out=tracked_7b,
+            )
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
+        assert post_tx_calls == 1
+        assert tracked_7b and tracked_7b[0].indeterminate is True
+        assert rt.storage.resolve_safe_path("originals", tracked_7b[0].storage_key).exists()
+        # Após expiração do lease, reconciliador limpa o resíduo indeterminado com segurança
+        backend.query(
+            "UPDATE $rid SET finished_at = $past;",
+            {
+                "rid": to_record_id("system_state", tracked_7b[0].record_key),
+                "past": datetime.now(timezone.utc) - timedelta(seconds=30),
+            },
+        )
+        rec_7b = rt.library.reconcile_pending_file_unlinks(require_operational=True)
+        assert rec_7b["removed"] >= 1
+        assert not rt.storage.resolve_safe_path("originals", tracked_7b[0].storage_key).exists()
 
         # 8. Corrida concorrente entre preparação/uploads e reconciliação em paralelo: 0 órfãos!
         def _worker_upload(idx: int) -> str:
@@ -526,7 +575,9 @@ async def test_f13_03_backup_quiesce_drain_admission_gate_and_restore(
                 actor_id=sup.id, document_id=doc_del.id, confirmed=True
             )
 
-        # 1. Backup concorrente com unlink admitido: _verified_quiesce_state recusa, drain aguarda
+        # 1. Backup concorrente com unlink admitido + upload concorrente substituindo file_object (R1-01):
+        #    mesmo após o upload mover file_object de volta para 'approved' com nova chave,
+        #    `physical_unlink_inflight` mantém o unlink antigo rastreado até o retorno físico!
         entered = threading.Event()
         release = threading.Event()
 
@@ -542,8 +593,19 @@ async def test_f13_03_backup_quiesce_drain_admission_gate_and_restore(
         t_rec.start()
         assert entered.wait(timeout=5.0)
 
+        # Upload concorrente com o mesmo conteúdo substitui file_object -> 'approved'
+        doc_reupload, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="del_reup.txt", content=b"del-f13-03"
+        )
+        ver_reup = rt.library.versions[doc_reupload.current_version_id or ""]
+        key_reup = rt.library.file_objects_by_id[ver_reup.file_object_id].storage_key
+        assert key_reup != key_del
+
         lease1 = rt.acquire_backup_quiesce_lease(holder="bkp-f13-03", ttl_seconds=60)
-        assert rt.count_inflight_vault_physical_ops()["file_object_deleting"] == 1
+        ops_mid = rt.count_inflight_vault_physical_ops()
+        assert ops_mid["file_object_deleting"] == 0
+        assert ops_mid["physical_unlink_inflight"] == 1
+        assert ops_mid["total"] >= 1
         with pytest.raises(BackupNotQuiescedError):
             rt.backup._verified_quiesce_state()
 
@@ -564,6 +626,7 @@ async def test_f13_03_backup_quiesce_drain_admission_gate_and_restore(
         assert drain_res["out"]["drained"] is True
         assert drain_res["out"]["vault_physical_ops"]["total"] == 0
         assert not rt.storage.resolve_safe_path("originals", key_del).exists()
+        assert rt.storage.resolve_safe_path("originals", key_reup).exists()
 
         # 2. Durante quiesce ativo: publicação preparada, descarte preparado e novos unlinks são bloqueados
         monkeypatch.setattr(rt.storage, "delete_original_if_unreferenced", orig_del)
@@ -752,10 +815,62 @@ async def test_f13_04_rag_cleanup_surreal_restart_and_worker_recovery(
             == []
         )
 
-        # Reconciliação periódica pós-reinício remove chunks residuais e arquivo físico
-        rec_rag = rt2.library.reconcile_pending_rag_cleanups(
+        # Coordenação atômica RAG × backup (R1-04):
+        # 1. Durante quiesce ativo, reconciliação RAG é bloqueada e não remove chunks.
+        rag_bkp_lease = rt2.acquire_backup_quiesce_lease(
+            holder="bkp-rag-guard", ttl_seconds=60
+        )
+        blocked_rag = rt2.library.reconcile_pending_rag_cleanups(
             rt2.rag, require_operational=True
         )
+        assert blocked_rag["blocked"] is True
+        assert blocked_rag["removed"] == 0
+        rt2.release_backup_quiesce(
+            holder="bkp-rag-guard",
+            owner_token=rag_bkp_lease.owner_token,
+            fencing_token=rag_bkp_lease.fencing_token,
+        )
+
+        # 2. Limpeza RAG admitida em andamento é visível em `rag_index_cleaning` e drena antes do backup
+        rag_entered = threading.Event()
+        rag_release = threading.Event()
+        orig_rag_remove = rt2.rag.remove_document_index
+
+        def _slow_rag_remove(did: str) -> None:
+            rag_entered.set()
+            assert rag_release.wait(timeout=5.0)
+            return orig_rag_remove(did)
+
+        monkeypatch.setattr(rt2.rag, "remove_document_index", _slow_rag_remove)
+        rec_rag_out: Dict[str, Any] = {}
+        t_rag = threading.Thread(
+            target=lambda: rec_rag_out.setdefault(
+                "res",
+                rt2.library.reconcile_pending_rag_cleanups(
+                    rt2.rag, require_operational=True
+                ),
+            )
+        )
+        t_rag.start()
+        assert rag_entered.wait(timeout=5.0)
+        rag_bkp_lease2 = rt2.acquire_backup_quiesce_lease(
+            holder="bkp-rag-drain", ttl_seconds=60
+        )
+        assert rt2.count_inflight_vault_physical_ops()["rag_index_cleaning"] == 1
+        with pytest.raises(BackupNotQuiescedError):
+            rt2.backup._verified_quiesce_state()
+        rag_release.set()
+        t_rag.join(timeout=5.0)
+        drain_rag = rt2.wait_for_backup_quiesce_drain(timeout_seconds=5.0, poll_interval=0.05)
+        assert drain_rag["drained"] is True
+        assert drain_rag["vault_physical_ops"]["rag_index_cleaning"] == 0
+        rt2.release_backup_quiesce(
+            holder="bkp-rag-drain",
+            owner_token=rag_bkp_lease2.owner_token,
+            fencing_token=rag_bkp_lease2.fencing_token,
+        )
+        monkeypatch.setattr(rt2.rag, "remove_document_index", orig_rag_remove)
+        rec_rag = rec_rag_out["res"]
         assert rec_rag["removed"] == 1
         assert rt2.library.has_pending_rag_cleanup(doc.id) is False
         chunks_after = (

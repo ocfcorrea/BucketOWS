@@ -888,14 +888,16 @@ class BucketOWSRuntime:
         return bool(self.get_backup_quiesce_status()["active"])
 
     def count_inflight_vault_physical_ops(self) -> Dict[str, int]:
-        """Conta operações físicas do Vault admitidas e em andamento (unlinks e publicações)."""
+        """Conta operações físicas do Vault e limpezas RAG admitidas e em andamento."""
         if self.backend is None:
             in_mem = self.library.inflight_physical_ops_count()
             return {
                 "file_object_deleting": in_mem,
+                "physical_unlink_inflight": 0,
                 "replaced_original_deleting": 0,
                 "prepared_original_deleting": 0,
                 "prepared_original_publishing": 0,
+                "rag_index_cleaning": 0,
                 "total": in_mem,
             }
         rows = self.backend.query(
@@ -907,6 +909,14 @@ class BucketOWSRuntime:
                       AND delete_claim_token != NONE
                       AND delete_claim_expires_at != NONE
                       AND delete_claim_expires_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                physical_unlink_inflight: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'physical_unlink_inflight'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
                     GROUP ALL
                 )[0].total ?? 0,
                 replaced_original_deleting: (
@@ -931,6 +941,14 @@ class BucketOWSRuntime:
                       AND lease_until != NONE
                       AND lease_until > time::now()
                     GROUP ALL
+                )[0].total ?? 0,
+                rag_index_cleaning: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'rag_index_cleaning'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
                 )[0].total ?? 0
             };
             """
@@ -942,9 +960,11 @@ class BucketOWSRuntime:
         raw = rows[0]
         counts = {
             "file_object_deleting": int(raw.get("file_object_deleting") or 0),
+            "physical_unlink_inflight": int(raw.get("physical_unlink_inflight") or 0),
             "replaced_original_deleting": int(raw.get("replaced_original_deleting") or 0),
             "prepared_original_deleting": int(raw.get("prepared_original_deleting") or 0),
             "prepared_original_publishing": int(raw.get("prepared_original_publishing") or 0),
+            "rag_index_cleaning": int(raw.get("rag_index_cleaning") or 0),
         }
         counts["total"] = sum(counts.values())
         return counts
@@ -998,11 +1018,30 @@ class BucketOWSRuntime:
 
             vault_ops = self.count_inflight_vault_physical_ops()
             if running_jobs == 0 and vault_ops["total"] == 0:
+                status_after = self.get_backup_quiesce_status()
+                expected_holder = holder if holder is not None else status.get("holder")
+                expected_token = (
+                    owner_token if owner_token is not None else status.get("owner_token")
+                )
+                expected_fence = (
+                    int(fencing_token)
+                    if fencing_token is not None
+                    else int(status.get("fencing_token") or 0)
+                )
+                if (
+                    not status_after.get("active")
+                    or status_after.get("holder") != expected_holder
+                    or status_after.get("owner_token") != expected_token
+                    or int(status_after.get("fencing_token") or 0) != expected_fence
+                ):
+                    raise BackupNotQuiescedError(
+                        "Trava de quiesce de backup expirou ou mudou de titularidade durante a verificação de drenagem."
+                    )
                 return {
                     "drained": True,
                     "running_jobs": 0,
                     "vault_physical_ops": vault_ops,
-                    "fencing_token": int(status.get("fencing_token") or 0),
+                    "fencing_token": expected_fence,
                 }
             if time.monotonic() >= deadline:
                 raise BackupNotQuiescedError(

@@ -183,6 +183,14 @@ class BackupService:
                       AND delete_claim_expires_at > time::now()
                     GROUP ALL
                 )[0].total ?? 0,
+                physical_unlink_inflight: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'physical_unlink_inflight'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
                 replaced_original_deleting: (
                     SELECT count() AS total FROM system_state
                     WHERE state = 'replaced_original_deleting'
@@ -205,6 +213,14 @@ class BackupService:
                       AND lease_until != NONE
                       AND lease_until > time::now()
                     GROUP ALL
+                )[0].total ?? 0,
+                rag_index_cleaning: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'rag_index_cleaning'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
                 )[0].total ?? 0
             };
             """
@@ -216,9 +232,11 @@ class BackupService:
         vo = vault_ops_rows[0]
         vo_counts = {
             "file_object_deleting": int(vo.get("file_object_deleting") or 0),
+            "physical_unlink_inflight": int(vo.get("physical_unlink_inflight") or 0),
             "replaced_original_deleting": int(vo.get("replaced_original_deleting") or 0),
             "prepared_original_deleting": int(vo.get("prepared_original_deleting") or 0),
             "prepared_original_publishing": int(vo.get("prepared_original_publishing") or 0),
+            "rag_index_cleaning": int(vo.get("rag_index_cleaning") or 0),
         }
         vo_total = sum(vo_counts.values())
         if vo_total > 0:
@@ -252,11 +270,7 @@ class BackupService:
             self.library_service.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
             file_hashes[fobj.storage_key] = fobj.sha256
 
-        quiesce = self._verified_quiesce_state() if self.backend is not None else {
-            "verified": True,
-            "fencing_token": None,
-            "restore_epoch": 1,
-        }
+        quiesce = self._verified_quiesce_state()
         if not quiesce.get("verified"):
             raise BackupNotQuiescedError("Quiescência não comprovada; manifesto não será consistente.")
         raw_fence = quiesce.get("fencing_token")

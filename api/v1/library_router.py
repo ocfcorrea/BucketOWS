@@ -29,7 +29,11 @@ from open_notebook.upload_limits import (
     UPLOAD_CHUNK_SIZE_BYTES,
     get_max_upload_size_bytes,
 )
-from open_notebook.vault.library import LibraryKind, RagIndexCleanupError
+from open_notebook.vault.library import (
+    LibraryKind,
+    PurgeAuditError,
+    RagIndexCleanupError,
+)
 from open_notebook.vault.quarantine import QuarantineSecurityError
 from open_notebook.vault.storage import (
     StorageQuotaError,
@@ -1292,6 +1296,50 @@ async def purge_document(
             "physical_deleted": True,
             "rag_index_deleted": True,
         }
+    except PurgeAuditError as audit_err:
+        rag_deleted = False
+        rag_queued = False
+        rag_err_str: Optional[str] = None
+        try:
+            rt.rag.remove_document_index(document_id)
+            rt.library.clear_pending_rag_cleanup(document_id)
+            rag_deleted = True
+        except Exception as rag_exc:
+            rag_queued = rt.library.record_pending_rag_cleanup(
+                document_id=document_id,
+                actor_id=actor.actor_id,
+                error=rag_exc,
+            )
+            rag_err_str = f"{type(rag_exc).__name__}: {rag_exc}"
+            logger.error(
+                "Falha na limpeza RAG após erro de auditoria pós-purge de '{}' "
+                "(reconciliação_enfileirada={}): {}",
+                document_id,
+                rag_queued,
+                rag_exc,
+            )
+        detail_payload: dict[str, Any] = {
+            "message": (
+                "Documento removido lógica e fisicamente, mas ocorreu falha ao gravar o evento de auditoria."
+                if rag_deleted
+                else (
+                    "Documento removido lógica e fisicamente, mas falharam a gravação de auditoria "
+                    "e a limpeza do índice RAG; reconciliação durável registrada."
+                )
+            ),
+            "document_id": document_id,
+            "logical_deleted": True,
+            "physical_deleted": True,
+            "rag_index_deleted": rag_deleted,
+            "rag_reconciliation_queued": rag_queued,
+            "audit_recorded": False,
+            "audit_error": (
+                f"{type(audit_err.original_error).__name__}: {audit_err.original_error}"
+            ),
+        }
+        if rag_err_str is not None:
+            detail_payload["rag_cleanup_error"] = rag_err_str
+        raise HTTPException(status_code=500, detail=detail_payload) from audit_err
     except Exception as orig_exc:
         if had_doc and rt.library.documents.get(document_id) is None:
             try:
@@ -1441,6 +1489,10 @@ async def reconcile_document_rag_cleanup(
                 ),
             },
         ) from exc
+    except RuntimeError as exc:
+        if "quiesce" in str(exc).lower() or "andamento" in str(exc).lower():
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise
 
 
 @router.get("/transcripts/{document_id}")

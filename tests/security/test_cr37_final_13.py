@@ -245,6 +245,11 @@ def test_f13_03_in_memory_quiesce_blocks_new_unlinks_and_drains_inflight(
     assert rt.count_inflight_vault_physical_ops()["total"] == 1
     with pytest.raises(BackupNotQuiescedError):
         rt.backup._verified_quiesce_state()
+    # Caminho público create_consistent_manifest também deve recusar com operação física ativa (R1-03)
+    with pytest.raises(BackupNotQuiescedError):
+        rt.backup.create_consistent_manifest(
+            actor_id=sup.id, database_snapshot_bytes=b"snapshot-inflight"
+        )
 
     drain_out: Dict[str, Any] = {}
     t_drain = threading.Thread(
@@ -276,6 +281,31 @@ def test_f13_03_in_memory_quiesce_blocks_new_unlinks_and_drains_inflight(
         owner_token=lease.owner_token,
         fencing_token=lease.fencing_token,
     )
+
+    # Revalidação da trava após consulta de operações na drenagem (R1-06):
+    # se a trava expirar entre a primeira leitura e o retorno de drained=True, falha com BackupNotQuiescedError.
+    lease_r106 = rt.acquire_backup_quiesce_lease(holder="bkp-r106", ttl_seconds=60)
+    orig_count_ops = rt.count_inflight_vault_physical_ops
+
+    def _release_mid_drain() -> Dict[str, int]:
+        res_ops = orig_count_ops()
+        rt.release_backup_quiesce(
+            holder="bkp-r106",
+            owner_token=lease_r106.owner_token,
+            fencing_token=lease_r106.fencing_token,
+        )
+        return res_ops
+
+    monkeypatch.setattr(rt, "count_inflight_vault_physical_ops", _release_mid_drain)
+    with pytest.raises(BackupNotQuiescedError, match="expirou ou mudou"):
+        rt.wait_for_backup_quiesce_drain(
+            timeout_seconds=2.0,
+            poll_interval=0.05,
+            holder="bkp-r106",
+            owner_token=lease_r106.owner_token,
+            fencing_token=lease_r106.fencing_token,
+        )
+    monkeypatch.setattr(rt, "count_inflight_vault_physical_ops", orig_count_ops)
 
 
 def test_f13_03_scripts_backup_vault_ops_jq_fail_closed() -> None:
@@ -312,37 +342,42 @@ def test_f13_03_scripts_backup_vault_ops_jq_fail_closed() -> None:
                 "status": "OK",
                 "result": {
                     "file_object_deleting": 0,
+                    "physical_unlink_inflight": 0,
                     "replaced_original_deleting": 0,
                     "prepared_original_deleting": 0,
                     "prepared_original_publishing": 0,
+                    "rag_index_cleaning": 0,
                 },
             }
         ]
     )
     assert ok_zero.returncode == 0 and ok_zero.stdout.strip() == "0"
 
-    # Operações ativas somadas corretamente -> retorna "4"
+    # Operações ativas somadas corretamente -> retorna "6"
     ok_busy = _run_jq(
         [
             {
                 "status": "OK",
                 "result": {
                     "file_object_deleting": 1,
+                    "physical_unlink_inflight": 1,
                     "replaced_original_deleting": 1,
                     "prepared_original_deleting": 1,
                     "prepared_original_publishing": 1,
+                    "rag_index_cleaning": 1,
                 },
             }
         ]
     )
-    assert ok_busy.returncode == 0 and ok_busy.stdout.strip() == "4"
+    assert ok_busy.returncode == 0 and ok_busy.stdout.strip() == "6"
 
     # Respostas inválidas/erro -> fail-closed (returncode != 0)
     for bad_payload in (
         [],
         [{"status": "ERR", "result": "query failed"}],
-        [{"status": "OK", "result": {"file_object_deleting": -1, "replaced_original_deleting": 0, "prepared_original_deleting": 0, "prepared_original_publishing": 0}}],
-        [{"status": "OK", "result": {"file_object_deleting": None, "replaced_original_deleting": 0, "prepared_original_deleting": 0, "prepared_original_publishing": 0}}],
+        [{"status": "OK", "result": {"file_object_deleting": -1, "physical_unlink_inflight": 0, "replaced_original_deleting": 0, "prepared_original_deleting": 0, "prepared_original_publishing": 0, "rag_index_cleaning": 0}}],
+        [{"status": "OK", "result": {"file_object_deleting": None, "physical_unlink_inflight": 0, "replaced_original_deleting": 0, "prepared_original_deleting": 0, "prepared_original_publishing": 0, "rag_index_cleaning": 0}}],
+        [{"status": "OK", "result": {"file_object_deleting": 0, "replaced_original_deleting": 0, "prepared_original_deleting": 0, "prepared_original_publishing": 0}}],
         [{"status": "OK", "result": "unexpected"}],
     ):
         bad_res = _run_jq(bad_payload)
@@ -523,6 +558,45 @@ async def test_f13_04_purge_rag_failures_no_silent_swallow_audit_and_authorized_
             document_id="document:inexistente_f13_04", actor=sup_actor, rt=rt
         )
     assert exc_404.value.status_code == 404
+
+    # Cenário 3 (R1-07): falha de auditoria após remoção física concluída NÃO informa physical_deleted=False
+    doc_audit, _ = rt.library.upload_document(
+        actor_id=sup.id, library_id=lib.id, filename="aud.txt", content=b"audit-fail-f13-04"
+    )
+    rt.rag.index_chunks(
+        doc_audit.id,
+        [
+            IndexedChunk(
+                document_id=doc_audit.id,
+                document_version_id=doc_audit.current_version_id or "v1",
+                library_id=lib.id,
+                document_title="aud.txt",
+                chunk_index=0,
+                content="payload auditoria pos purge",
+            )
+        ],
+    )
+    orig_audit_record = rt.audit.record
+
+    def _fail_purge_success_audit(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("action") == "documents.purge" and kwargs.get("outcome") == "success":
+            raise RuntimeError("falha simulada na escrita de audit_event")
+        return orig_audit_record(*args, **kwargs)
+
+    monkeypatch.setattr(rt.audit, "record", _fail_purge_success_audit)
+    with pytest.raises(HTTPException) as exc_aud:
+        await api_purge_document(
+            document_id=doc_audit.id, confirmed=True, actor=sup_actor, rt=rt
+        )
+    monkeypatch.setattr(rt.audit, "record", orig_audit_record)
+    assert exc_aud.value.status_code == 500
+    d_aud = exc_aud.value.detail
+    assert isinstance(d_aud, dict)
+    assert d_aud["logical_deleted"] is True
+    assert d_aud["physical_deleted"] is True
+    assert d_aud["rag_index_deleted"] is True
+    assert d_aud["audit_recorded"] is False
+    assert doc_audit.id not in rt.rag.chunks_by_doc
 
 
 @pytest.mark.asyncio
@@ -725,9 +799,34 @@ def test_f13_07_inventory_physical_originals_exact_classification_and_linear_sca
     assert (orig / key_orphan).exists()
     assert (orig / key_rep).exists()
 
-    # Escala representativa (N=1000 vs N=2000): crescimento deve permanecer linear (< 3.0x)
-    times: Dict[int, float] = {}
-    for n in (1000, 2000):
+    # Verificação determinística de complexidade (R1-08):
+    # 1. Confirma via AST que nenhuma união de conjuntos (`|`) ocorre dentro do loop por arquivo.
+    import ast
+    import inspect
+    import statistics
+    import textwrap
+
+    src = textwrap.dedent(inspect.getsource(rt.library.inventory_physical_originals))
+    tree = ast.parse(src)
+    disk_loops = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.For)
+        and isinstance(node.iter, ast.Name)
+        and node.iter.id == "disk_entries"
+    ]
+    assert len(disk_loops) == 1
+    bitor_inside_loop = [
+        node
+        for node in ast.walk(disk_loops[0])
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr)
+    ]
+    assert bitor_inside_loop == [], "União de conjuntos (`|`) proibida dentro do loop por arquivo!"
+
+    # 2. Medição de escala separada da latência absoluta (sem piso fixo que oculte crescimento quadrático):
+    #    3x mais arquivos (1000 -> 3000) em mediana de 3 execuções não deve crescer perto de 9x (quadrático).
+    medians: Dict[int, float] = {}
+    for n in (1000, 3000):
         sub_root = tmp_path / f"scale_{n}"
         rt_s = BucketOWSRuntime(storage_root=str(sub_root), persist=False)
         o_s = rt_s.storage.subdir("originals")
@@ -747,11 +846,16 @@ def test_f13_07_inventory_physical_originals_exact_classification_and_linear_sca
             )
             rt_s.library.file_objects_by_id[fo_i.id] = fo_i
             rt_s.library.file_objects_by_sha[sha_i] = fo_i
-        t0 = time.perf_counter()
-        inv_s = rt_s.library.inventory_physical_originals()
-        times[n] = time.perf_counter() - t0
-        assert inv_s["dry_run"] is True
-        assert len(inv_s["referenced_by_file_object"]) == n
+        samples: List[float] = []
+        for _ in range(3):
+            t0 = time.perf_counter()
+            inv_s = rt_s.library.inventory_physical_originals()
+            samples.append(time.perf_counter() - t0)
+            assert inv_s["dry_run"] is True
+            assert len(inv_s["referenced_by_file_object"]) == n
+        medians[n] = statistics.median(samples)
 
-    assert times[2000] < max(0.5, times[1000] * 3.0), times
+    # Latência absoluta razoável + razão estrita sem piso absoluto (crescimento 3x -> limite < 5.5x vs 9x quadrático)
+    assert medians[3000] < 3.0, medians
+    assert medians[3000] < medians[1000] * 5.5, medians
     _ = (datetime, timedelta, timezone)

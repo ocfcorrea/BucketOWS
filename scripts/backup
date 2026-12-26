@@ -180,8 +180,8 @@ elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
   exit 1
 fi
 
-# 2. Aguarda tarefas ativas e operações físicas do Vault encerrarem antes do export (sem mascarar falhas de consulta)
-VAULT_OPS_SQL="RETURN { file_object_deleting: (SELECT count() AS total FROM file_object WHERE quarantine_status = 'deleting' AND delete_claim_token != NONE AND delete_claim_expires_at != NONE AND delete_claim_expires_at > time::now() GROUP ALL)[0].total ?? 0, replaced_original_deleting: (SELECT count() AS total FROM system_state WHERE state = 'replaced_original_deleting' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, prepared_original_deleting: (SELECT count() AS total FROM system_state WHERE state = 'prepared_original_deleting' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, prepared_original_publishing: (SELECT count() AS total FROM system_state WHERE state = 'prepared_original_active' AND lease_until != NONE AND lease_until > time::now() GROUP ALL)[0].total ?? 0 };"
+# 2. Aguarda tarefas ativas, operações físicas do Vault e limpezas RAG encerrarem antes do export (sem mascarar falhas de consulta)
+VAULT_OPS_SQL="RETURN { file_object_deleting: (SELECT count() AS total FROM file_object WHERE quarantine_status = 'deleting' AND delete_claim_token != NONE AND delete_claim_expires_at != NONE AND delete_claim_expires_at > time::now() GROUP ALL)[0].total ?? 0, physical_unlink_inflight: (SELECT count() AS total FROM system_state WHERE state = 'physical_unlink_inflight' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, replaced_original_deleting: (SELECT count() AS total FROM system_state WHERE state = 'replaced_original_deleting' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, prepared_original_deleting: (SELECT count() AS total FROM system_state WHERE state = 'prepared_original_deleting' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, prepared_original_publishing: (SELECT count() AS total FROM system_state WHERE state = 'prepared_original_active' AND lease_until != NONE AND lease_until > time::now() GROUP ALL)[0].total ?? 0, rag_index_cleaning: (SELECT count() AS total FROM system_state WHERE state = 'rag_index_cleaning' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0 };"
 JQ_VAULT_OPS_TOTAL='
   if (type != "array" or length == 0) then error("resposta SurrealDB inesperada")
   else
@@ -200,7 +200,7 @@ JQ_VAULT_OPS_TOTAL='
     ) as $obj |
     if ($obj | type) != "object" then error("objeto de operações físicas ausente")
     else
-      ([$obj.file_object_deleting, $obj.replaced_original_deleting, $obj.prepared_original_deleting, $obj.prepared_original_publishing]
+      ([$obj.file_object_deleting, $obj.physical_unlink_inflight, $obj.replaced_original_deleting, $obj.prepared_original_deleting, $obj.prepared_original_publishing, $obj.rag_index_cleaning]
        | if any(.[]; (type != "number") or (. < 0) or (. != floor)) then error("contagem física inválida")
          else (add | floor)
          end)
