@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import random
 import threading
 import time
@@ -104,6 +105,27 @@ class UploadCompensationBlockedError(VaultIntegrityError):
 
 class UploadCompensationIndeterminateError(VaultIntegrityError):
     """Resultado da compensação desconhecido (possível commit sem confirmação)."""
+
+
+class RagIndexCleanupError(RuntimeError):
+    """Falha na remoção de chunks/índice RAG após exclusão lógica do documento."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        document_id: str,
+        original_error: BaseException,
+        logical_deleted: bool = True,
+        physical_deleted: bool = True,
+        reconciliation_queued: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.document_id = document_id
+        self.original_error = original_error
+        self.logical_deleted = logical_deleted
+        self.physical_deleted = physical_deleted
+        self.reconciliation_queued = reconciliation_queued
 
 
 _FILE_SHA_GUARD_LEASE_SECONDS = 15
@@ -352,8 +374,10 @@ class LibraryService:
         self._in_flight_replaced_unlinks: Set[str] = set()
         self._inflight_physical_ops: int = 0
         self._backup_quiesce_checker: Optional[Callable[[], bool]] = None
+        self._pending_rag_cleanups: Dict[str, str] = {}
         self._last_reconcile_cursor: Optional[str] = None
         self._last_unlink_reconcile_cursor: Optional[str] = None
+        self._last_rag_reconcile_cursor: Optional[str] = None
 
         self.libraries: MutableMapping[str, Library] = PersistentModelMap(
             table="library", model_cls=Library, backend=backend
@@ -6732,6 +6756,8 @@ RETURN $tx_out;
             # Remove metadado do documento e chunks persistidos antes do unlink estrito
             # restrito exclusivamente aos file_object deste documento.
             self.documents.pop(document_id, None)
+            rag_chunk_exc: Optional[Exception] = None
+            rag_chunk_queued = False
             if self.backend is not None:
                 try:
                     self.backend.delete_where(
@@ -6740,23 +6766,76 @@ RETURN $tx_out;
                         document_id,
                         target_table="document",
                     )
-                except Exception:
-                    pass
+                except Exception as chunk_exc:
+                    rag_chunk_exc = chunk_exc
+                    rag_chunk_queued = self.record_pending_rag_cleanup(
+                        document_id=document_id,
+                        actor_id=actor_id,
+                        error=chunk_exc,
+                    )
+                    logger.error(
+                        "Falha ao remover extracted_chunk do documento '{}' no purge "
+                        "(reconciliação_enfileirada={}): {}",
+                        document_id,
+                        rag_chunk_queued,
+                        chunk_exc,
+                    )
+                    self.audit.record(
+                        action="rag.index.cleanup",
+                        resource_type="document",
+                        resource_id=document_id,
+                        outcome="failure",
+                        actor_id=actor_id,
+                        reason=(
+                            "Remoção lógica concluída, mas limpeza de extracted_chunk "
+                            f"falhou (reconciliação_enfileirada={rag_chunk_queued}): {chunk_exc}"
+                        ),
+                    )
             try:
                 self.cleanup_pending_unlinks(
                     raise_on_unlink_error=True,
                     target_file_object_ids=purged_file_object_ids,
                 )
             except Exception as exc:
+                reason = (
+                    f"Metadados removidos com tombstone, mas limpeza física falhou: {exc}"
+                )
+                if rag_chunk_exc is not None:
+                    reason += (
+                        f"; limpeza de extracted_chunk também falhou "
+                        f"(reconciliação_enfileirada={rag_chunk_queued}): {rag_chunk_exc}"
+                    )
                 self.audit.record(
                     action="documents.purge",
                     resource_type="document",
                     resource_id=document_id,
                     outcome="failure",
                     actor_id=actor_id,
-                    reason=f"Metadados removidos com tombstone, mas limpeza física falhou: {exc}",
+                    reason=reason,
                 )
                 raise
+
+            if rag_chunk_exc is not None:
+                self.audit.record(
+                    action="documents.purge",
+                    resource_type="document",
+                    resource_id=document_id,
+                    outcome="failure",
+                    actor_id=actor_id,
+                    reason=(
+                        "Remoção lógica e física concluídas com tombstone, mas limpeza de "
+                        f"extracted_chunk falhou (reconciliação_enfileirada={rag_chunk_queued}): "
+                        f"{rag_chunk_exc}"
+                    ),
+                )
+                raise RagIndexCleanupError(
+                    "Documento removido lógica e fisicamente, mas a limpeza dos chunks RAG falhou.",
+                    document_id=document_id,
+                    original_error=rag_chunk_exc,
+                    logical_deleted=True,
+                    physical_deleted=True,
+                    reconciliation_queued=rag_chunk_queued,
+                ) from rag_chunk_exc
 
             self.audit.record(
                 action="documents.purge",
@@ -6765,6 +6844,449 @@ RETURN $tx_out;
                 outcome="success",
                 actor_id=actor_id,
             )
+
+    @staticmethod
+    def _rag_cleanup_record_key(document_id: str) -> str:
+        digest = hashlib.sha256(document_id.encode("utf-8")).hexdigest()[:32]
+        return f"rag_cleanup_{digest}"
+
+    def record_pending_rag_cleanup(
+        self,
+        *,
+        document_id: str,
+        actor_id: Optional[str] = None,
+        error: Optional[BaseException] = None,
+    ) -> bool:
+        """Registra obrigação durável e idempotente para limpeza posterior do índice RAG (F13-04)."""
+        clean_doc = str(document_id or "").strip()
+        if not clean_doc:
+            return False
+        err_text = (
+            f"{type(error).__name__}: {error}" if error is not None else "falha de limpeza RAG"
+        )[:500]
+        if self.backend is None:
+            with self._file_ref_lock:
+                self._pending_rag_cleanups[clean_doc] = err_text
+            return True
+
+        from open_notebook.database.state_store import to_record_id
+
+        rec_key = self._rag_cleanup_record_key(clean_doc)
+        rid = to_record_id("system_state", rec_key)
+        try:
+            self.backend.query_with_retry(
+                """
+                UPSERT $rid SET
+                    key = $rkey,
+                    state = 'rag_index_pending_cleanup',
+                    value = $doc_id,
+                    details = {
+                        document_id: $doc_id,
+                        actor_id: $actor_id
+                    },
+                    owner = NONE,
+                    last_error = $err,
+                    version = (version ?? 0) + 1,
+                    updated_at = time::now();
+                """,
+                {
+                    "rid": rid,
+                    "rkey": rec_key,
+                    "doc_id": clean_doc,
+                    "actor_id": str(actor_id or ""),
+                    "err": err_text,
+                },
+                idempotent=True,
+            )
+            return True
+        except Exception as persist_exc:
+            logger.error(
+                "Falha ao persistir obrigação durável de limpeza RAG para '{}': {}",
+                clean_doc,
+                persist_exc,
+            )
+            return False
+
+    def clear_pending_rag_cleanup(self, document_id: str) -> None:
+        """Remove obrigação pendente de limpeza RAG após remoção confirmada."""
+        clean_doc = str(document_id or "").strip()
+        if not clean_doc:
+            return
+        if self.backend is None:
+            with self._file_ref_lock:
+                self._pending_rag_cleanups.pop(clean_doc, None)
+            return
+        from open_notebook.database.state_store import to_record_id
+
+        rec_key = self._rag_cleanup_record_key(clean_doc)
+        rid = to_record_id("system_state", rec_key)
+        try:
+            self.backend.query_with_retry(
+                "DELETE $rid WHERE key = $rkey AND state = 'rag_index_pending_cleanup';",
+                {"rid": rid, "rkey": rec_key},
+                idempotent=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Não foi possível remover marcador de limpeza RAG '{}' após sucesso: {}",
+                rec_key,
+                exc,
+            )
+
+    def has_pending_rag_cleanup(self, document_id: str) -> bool:
+        """Indica se existe obrigação pendente de limpeza RAG para o documento informado."""
+        clean_doc = str(document_id or "").strip()
+        if not clean_doc:
+            return False
+        if self.backend is None:
+            with self._file_ref_lock:
+                return clean_doc in self._pending_rag_cleanups
+        rec_key = self._rag_cleanup_record_key(clean_doc)
+        row = self.backend.get_by_id(rec_key, table="system_state")
+        return (
+            isinstance(row, dict)
+            and str(row.get("state") or "") == "rag_index_pending_cleanup"
+            and str(row.get("value") or "") == clean_doc
+        )
+
+    def reconcile_document_rag_cleanup(
+        self,
+        *,
+        actor_id: str,
+        document_id: str,
+        rag_engine: Any,
+        token_scopes: Optional[Set[str]] = None,
+    ) -> Dict[str, Any]:
+        """Reexecuta limpeza do índice RAG para documento já purgado sem exigir sua existência (F13-04).
+
+        Exige permissão administrativa `documents:purge` (fail-closed), preserva tombstones
+        e limpa a obrigação durável em `system_state` somente após confirmação da remoção.
+        """
+        self._require(
+            actor_id,
+            PermissionCatalog.DOCUMENTS_PURGE,
+            node=None,
+            token_scopes=token_scopes,
+        )
+        clean_doc = str(document_id or "").strip()
+        if not clean_doc:
+            raise KeyError("Documento não encontrado.")
+        if self.documents.get(clean_doc) is not None:
+            raise ValueError(
+                "Documento ainda está ativo; utilize a operação de purge definitiva."
+            )
+        has_tombstone = any(
+            t.target_type == "document" and t.target_id == clean_doc
+            for t in self.tombstones
+        )
+        has_obligation = self.has_pending_rag_cleanup(clean_doc)
+        if not has_tombstone and not has_obligation:
+            raise KeyError(
+                "Documento não encontrado e sem tombstone ou obrigação pendente de limpeza RAG."
+            )
+
+        try:
+            rag_engine.remove_document_index(clean_doc)
+        except Exception as exc:
+            queued = self.record_pending_rag_cleanup(
+                document_id=clean_doc,
+                actor_id=actor_id,
+                error=exc,
+            )
+            self.audit.record(
+                action="rag.index.cleanup",
+                resource_type="document",
+                resource_id=clean_doc,
+                outcome="failure",
+                actor_id=actor_id,
+                reason=(
+                    f"Nova tentativa autorizada de limpeza RAG falhou "
+                    f"(reconciliação_enfileirada={queued}): {exc}"
+                ),
+            )
+            raise RagIndexCleanupError(
+                "Falha ao reconciliar limpeza do índice RAG do documento purgado.",
+                document_id=clean_doc,
+                original_error=exc,
+                logical_deleted=True,
+                physical_deleted=True,
+                reconciliation_queued=queued,
+            ) from exc
+
+        self.clear_pending_rag_cleanup(clean_doc)
+        self.audit.record(
+            action="rag.index.cleanup",
+            resource_type="document",
+            resource_id=clean_doc,
+            outcome="success",
+            actor_id=actor_id,
+            reason="Limpeza do índice RAG reconciliada com sucesso; tombstone preservado.",
+        )
+        return {
+            "document_id": clean_doc,
+            "logical_deleted": True,
+            "rag_index_deleted": True,
+            "tombstone_preserved": has_tombstone,
+            "reconciliation_cleared": True,
+        }
+
+    def reconcile_pending_rag_cleanups(
+        self,
+        rag_engine: Any,
+        *,
+        max_items: int = DEFAULT_RECONCILE_BATCH_SIZE,
+        max_seconds: float = DEFAULT_RECONCILE_MAX_SECONDS,
+        after_cursor: Any = _UNSET_CURSOR,
+        stop_event: Optional[threading.Event] = None,
+        require_operational: bool = True,
+    ) -> Dict[str, Any]:
+        """Reconciliador periódico limitado e idempotente para obrigações pendentes de limpeza RAG (F13-04)."""
+        summary: Dict[str, Any] = {
+            "scanned": 0,
+            "removed": 0,
+            "skipped": 0,
+            "failed": 0,
+            "errors": [],
+            "blocked": False,
+            "stopped_early": False,
+            "exhausted": True,
+            "next_cursor": None,
+        }
+        batch_limit = max(1, int(max_items))
+        time_budget = max(0.05, float(max_seconds))
+        deadline = time.monotonic() + time_budget
+        cursor: Optional[str] = (
+            self._last_rag_reconcile_cursor
+            if after_cursor is _UNSET_CURSOR
+            else (None if after_cursor is None else (str(after_cursor).strip() or None))
+        )
+        last_cursor: Optional[str] = cursor
+        has_more = False
+
+        if self.backend is None:
+            if require_operational and self._is_in_memory_backup_quiesce_active():
+                summary["blocked"] = True
+                summary["exhausted"] = False
+                summary["next_cursor"] = last_cursor
+                if after_cursor is _UNSET_CURSOR:
+                    self._last_rag_reconcile_cursor = summary["next_cursor"]
+                return summary
+            with self._file_ref_lock:
+                doc_ids = sorted(
+                    d for d in self._pending_rag_cleanups if cursor is None or d > cursor
+                )
+            has_more = len(doc_ids) > batch_limit
+            for doc_id in doc_ids[:batch_limit]:
+                if stop_event is not None and stop_event.is_set():
+                    summary["stopped_early"] = True
+                    break
+                if summary["scanned"] > 0 and time.monotonic() >= deadline:
+                    summary["stopped_early"] = True
+                    break
+                if require_operational and self._is_in_memory_backup_quiesce_active():
+                    summary["blocked"] = True
+                    break
+                summary["scanned"] += 1
+                if self.documents.get(doc_id) is not None:
+                    last_cursor = doc_id
+                    summary["skipped"] += 1
+                    continue
+                try:
+                    rag_engine.remove_document_index(doc_id)
+                except Exception as exc:
+                    with self._file_ref_lock:
+                        self._pending_rag_cleanups[doc_id] = (
+                            f"{type(exc).__name__}: {exc}"[:500]
+                        )
+                    self.audit.record(
+                        action="rag.index.cleanup.reconciled",
+                        resource_type="document",
+                        resource_id=doc_id,
+                        outcome="failure",
+                        reason=f"Falha ao reconciliar limpeza RAG para '{doc_id}': {exc}",
+                    )
+                    last_cursor = doc_id
+                    summary["failed"] += 1
+                    summary["errors"].append(
+                        {
+                            "document_id": doc_id,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        }
+                    )
+                    continue
+                with self._file_ref_lock:
+                    self._pending_rag_cleanups.pop(doc_id, None)
+                self.audit.record(
+                    action="rag.index.cleanup.reconciled",
+                    resource_type="document",
+                    resource_id=doc_id,
+                    outcome="success",
+                    reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
+                )
+                last_cursor = doc_id
+                summary["removed"] += 1
+
+            if summary["blocked"] or summary["stopped_early"] or has_more:
+                summary["exhausted"] = False
+                summary["next_cursor"] = last_cursor
+            else:
+                summary["exhausted"] = True
+                summary["next_cursor"] = None
+            if after_cursor is _UNSET_CURSOR:
+                self._last_rag_reconcile_cursor = summary["next_cursor"]
+            return summary
+
+        from open_notebook.database.state_store import (
+            _normalize_from_surreal,
+            to_record_id,
+        )
+
+        if require_operational:
+            try:
+                gate_rows = self.backend.query(
+                    """
+                    RETURN {
+                        mt: (SELECT state FROM system_state:maintenance LIMIT 1),
+                        bl: (SELECT id FROM backup_lock:singleton WHERE lock_state IN ['active', 'pending'] AND expires_at > time::now() LIMIT 1)
+                    };
+                    """
+                )
+                if (
+                    isinstance(gate_rows, list)
+                    and len(gate_rows) == 1
+                    and isinstance(gate_rows[0], dict)
+                ):
+                    g = _normalize_from_surreal(gate_rows[0])
+                    mt_list = g.get("mt") if isinstance(g.get("mt"), list) else []
+                    bl_list = g.get("bl") if isinstance(g.get("bl"), list) else []
+                    mt_ok = (
+                        len(mt_list) == 1
+                        and isinstance(mt_list[0], dict)
+                        and str(mt_list[0].get("state") or "") == "normal"
+                    )
+                    if not mt_ok or bool(bl_list):
+                        summary["blocked"] = True
+                        summary["exhausted"] = False
+                        summary["next_cursor"] = last_cursor
+                        if after_cursor is _UNSET_CURSOR:
+                            self._last_rag_reconcile_cursor = summary["next_cursor"]
+                        return summary
+            except Exception:
+                summary["blocked"] = True
+                summary["exhausted"] = False
+                summary["next_cursor"] = last_cursor
+                if after_cursor is _UNSET_CURSOR:
+                    self._last_rag_reconcile_cursor = summary["next_cursor"]
+                return summary
+
+        params: Dict[str, Any] = {"lim": batch_limit + 1}
+        cursor_clause = ""
+        if cursor:
+            cursor_clause = " AND key > $after"
+            params["after"] = cursor
+        candidates = self.backend.query(
+            f"""
+            SELECT * FROM system_state
+            WHERE state = 'rag_index_pending_cleanup'{cursor_clause}
+            ORDER BY key ASC
+            LIMIT $lim;
+            """,
+            params,
+        )
+        rows = [
+            _normalize_from_surreal(r)
+            for r in (candidates or [])
+            if isinstance(r, dict)
+        ]
+        has_more = len(rows) > batch_limit
+        for row in rows[:batch_limit]:
+            if stop_event is not None and stop_event.is_set():
+                summary["stopped_early"] = True
+                break
+            if summary["scanned"] > 0 and time.monotonic() >= deadline:
+                summary["stopped_early"] = True
+                break
+            rec_key = str(
+                row.get("key") or str(row.get("id") or "").split(":", 1)[-1]
+            ).strip()
+            doc_id = str(row.get("value") or "").strip()
+            if not rec_key or not doc_id:
+                summary["skipped"] += 1
+                if rec_key:
+                    last_cursor = rec_key
+                continue
+            summary["scanned"] += 1
+            if self.backend.get_by_id(doc_id, table="document") is not None:
+                last_cursor = rec_key
+                summary["skipped"] += 1
+                continue
+            try:
+                rag_engine.remove_document_index(doc_id)
+            except Exception as exc:
+                rid = to_record_id("system_state", rec_key)
+                try:
+                    self.backend.query_with_retry(
+                        """
+                        UPDATE $rid SET
+                            last_error = $err,
+                            version = (version ?? 1) + 1,
+                            updated_at = time::now()
+                        WHERE key = $rkey AND state = 'rag_index_pending_cleanup';
+                        """,
+                        {
+                            "rid": rid,
+                            "rkey": rec_key,
+                            "err": f"{type(exc).__name__}: {exc}"[:500],
+                        },
+                        idempotent=True,
+                    )
+                except Exception:
+                    pass
+                self.audit.record(
+                    action="rag.index.cleanup.reconciled",
+                    resource_type="document",
+                    resource_id=doc_id,
+                    outcome="failure",
+                    reason=f"Falha ao reconciliar limpeza RAG para '{doc_id}': {exc}",
+                )
+                last_cursor = rec_key
+                summary["failed"] += 1
+                summary["errors"].append(
+                    {
+                        "document_id": doc_id,
+                        "obligation_id": rec_key,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                    }
+                )
+                continue
+
+            rid = to_record_id("system_state", rec_key)
+            self.backend.query_with_retry(
+                "DELETE $rid WHERE key = $rkey AND state = 'rag_index_pending_cleanup';",
+                {"rid": rid, "rkey": rec_key},
+                idempotent=True,
+            )
+            self.audit.record(
+                action="rag.index.cleanup.reconciled",
+                resource_type="document",
+                resource_id=doc_id,
+                outcome="success",
+                reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
+            )
+            last_cursor = rec_key
+            summary["removed"] += 1
+
+        if summary["blocked"] or summary["stopped_early"] or has_more:
+            summary["exhausted"] = False
+            summary["next_cursor"] = last_cursor
+        else:
+            summary["exhausted"] = True
+            summary["next_cursor"] = None
+        if after_cursor is _UNSET_CURSOR:
+            self._last_rag_reconcile_cursor = summary["next_cursor"]
+        return summary
 
     def diagnose_integrity(self) -> Dict[str, Any]:
         """Diagnóstico administrativo somente leitura das invariantes de bibliotecas, diretórios, documentos e arquivos."""

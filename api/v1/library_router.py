@@ -10,6 +10,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from loguru import logger
 from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import ClientDisconnect
@@ -28,7 +29,7 @@ from open_notebook.upload_limits import (
     UPLOAD_CHUNK_SIZE_BYTES,
     get_max_upload_size_bytes,
 )
-from open_notebook.vault.library import LibraryKind
+from open_notebook.vault.library import LibraryKind, RagIndexCleanupError
 from open_notebook.vault.quarantine import QuarantineSecurityError
 from open_notebook.vault.storage import (
     StorageQuotaError,
@@ -1225,21 +1226,221 @@ async def purge_document(
             confirmed=confirmed,
             token_scopes=actor.token_scopes,
         )
-        rt.rag.remove_document_index(document_id)
-        return {"message": "Documento excluído definitivamente e tombstone registrado."}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception:
+    except RagIndexCleanupError as chunk_err:
+        try:
+            rt.rag.remove_document_index(document_id)
+        except Exception as rag_exc:
+            queued = rt.library.record_pending_rag_cleanup(
+                document_id=document_id,
+                actor_id=actor.actor_id,
+                error=rag_exc,
+            )
+            logger.error(
+                "Falha persistente na limpeza do índice RAG após erro de chunks no purge de '{}' "
+                "(reconciliação_enfileirada={}): {}",
+                document_id,
+                queued,
+                rag_exc,
+            )
+            rt.audit.record(
+                action="rag.index.cleanup",
+                resource_type="document",
+                resource_id=document_id,
+                outcome="failure",
+                actor_id=actor.actor_id,
+                reason=(
+                    "Remoção lógica e física concluídas, mas limpeza de chunks e índice RAG "
+                    f"falhou (reconciliação_enfileirada={queued}): {rag_exc}"
+                ),
+            )
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": (
+                        "Documento removido lógica e fisicamente, mas a limpeza dos chunks/índice "
+                        "RAG falhou e foi registrada para reconciliação."
+                    ),
+                    "document_id": document_id,
+                    "logical_deleted": True,
+                    "physical_deleted": True,
+                    "rag_index_deleted": False,
+                    "rag_reconciliation_queued": queued,
+                    "chunk_delete_error": (
+                        f"{type(chunk_err.original_error).__name__}: {chunk_err.original_error}"
+                    ),
+                    "rag_cleanup_error": f"{type(rag_exc).__name__}: {rag_exc}",
+                },
+            ) from chunk_err
+        rt.library.clear_pending_rag_cleanup(document_id)
+        rt.audit.record(
+            action="rag.index.cleanup",
+            resource_type="document",
+            resource_id=document_id,
+            outcome="success",
+            actor_id=actor.actor_id,
+            reason="Limpeza do índice RAG recuperada imediatamente após erro inicial de chunks.",
+        )
+        return {
+            "message": "Documento excluído definitivamente e tombstone registrado.",
+            "logical_deleted": True,
+            "physical_deleted": True,
+            "rag_index_deleted": True,
+        }
+    except Exception as orig_exc:
         if had_doc and rt.library.documents.get(document_id) is None:
             try:
                 rt.rag.remove_document_index(document_id)
-            except Exception:
-                pass
+            except Exception as rag_exc:
+                queued = rt.library.record_pending_rag_cleanup(
+                    document_id=document_id,
+                    actor_id=actor.actor_id,
+                    error=rag_exc,
+                )
+                logger.error(
+                    "Falha secundária na limpeza RAG de '{}' após erro primário no purge "
+                    "(orig={}: {}; reconciliação_enfileirada={}): {}",
+                    document_id,
+                    type(orig_exc).__name__,
+                    orig_exc,
+                    queued,
+                    rag_exc,
+                )
+                rt.audit.record(
+                    action="rag.index.cleanup",
+                    resource_type="document",
+                    resource_id=document_id,
+                    outcome="failure",
+                    actor_id=actor.actor_id,
+                    reason=(
+                        f"Falha na limpeza do índice RAG após erro primário de purge "
+                        f"({type(orig_exc).__name__}: {orig_exc}; "
+                        f"reconciliação_enfileirada={queued}): {rag_exc}"
+                    ),
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail={
+                        "message": (
+                            "Documento removido logicamente com tombstone, mas falharam a "
+                            "limpeza física e a limpeza do índice RAG; reconciliação durável "
+                            "registrada."
+                        ),
+                        "document_id": document_id,
+                        "logical_deleted": True,
+                        "physical_deleted": False,
+                        "rag_index_deleted": False,
+                        "rag_reconciliation_queued": queued,
+                        "original_error": f"{type(orig_exc).__name__}: {orig_exc}",
+                        "rag_cleanup_error": f"{type(rag_exc).__name__}: {rag_exc}",
+                    },
+                ) from orig_exc
+            rt.library.clear_pending_rag_cleanup(document_id)
+            rt.audit.record(
+                action="rag.index.cleanup",
+                resource_type="document",
+                resource_id=document_id,
+                outcome="success",
+                actor_id=actor.actor_id,
+                reason="Índice RAG removido após purge com falha na limpeza física.",
+            )
         raise
+
+    try:
+        rt.rag.remove_document_index(document_id)
+    except Exception as rag_exc:
+        queued = rt.library.record_pending_rag_cleanup(
+            document_id=document_id,
+            actor_id=actor.actor_id,
+            error=rag_exc,
+        )
+        logger.error(
+            "Falha na limpeza do índice RAG após purge confirmado de '{}' "
+            "(reconciliação_enfileirada={}): {}",
+            document_id,
+            queued,
+            rag_exc,
+        )
+        rt.audit.record(
+            action="rag.index.cleanup",
+            resource_type="document",
+            resource_id=document_id,
+            outcome="failure",
+            actor_id=actor.actor_id,
+            reason=(
+                "Remoção lógica e física concluídas, mas limpeza do índice RAG falhou "
+                f"(reconciliação_enfileirada={queued}): {rag_exc}"
+            ),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": (
+                    "Documento removido lógica e fisicamente, mas a limpeza do índice RAG "
+                    "falhou e foi registrada para reconciliação."
+                ),
+                "document_id": document_id,
+                "logical_deleted": True,
+                "physical_deleted": True,
+                "rag_index_deleted": False,
+                "rag_reconciliation_queued": queued,
+                "rag_cleanup_error": f"{type(rag_exc).__name__}: {rag_exc}",
+            },
+        ) from rag_exc
+
+    rt.library.clear_pending_rag_cleanup(document_id)
+    return {
+        "message": "Documento excluído definitivamente e tombstone registrado.",
+        "logical_deleted": True,
+        "physical_deleted": True,
+        "rag_index_deleted": True,
+    }
+
+
+@router.post("/documents/{document_id}/rag-cleanup")
+async def reconcile_document_rag_cleanup(
+    document_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Reexecuta limpeza autorizada do índice RAG de um documento já purgado (F13-04)."""
+    _ensure_writable(rt)
+    try:
+        result = rt.library.reconcile_document_rag_cleanup(
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            rag_engine=rt.rag,
+            token_scopes=actor.token_scopes,
+        )
+        return {
+            **result,
+            "message": "Limpeza do índice RAG concluída e tombstone preservado.",
+        }
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RagIndexCleanupError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": str(exc),
+                "document_id": exc.document_id,
+                "logical_deleted": exc.logical_deleted,
+                "rag_index_deleted": False,
+                "rag_reconciliation_queued": exc.reconciliation_queued,
+                "rag_cleanup_error": (
+                    f"{type(exc.original_error).__name__}: {exc.original_error}"
+                ),
+            },
+        ) from exc
 
 
 @router.get("/transcripts/{document_id}")
