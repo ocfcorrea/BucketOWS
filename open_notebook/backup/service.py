@@ -134,8 +134,15 @@ class BackupService:
         self.last_tested_restore_at: Optional[datetime] = None
 
     def _verified_quiesce_state(self) -> Dict[str, object]:
-        """Confirma trava de backup ativa + ausência de writers/jobs ativos."""
+        """Confirma trava de backup ativa + ausência de writers/jobs e operações físicas do Vault."""
         if self.backend is None:
+            if (
+                self.library_service is not None
+                and self.library_service.inflight_physical_ops_count() > 0
+            ):
+                raise BackupNotQuiescedError(
+                    "Backup recusado: há operação(ões) física(s) do Vault em andamento."
+                )
             return {"verified": True, "fencing_token": None, "restore_epoch": 1}
         row = self.backend.get_by_id("backup_lock:singleton", table="backup_lock")
         if not row:
@@ -164,6 +171,60 @@ class BackupService:
         if running_count > 0:
             raise BackupNotQuiescedError(
                 f"Backup recusado: {running_count} job(s) em execução durante a janela de quiesce."
+            )
+        vault_ops_rows = self.backend.query(
+            """
+            RETURN {
+                file_object_deleting: (
+                    SELECT count() AS total FROM file_object
+                    WHERE quarantine_status = 'deleting'
+                      AND delete_claim_token != NONE
+                      AND delete_claim_expires_at != NONE
+                      AND delete_claim_expires_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                replaced_original_deleting: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'replaced_original_deleting'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                prepared_original_deleting: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'prepared_original_deleting'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                prepared_original_publishing: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'prepared_original_active'
+                      AND lease_until != NONE
+                      AND lease_until > time::now()
+                    GROUP ALL
+                )[0].total ?? 0
+            };
+            """
+        )
+        if not vault_ops_rows or not isinstance(vault_ops_rows[0], dict):
+            raise BackupNotQuiescedError(
+                "Backup recusado: falha ao consultar operações físicas do Vault em andamento (fail-closed)."
+            )
+        vo = vault_ops_rows[0]
+        vo_counts = {
+            "file_object_deleting": int(vo.get("file_object_deleting") or 0),
+            "replaced_original_deleting": int(vo.get("replaced_original_deleting") or 0),
+            "prepared_original_deleting": int(vo.get("prepared_original_deleting") or 0),
+            "prepared_original_publishing": int(vo.get("prepared_original_publishing") or 0),
+        }
+        vo_total = sum(vo_counts.values())
+        if vo_total > 0:
+            raise BackupNotQuiescedError(
+                f"Backup recusado: {vo_total} operação(ões) física(s) do Vault em andamento "
+                f"durante a janela de quiesce ({vo_counts})."
             )
         runtime = self.backend.get_by_id("system_state:runtime", table="system_state")
         if not runtime:

@@ -9,6 +9,7 @@ import os
 import secrets
 import stat
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -289,6 +290,7 @@ class BucketOWSRuntime:
             audit=self.audit,
             backend=self.backend,
         )
+        self.library.set_backup_quiesce_checker(self.is_backup_quiesce_active)
         # Resolve nós reais (biblioteca/diretório/documento) para validar concessões de grupo
         # no recurso correspondente (FIX-006).
         self.pdp.set_resource_resolver(self._resolve_resource_node)
@@ -884,6 +886,131 @@ class BucketOWSRuntime:
 
     def is_backup_quiesce_active(self) -> bool:
         return bool(self.get_backup_quiesce_status()["active"])
+
+    def count_inflight_vault_physical_ops(self) -> Dict[str, int]:
+        """Conta operações físicas do Vault admitidas e em andamento (unlinks e publicações)."""
+        if self.backend is None:
+            in_mem = self.library.inflight_physical_ops_count()
+            return {
+                "file_object_deleting": in_mem,
+                "replaced_original_deleting": 0,
+                "prepared_original_deleting": 0,
+                "prepared_original_publishing": 0,
+                "total": in_mem,
+            }
+        rows = self.backend.query(
+            """
+            RETURN {
+                file_object_deleting: (
+                    SELECT count() AS total FROM file_object
+                    WHERE quarantine_status = 'deleting'
+                      AND delete_claim_token != NONE
+                      AND delete_claim_expires_at != NONE
+                      AND delete_claim_expires_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                replaced_original_deleting: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'replaced_original_deleting'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                prepared_original_deleting: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'prepared_original_deleting'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                prepared_original_publishing: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'prepared_original_active'
+                      AND lease_until != NONE
+                      AND lease_until > time::now()
+                    GROUP ALL
+                )[0].total ?? 0
+            };
+            """
+        )
+        if not rows or not isinstance(rows[0], dict):
+            raise RuntimeError(
+                "Falha ao consultar operações físicas do Vault em andamento no SurrealDB (fail-closed)."
+            )
+        raw = rows[0]
+        counts = {
+            "file_object_deleting": int(raw.get("file_object_deleting") or 0),
+            "replaced_original_deleting": int(raw.get("replaced_original_deleting") or 0),
+            "prepared_original_deleting": int(raw.get("prepared_original_deleting") or 0),
+            "prepared_original_publishing": int(raw.get("prepared_original_publishing") or 0),
+        }
+        counts["total"] = sum(counts.values())
+        return counts
+
+    def wait_for_backup_quiesce_drain(
+        self,
+        *,
+        timeout_seconds: float = 15.0,
+        poll_interval: float = 0.1,
+        holder: Optional[str] = None,
+        owner_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Aguarda drenagem de jobs e operações físicas do Vault após aquisição de backup_lock."""
+        from open_notebook.backup.service import BackupNotQuiescedError
+
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        step = max(0.02, min(1.0, float(poll_interval)))
+        while True:
+            status = self.get_backup_quiesce_status()
+            if not status.get("active"):
+                raise BackupNotQuiescedError(
+                    "Trava de quiesce de backup inativa ou expirada durante a drenagem."
+                )
+            if holder is not None and status.get("holder") != holder:
+                raise BackupNotQuiescedError(
+                    f"Trava de quiesce pertence a '{status.get('holder')}', não a '{holder}'."
+                )
+            if owner_token is not None and status.get("owner_token") != owner_token:
+                raise BackupNotQuiescedError(
+                    "Token de propriedade da trava de quiesce divergente durante a drenagem."
+                )
+            if fencing_token is not None and int(status.get("fencing_token") or 0) != int(
+                fencing_token
+            ):
+                raise BackupNotQuiescedError(
+                    "Fencing token da trava de quiesce divergente durante a drenagem."
+                )
+
+            if self.backend is not None:
+                running_rows = self.backend.query(
+                    "SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;"
+                )
+                running_jobs = (
+                    int(running_rows[0].get("total") or 0)
+                    if running_rows and isinstance(running_rows[0], dict)
+                    else 0
+                )
+            else:
+                running_jobs = 0
+
+            vault_ops = self.count_inflight_vault_physical_ops()
+            if running_jobs == 0 and vault_ops["total"] == 0:
+                return {
+                    "drained": True,
+                    "running_jobs": 0,
+                    "vault_physical_ops": vault_ops,
+                    "fencing_token": int(status.get("fencing_token") or 0),
+                }
+            if time.monotonic() >= deadline:
+                raise BackupNotQuiescedError(
+                    f"Drenagem de quiesce expirou com {running_jobs} job(s) e "
+                    f"{vault_ops['total']} operação(ões) física(s) do Vault em andamento "
+                    f"({vault_ops})."
+                )
+            time.sleep(step)
 
 
 _runtime_instance: Optional[BucketOWSRuntime] = None

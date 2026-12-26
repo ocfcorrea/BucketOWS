@@ -180,8 +180,35 @@ elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
   exit 1
 fi
 
-# 2. Aguarda tarefas ativas encerrarem gravações antes do export (sem mascarar falhas de consulta)
+# 2. Aguarda tarefas ativas e operações físicas do Vault encerrarem antes do export (sem mascarar falhas de consulta)
+VAULT_OPS_SQL="RETURN { file_object_deleting: (SELECT count() AS total FROM file_object WHERE quarantine_status = 'deleting' AND delete_claim_token != NONE AND delete_claim_expires_at != NONE AND delete_claim_expires_at > time::now() GROUP ALL)[0].total ?? 0, replaced_original_deleting: (SELECT count() AS total FROM system_state WHERE state = 'replaced_original_deleting' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, prepared_original_deleting: (SELECT count() AS total FROM system_state WHERE state = 'prepared_original_deleting' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, prepared_original_publishing: (SELECT count() AS total FROM system_state WHERE state = 'prepared_original_active' AND lease_until != NONE AND lease_until > time::now() GROUP ALL)[0].total ?? 0 };"
+JQ_VAULT_OPS_TOTAL='
+  if (type != "array" or length == 0) then error("resposta SurrealDB inesperada")
+  else
+    .[0] as $first |
+    (
+      if ($first | type) == "string" then error($first)
+      elif ($first | type) == "object" and ($first | has("result")) then
+        if (($first | has("status")) and ($first.status != "OK")) then error($first.result // "erro SurrealDB")
+        elif (($first.result | type) == "array") then $first.result[0]
+        else $first.result
+        end
+      elif ($first | type) == "array" then $first[0]
+      elif ($first | type) == "object" then $first
+      else error("formato inválido para operações físicas do Vault")
+      end
+    ) as $obj |
+    if ($obj | type) != "object" then error("objeto de operações físicas ausente")
+    else
+      ([$obj.file_object_deleting, $obj.replaced_original_deleting, $obj.prepared_original_deleting, $obj.prepared_original_publishing]
+       | if any(.[]; (type != "number") or (. < 0) or (. != floor)) then error("contagem física inválida")
+         else (add | floor)
+         end)
+    end
+  end
+'
 WAIT_ELAPSED=0
+ACTIVE_VAULT_OPS="0"
 while true; do
   if [[ -f "$QUIESCE_LOST_FILE" ]]; then
     echo "ERRO CRÍTICO: Trava de quiesce perdida durante espera de tarefas." >&2
@@ -199,12 +226,24 @@ while true; do
     echo "ERRO CRÍTICO: Contagem inválida de tarefas ativas ('${ACTIVE_JOBS}'); backup abortado." >&2
     exit 1
   fi
-  if [[ "${ACTIVE_JOBS}" == "0" ]]; then
+  if ! VAULT_OPS_JSON="$(run_surreal_sql "$VAULT_OPS_SQL")"; then
+    echo "ERRO CRÍTICO: Falha ao consultar operações físicas do Vault no SurrealDB; backup abortado por segurança." >&2
+    exit 1
+  fi
+  if ! ACTIVE_VAULT_OPS="$(printf '%s' "$VAULT_OPS_JSON" | jq -er "$JQ_VAULT_OPS_TOTAL" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Não foi possível interpretar contagem de operações físicas do Vault; resposta='${VAULT_OPS_JSON}'. Backup abortado." >&2
+    exit 1
+  fi
+  if ! [[ "$ACTIVE_VAULT_OPS" =~ ^[0-9]+$ ]]; then
+    echo "ERRO CRÍTICO: Contagem inválida de operações físicas do Vault ('${ACTIVE_VAULT_OPS}'); backup abortado." >&2
+    exit 1
+  fi
+  if [[ "${ACTIVE_JOBS}" == "0" && "${ACTIVE_VAULT_OPS}" == "0" ]]; then
     break
   fi
   if [[ "$WAIT_ELAPSED" -ge "$BACKUP_QUIESCE_WAIT_SECONDS" ]]; then
     if [[ "$BACKUP_FAIL_ON_BUSY" == "true" || "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
-      echo "ERRO CRÍTICO: Existem ${ACTIVE_JOBS} tarefa(s) em execução após ${BACKUP_QUIESCE_WAIT_SECONDS}s; snapshot abortado por segurança." >&2
+      echo "ERRO CRÍTICO: Existem ${ACTIVE_JOBS} tarefa(s) e ${ACTIVE_VAULT_OPS} operação(ões) física(s) do Vault em execução após ${BACKUP_QUIESCE_WAIT_SECONDS}s; snapshot abortado por segurança." >&2
       exit 1
     fi
     break
@@ -213,12 +252,12 @@ while true; do
   WAIT_ELAPSED=$((WAIT_ELAPSED + 1))
 done
 
-# 2.1. Quiescência efetiva só é declarada se a trava foi confirmada e não restam jobs ativos.
-if [[ "$QUIESCE_LOCK_CONFIRMED" == "true" && "$ACTIVE_JOBS" == "0" && ! -f "$QUIESCE_LOST_FILE" ]]; then
+# 2.1. Quiescência efetiva só é declarada se a trava foi confirmada e não restam jobs nem operações físicas ativas.
+if [[ "$QUIESCE_LOCK_CONFIRMED" == "true" && "$ACTIVE_JOBS" == "0" && "$ACTIVE_VAULT_OPS" == "0" && ! -f "$QUIESCE_LOST_FILE" ]]; then
   QUIESCE_VERIFIED="true"
 fi
 if [[ "$QUIESCE_VERIFIED" != "true" && "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
-  echo "ERRO CRÍTICO: Quiescência efetiva não comprovada (holder/fence/jobs); backup abortado." >&2
+  echo "ERRO CRÍTICO: Quiescência efetiva não comprovada (holder/fence/jobs/vault_ops); backup abortado." >&2
   exit 1
 fi
 if ! RUNTIME_JSON="$(run_surreal_sql "SELECT operation_revision, restore_epoch FROM system_state:runtime;")"; then
@@ -367,6 +406,18 @@ if [[ "$QUIESCE_VERIFIED" == "true" ]]; then
   RECHECK_OPERATION_REVISION="$(printf '%s' "$RUNTIME_RECHECK_ROW" | jq -er '.operation_revision | if type == "number" and . >= 0 then floor else error("operation_revision inválido") end' 2>/dev/null || true)"
   if [[ "$RECHECK_RESTORE_EPOCH" != "$RESTORE_EPOCH" || "$RECHECK_OPERATION_REVISION" != "$OPERATION_REVISION" ]]; then
     echo "ERRO CRÍTICO: Identidade runtime mudou durante o backup (antes=${RESTORE_EPOCH}/${OPERATION_REVISION}, depois=${RECHECK_RESTORE_EPOCH}/${RECHECK_OPERATION_REVISION}); manifesto recusado." >&2
+    exit 1
+  fi
+  if ! VAULT_OPS_RECHECK_JSON="$(run_surreal_sql "$VAULT_OPS_SQL")"; then
+    echo "ERRO CRÍTICO: Falha ao reconfirmar operações físicas do Vault pós-export; backup abortado." >&2
+    exit 1
+  fi
+  if ! RECHECK_VAULT_OPS="$(printf '%s' "$VAULT_OPS_RECHECK_JSON" | jq -er "$JQ_VAULT_OPS_TOTAL" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Resposta inválida na reconfirmação de operações físicas do Vault; backup abortado." >&2
+    exit 1
+  fi
+  if [[ "$RECHECK_VAULT_OPS" != "0" ]]; then
+    echo "ERRO CRÍTICO: Detectadas ${RECHECK_VAULT_OPS} operação(ões) física(s) do Vault durante o export; manifesto consistente recusado." >&2
     exit 1
   fi
 fi

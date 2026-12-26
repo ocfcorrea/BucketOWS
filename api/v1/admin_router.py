@@ -2238,6 +2238,11 @@ async def backup_quiesce_acquire(
         actor_id=holder,
         details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
     )
+    inflight_vault_ops: Dict[str, int]
+    try:
+        inflight_vault_ops = rt.count_inflight_vault_physical_ops()
+    except Exception:
+        inflight_vault_ops = {"total": -1}
     return {
         "quiesce_active": True,
         "holder": lease.holder,
@@ -2245,6 +2250,7 @@ async def backup_quiesce_acquire(
         "fencing_token": lease.fencing_token,
         "version": lease.version,
         "until": lease.expires_at.isoformat(),
+        "inflight_vault_ops": inflight_vault_ops,
     }
 
 
