@@ -7885,11 +7885,18 @@ RETURN $tx_out;
                     reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
                 )
             finally:
-                self.backend.query_with_retry(
-                    "DELETE $rid WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok;",
-                    {"rid": rid, "rkey": rec_key, "ctok": claim_token},
-                    idempotent=True,
-                )
+                try:
+                    self.backend.query_with_retry(
+                        "DELETE $rid WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok;",
+                        {"rid": rid, "rkey": rec_key, "ctok": claim_token},
+                        idempotent=True,
+                    )
+                except Exception as del_exc:
+                    logger.warning(
+                        "Não foi possível encerrar claim de limpeza RAG '{}': {}",
+                        rec_key,
+                        del_exc,
+                    )
             last_cursor = rec_key
             summary["removed"] += 1
 

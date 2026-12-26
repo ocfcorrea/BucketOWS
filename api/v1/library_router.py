@@ -1269,6 +1269,11 @@ async def purge_document(
                     "message": (
                         "Documento removido lógica e fisicamente, mas a limpeza dos chunks/índice "
                         "RAG falhou e foi registrada para reconciliação."
+                        if queued
+                        else (
+                            "Documento removido lógica e fisicamente, mas a limpeza dos chunks/índice "
+                            "RAG falhou e o registro da pendência de reconciliação não pôde ser confirmado."
+                        )
                     ),
                     "document_id": document_id,
                     "logical_deleted": True,
@@ -1325,6 +1330,11 @@ async def purge_document(
                 else (
                     "Documento removido lógica e fisicamente, mas falharam a gravação de auditoria "
                     "e a limpeza do índice RAG; reconciliação durável registrada."
+                    if rag_queued
+                    else (
+                        "Documento removido lógica e fisicamente, mas falharam a gravação de auditoria "
+                        "e a limpeza do índice RAG; o registro da pendência de reconciliação não pôde ser confirmado."
+                    )
                 )
             ),
             "document_id": document_id,
@@ -1378,6 +1388,12 @@ async def purge_document(
                             "Documento removido logicamente com tombstone, mas falharam a "
                             "limpeza física e a limpeza do índice RAG; reconciliação durável "
                             "registrada."
+                            if queued
+                            else (
+                                "Documento removido logicamente com tombstone, mas falharam a "
+                                "limpeza física e a limpeza do índice RAG; o registro da pendência "
+                                "de reconciliação não pôde ser confirmado."
+                            )
                         ),
                         "document_id": document_id,
                         "logical_deleted": True,
@@ -1431,6 +1447,11 @@ async def purge_document(
                 "message": (
                     "Documento removido lógica e fisicamente, mas a limpeza do índice RAG "
                     "falhou e foi registrada para reconciliação."
+                    if queued
+                    else (
+                        "Documento removido lógica e fisicamente, mas a limpeza do índice RAG "
+                        "falhou e o registro da pendência de reconciliação não pôde ser confirmado."
+                    )
                 ),
                 "document_id": document_id,
                 "logical_deleted": True,

@@ -598,6 +598,96 @@ async def test_f13_04_purge_rag_failures_no_silent_swallow_audit_and_authorized_
     assert d_aud["audit_recorded"] is False
     assert doc_audit.id not in rt.rag.chunks_by_doc
 
+    # Cenário 4 (R2-02): se auditoria, limpeza RAG e persistência da pendência falharem,
+    # a mensagem NÃO pode afirmar que a reconciliação durável foi registrada.
+    doc_aud_rag_fail, _ = rt.library.upload_document(
+        actor_id=sup.id,
+        library_id=lib.id,
+        filename="aud_rag_unconfirmed.txt",
+        content=b"audit-rag-unconfirmed-f13-04",
+    )
+    monkeypatch.setattr(rt.audit, "record", _fail_purge_success_audit)
+    monkeypatch.setattr(
+        rt.rag,
+        "remove_document_index",
+        lambda did: (_ for _ in ()).throw(RuntimeError("falha RAG simultânea")),
+    )
+    monkeypatch.setattr(
+        rt.library,
+        "record_pending_rag_cleanup",
+        lambda **_kwargs: False,
+    )
+    with pytest.raises(HTTPException) as exc_unconf:
+        await api_purge_document(
+            document_id=doc_aud_rag_fail.id, confirmed=True, actor=sup_actor, rt=rt
+        )
+    monkeypatch.setattr(rt.audit, "record", orig_audit_record)
+    monkeypatch.setattr(rt.rag, "remove_document_index", orig_rag_remove)
+    assert exc_unconf.value.status_code == 500
+    d_unconf = exc_unconf.value.detail
+    assert isinstance(d_unconf, dict)
+    assert d_unconf["physical_deleted"] is True
+    assert d_unconf["rag_index_deleted"] is False
+    assert d_unconf["rag_reconciliation_queued"] is False
+    assert d_unconf["audit_recorded"] is False
+    assert "não pôde ser confirmado" in d_unconf["message"]
+    assert "reconciliação durável registrada" not in d_unconf["message"]
+
+
+def test_r2_01_reconcile_pending_rag_cleanups_isolates_claim_delete_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-01: falha transitória no DELETE do claim RAG não aborta o restante do lote nem perde o cursor."""
+    rt, _sup, _lib = _make_memory_runtime(tmp_path, monkeypatch)
+
+    pending_rows = [
+        {"id": "system_state:rag_cleanup_a", "key": "rag_cleanup_a", "value": "document:a"},
+        {"id": "system_state:rag_cleanup_b", "key": "rag_cleanup_b", "value": "document:b"},
+    ]
+    delete_attempts: List[str] = []
+
+    class _FakeRagBackend:
+        def query(self, sql: str, params: Any = None, **_kwargs: Any) -> Any:
+            if "SELECT * FROM system_state" in sql:
+                return list(pending_rows)
+            return []
+
+        def get_by_id(self, record_id: str, table: str = "") -> Any:
+            _ = (record_id, table)
+            return None
+
+        def query_with_retry(self, sql: str, params: Any = None, **_kwargs: Any) -> Any:
+            if "DELETE $rid WHERE key = $rkey AND state = 'rag_index_cleaning'" in sql:
+                rkey = (params or {}).get("rkey", "")
+                delete_attempts.append(rkey)
+                if rkey == "rag_cleanup_a":
+                    raise RuntimeError("falha transitória simulada no DELETE do claim")
+                return []
+            return []
+
+        def run_transaction(self, sql: str, params: Any = None, **_kwargs: Any) -> Any:
+            if "SET state = 'rag_index_cleaning'" in sql:
+                return [{"id": (params or {}).get("rid"), "state": "rag_index_cleaning"}]
+            return []
+
+    rt.library.backend = _FakeRagBackend()  # type: ignore[assignment]
+    removed_docs: List[str] = []
+
+    class _FakeRag:
+        def remove_document_index(self, doc_id: str) -> None:
+            removed_docs.append(doc_id)
+
+    summary = rt.library.reconcile_pending_rag_cleanups(
+        _FakeRag(), max_items=10, require_operational=False
+    )
+    assert removed_docs == ["document:a", "document:b"]
+    assert delete_attempts == ["rag_cleanup_a", "rag_cleanup_b"]
+    assert summary["removed"] == 2
+    assert summary["failed"] == 0
+    assert summary["exhausted"] is True
+    assert summary["next_cursor"] is None
+    assert rt.library._last_rag_reconcile_cursor is None
+
 
 @pytest.mark.asyncio
 async def test_f13_05_and_f13_06_worker_fair_rotation_and_strict_shared_budget(
