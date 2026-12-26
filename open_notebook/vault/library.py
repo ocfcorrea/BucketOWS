@@ -337,6 +337,7 @@ class LibraryService:
         self._file_ref_lock = threading.RLock()
         self._inflight_file_reservations: Dict[str, int] = {}
         self._pending_replaced_unlinks: Set[str] = set()
+        self._in_flight_replaced_unlinks: Set[str] = set()
         self._last_reconcile_cursor: Optional[str] = None
         self._last_unlink_reconcile_cursor: Optional[str] = None
 
@@ -4076,11 +4077,17 @@ RETURN $tx_out;
                         break
                     item_cursor = f"s:{rep_key}"
                     summary["scanned"] += 1
+                    claimed_rep = False
+                    still_ref = False
                     with self._file_ref_lock:
-                        still_ref = any(
-                            obj.storage_key == rep_key
-                            for obj in self.file_objects_by_id.values()
-                        )
+                        if rep_key in self._pending_replaced_unlinks and rep_key not in self._in_flight_replaced_unlinks:
+                            still_ref = any(
+                                obj.storage_key == rep_key
+                                for obj in self.file_objects_by_id.values()
+                            )
+                            if not still_ref:
+                                self._in_flight_replaced_unlinks.add(rep_key)
+                                claimed_rep = True
                     if still_ref:
                         self.audit.record(
                             action="vault.cleanup.replaced_still_referenced",
@@ -4089,6 +4096,10 @@ RETURN $tx_out;
                             outcome="denied",
                             reason=f"Cópia '{rep_key}' ainda referenciada em file_object; unlink recusado.",
                         )
+                        last_cursor = item_cursor
+                        summary["skipped"] += 1
+                        continue
+                    if not claimed_rep:
                         last_cursor = item_cursor
                         summary["skipped"] += 1
                         continue
@@ -4118,6 +4129,9 @@ RETURN $tx_out;
                                 "error": str(exc),
                             }
                         )
+                    finally:
+                        with self._file_ref_lock:
+                            self._in_flight_replaced_unlinks.discard(rep_key)
                 if summary["stopped_early"] or s_has_more:
                     has_more = True
                 else:
@@ -4157,9 +4171,9 @@ RETURN $tx_out;
                 f_limit = max(1, batch_limit - int(summary["scanned"]))
                 with self._file_ref_lock:
                     referenced_ids = {v.file_object_id for v in self.versions.values()}
-                    f_cands = sorted(
+                    f_cands: List[Tuple[str, str]] = sorted(
                         (
-                            fo
+                            (fo.sha256, fo.id)
                             for fo in self.file_objects_by_id.values()
                             if (f_after is None or fo.sha256 > f_after)
                             and int(fo.ref_count) == 0
@@ -4178,21 +4192,21 @@ RETURN $tx_out;
                                 )
                             )
                         ),
-                        key=lambda item: item.sha256,
+                        key=lambda item: item[0],
                     )
                 f_has_more = len(f_cands) > f_limit
-                for cand in f_cands[:f_limit]:
+                for cand_sha, cand_id in f_cands[:f_limit]:
                     if stop_event is not None and stop_event.is_set():
                         summary["stopped_early"] = True
                         break
                     if summary["scanned"] > 0 and time.monotonic() >= deadline:
                         summary["stopped_early"] = True
                         break
-                    item_cursor = f"f:{cand.sha256}"
+                    item_cursor = f"f:{cand_sha}"
                     summary["scanned"] += 1
-                    claim_tok: Optional[str] = None
+                    claimed_item: Optional[Tuple[str, str, str, str]] = None
                     with self._file_ref_lock:
-                        cur = self.file_objects_by_id.get(cand.id)
+                        cur = self.file_objects_by_id.get(cand_id)
                         referenced_now = {
                             v.file_object_id for v in self.versions.values()
                         }
@@ -4215,30 +4229,39 @@ RETURN $tx_out;
                             )
                         ):
                             claim_tok = f"del:{uuid4().hex}"
+                            captured_id = cur.id
+                            captured_sha = cur.sha256
+                            captured_key = cur.storage_key
                             cur.quarantine_status = QuarantineStatus.DELETING.value
                             cur.delete_claim_token = claim_tok
                             cur.delete_claim_expires_at = now + timedelta(
                                 seconds=max(5, int(lease_seconds))
                             )
                             cur.version += 1
-                            self.file_objects_by_id[cur.id] = cur
-                            self.file_objects_by_sha[cur.sha256] = cur
-                    if claim_tok is None:
+                            self.file_objects_by_id[captured_id] = cur
+                            self.file_objects_by_sha[captured_sha] = cur
+                            claimed_item = (
+                                captured_id,
+                                captured_sha,
+                                captured_key,
+                                claim_tok,
+                            )
+                    if claimed_item is None:
                         last_cursor = item_cursor
                         summary["skipped"] += 1
                         continue
+                    f_id, f_sha, f_key, ctok = claimed_item
                     try:
-                        self.storage.delete_original_if_unreferenced(
-                            cand.storage_key, 0
-                        )
+                        self.storage.delete_original_if_unreferenced(f_key, 0)
                     except Exception as exc:
                         with self._file_ref_lock:
-                            cur_err = self.file_objects_by_id.get(cand.id)
+                            cur_err = self.file_objects_by_id.get(f_id)
                             if (
                                 cur_err is not None
-                                and cur_err.delete_claim_token == claim_tok
+                                and cur_err.delete_claim_token == ctok
                                 and cur_err.quarantine_status
                                 == QuarantineStatus.DELETING.value
+                                and cur_err.storage_key == f_key
                             ):
                                 cur_err.quarantine_status = (
                                     QuarantineStatus.PENDING_DELETE.value
@@ -4246,20 +4269,20 @@ RETURN $tx_out;
                                 cur_err.delete_claim_token = None
                                 cur_err.delete_claim_expires_at = None
                                 cur_err.version += 1
-                                self.file_objects_by_id[cur_err.id] = cur_err
-                                self.file_objects_by_sha[cur_err.sha256] = cur_err
+                                self.file_objects_by_id[f_id] = cur_err
+                                self.file_objects_by_sha[f_sha] = cur_err
                         self.audit.record(
                             action="vault.cleanup.unlink_failed",
                             resource_type="file_object",
-                            resource_id=cand.id,
+                            resource_id=f_id,
                             outcome="denied",
-                            reason=f"Falha ao remover arquivo físico '{cand.storage_key}': {exc}",
+                            reason=f"Falha ao remover arquivo físico '{f_key}': {exc}",
                         )
                         last_cursor = item_cursor
                         summary["failed"] += 1
                         summary["errors"].append(
                             {
-                                "obligation_id": cand.id,
+                                "obligation_id": f_id,
                                 "kind": "file_object",
                                 "error_type": type(exc).__name__,
                                 "error": str(exc),
@@ -4267,17 +4290,18 @@ RETURN $tx_out;
                         )
                         continue
                     with self._file_ref_lock:
-                        cur_ok = self.file_objects_by_id.get(cand.id)
+                        cur_ok = self.file_objects_by_id.get(f_id)
                         if (
                             cur_ok is not None
                             and cur_ok.quarantine_status
                             == QuarantineStatus.DELETING.value
-                            and cur_ok.delete_claim_token == claim_tok
+                            and cur_ok.delete_claim_token == ctok
+                            and cur_ok.storage_key == f_key
                             and int(cur_ok.ref_count) == 0
                         ):
-                            self.file_objects_by_id.pop(cand.id, None)
-                            if self.file_objects_by_sha.get(cand.sha256) is cur_ok:
-                                self.file_objects_by_sha.pop(cand.sha256, None)
+                            self.file_objects_by_id.pop(f_id, None)
+                            if self.file_objects_by_sha.get(f_sha) is cur_ok:
+                                self.file_objects_by_sha.pop(f_sha, None)
                     last_cursor = item_cursor
                     summary["removed"] += 1
                 if summary["stopped_early"] or f_has_more:
@@ -4746,7 +4770,12 @@ RETURN $tx_out;
             except Exception as exc:
                 with self._file_ref_lock:
                     cur = self.file_objects_by_id.get(f_id)
-                    if cur and cur.delete_claim_token == ctok and cur.quarantine_status == QuarantineStatus.DELETING.value:
+                    if (
+                        cur
+                        and cur.delete_claim_token == ctok
+                        and cur.quarantine_status == QuarantineStatus.DELETING.value
+                        and cur.storage_key == f_key
+                    ):
                         cur.quarantine_status = QuarantineStatus.PENDING_DELETE.value
                         cur.delete_claim_token = None
                         cur.delete_claim_expires_at = None
@@ -4769,6 +4798,7 @@ RETURN $tx_out;
                     cur
                     and cur.quarantine_status == QuarantineStatus.DELETING.value
                     and cur.delete_claim_token == ctok
+                    and cur.storage_key == f_key
                     and int(cur.ref_count) == 0
                 ):
                     self.file_objects_by_id.pop(f_id, None)
@@ -4780,22 +4810,33 @@ RETURN $tx_out;
             return removed
 
         for rep_key in list(self._pending_replaced_unlinks):
+            claimed_rep = False
+            still_ref = False
             with self._file_ref_lock:
-                if any(
-                    obj.storage_key == rep_key
-                    for obj in self.file_objects_by_id.values()
-                ):
-                    self.audit.record(
-                        action="vault.cleanup.replaced_still_referenced",
-                        resource_type="file_object",
-                        resource_id=rep_key,
-                        outcome="denied",
-                        reason=f"Cópia '{rep_key}' ainda referenciada em file_object; unlink recusado.",
+                if rep_key in self._pending_replaced_unlinks and rep_key not in self._in_flight_replaced_unlinks:
+                    still_ref = any(
+                        obj.storage_key == rep_key
+                        for obj in self.file_objects_by_id.values()
                     )
-                    continue
+                    if not still_ref:
+                        self._in_flight_replaced_unlinks.add(rep_key)
+                        claimed_rep = True
+            if still_ref:
+                self.audit.record(
+                    action="vault.cleanup.replaced_still_referenced",
+                    resource_type="file_object",
+                    resource_id=rep_key,
+                    outcome="denied",
+                    reason=f"Cópia '{rep_key}' ainda referenciada em file_object; unlink recusado.",
+                )
+                continue
+            if not claimed_rep:
+                continue
             try:
                 if self.storage.delete_original_if_unreferenced(rep_key, 0):
                     removed += 1
+                with self._file_ref_lock:
+                    self._pending_replaced_unlinks.discard(rep_key)
             except Exception as exc:
                 self.audit.record(
                     action="vault.cleanup.unlink_failed",
@@ -4805,8 +4846,9 @@ RETURN $tx_out;
                     reason=f"Falha ao remover cópia substituída '{rep_key}': {exc}",
                 )
                 continue
-            with self._file_ref_lock:
-                self._pending_replaced_unlinks.discard(rep_key)
+            finally:
+                with self._file_ref_lock:
+                    self._in_flight_replaced_unlinks.discard(rep_key)
         return removed
 
     def _cleanup_single_pending_unlink_surreal(
@@ -4948,12 +4990,14 @@ RETURN $tx_out;
                             delete_claim_expires_at = time::now(),
                             version = (version ?? 1) + 1
                         WHERE quarantine_status = 'deleting'
-                          AND delete_claim_token = $ctok;
+                          AND delete_claim_token = $ctok
+                          AND storage_key = $claimed_key;
                         COMMIT TRANSACTION;
                         """,
                         {
                             "frid": frid,
                             "ctok": claim_token,
+                            "claimed_key": claimed_storage_key,
                             **sha_lock_params,
                         },
                     )
@@ -4986,6 +5030,7 @@ RETURN $tx_out;
                 DELETE $frid
                 WHERE quarantine_status = 'deleting'
                   AND delete_claim_token = $ctok
+                  AND storage_key = $claimed_key
                   AND ref_count = 0
                 RETURN BEFORE;
                 COMMIT TRANSACTION;
@@ -4993,6 +5038,7 @@ RETURN $tx_out;
                 {
                     "frid": frid,
                     "ctok": claim_token,
+                    "claimed_key": claimed_storage_key,
                     **sha_lock_params,
                 },
             )
