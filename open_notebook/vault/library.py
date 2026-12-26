@@ -1541,23 +1541,61 @@ RETURN $tx_out;
             except Exception:
                 pass
 
-    def _cleanup_idle_prepared_lock(self, record_key: str) -> None:
+    def _cleanup_released_prepared_lock(
+        self,
+        record_key: str,
+        *,
+        expected_fencing_token: Optional[int] = None,
+    ) -> bool:
+        """Remove registro terminal liberado `backup_lock:prep_<key>` fora do contexto da trava (F13-08).
+
+        Garante que:
+        - apenas chaves válidas com prefixo `prep_orig_` são consideradas (nunca `singleton` ou `file_sha_*`);
+        - a obrigação `system_state:<key>` já foi encerrada/removida antes da exclusão da trava;
+        - a remoção ocorre apenas se a trava estiver no estado terminal real gravado por
+          `DistributedLeaseLock.release()` (`lock_state = 'released'`, `holder = NONE`,
+          `owner_token = NONE`, `expires_at` ausente ou vencido) e com `fencing_token`
+          compatível quando informado, impedindo apagar uma reaquisição concorrente.
+        """
         if not isinstance(self.backend, SurrealBackend) or not record_key:
-            return
+            return False
         from open_notebook.database.state_store import to_record_id
 
         clean_key = "".join(
             ch for ch in record_key if ch.isalnum() or ch == "_"
         )[:64]
-        if not clean_key:
-            return
+        if not clean_key or not clean_key.startswith("prep_orig_"):
+            return False
         try:
-            self.backend.query(
-                "DELETE $lrid WHERE lock_state = 'idle';",
-                {"lrid": to_record_id("backup_lock", f"prep_{clean_key}")},
+            res = self.backend.run_transaction(
+                """
+                BEGIN TRANSACTION;
+                LET $still_present = array::len((SELECT id FROM $prid LIMIT 1));
+                LET $deleted = IF $still_present == 0 THEN (
+                    DELETE $lrid
+                    WHERE lock_state = 'released'
+                      AND holder = NONE
+                      AND owner_token = NONE
+                      AND (expires_at = NONE OR expires_at <= time::now())
+                      AND ($expected_fence == NONE OR fencing_token == $expected_fence)
+                    RETURN BEFORE
+                ) ELSE [] END;
+                COMMIT TRANSACTION;
+                RETURN array::len($deleted);
+                """,
+                {
+                    "prid": to_record_id("system_state", clean_key),
+                    "lrid": to_record_id("backup_lock", f"prep_{clean_key}"),
+                    "expected_fence": (
+                        int(expected_fencing_token)
+                        if expected_fencing_token is not None
+                        else None
+                    ),
+                },
             )
+            return bool(res and int(res[0] or 0) > 0)
         except Exception:
-            pass
+            return False
 
     def _create_prepared_original(
         self,
@@ -1867,12 +1905,15 @@ RETURN $out;
                 prep.discarded = True
                 return
             # Artefatos removidos com sucesso; encerra claim deleting (sem bloqueio por backup para drenar).
+            rev_lock_fence: Optional[int] = None
+            rev_deleted_ok = False
             try:
                 with self._prepared_record_distributed_guard(record_key) as pguard:
                     pl_sql = pguard.lock_guard_sql() if pguard is not None else ""
                     pl_params = pguard.lock_params() if pguard is not None else {}
                     if pguard is not None:
                         pguard.ensure_owned()
+                        rev_lock_fence = pguard.fencing_token
                     self.backend.query_with_retry(
                         "BEGIN TRANSACTION;\n"
                         + pl_sql
@@ -1891,8 +1932,13 @@ RETURN $out;
                             **pl_params,
                         },
                     )
+                    rev_deleted_ok = True
             except Exception:
                 pass
+            if rev_deleted_ok:
+                self._cleanup_released_prepared_lock(
+                    record_key, expected_fencing_token=rev_lock_fence
+                )
             prep.discarded = True
 
         @contextmanager
@@ -2188,6 +2234,9 @@ RETURN $out;
         )
         claim_local_deadline = time.monotonic() + float(effective_lease)
         record_exists = True
+        early_return = False
+        cleanup_lock_after = False
+        early_lock_fence: Optional[int] = None
         try:
             with self._prepared_record_distributed_guard(prep.record_key) as prep_guard:
                 prep_lock_sql = (
@@ -2198,6 +2247,7 @@ RETURN $out;
                 )
                 if prep_guard is not None:
                     prep_guard.ensure_owned()
+                    early_lock_fence = prep_guard.fencing_token
                 claim_rows = self.backend.run_transaction(
                     "BEGIN TRANSACTION;\n"
                     + prep_lock_sql
@@ -2280,9 +2330,9 @@ RETURN $tx_out;
                 if status != "claimed":
                     if status == "already_referenced":
                         prep.discarded = True
-                        self._cleanup_idle_prepared_lock(prep.record_key)
-                        return False
-                    if status == "deferred_backup":
+                        early_return = True
+                        cleanup_lock_after = True
+                    elif status == "deferred_backup":
                         # Backup ativo: garante obrigação persistente se marcador já havia sido removido
                         if not record_exists and prep.physical_written:
                             try:
@@ -2323,7 +2373,7 @@ RETURN $tx_out;
                     # Se o marcador já foi removido (ex.: reconciliação concorrente) mas bytes físicos
                     # sobreviveram no disco com 0 referências em file_object, coordena claim com backup
                     # antes de limpar fisicamente.
-                    if not record_exists and prep.physical_written:
+                    elif not record_exists and prep.physical_written:
                         try:
                             late_claim_token = f"latedel:{uuid4().hex}"
                             late_lease_until = datetime.now(timezone.utc) + timedelta(
@@ -2434,6 +2484,7 @@ RETURN $tx_out;
                                                 **prep_lock_params,
                                             },
                                         )
+                                        cleanup_lock_after = True
                                     except Exception as late_exc:
                                         try:
                                             self.backend.run_transaction(
@@ -2463,12 +2514,27 @@ RETURN $tx_out;
                                             )
                                         except Exception:
                                             pass
+                            elif late_status == "referenced":
+                                cleanup_lock_after = True
                         except PreparedWriteLockBusyError:
                             pass
                         except Exception:
                             return False
-                    prep.discarded = True
-                    return False
+                        prep.discarded = True
+                        early_return = True
+                    else:
+                        prep.discarded = True
+                        early_return = True
+                        if not record_exists:
+                            cleanup_lock_after = True
+            if early_return:
+                if cleanup_lock_after:
+                    if hasattr(self.storage, "cleanup_prepared_write_lock"):
+                        self.storage.cleanup_prepared_write_lock(prep.record_key)
+                    self._cleanup_released_prepared_lock(
+                        prep.record_key, expected_fencing_token=early_lock_fence
+                    )
+                return False
         except Exception as exc:
             # Fail-closed: sem confirmação do banco, preserva bytes e marcador persistente
             # para reconciliação posterior pelo worker após expiração do lease.
@@ -2580,6 +2646,7 @@ RETURN $tx_out;
             prep.discarded = True
             return False
 
+        final_lock_fence: Optional[int] = None
         try:
             with self._prepared_record_distributed_guard(prep.record_key) as prep_guard:
                 prep_lock_sql = (
@@ -2590,6 +2657,7 @@ RETURN $tx_out;
                 )
                 if prep_guard is not None:
                     prep_guard.ensure_owned()
+                    final_lock_fence = prep_guard.fencing_token
                 self.backend.query_with_retry(
                     "BEGIN TRANSACTION;\n"
                     + prep_lock_sql
@@ -2610,7 +2678,9 @@ RETURN $tx_out;
                 )
             if hasattr(self.storage, "cleanup_prepared_write_lock"):
                 self.storage.cleanup_prepared_write_lock(prep.record_key)
-            self._cleanup_idle_prepared_lock(prep.record_key)
+            self._cleanup_released_prepared_lock(
+                prep.record_key, expected_fencing_token=final_lock_fence
+            )
         except Exception as exc:
             logger.warning(
                 "Cópia preparada '{}' removida fisicamente, mas confirmação persistente falhou ({}); "
@@ -2831,6 +2901,7 @@ RETURN $tx_out;
                 if prep_item.adopted:
                     if hasattr(self.storage, "cleanup_prepared_write_lock"):
                         self.storage.cleanup_prepared_write_lock(prep_item.record_key)
+                    self._cleanup_released_prepared_lock(prep_item.record_key)
                     continue
                 if (
                     not prep_item.indeterminate
@@ -6263,6 +6334,8 @@ RETURN $tx_out;
                     };
 """
 
+        empty_cleaned = False
+        empty_lock_fence: Optional[int] = None
         with self._file_sha_distributed_guard(sha256) as sha_guard:
             with self._prepared_record_distributed_guard(rec_key) as prep_guard:
                 sha_lock_sql = (
@@ -6282,6 +6355,7 @@ RETURN $tx_out;
                         sha_guard.ensure_owned()
                     if prep_guard is not None:
                         prep_guard.ensure_owned()
+                        empty_lock_fence = prep_guard.fencing_token
                     if not target_key:
                         try:
                             lock_cm_empty = (
@@ -6319,64 +6393,61 @@ RETURN $tx_out;
                                         **prep_lock_params,
                                     },
                                 )
+                            empty_cleaned = True
                         except PreparedWriteLockBusyError:
                             return 0
-                        if hasattr(self.storage, "cleanup_prepared_write_lock"):
-                            self.storage.cleanup_prepared_write_lock(rec_key)
-                        self._cleanup_idle_prepared_lock(rec_key)
-                        return 0
-
-                    self.backend.run_transaction(
-                        "BEGIN TRANSACTION;\n"
-                        + sha_lock_sql
-                        + prep_lock_sql
-                        + op_guard_sql
-                        + """
-                        LET $refs = (
-                            SELECT count() AS c FROM file_object
-                            WHERE storage_key = $target_key
-                            GROUP ALL
-                        );
-                        LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
-                        IF $ref_total > 0 {
-                            THROW "PREPARED_ORIGINAL_STILL_REFERENCED";
-                        };
-                        LET $claimed = (
-                            UPDATE $prid SET
-                                state = 'prepared_original_deleting',
-                                owner = $ctok,
-                                finished_at = $lease,
-                                lease_until = NONE,
-                                version = (version ?? 1) + 1,
-                                updated_at = time::now()
-                            WHERE key = $pkey
-                              AND (
-                                (state = 'prepared_original_pending_unlink' AND owner = NONE)
-                                OR (
-                                    state IN ['prepared_original_active', 'prepared_original_deleting']
-                                    AND finished_at != NONE
-                                    AND finished_at <= time::now()
-                                )
-                              )
-                            RETURN AFTER
-                        );
-                        IF array::len($claimed) != 1 {
-                            THROW "PREPARED_CLAIM_CONFLICT";
-                        };
-                        COMMIT TRANSACTION;
-                        RETURN $claimed[0];
-                        """,
-                        {
-                            "prid": prid,
-                            "pkey": rec_key,
-                            "target_key": target_key,
-                            "ctok": claim_token,
-                            "lease": lease_until,
-                            "require_operational": require_operational,
-                            **sha_lock_params,
-                            **prep_lock_params,
-                        },
-                    )
+                    else:
+                        self.backend.run_transaction(
+                            "BEGIN TRANSACTION;\n"
+                            + sha_lock_sql
+                            + prep_lock_sql
+                            + op_guard_sql
+                            + """
+                            LET $refs = (
+                                SELECT count() AS c FROM file_object
+                                WHERE storage_key = $target_key
+                                GROUP ALL
+                            );
+                            LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+                            IF $ref_total > 0 {
+                                THROW "PREPARED_ORIGINAL_STILL_REFERENCED";
+                            };
+                            LET $claimed = (
+                                UPDATE $prid SET
+                                    state = 'prepared_original_deleting',
+                                    owner = $ctok,
+                                    finished_at = $lease,
+                                    lease_until = NONE,
+                                    version = (version ?? 1) + 1,
+                                    updated_at = time::now()
+                                WHERE key = $pkey
+                                  AND (
+                                    (state = 'prepared_original_pending_unlink' AND owner = NONE)
+                                    OR (
+                                        state IN ['prepared_original_active', 'prepared_original_deleting']
+                                        AND finished_at != NONE
+                                        AND finished_at <= time::now()
+                                    )
+                                  )
+                                RETURN AFTER
+                            );
+                            IF array::len($claimed) != 1 {
+                                THROW "PREPARED_CLAIM_CONFLICT";
+                            };
+                            COMMIT TRANSACTION;
+                            RETURN $claimed[0];
+                            """,
+                            {
+                                "prid": prid,
+                                "pkey": rec_key,
+                                "target_key": target_key,
+                                "ctok": claim_token,
+                                "lease": lease_until,
+                                "require_operational": require_operational,
+                                **sha_lock_params,
+                                **prep_lock_params,
+                            },
+                        )
                 except SurrealTransactionError as exc:
                     if (require_operational or raise_on_unlink_error) and exc.has_marker("FILE_CLEANUP_BLOCKED"):
                         raise
@@ -6402,27 +6473,36 @@ RETURN $tx_out;
                         )
                     return 0
 
-                verified = self.backend.get_by_id(rec_key, table="system_state")
-                if not isinstance(verified, dict):
-                    return 0
-                if (
-                    str(verified.get("state") or "") != "prepared_original_deleting"
-                    or str(verified.get("owner") or "") != claim_token
-                ):
-                    return 0
+                if not empty_cleaned:
+                    verified = self.backend.get_by_id(rec_key, table="system_state")
+                    if not isinstance(verified, dict):
+                        return 0
+                    if (
+                        str(verified.get("state") or "") != "prepared_original_deleting"
+                        or str(verified.get("owner") or "") != claim_token
+                    ):
+                        return 0
 
-                ref_probe = self.backend.query_with_retry(
-                    "SELECT count() AS c FROM file_object WHERE storage_key = $target_key GROUP ALL;",
-                    {"target_key": target_key},
-                    idempotent=True,
-                )
-                if (
-                    isinstance(ref_probe, list)
-                    and len(ref_probe) > 0
-                    and isinstance(ref_probe[0], dict)
-                    and int(ref_probe[0].get("c") or 0) > 0
-                ):
-                    return 0
+                    ref_probe = self.backend.query_with_retry(
+                        "SELECT count() AS c FROM file_object WHERE storage_key = $target_key GROUP ALL;",
+                        {"target_key": target_key},
+                        idempotent=True,
+                    )
+                    if (
+                        isinstance(ref_probe, list)
+                        and len(ref_probe) > 0
+                        and isinstance(ref_probe[0], dict)
+                        and int(ref_probe[0].get("c") or 0) > 0
+                    ):
+                        return 0
+
+        if empty_cleaned:
+            if hasattr(self.storage, "cleanup_prepared_write_lock"):
+                self.storage.cleanup_prepared_write_lock(rec_key)
+            self._cleanup_released_prepared_lock(
+                rec_key, expected_fencing_token=empty_lock_fence
+            )
+            return 0
 
         claim_margin = min(1.0, effective_lease * 0.1)
         if time.monotonic() >= (claim_local_deadline - claim_margin):
@@ -6601,6 +6681,7 @@ RETURN $tx_out;
                 raise
             return 0
 
+        cleanup_lock_fence: Optional[int] = None
         with self._file_sha_distributed_guard(sha256) as sha_guard:
             with self._prepared_record_distributed_guard(rec_key) as prep_guard:
                 sha_lock_sql = (
@@ -6619,6 +6700,7 @@ RETURN $tx_out;
                     sha_guard.ensure_owned()
                 if prep_guard is not None:
                     prep_guard.ensure_owned()
+                    cleanup_lock_fence = prep_guard.fencing_token
                 self.backend.query_with_retry(
                     "BEGIN TRANSACTION;\n"
                     + sha_lock_sql
@@ -6641,7 +6723,9 @@ RETURN $tx_out;
                 )
         if hasattr(self.storage, "cleanup_prepared_write_lock"):
             self.storage.cleanup_prepared_write_lock(rec_key)
-        self._cleanup_idle_prepared_lock(rec_key)
+        self._cleanup_released_prepared_lock(
+            rec_key, expected_fencing_token=cleanup_lock_fence
+        )
         return 1 if deleted else 0
 
     def purge_document(
@@ -7486,33 +7570,36 @@ RETURN $tx_out;
         transient_concurrent_files: List[str] = []
         untracked_historical_orphans: List[str] = []
 
+        active_any = pre_active | post_active
+        pending_del_any = pre_pending_del | post_pending_del
+        prep_active_any = pre_prep_active | post_prep_active
+        obligations_any = pre_obligations | post_obligations
         all_known_pre = (
             pre_active | pre_pending_del | pre_prep_active | pre_obligations
         )
+        all_known_post = (
+            post_active | post_pending_del | post_prep_active | post_obligations
+        )
+        on_disk_base_keys: Set[str] = set()
         for rel_entry in disk_entries:
             base_key, is_part = _canonical_target_key(rel_entry)
-            if not is_part and base_key in (pre_active | post_active):
+            if not is_part:
+                on_disk_base_keys.add(base_key)
+            if not is_part and base_key in active_any:
                 referenced_files.append(rel_entry)
-            elif not is_part and base_key in (pre_pending_del | post_pending_del):
+            elif not is_part and base_key in pending_del_any:
                 pending_file_object_unlinks.append(rel_entry)
-            elif base_key in (pre_prep_active | post_prep_active):
+            elif base_key in prep_active_any:
                 active_prepared_files.append(rel_entry)
-            elif base_key in (pre_obligations | post_obligations):
+            elif base_key in obligations_any:
                 recoverable_obligation_files.append(rel_entry)
             elif not (orig_root / rel_entry).exists():
                 transient_concurrent_files.append(rel_entry)
-            elif base_key not in all_known_pre and base_key in (
-                post_active | post_pending_del | post_prep_active | post_obligations
-            ):
+            elif base_key not in all_known_pre and base_key in all_known_post:
                 transient_concurrent_files.append(rel_entry)
             else:
                 untracked_historical_orphans.append(rel_entry)
 
-        on_disk_base_keys = {
-            _canonical_target_key(rel_entry)[0]
-            for rel_entry in disk_entries
-            if not _canonical_target_key(rel_entry)[1]
-        }
         missing_referenced = sorted(
             key
             for key in (pre_active & post_active)
