@@ -208,12 +208,13 @@ Atendendo à solicitação explícita do mantenedor ao final de `CR37-FINAL-14`,
   - Sobre `82722c2` (`8` arquivos): `review_completed`, **`0` achados** (`2m08s`, `exit 0`).
   - Sobre `b545c51` (`4` arquivos): `review_completed`, **`0` achados** (`2m46s`, `exit 0`).
 
-### 8.4 Situação real de Semgrep e SonarQube
+### 8.4 Situação real do Semgrep e decisão do mantenedor sobre o SonarQube
 
-Registrado com transparência conforme `AGENTS.md` (Seções 2.1 e 2.3):
+Registrado com transparência conforme `AGENTS.md` (política `LOCAL-QUALITY-GATE-01`, Seções 2.1 e 2.3):
 
-- **Semgrep (`BLOCKED_EXTERNAL` / indisponível como CLI oficial):** `Get-Command semgrep` retornou vazio no `PATH` do host Windows (nenhuma instalação adicional ou uso de binário experimental não homologado foi assumido como aprovação).
-- **SonarQube (`BLOCKED_EXTERNAL` / sem autenticação configurada):** `C:\Users\ocfco\AppData\Local\sonarqube-cli\bin\sonar.exe` (`v1.14.0`) retornou `No saved connection / Authentication check failed` em `sonar auth status`. Nenhuma credencial foi forjada e nenhuma aprovação presumida foi declarada.
+- **Semgrep (ferramenta complementar — `BLOCKED_EXTERNAL` / não executado):** mantido na política como ferramenta complementar enquanto a CLI oficial não estiver operacional no ambiente. `Get-Command semgrep` retornou vazio no `PATH` do host Windows; nenhuma dependência adicional foi instalada e nenhuma aprovação presumida foi declarada.
+- **SonarQube (removido por decisão do mantenedor em `2026-12-27` — não executado):** a verificação diagnóstica confirmou ausência de autenticação (`sonar.exe v1.14.0`: `Token: Not Set`, `analyze` e `analyze secrets` retornando `exit 1 / Not authenticated`, sem `sonar-project.properties`, `.sonarlint`, `sonar-scanner` ou extensão SonarLint). Por decisão explícita do mantenedor, o SonarQube foi **removido do fluxo obrigatório e complementar de `LOCAL-QUALITY-GATE-01`** no `AGENTS.md` local (não versionado), com diretriz permanente de **não instalar, configurar, autenticar ou executar SonarQube**; não foi executado nesta etapa e nenhuma aprovação falsa ou presumida foi declarada.
+- **Política preservada:** CodeRabbit CLI permanece obrigatório (limite máximo de `2` rodadas por etapa), Semgrep permanece complementar enquanto a CLI oficial não estiver operacional, e todos os gates de qualidade, segurança, integração, stress e regressão do projeto permanecem obrigatórios.
 
 ---
 
@@ -250,7 +251,7 @@ Todas as validações abaixo foram reexecutadas integralmente sobre a árvore fi
 **Notas de transparência (skips, warnings e não executados):**
 - **Skips justificados:** os `2` skips em `tests/security/test_cr37_preupgrade_recovery.py:119,142` validam permissões POSIX exclusivas de imagens Linux; os `4` skips na corrida padrão de `tests/integration/` correspondem exatamente aos 4 casos opt-in `BUCKETOWS_RUN_STRESS=1`, executados e aprovados em `memory` e `rocksdb` (`4 passed` em cada).
 - **Warnings:** `1` `PydanticDeprecatedSince20` na dependência externa `surreal_commands` e `6` `InsecureSecretWarning` emitidos intencionalmente pelo fixture legado TOTP de 80 bits em `test_cr37_05_runtime_and_cli_login_with_legacy_openbao_mfa`.
-- **Validações não executadas e motivos:** `Semgrep` (CLI padrão indisponível no `PATH`) e `SonarQube` (CLI `1.14.0` sem conexão autenticada).
+- **Validações não executadas e motivos (sem aprovação presumida):** `Semgrep` (ferramenta complementar — CLI oficial indisponível no `PATH` do host) e `SonarQube` (não executado — removido do fluxo obrigatório e complementar de `LOCAL-QUALITY-GATE-01` por decisão do mantenedor em `2026-12-27`, com diretriz de não instalar, configurar, autenticar ou executar).
 
 ### 9.1 Inventário exato dos testes de regressão `CR37-FINAL-13` e `CR37-FINAL-14` (verificado por AST)
 
@@ -298,7 +299,7 @@ Todas as validações abaixo foram reexecutadas integralmente sobre a árvore fi
 
 1. **P2 / `BLOCKED_EXTERNAL` — `pillow 13.0.0 / CVE-2026-137940`:** bloqueia `pip-audit` (`exit 1`) e impede merge/release até disponibilização oficial de `pillow >= 13.1.0` no PyPI (Seção 11).
 2. **P2 / `DEFERRED` — Timeout transversal no transporte WebSocket `BlockingWsSurrealConnection._send` (Thread `[23]` / `5051049334` + `CR-R1-01`):** `F14-02` e `CR-R1-01` eliminaram a contenção de `_lock`, introduziram lotes paginados com fencing no servidor e tiraram `/internal/backup/renew` do event loop com prazo HTTP delimitado; contudo, um *blackhole* TCP silencioso sem `FIN`/`RST` durante um único lote ou consulta síncrona ainda mantém a thread nativa bloqueada em `socket.recv()`. Aguarda decisão explícita do mantenedor para implementação transversal em ciclo dedicado.
-3. **P3 — Ausência local de Semgrep e SonarQube autenticados:** pendente de instalação/autenticação autorizada pelo mantenedor.
+3. **P3 — Ausência local da CLI oficial do Semgrep (ferramenta complementar):** pendente de instalação/habilitação autorizada pelo mantenedor caso deseje ativar essa camada complementar (o SonarQube deixou de integrar o escopo por decisão do mantenedor em `2026-12-27`, Seção 8.4).
 4. **P3 — Acúmulo de arquivos 0-byte `rag_cleanup_<hex>.lock` em `tmp/prep_locks/`:** por segurança contra corrida POSIX `flock` + `unlink` (`CR-R1-06`), o arquivo de trava determinístico por documento expurgado permanece em `vault/tmp/prep_locks/` (1 byte cada, sem causar falso positivo em `is_operation_lock_held`); eventual compactação offline somente deve ocorrer com o stack em manutenção/parado.
 5. **P3 — Limite físico de congelamento total de VM/processo (`SIGSTOP`) e modo não persistente `backend=None`:** preservados nos termos já documentados em [CR37-FINAL-13.md](./CR37-FINAL-13.md).
 
@@ -350,7 +351,8 @@ Nenhuma thread foi comentada, alterada ou resolvida remotamente no GitHub por es
   7. `a7766dd` — `docs(stabilization): registra fechamento e matriz CR37-FINAL-14`
   8. `82722c2` — `fix(security): remedia CVEs Python reportados pelo Snyk, defesa PT no router e mitigacao Axios`
   9. `b545c51` — `fix(api): compatibiliza inventario de rotas com FastAPI 0.168.5`
-  10. *(commit documental final desta entrega)* — `docs(stabilization): inclui consulta e remediacao Snyk no relatorio CR37-FINAL-14`
+  10. `4bcaa4d` — `docs(stabilization): inclui consulta e remediacao Snyk no relatorio CR37-FINAL-14`
+  11. *(commit documental final desta entrega)* — `docs(stabilization): registra decisao do mantenedor sobre SonarQube em CR37-FINAL-14`
 - **Arquivos modificados / criados no ciclo (`27` arquivos rastreados no total):**
   - Código backend/Docker: `api/bucketows_app.py`, `api/v1/admin_router.py`, `api/v1/library_router.py`, `api/v1/runtime.py`, `open_notebook/backup/service.py`, `open_notebook/database/state_store.py`, `open_notebook/rag/engine.py`, `open_notebook/vault/library.py`, `open_notebook/vault/storage.py`, `scripts/backup`, `pyproject.toml`, `uv.lock`, `docker/egress.Dockerfile`, `docker/transcriber.Dockerfile`.
   - Frontend: `frontend/src/lib/api/client.ts`, `frontend/src/lib/api/client.test.ts` *(novo)*.
