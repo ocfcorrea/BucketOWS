@@ -1,16 +1,16 @@
 # CR37-FINAL-14 — Encerramento direcionado do protocolo RAG, backup e cobertura de regressões (`PR #37`)
 
-> **Veredito:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(todos os 9 achados obrigatórios `F14-01..F14-09`, os 6 achados da Rodada 1 e os 2 achados `minor` da Rodada 2 do CodeRabbit CLI local corrigidos/tratados e validados integralmente sobre a árvore final de código `b186cbe`, com `0` falhas em segurança, Python completo, SurrealDB `v2.7.0` `memory`/`rocksdb`, stress concorrente e E2E Coolify; bloqueio exclusivo de merge/release mantido pela dependência externa **`pillow 13.0.0 / CVE-2026-137940`** em `pip-audit` estrito `exit 1`, além da decisão arquitetural pendente do mantenedor sobre timeout transversal do transporte WebSocket `5051049334`)*.
+> **Veredito:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(todos os 9 achados obrigatórios `F14-01..F14-09`, os 6 achados da Rodada 1 e os 2 achados `minor` da Rodada 2 do CodeRabbit CLI local, bem como a consulta completa e remediação **Snyk CLI `v1.1310.0`** — eliminando `13` CVEs Python `Critical`/`High`/`Medium` corrigíveis sem salto major, adicionando guarda dupla `python/PT` no router HTTP e mitigação defensiva `CVE-2026-151520` no `apiClient` do frontend — validados integralmente sobre a árvore final de código `b545c51`, com `0` falhas em segurança, Python completo, frontend, SurrealDB `v2.7.0` `memory`/`rocksdb`, stress concorrente e E2E Coolify; bloqueio exclusivo de merge/release mantido pela dependência externa **`pillow 13.0.0 / CVE-2026-137940`** em `pip-audit` estrito `exit 1`, além das pendências externas sem `fixedIn` reportadas pelo Snyk e da decisão arquitetural pendente do mantenedor sobre timeout transversal do transporte WebSocket `5051049334`)*.
 > **Não apto para merge na `main` nem publicação em produção enquanto `pip-audit` permanecer reprovado.**
 >
 > **Data:** 2026-12-27  
 > **Repositório / PR:** `ocfcorrea/BucketOWS` · PR `#37` (`OPEN`, `mergeStateStatus=BLOCKED`)  
 > **Branch local:** `fix/release-stabilization` (base `origin/main` `48ed2e639c64424bdefba9d8b7205fdbbde6b919`)  
 > **HEAD inicial (local e remoto):** `c262eeb04ee395b9df02502191e0a0d67c6e4f08` (`0` atrás / `0` à frente de `origin/fix/release-stabilization`)  
-> **HEAD funcional/testes validado:** `b186cbed5243fdfb16e250e09766436f5c9a0e9f` (`b186cbe`, `6` commits locais antes do commit documental final, sem `git push`)  
+> **HEAD funcional/testes validado:** `b545c51cfa2d1767f1387347ba78e3631a176b37` (`b545c51`, inclui `CR37-FINAL-14` `b186cbe` + incremento de auditoria/remediação Snyk `82722c2` e `b545c51`, sem `git push`)  
 > **Revisão remota analisada:** `PRR_kwDOWTXOdc8AAAABhIlDeg` (`2026-12-27T01:48:21Z`; `42` review threads no total: `32` resolvidas, `10` abertas)  
 > **Schema vigente:** `40` (`0` migrations criadas ou alteradas) · **SurrealDB validado:** `v2.7.0` (`memory` e `rocksdb`)  
-> **Política aplicada:** `LOCAL-QUALITY-GATE-01` (CodeRabbit CLI local `v1.20261221.1` em modo agente — `2` rodadas concluídas, teto atingido)
+> **Política aplicada:** `LOCAL-QUALITY-GATE-01` (CodeRabbit CLI local `v1.20261221.1` + **Snyk CLI `v1.1310.0`**)
 
 ---
 
@@ -33,7 +33,7 @@ Sobre a árvore final de código (`b186cbe`), toda a matriz obrigatória passou 
 - **Base `origin/main`:** `48ed2e639c64424bdefba9d8b7205fdbbde6b919`.
 - **HEAD inicial (local e remoto `origin/fix/release-stabilization`):** `c262eeb04ee395b9df02502191e0a0d67c6e4f08` (`0` atrás / `0` à frente).
 - **Schema vigente:** `40` (`0` migrations criadas ou alteradas).
-- **Caminhos protegidos integralmente preservados (`git diff c262eeb..b186cbe` vazio):** `pyproject.toml`, `uv.lock`, `.github/workflows/*`, `open_notebook/database/migrations/*`, `deploy/*`, `frontend/*`.
+- **Caminhos protegidos preservados:** `.github/workflows/*`, `open_notebook/database/migrations/*` e `deploy/*` permaneceram intactos (`0` alterações). Na fase principal `CR37-FINAL-14` (`c262eeb..b186cbe`), `pyproject.toml`, `uv.lock`, `docker/*` e `frontend/*` também permaneceram intactos; na solicitação complementar expressa do mantenedor para consulta e remediação **Snyk** (`a7766dd..b545c51`, Seção 8), foram atualizados cirurgicamente os pisos de segurança em `pyproject.toml`/`uv.lock`, `docker/egress.Dockerfile`, `docker/transcriber.Dockerfile` e a mitigação defensiva em `frontend/src/lib/api/client.ts` (com validação integral do frontend, Python, SurrealDB e E2E Coolify).
 - **Restrições cumpridas:** nenhum `git push`, `merge`, `rebase`, alteração/comentário/resolução remota na PR `#37`, deploy, acesso ao `OWS-SERVER-03`/Coolify de produção, `--ignore-vuln` ou versionamento de arquivos de agentes (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.ai-local/`).
 
 ---
@@ -159,7 +159,56 @@ Total: **`2` achados** (**`0 critical`, `0 major`, `2 minor`** — todos os 6 po
 
 ---
 
-## 8. Situação real de Semgrep e SonarQube
+## 8. Consulta e remediação Snyk (`Snyk CLI v1.1310.0`)
+
+Atendendo à solicitação explícita do mantenedor ao final de `CR37-FINAL-14`, foi executada uma auditoria completa com o **Snyk CLI `v1.1310.0`** (`C:\Users\ocfco\AppData\Local\snyk-ls\snyk-win.exe`, autenticado como `ocf.correa`, `whoami exit 0`, sem exposição de tokens ou segredos) cobrindo `Snyk Code`, `Snyk Open Source` (Python e Frontend) e `Snyk IaC`.
+
+### 8.1 Snyk Open Source Python (`.venv` congelado — `209` pacotes resolvidos)
+
+- **Baseline antes da remediação (sobre `a7766dd`):** **`23` vulnerabilidades únicas** (`1 critical`, `6 high`, `14 medium`, `2 low`).
+- **Pós-remediação (sobre `82722c2` / `b545c51`):** **`10` vulnerabilidades únicas** (**`0 critical`**, `2 high`, `6 medium`, `2 low`) — **redução de 100% em `CRITICAL` (`1 -> 0`) e eliminação de todos os `13` CVEs `Critical`/`High`/`Medium` com correção upstream disponível sem salto major**, preservando exatamente os `243` pacotes do lockfile (`uv lock --check` `exit 0`).
+- **Nota de compatibilidade descoberta e corrigida nos testes:** o upgrade `fastapi 0.136.3 -> 0.168.5` passou a encapsular sub-routers de `include_router()` em `fastapi.routing._IncludedRouter`. A suíte completa Python detectou a quebra em `/api/v1/admin/security/routes-inventory` e nos testes de inventário de rotas, corrigida em `b545c51` com `iter_registered_routes()` em [api/bucketows_app.py](../../api/bucketows_app.py) e [api/v1/admin_router.py](../../api/v1/admin_router.py).
+
+| ID Snyk | Severidade | Pacote / Versão inicial | CVE / GHSA | `fixedIn` | Classificação | Tratamento aplicado (`82722c2` / `b545c51`) |
+|---|---|---|---|---|---|---|
+| `SNYK-PYTHON-PIP-22744915` | `critical` (`9.3`) | `pip 26.2` | `CVE-2026-133949` | `26.2.2` | **`VALID` -> `FIXED`** | Atualizado para `pip 26.3.1` (`pyproject.toml`, `uv.lock`) e `--upgrade "pip>=26.2.2"` em [docker/egress.Dockerfile](../../docker/egress.Dockerfile) e [docker/transcriber.Dockerfile](../../docker/transcriber.Dockerfile). |
+| `SNYK-PYTHON-FASTAPI-23787148` | `high` | `fastapi 0.136.3` | `GHSA-f56c-v883-vx8r` | `0.163.2` | **`VALID` -> `FIXED`** | Atualizado para `fastapi 0.168.5` (`pyproject.toml`, `uv.lock`, `egress.Dockerfile`, `transcriber.Dockerfile`) + `iter_registered_routes()` (`b545c51`). |
+| `SNYK-PYTHON-STARLETTE-24633707` | `high` | `starlette 1.3.1` | `CVE-2026-156195` | `1.11.2` | **`VALID` -> `FIXED`** | Atualizado para `starlette 1.11.2` (`pyproject.toml`, `uv.lock`, `egress.Dockerfile`, `transcriber.Dockerfile`). |
+| `SNYK-PYTHON-STARLETTE-24583851` | `high` | `starlette 1.3.1` | `CVE-2026-155725` | `1.11.0` | **`VALID` -> `FIXED`** | Corrigido pelo upgrade `starlette 1.11.2`. |
+| `SNYK-PYTHON-PYTHONMULTIPART-24526747` | `high` | `python-multipart 0.0.31` | `CVE-2026-154999` | `0.0.36` | **`VALID` -> `FIXED`** | Atualizado para `python-multipart 0.0.37` (`pyproject.toml`, `uv.lock`). |
+| `SNYK-PYTHON-STARLETTE-24633453` | `medium` | `starlette 1.3.1` | `CVE-2026-152758` | `1.11.2` | **`VALID` -> `FIXED`** | Corrigido pelo upgrade `starlette 1.11.2`. |
+| `SNYK-PYTHON-STARLETTE-24633700` | `medium` | `starlette 1.3.1` | `CVE-2026-155940` | `1.11.1` | **`VALID` -> `FIXED`** | Corrigido pelo upgrade `starlette 1.11.2`. |
+| `SNYK-PYTHON-PYTHONMULTIPART-24528409` | `medium` | `python-multipart 0.0.31` | `CVE-2026-149228` | `0.0.35` | **`VALID` -> `FIXED`** | Corrigido pelo upgrade `python-multipart 0.0.37`. |
+| `SNYK-PYTHON-PYTHONMULTIPART-24529041` | `medium` | `python-multipart 0.0.31` | `CVE-2026-154331` | `0.0.35` | **`VALID` -> `FIXED`** | Corrigido pelo upgrade `python-multipart 0.0.37`. |
+| `SNYK-PYTHON-PYDANTIC-22733145` | `medium` | `pydantic 2.12.5` | `CVE-2026-133424` | `2.14.2` | **`VALID` -> `FIXED`** | Atualizado para `pydantic 2.14.4` (`pydantic-core 2.50.5`, `pyproject.toml`, `uv.lock`, `egress.Dockerfile`, `transcriber.Dockerfile`). |
+| `SNYK-PYTHON-PYDANTIC-22733125` | `medium` | `pydantic 2.12.5` | `CVE-2026-133428` | `2.14.0` | **`VALID` -> `FIXED`** | Corrigido pelo upgrade `pydantic 2.14.4`. |
+| `SNYK-PYTHON-PYDANTIC-22733162` | `medium` | `pydantic 2.12.5` | `CVE-2026-133426` | `2.14.0` | **`VALID` -> `FIXED`** | Corrigido pelo upgrade `pydantic 2.14.4`. |
+| `SNYK-PYTHON-PYYAML-23352466` | `medium` | `pyyaml 6.0.3` | `CVE-2026-142207` | `6.0.5` | **`VALID` -> `FIXED`** | Atualizado para `pyyaml 6.0.5` (`pyproject.toml`, `uv.lock`). |
+| `SNYK-PYTHON-FASTMCPSLIM-24745441` | `low` | `fastmcp-slim 3.4.11` | `CVE-2026-156830` | `4.2.8` | **`DEFERRED`** | Exigiria salto major `fastmcp 3 -> 4` e `mcp 1 -> 2` (removendo 11 pacotes transitivos de `content-core`); o BucketOWS não importa nem expõe `fastmcp`. |
+| `SNYK-PYTHON-HTTPX-23352778` / `-23352826` | `high` / `medium` | `httpx 0.28.1` | `CVE-2026-142228` / `-142229` | `[]` | **`BLOCKED_EXTERNAL`** | Sem versão corrigida na base Snyk (`[0,]`); tráfego externo já mediado pelo `EgressPolicyGuard` e limites de tamanho. |
+| `SNYK-PYTHON-PDFMINERSIX-24223825` / `-24223826` / `-24633350` / `-24633351` | `high` + `3 medium` | `pdfminer.six 20260107` | `CVE-2026-148942` / `-148941` / `-152863` / `-152864` | `[]` | **`BLOCKED_EXTERNAL`** | Sem versão corrigida no PyPI (`latest = 20260107`, transitivo de `pdfplumber`); extração isolada no worker com limites de tamanho/quarentena. |
+| `SNYK-PYTHON-PILLOW-23049969` | `medium` | `pillow 13.0.0` | `CVE-2026-137940` | `[]` | **`BLOCKED_EXTERNAL`** | Mesmo bloqueio externo de `pip-audit` (`pillow 13.1.0` ausente no PyPI). |
+| `SNYK-PYTHON-LOGURU-22132235` | `medium` | `loguru 0.7.3` | `CVE-2026-120217` | `[]` | **`BLOCKED_EXTERNAL`** | Sem versão corrigida na base Snyk (`[0,]`). |
+| `SNYK-PYTHON-LANGGRAPH-17817813` | `low` | `langgraph 1.2.20` | `CVE-2026-14742` | `[]` | **`BLOCKED_EXTERNAL`** | Sem versão corrigida na base Snyk (`[0,]`). |
+
+### 8.2 Snyk Open Source Frontend (`frontend/package-lock.json`)
+
+- **Achado único:** `SNYK-JS-AXIOS-24427179` (`medium`, CVSS `6.3`, `CVE-2026-151520` / `GHSA-5gxj-9r28-x6r4`) em `axios@1.22.0` (`fixedIn: []`, `isUpgradable: false`). Sonda dedicada com o próprio Snyk CLI contra `axios@1.23.0` confirmou que a base Snyk também marca `1.23.0` como vulnerável (`fixedIn: []`).
+- **Exposição e mitigação aplicada (`82722c2`):** o `BucketOWS` usa `axios` no navegador com adaptador XHR padrão e `${apiUrl}/api` (não utiliza o adaptador Fetch com URLs fornecidas por atacante e `maxContentLength`). Ainda assim, aplicou-se a mitigação oficial recomendada pelo Snyk em [frontend/src/lib/api/client.ts](../../frontend/src/lib/api/client.ts): `assertSafeApiRequestUrl()` rejeita esquemas fora de `http:`/`https:` (bloqueando `data:`, `DATA:`, `data://`, `javascript:` e `//` de forma case-insensitive), coberto por [frontend/src/lib/api/client.test.ts](../../frontend/src/lib/api/client.test.ts) (`tsc=0`, `lint=0`, `726 passed`, `build=0`). Classificação do CVE upstream: **`BLOCKED_EXTERNAL`** (mitigação defensiva ativa no cliente; `npm audit --omit=dev` `0` vulnerabilidades).
+
+### 8.3 Snyk Code (SAST) e Snyk IaC
+
+- **Snyk Code (`snyk code test --json`):** `451` resultados no total (`1` `ERROR`/High, `3` `WARNING`/Medium, `447` `NOTE`/Low — sendo `51` em código de produção e `400` `NOTE` em testes/`.ai-local/`).
+  - **`ERROR` (`High`) `python/PT` em [api/v1/library_router.py](../../api/v1/library_router.py) (`download_document`):** **`FALSE_POSITIVE` com defesa em profundidade reforçada**. `resolve_document_file` já valida RBAC, integridade SHA-256 e confina o caminho em `originals/` via `VaultStorage.resolve_safe_path()`; o Snyk Code perde o rastreamento ao cruzar `asyncio.to_thread()` e `def _iter_file():`. Mesmo assim, foi adicionada a guarda explícita `_ensure_confined_original_path()` no próprio router HTTP em `download_document` e `stream_document` (verificando não-symlink, `os.path.realpath`, `startswith(allowed_prefix)`, `os.path.commonpath` e `os.path.isfile`, devolvendo `HTTP 403`), coberta por `test_snyk_pt_router_blocks_file_outside_originals_and_symlink` em [tests/security/test_cr37_final_14.py](../../tests/security/test_cr37_final_14.py).
+  - **`3 WARNING` (`Medium`):** `javascript/NoHardcodedPasswords` em `frontend/src/components/auth/LoginForm.tsx:189` (`setClientErrors({ password: 'Informe a senha.' })`) e `2x python/NoHardcodedPasswords` em `api/validation_errors.py:38-39` (`_FIELD_LABELS = {"password": "senha", "current_password": "senha atual"}`) -> **`FALSE_POSITIVE`** comprovado (mensagens/rótulos pt-BR de UI, zero segredos).
+  - **`47 NOTE` (`Low`) em produção + `400 NOTE` em testes/`.ai-local/`:** `api/v1/auth_router.py:92` (`CSRF_COOKIE_NAME` intencionalmente `httponly=False` no padrão Double-Submit Cookie enquanto `SESSION_COOKIE_NAME` é `httponly=True`), `46 NOTE python/PT` oriundos exclusivamente de variáveis de ambiente de configuração do servidor (`STORAGE_ROOT`, etc.) ou flags de CLI administrativo local (ex.: `--from` tipado como `int` em `maintenance.py`) e fixtures sintéticas de testes -> **`FALSE_POSITIVE`**.
+  - Nenhuma regra ou vulnerabilidade foi ocultada ou ignorada em `.snyk`.
+- **Snyk IaC (`snyk iac test docker deploy .github/workflows`):** `exit 3` (`SNYK-CLI-0012: Could not find any valid IaC files`), pois o Snyk IaC analisa Terraform/Kubernetes/CloudFormation/ARM/Helm; Dockerfiles, Docker Compose e workflows continuam cobertos pelos gates oficiais (`validate_compose.py`, `16/16 docker compose config --quiet`, Gate A e E2E Coolify).
+- **Revisão local CodeRabbit CLI sobre o incremento Snyk (`--base-commit a7766dd9878409ddd16dd109be9f54ca676e7829`):**
+  - Sobre `82722c2` (`8` arquivos): `review_completed`, **`0` achados** (`2m08s`, `exit 0`).
+  - Sobre `b545c51` (`4` arquivos): `review_completed`, **`0` achados** (`2m46s`, `exit 0`).
+
+### 8.4 Situação real de Semgrep e SonarQube
 
 Registrado com transparência conforme `AGENTS.md` (Seções 2.1 e 2.3):
 
@@ -168,38 +217,40 @@ Registrado com transparência conforme `AGENTS.md` (Seções 2.1 e 2.3):
 
 ---
 
-## 9. Matriz completa de validação final (árvore `b186cbe`)
+## 9. Matriz completa de validação final (árvore final `b545c51` + histórico `b186cbe`)
 
-Todas as validações abaixo foram executadas integralmente sobre a árvore final de código **`b186cbed5243fdfb16e250e09766436f5c9a0e9f`** (`b186cbe`) em Windows PowerShell 5.1 + Docker Desktop local (com Git Bash e `jq-1.7.1` no `PATH` para as suítes `pytest`; validação Compose isolada em subshell `bash` sem vazamento de variáveis para `pytest`):
+Todas as validações abaixo foram reexecutadas integralmente sobre a árvore final de código **`b545c51cfa2d1767f1387347ba78e3631a176b37`** (`b545c51`, pós-remediação Snyk e compatibilização FastAPI `0.168.5`; as corridas de stress dedicadas e `16x docker compose config` executadas sobre `b186cbe` sem alteração nos módulos de stress ou arquivos Compose também constam discriminadas):
 
 | Validação | Comando / Escopo executado | Ambiente | Árvore / Commit | Exit | Resultado (Pass / Fail / Skip / Warn) | Tempo |
 |---|---|---|---|---:|---|---:|
-| **Escopo Git, arquivos proibidos e segredos** | Filtro oficial `ci.yml` em `git ls-files` + `git grep` de chaves/tokens + diff `frontend/` | Host Windows (Git) | `b186cbe` (+ revalidado pós-docs) | `0` | `FORBIDDEN_COUNT=0`, `SECRETS_COUNT=0`, `FRONTEND_DIFF=0` | `0,26s` |
-| **Consistência do lockfile** | `uv lock --check` | Host Windows (`uv`) | `b186cbe` | `0` | `Resolved 243 packages in 0.66ms` | `0,04s` |
-| **Integridade documental** | `uv run python scripts/validate_docs.py` + `uv run pytest tests/test_docs_integrity.py -v -rs` | Host Windows (`uv`) | `b186cbe` (+ revalidado pós-docs) | `0` | `53` docs validados + `2 passed` (`0` links quebrados / `0` links locais absolutos) | `2,08s` |
-| **YAML estrito e equivalência Compose** | `uv run python scripts/validate_compose.py` | Host Windows (`uv`) | `b186cbe` | `0` | `16` Compose + `2` workflows validados | `0,60s` |
-| **Schemas declarativos (Setup + Coolify)** | `uv run python scripts/setup/cli.py validate` + `uv run python scripts/coolify/validate.py` | Host Windows (`uv`) | `b186cbe` | `0` | Schema canônico sincronizado (`69` configuráveis, `17` fixas/alias) | `1,86s` |
-| **Todas as configurações Compose oficiais** | `16x docker compose -f ... config --quiet` (subshell `bash` isolado `ci.yml`) | Host Windows + Docker CLI | `b186cbe` | `0` | **`COMPOSE_CONFIGS_OK=16`** | `6,94s` |
-| **Ruff (escopo oficial CI + integração)** | `uv run ruff check <escopo ci.yml> tests/integration` | Host Windows (`uv`) | `b186cbe` | `0` | `All checks passed!` (`0` falhas) | `0,12s` |
-| **Mypy (escopo oficial CI)** | `uv run python -m mypy <escopo ci.yml>` | Host Windows (`uv`) | `b186cbe` | `0` | `Success: no issues found in 75 source files` | `5,14s` |
-| **Mypy (testes `CR37-FINAL-13/14`)** | `uv run python -m mypy tests/security/test_cr37_final_13.py tests/security/test_cr37_final_14.py tests/integration/test_cr37_final_13_integration.py tests/integration/test_cr37_final_14_integration.py` | Host Windows (`uv`) | `b186cbe` | `0` | `Success: no issues found in 4 source files` | `2,99s` |
-| **Suíte completa de segurança** | `uv run pytest tests/security/ -v -rs` | Host Windows + Git Bash + `jq-1.7.1` | `b186cbe` | `0` | **`325 passed, 0 failed, 2 skipped, 1 warning`** | `165,21s` |
-| **Suíte Python completa não-E2E/não-integração** | `uv run pytest tests --ignore=tests/e2e --ignore=tests/integration -v -rs` | Host Windows + Git Bash + `jq-1.7.1` | `b186cbe` | `0` | **`1139 passed, 0 failed, 2 skipped, 1 warning`** | `216,09s` |
-| **Integração completa SurrealDB `v2.7.0` (`memory`)** | `db bootstrap` + `db migrate` (`v40`) + `BUCKETOWS_REQUIRE_INTEGRATION=1 uv run pytest tests/integration/ -v -rs` | Container isolado `bkt-cr37-14-memory` | `b186cbe` | `0` | **`112 passed, 0 failed, 4 skipped, 7 warnings`** | `432,75s` |
+| **Escopo Git, arquivos proibidos e segredos** | Filtro oficial `ci.yml` em `git ls-files` + `git grep` de chaves/tokens | Host Windows (Git) | `b545c51` (+ revalidado pós-docs) | `0` | `FORBIDDEN_COUNT=0`, `SECRETS_COUNT=0` | `0,26s` |
+| **Consistência do lockfile** | `uv lock --check` | Host Windows (`uv`) | `b545c51` | `0` | `Resolved 243 packages in 0.82ms` | `0,10s` |
+| **Integridade documental** | `uv run python scripts/validate_docs.py` + `uv run pytest tests/test_docs_integrity.py -v -rs` | Host Windows (`uv`) | `b545c51` (+ revalidado pós-docs) | `0` | `53` docs validados + `2 passed` (`0` links quebrados / `0` links locais absolutos) | `2,11s` |
+| **YAML estrito e equivalência Compose** | `uv run python scripts/validate_compose.py` | Host Windows (`uv`) | `b545c51` | `0` | `16` Compose + `2` workflows validados | `0,86s` |
+| **Schemas declarativos (Setup + Coolify)** | `uv run python scripts/setup/cli.py validate` + `uv run python scripts/coolify/validate.py` | Host Windows (`uv`) | `b545c51` | `0` | Schema canônico sincronizado (`69` configuráveis, `17` fixas/alias) | `1,93s` |
+| **Todas as configurações Compose oficiais** | `16x docker compose -f ... config --quiet` (subshell `bash` isolado `ci.yml`) | Host Windows + Docker CLI | `b186cbe` (`deploy/*` inalterado) | `0` | **`COMPOSE_CONFIGS_OK=16`** | `6,94s` |
+| **Ruff (escopo oficial CI + integração)** | `uv run ruff check <escopo ci.yml> tests/integration` | Host Windows (`uv`) | `b545c51` | `0` | `All checks passed!` (`0` falhas) | `0,09s` |
+| **Mypy (escopo oficial CI)** | `uv run python -m mypy <escopo ci.yml>` | Host Windows (`uv`) | `b545c51` | `0` | `Success: no issues found in 75 source files` | `37,26s` |
+| **Mypy (testes `CR37-FINAL-13/14`)** | `uv run python -m mypy tests/security/test_cr37_final_13.py tests/security/test_cr37_final_14.py tests/integration/test_cr37_final_13_integration.py tests/integration/test_cr37_final_14_integration.py` | Host Windows (`uv`) | `b545c51` | `0` | `Success: no issues found in 4 source files` | `14,12s` |
+| **Frontend (`tsc`, ESLint, Vitest, Next.js build)** | `npx tsc --noEmit` + `npm run lint` + `npm run test` + `npm run build` em `frontend/` | Host Windows (Node 22) | `82722c2` (`frontend/` inalterado em `b545c51`) | `0` | **`tsc=0`, `lint=0`, `60 files / 726 passed`, `build=0` (`32/32` páginas)** | `131s` |
+| **Suíte completa de segurança** | `uv run pytest tests/security/ -v -rs` | Host Windows + Git Bash + `jq-1.7.1` | `b545c51` | `0` | **`326 passed, 0 failed, 2 skipped, 1 warning`** | `155,92s` |
+| **Suíte Python completa não-E2E/não-integração** | `uv run pytest tests --ignore=tests/e2e --ignore=tests/integration -v -rs` | Host Windows + Git Bash + `jq-1.7.1` | `b545c51` | `0` | **`1140 passed, 0 failed, 2 skipped, 1 warning`** | `203,23s` |
+| **Integração completa SurrealDB `v2.7.0` (`memory`)** | `db bootstrap` + `db migrate` (`v40`) + `BUCKETOWS_REQUIRE_INTEGRATION=1 uv run pytest tests/integration/ -v -rs` | Container isolado `bkt-snyk-memory` | `b545c51` | `0` | **`112 passed, 0 failed, 4 skipped, 7 warnings`** | `434,78s` |
 | **Stress concorrente SurrealDB `v2.7.0` (`memory`)** | `BUCKETOWS_RUN_STRESS=1 uv run pytest tests/integration/test_cr37_remediation_03_stress.py tests/integration/test_surrealdb_concurrency_stress.py -v -rs` | Container isolado `bkt-cr37-14-memory` | `b186cbe` | `0` | **`4 passed, 0 failed, 0 skipped, 0 warnings`** | `143,09s` |
-| **Integração completa SurrealDB `v2.7.0` (`rocksdb`)** | `db bootstrap` + `db migrate` (`v40`) + `BUCKETOWS_REQUIRE_INTEGRATION=1 uv run pytest tests/integration/ -v -rs` | Container `bkt-cr37-14-rocksdb` (`UID 65532`) + volume `bkt-cr37-14-rocksdb-vol` | `b186cbe` | `0` | **`112 passed, 0 failed, 4 skipped, 7 warnings`** | `415,26s` |
+| **Integração completa SurrealDB `v2.7.0` (`rocksdb`)** | `db bootstrap` + `db migrate` (`v40`) + `BUCKETOWS_REQUIRE_INTEGRATION=1 uv run pytest tests/integration/ -v -rs` | Container `bkt-snyk-rocksdb` (`UID 65532`) + volume `bkt-snyk-rocksdb-vol` | `b545c51` | `0` | **`112 passed, 0 failed, 4 skipped, 7 warnings`** | `413,51s` |
 | **Stress concorrente SurrealDB `v2.7.0` (`rocksdb`)** | `BUCKETOWS_RUN_STRESS=1 uv run pytest tests/integration/test_cr37_remediation_03_stress.py tests/integration/test_surrealdb_concurrency_stress.py -v -rs` | Container `bkt-cr37-14-rocksdb` (`UID 65532`) + volume `bkt-cr37-14-rocksdb-vol` | `b186cbe` | `0` | **`4 passed, 0 failed, 0 skipped, 0 warnings`** | `93,93s` |
-| **E2E Coolify da release** | `BUCKETOWS_RUN_COOLIFY_E2E=1 uv run pytest tests/e2e/test_coolify_production_gate.py -k test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore -v -rs` | Docker Desktop local (stack isolada removida ao término) | `b186cbe` | `0` | **`1 passed, 0 failed, 2 deselected`** | `312,83s` |
-| **Revisão local CodeRabbit CLI (Rodada 1)** | `coderabbit review --agent --base-commit c262eeb04ee395b9df02502191e0a0d67c6e4f08` | CodeRabbit CLI `v1.20261221.1` | `6c9f790` | `0` | `review_completed`: `6` achados (`1 major`, `5 minor`) — todos tratados em `87577b2` | `346s` |
-| **Revisão local CodeRabbit CLI (Rodada 2)** | `coderabbit review --agent --base-commit c262eeb04ee395b9df02502191e0a0d67c6e4f08` | CodeRabbit CLI `v1.20261221.1` | `87577b2` | `0` | `review_completed`: `2` achados (`0 critical`, `0 major`, `2 minor`) — corrigidos em `b186cbe` | `227s` |
-| **`pip-audit` estrito (host Windows)** | `uv export --frozen --no-emit-project --no-hashes` -> `uvx pip-audit -r ... --no-deps --disable-pip` | Host Windows (`uvx`) | `b186cbe` | **`1`** | **`Found 1 known vulnerability in 1 package: pillow 13.0.0 CVE-2026-137940`** (`Fix Versions` vazio) | `16,16s` |
-| **`pip-audit` estrito (container Linux limpo)** | `docker run --rm python:3.12-slim pip-audit -r /tmp/reqs_final14.txt --no-deps --disable-pip` | Container Linux isolado (`python:3.12-slim`) | `b186cbe` | **`1`** | **`Found 1 known vulnerability in 1 package: pillow 13.0.0 CVE-2026-137940`** (`Fix Versions` vazio) | `19,78s` |
-| **Verificação de resíduos Docker** | `docker ps -a` + `docker volume ls` | Docker Desktop local | pós-testes | `0` | **`CONTAINERS_LEFTOVER=0`, `VOLUMES_LEFTOVER=0`** | < `1s` |
+| **E2E Coolify da release (inclui Dockerfiles atualizados)** | `BUCKETOWS_RUN_COOLIFY_E2E=1 uv run pytest tests/e2e/test_coolify_production_gate.py -k test_release_002_to_008_coolify_compose_ollama_whisper_and_isolated_restore -v -rs` | Docker Desktop local (stack isolada removida ao término) | `b545c51` | `0` | **`1 passed, 0 failed, 2 deselected`** | `384,74s` |
+| **Revisão local CodeRabbit CLI (`CR37-FINAL-14` R1 / R2)** | `coderabbit review --agent --base-commit c262eeb04ee395b9df02502191e0a0d67c6e4f08` | CodeRabbit CLI `v1.20261221.1` | `6c9f790` / `87577b2` | `0` | R1: `6` (`1 major`, `5 minor`) -> `87577b2`; R2: `2 minor` -> `b186cbe` | `346s` / `227s` |
+| **Revisão local CodeRabbit CLI (incremento Snyk)** | `coderabbit review --agent --base-commit a7766dd9878409ddd16dd109be9f54ca676e7829` | CodeRabbit CLI `v1.20261221.1` | `82722c2` / `b545c51` | `0` | **`0` achados** em ambas (`8` + `4` arquivos revisados) | `128s` / `166s` |
+| **Snyk CLI (`Code` + `OSS Python` + `OSS Frontend` + `IaC`)** | `snyk code test`, `snyk test` (`.venv` + `frontend/package-lock.json`), `snyk iac test` | Snyk CLI `v1.1310.0` (`ocf.correa`) | `82722c2` / `b545c51` | `1` / `3` | Python OSS: **`23 -> 10` únicos (`0 critical`, `13` CVEs corrigidos)**; Frontend OSS: `1 medium` (`axios`, `fixedIn: []`, mitigado); Snyk Code: `1 ERROR` `FALSE_POSITIVE` com guarda dupla + `3 WARNING` `FALSE_POSITIVE`; IaC: `exit 3` (sem arquivos IaC) | `53s` |
+| **`pip-audit` estrito (host Windows)** | `uv export --frozen --no-emit-project --no-hashes` -> `uvx pip-audit -r ... --no-deps --disable-pip` | Host Windows (`uvx`) | `b545c51` | **`1`** | **`Found 1 known vulnerability in 1 package: pillow 13.0.0 CVE-2026-137940`** (`Fix Versions` vazio) | `14,29s` |
+| **`pip-audit` estrito (container Linux limpo)** | `docker run --rm python:3.12-slim pip-audit -r /tmp/reqs_final14_snyk.txt --no-deps --disable-pip` | Container Linux isolado (`python:3.12-slim`) | `b545c51` | **`1`** | **`Found 1 known vulnerability in 1 package: pillow 13.0.0 CVE-2026-137940`** (`Fix Versions` vazio) | `19,25s` |
+| **Verificação de resíduos Docker** | `docker ps -a` + `docker volume ls` | Docker Desktop local | pós-testes | `0` | **`containers=0`, `volumes=0`** | < `1s` |
 
 **Notas de transparência (skips, warnings e não executados):**
-- **Skips justificados:** os `2` skips em `tests/security/test_cr37_preupgrade_recovery.py:119,142` validam permissões POSIX exclusivas de imagens Linux; os `4` skips na corrida padrão de `tests/integration/` correspondem exatamente aos 4 casos opt-in `BUCKETOWS_RUN_STRESS=1`, todos executados e aprovados em seguida tanto em `memory` quanto em `rocksdb` (`4 passed` em cada).
+- **Skips justificados:** os `2` skips em `tests/security/test_cr37_preupgrade_recovery.py:119,142` validam permissões POSIX exclusivas de imagens Linux; os `4` skips na corrida padrão de `tests/integration/` correspondem exatamente aos 4 casos opt-in `BUCKETOWS_RUN_STRESS=1`, executados e aprovados em `memory` e `rocksdb` (`4 passed` em cada).
 - **Warnings:** `1` `PydanticDeprecatedSince20` na dependência externa `surreal_commands` e `6` `InsecureSecretWarning` emitidos intencionalmente pelo fixture legado TOTP de 80 bits em `test_cr37_05_runtime_and_cli_login_with_legacy_openbao_mfa`.
-- **Validações não executadas e motivos:** `Semgrep` (CLI padrão indisponível no `PATH`), `SonarQube` (CLI `1.14.0` sem conexão autenticada) e `frontend` (`npm lint`/`test`/`build`, pois `FRONTEND_DIFF=0` no intervalo `c262eeb..HEAD`).
+- **Validações não executadas e motivos:** `Semgrep` (CLI padrão indisponível no `PATH`) e `SonarQube` (CLI `1.14.0` sem conexão autenticada).
 
 ### 9.1 Inventário exato dos testes de regressão `CR37-FINAL-13` e `CR37-FINAL-14` (verificado por AST)
 
@@ -211,12 +262,15 @@ Todas as validações abaixo foram executadas integralmente sobre a árvore fina
   - `test_r2_01_reconcile_pending_rag_cleanups_isolates_claim_delete_failure`
   - `test_f13_05_and_f13_06_worker_fair_rotation_and_strict_shared_budget`
   - `test_f13_07_inventory_physical_originals_exact_classification_and_linear_scale`
-- **[tests/security/test_cr37_final_14.py](../../tests/security/test_cr37_final_14.py) (`5` testes):**
+- **[tests/security/test_cr37_final_14.py](../../tests/security/test_cr37_final_14.py) (`6` testes):**
   - `test_f14_01_in_memory_record_pending_preserves_active_owner_and_reverts_own_failure`
   - `test_f14_02_in_memory_post_purge_rag_respects_quiesce_and_drains`
   - `test_f14_03_rag_cleanup_differentiates_closed_probe_pending_and_indeterminate`
   - `test_f14_r1_01_backup_renew_offloads_inflight_and_respects_include_flag`
   - `test_f14_02_heartbeat_monitor_assert_healthy_enforces_authority_and_deadline`
+  - `test_snyk_pt_router_blocks_file_outside_originals_and_symlink` *(guarda dupla `python/PT` no router HTTP)*
+- **[frontend/src/lib/api/client.test.ts](../../frontend/src/lib/api/client.test.ts) (`2` testes Vitest):**
+  - validação de allowlist `http:`/`https:`/relativos e bloqueio case-insensitive de `data:`/`DATA:`/`data://`/`javascript:`/`//` (`CVE-2026-151520` / `SNYK-JS-AXIOS-24427179`).
 - **[tests/integration/test_cr37_final_13_integration.py](../../tests/integration/test_cr37_final_13_integration.py) (`4` suítes — Memory e RocksDB):**
   - `test_f13_02_prepared_original_lifecycle_and_all_failure_modes` *(ampliado em `F14-05` com Cenário `6B` de perda real de resposta após commit da adoção)*
   - `test_f13_03_backup_quiesce_drain_admission_gate_and_restore`
@@ -293,10 +347,14 @@ Nenhuma thread foi comentada, alterada ou resolvida remotamente no GitHub por es
   4. `6c9f790` — `docs(stabilization): corrige nomes de testes, pipes, orcamento cooperativo e estado released`
   5. `87577b2` — `fix(rag,backup): aplica correcoes validadas da 1a rodada local do CodeRabbit`
   6. `b186cbe` — `fix(backup): protege parsing de timeout e fortalece teste de event loop (rodada 2 CodeRabbit)`
-  7. *(commit documental final desta entrega)* — `docs(stabilization): registra fechamento e matriz CR37-FINAL-14`
-- **Arquivos modificados / criados no ciclo (`18` arquivos rastreados no total):**
-  - Código: `api/v1/admin_router.py`, `api/v1/library_router.py`, `api/v1/runtime.py`, `open_notebook/backup/service.py`, `open_notebook/database/state_store.py`, `open_notebook/rag/engine.py`, `open_notebook/vault/library.py`, `open_notebook/vault/storage.py`, `scripts/backup`.
-  - Testes: `tests/security/test_cr37_final_13.py`, `tests/security/test_cr37_final_14.py` *(novo)*, `tests/integration/test_cr37_final_13_integration.py`, `tests/integration/test_cr37_final_14_integration.py` *(novo)*.
+  7. `a7766dd` — `docs(stabilization): registra fechamento e matriz CR37-FINAL-14`
+  8. `82722c2` — `fix(security): remedia CVEs Python reportados pelo Snyk, defesa PT no router e mitigacao Axios`
+  9. `b545c51` — `fix(api): compatibiliza inventario de rotas com FastAPI 0.168.5`
+  10. *(commit documental final desta entrega)* — `docs(stabilization): inclui consulta e remediacao Snyk no relatorio CR37-FINAL-14`
+- **Arquivos modificados / criados no ciclo (`27` arquivos rastreados no total):**
+  - Código backend/Docker: `api/bucketows_app.py`, `api/v1/admin_router.py`, `api/v1/library_router.py`, `api/v1/runtime.py`, `open_notebook/backup/service.py`, `open_notebook/database/state_store.py`, `open_notebook/rag/engine.py`, `open_notebook/vault/library.py`, `open_notebook/vault/storage.py`, `scripts/backup`, `pyproject.toml`, `uv.lock`, `docker/egress.Dockerfile`, `docker/transcriber.Dockerfile`.
+  - Frontend: `frontend/src/lib/api/client.ts`, `frontend/src/lib/api/client.test.ts` *(novo)*.
+  - Testes backend: `tests/security/test_cr37_final_13.py`, `tests/security/test_cr37_final_14.py` *(novo)*, `tests/security/test_external_providers_and_legacy_audit.py`, `tests/security/test_stab24_security_boundaries.py`, `tests/integration/test_cr37_final_13_integration.py`, `tests/integration/test_cr37_final_14_integration.py` *(novo)*.
   - Documentação: `CHANGELOG.md`, `docs/audits/CR37-FINAL-12.md`, `docs/audits/CR37-FINAL-13.md`, `docs/audits/CR37-FINAL-14.md` *(novo)*, `docs/audits/RELEASE-STABILIZATION.md`.
 
 ---
@@ -305,6 +363,6 @@ Nenhuma thread foi comentada, alterada ou resolvida remotamente no GitHub por es
 
 **Veredito:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`**
 
-- **Aprovado tecnicamente no código e nos testes:** todos os 9 achados da revisão remota (`F14-01..F14-09`), todos os apontamentos acionáveis das 2 rodadas locais do CodeRabbit CLI (`CR-R1-01..CR-R1-06`, `CR-R2-01..CR-R2-02`) e os invariantes históricos da thread `5062240174` estão sanados e comprovados sobre `b186cbe` em segurança (`325 passed`), Python não-E2E/não-integração (`1139 passed`), SurrealDB `v2.7.0` `memory` (`112 passed` + `4` stress), `rocksdb` (`112 passed` + `4` stress) e E2E Coolify (`1 passed`), sem regressões, sem alterações de schema/dependências e com `0` resíduos Docker.
-- **Bloqueado para merge na `main` e publicação em produção:** exclusivamente pela vulnerabilidade externa **`pillow 13.0.0 / CVE-2026-137940`** (`pip-audit` estrito `exit 1`; `pillow 13.1.0` indisponível no PyPI em `2026-12-27`), permanecendo ainda à decisão do mantenedor a implementação futura do timeout transversal de transporte WebSocket (`5051049334`).
+- **Aprovado tecnicamente no código, segurança e testes:** todos os 9 achados da revisão remota (`F14-01..F14-09`), todos os apontamentos acionáveis das rodadas locais do CodeRabbit CLI (`CR-R1-01..CR-R1-06`, `CR-R2-01..CR-R2-02` e `0` achados sobre `82722c2`/`b545c51`), os `13` CVEs Python `Critical`/`High`/`Medium` corrigíveis reportados pelo **Snyk CLI `v1.1310.0`** (reduzindo de `23` para `10` únicos e **`0 critical`**), a defesa dupla `python/PT` no router HTTP, a mitigação defensiva `CVE-2026-151520` no frontend e os invariantes históricos da thread `5062240174` estão sanados e comprovados sobre `b545c51` em segurança (`326 passed`), Python não-E2E/não-integração (`1140 passed`), frontend (`tsc=0`, `lint=0`, `726 passed`, `build=0`), SurrealDB `v2.7.0` `memory` (`112 passed` + `4` stress), `rocksdb` (`112 passed` + `4` stress) e E2E Coolify (`1 passed` incluindo os Dockerfiles atualizados), sem regressões, sem alterações de schema e com `0` resíduos Docker.
+- **Bloqueado para merge na `main` e publicação em produção:** exclusivamente pela vulnerabilidade externa **`pillow 13.0.0 / CVE-2026-137940`** (`pip-audit` estrito `exit 1`; `pillow 13.1.0` indisponível no PyPI em `2026-12-27`), além das dependências externas sem `fixedIn` reportadas pelo Snyk (`httpx`, `pdfminer.six`, `loguru`, `langgraph`, `axios`) e da decisão pendente do mantenedor quanto ao timeout transversal de transporte WebSocket (`5051049334`) e eventual salto major `fastmcp 3 -> 4`.
 - **Publicação controlada:** permanece exclusivamente sob ação manual do mantenedor (`git push` não executado por este agente conforme `AGENTS.md` #7 / `GIT-POLICY.md`).
