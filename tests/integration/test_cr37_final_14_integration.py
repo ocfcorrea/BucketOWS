@@ -208,11 +208,17 @@ async def test_f14_01_surreal_record_pending_rag_preserves_active_claim_and_reve
             orig_remove(did, **kw)
 
         monkeypatch.setattr(rt_worker.rag, "remove_document_index", _slow_worker_remove)
-        t_worker = threading.Thread(
-            target=lambda: rt_worker.library.reconcile_pending_rag_cleanups(
-                rt_worker.rag, require_operational=True
-            )
-        )
+        worker_errors: list[BaseException] = []
+
+        def _run_worker_rec() -> None:
+            try:
+                rt_worker.library.reconcile_pending_rag_cleanups(
+                    rt_worker.rag, require_operational=True
+                )
+            except BaseException as exc:  # noqa: BLE001
+                worker_errors.append(exc)
+
+        t_worker = threading.Thread(target=_run_worker_rec)
         t_worker.start()
         assert worker_entered.wait(timeout=5.0)
 
@@ -245,6 +251,7 @@ async def test_f14_01_surreal_record_pending_rag_preserves_active_claim_and_reve
         worker_release.set()
         t_worker.join(timeout=5.0)
         assert not t_worker.is_alive()
+        assert not worker_errors, f"Erro inesperado na thread do worker: {worker_errors!r}"
         assert backend.get_by_id(rec_key, table="system_state") is None
         assert rt_api.count_inflight_vault_physical_ops()["rag_index_cleaning"] == 0
 
@@ -493,6 +500,8 @@ async def test_f14_02_surreal_independent_heartbeat_paginated_fencing_liveness_a
         assert rt.library.has_pending_rag_cleanup(doc_pag.id) is True
 
         # Agora reconciliação autorizada sem falha remove os 7 chunks restantes em lotes de 3!
+        # Valida também CR-R1-02 (server-side expiry não reduz prazo mais novo do heartbeat) e
+        # CR-R1-06 (arquivo de trava determinístico é preservado sem falso positivo em is_operation_lock_held).
         res_pag_ok = rt.library.reconcile_document_rag_cleanup(
             actor_id=sup.id,
             document_id=doc_pag.id,
@@ -510,6 +519,88 @@ async def test_f14_02_surreal_independent_heartbeat_paginated_fencing_liveness_a
             )
             == 0
         )
+        # CR-R1-06: trava determinística permanece no disco e is_operation_lock_held retorna False após término
+        _, rag_lock_path = rt.storage._prepared_lock_file_path(rec_key_pag)
+        assert rag_lock_path.exists()
+        assert rt.storage.is_operation_lock_held(rec_key_pag) is False
+
+        # CR-R1-02: delete_where com claim_guard NÃO reduz finished_at mais distante já gravado pelo heartbeat!
+        far_exp = datetime.now(timezone.utc) + timedelta(seconds=300)
+        backend.query(
+            """
+            UPSERT $rid SET
+                key = $rk,
+                state = 'rag_index_cleaning',
+                value = $did,
+                owner = 'ragdel:far-exp-check',
+                finished_at = $exp,
+                version = 1,
+                updated_at = time::now();
+            """,
+            {"rid": rid_pag, "rk": rec_key_pag, "did": doc_pag.id, "exp": far_exp},
+        )
+        backend.delete_where(
+            "extracted_chunk",
+            "document_id",
+            to_record_id("document", doc_pag.id),
+            batch_size=3,
+            claim_guard={
+                "rid": rid_pag,
+                "rkey": rec_key_pag,
+                "ctok": "ragdel:far-exp-check",
+                "lease_seconds": 5,
+            },
+        )
+        row_far = backend.get_by_id(rec_key_pag, table="system_state")
+        assert isinstance(row_far, dict)
+        raw_fin = row_far["finished_at"]
+        fin_dt = (
+            datetime.fromisoformat(str(raw_fin).replace("Z", "+00:00"))
+            if not isinstance(raw_fin, datetime)
+            else raw_fin
+        )
+        assert (fin_dt - datetime.now(timezone.utc)).total_seconds() > 240.0
+        backend.query("DELETE $rid;", {"rid": rid_pag})
+
+        # CR-R1-05: claim expirado NUNCA é revivido por _renew_rag_claim do heartbeat!
+        doc_exp, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="exp_hb.txt", content=b"f14-r1-05"
+        )
+        rt.library.purge_document(actor_id=sup.id, document_id=doc_exp.id, confirmed=True)
+        rec_key_exp = rt.library._rag_cleanup_record_key(doc_exp.id)
+        rid_exp = to_record_id("system_state", rec_key_exp)
+        past_exp_hb = datetime.now(timezone.utc) - timedelta(seconds=15)
+        backend.query(
+            """
+            UPSERT $rid SET
+                key = $rk,
+                state = 'rag_index_cleaning',
+                value = $did,
+                owner = 'ragdel:expired-no-revive',
+                finished_at = $exp,
+                version = 1,
+                updated_at = time::now();
+            """,
+            {"rid": rid_exp, "rk": rec_key_exp, "did": doc_exp.id, "exp": past_exp_hb},
+        )
+        def _wait_and_check(*, before_batch: Any, claim_guard: Any) -> None:
+            _ = claim_guard
+            time.sleep(2.1)
+            before_batch()
+
+        with pytest.raises(RagClaimAuthorityLostError):
+            rt.library._run_coordinated_rag_cleanup_surreal(
+                clean_doc=doc_exp.id,
+                actor_id=sup.id,
+                preclaimed_token="ragdel:expired-no-revive",
+                preclaimed_rec_key=rec_key_exp,
+                lease_seconds=5,
+                delete_fn=_wait_and_check,
+            )
+        row_exp_after = backend.get_by_id(rec_key_exp, table="system_state")
+        assert isinstance(row_exp_after, dict)
+        assert row_exp_after["state"] == "rag_index_pending_cleanup"
+        backend.query("DELETE $rid;", {"rid": rid_exp})
 
         # 3. Mesmo se o lease DB expirar enquanto o executor segue VIVO (trava OS ativa),
         #    outro runtime (`rt_obs`, simulando outro processo) NÃO libera o backup!
@@ -539,11 +630,17 @@ async def test_f14_02_surreal_independent_heartbeat_paginated_fencing_liveness_a
             _ = (did, kw)
 
         monkeypatch.setattr(rt.rag, "remove_document_index", _hold_rag_and_expire_db_lease)
-        t_live = threading.Thread(
-            target=lambda: rt.library.reconcile_document_rag_cleanup(
-                actor_id=sup.id, document_id=doc_live.id, rag_engine=rt.rag
-            )
-        )
+        live_errors: list[BaseException] = []
+
+        def _run_live_rec() -> None:
+            try:
+                rt.library.reconcile_document_rag_cleanup(
+                    actor_id=sup.id, document_id=doc_live.id, rag_engine=rt.rag
+                )
+            except BaseException as exc:  # noqa: BLE001
+                live_errors.append(exc)
+
+        t_live = threading.Thread(target=_run_live_rec)
         t_live.start()
         assert entered_live.wait(timeout=5.0)
 
@@ -560,6 +657,8 @@ async def test_f14_02_surreal_independent_heartbeat_paginated_fencing_liveness_a
 
         release_live.set()
         t_live.join(timeout=5.0)
+        assert not t_live.is_alive()
+        assert not live_errors, f"Erro inesperado na thread viva de limpeza RAG: {live_errors!r}"
         monkeypatch.setattr(rt.rag, "remove_document_index", orig_rag_rem)
 
         # Após término efetivo, drenagem chega a 0 e liberamos o quiesce anterior!
@@ -760,6 +859,50 @@ async def test_f14_03_surreal_rag_claim_closure_before_delete_and_lost_response_
             rt.rag, require_operational=True
         )
         assert rec_w3["removed"] == 1
+        assert backend.get_by_id(rec_key, table="system_state") is None
+
+        # 4. CR-R1-03: se o registro mudar para pendente antes do DELETE (ex.: durante on_success_audit),
+        #    DELETE ... RETURN BEFORE retorna vazio e a API NÃO reporta reconciliation_cleared=True!
+        orig_audit_record = rt.audit.record
+        mutated_during_audit = [False]
+
+        def _revert_claim_during_audit(*args: Any, **kwargs: Any) -> Any:
+            res_a = orig_audit_record(*args, **kwargs)
+            if (
+                not mutated_during_audit[0]
+                and kwargs.get("action") == "rag.index.cleanup"
+            ):
+                mutated_during_audit[0] = True
+                backend.query(
+                    """
+                    UPDATE $rid SET
+                        state = 'rag_index_pending_cleanup',
+                        owner = NONE,
+                        finished_at = NONE,
+                        updated_at = time::now();
+                    """,
+                    {"rid": rid},
+                )
+            return res_a
+
+        monkeypatch.setattr(rt.audit, "record", _revert_claim_during_audit)
+        res4 = await api_reconcile_rag_cleanup(
+            document_id=doc.id, actor=sup_actor, rt=rt
+        )
+        monkeypatch.setattr(rt.audit, "record", orig_audit_record)
+        assert mutated_during_audit[0] is True
+        assert res4["rag_index_deleted"] is True
+        assert res4["reconciliation_cleared"] is False
+        assert res4["claim_closed"] is False
+        assert res4["claim_close_status"] == "pending_recovery"
+        assert res4["obligation_recoverable"] is True
+        row4 = backend.get_by_id(rec_key, table="system_state")
+        assert isinstance(row4, dict) and row4["state"] == "rag_index_pending_cleanup"
+        # Worker recupera e conclui normalmente
+        rec_w4 = rt.library.reconcile_pending_rag_cleanups(
+            rt.rag, require_operational=True
+        )
+        assert rec_w4["removed"] == 1
         assert backend.get_by_id(rec_key, table="system_state") is None
     finally:
         await _drop_db(db, monkeypatch)

@@ -7534,51 +7534,56 @@ RETURN $tx_out;
 
         rid = to_record_id("system_state", rec_key)
         try:
-            self.backend.query_with_retry(
+            deleted_rows = self.backend.query_with_retry(
                 "DELETE $rid WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok RETURN BEFORE;",
                 {"rid": rid, "rkey": rec_key, "ctok": claim_token},
                 idempotent=True,
             )
-            return {
-                "claim_closed": True,
-                "claim_close_status": "closed",
-                "reconciliation_cleared": True,
-                "obligation_recoverable": False,
-            }
+            if deleted_rows:
+                return {
+                    "claim_closed": True,
+                    "claim_close_status": "closed",
+                    "reconciliation_cleared": True,
+                    "obligation_recoverable": False,
+                }
+            logger.warning(
+                "DELETE do claim de limpeza RAG '{}' retornou vazio; sondando estado persistido.",
+                rec_key,
+            )
         except Exception as del_exc:
             logger.warning(
                 "Não foi possível encerrar claim de limpeza RAG '{}': {}",
                 rec_key,
                 del_exc,
             )
-            # Sonda read-only para distinguir falha pré-commit de perda de resposta pós-commit
-            try:
-                probe = self.backend.get_by_id(rec_key, table="system_state")
-            except Exception as probe_exc:
-                logger.warning(
-                    "Sonda pós-DELETE do claim RAG '{}' também falhou (encerramento indeterminado): {}",
-                    rec_key,
-                    probe_exc,
-                )
-                return {
-                    "claim_closed": False,
-                    "claim_close_status": "indeterminate",
-                    "reconciliation_cleared": False,
-                    "obligation_recoverable": True,
-                }
-            if probe is None:
-                return {
-                    "claim_closed": True,
-                    "claim_close_status": "closed_confirmed_by_probe",
-                    "reconciliation_cleared": True,
-                    "obligation_recoverable": False,
-                }
+        # Sonda read-only para distinguir ausência confirmada, pendência (outro estado/owner) e indeterminação
+        try:
+            probe = self.backend.get_by_id(rec_key, table="system_state")
+        except Exception as probe_exc:
+            logger.warning(
+                "Sonda pós-DELETE do claim RAG '{}' também falhou (encerramento indeterminado): {}",
+                rec_key,
+                probe_exc,
+            )
             return {
                 "claim_closed": False,
-                "claim_close_status": "pending_recovery",
+                "claim_close_status": "indeterminate",
                 "reconciliation_cleared": False,
                 "obligation_recoverable": True,
             }
+        if probe is None:
+            return {
+                "claim_closed": True,
+                "claim_close_status": "closed_confirmed_by_probe",
+                "reconciliation_cleared": True,
+                "obligation_recoverable": False,
+            }
+        return {
+            "claim_closed": False,
+            "claim_close_status": "pending_recovery",
+            "reconciliation_cleared": False,
+            "obligation_recoverable": True,
+        }
 
     def has_pending_rag_cleanup(self, document_id: str) -> bool:
         """Indica se existe obrigação pendente de limpeza RAG para o documento informado."""
@@ -7709,21 +7714,26 @@ RETURN $tx_out;
         def _renew_rag_claim(hb_backend: Optional[SurrealBackend] = None) -> bool:
             target = hb_backend if hb_backend is not None else self.backend
             assert target is not None
-            next_exp = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
             rows = target.query_with_retry(
-                """
+                f"""
                 UPDATE $rid SET
-                    finished_at = $next_exp,
+                    finished_at = IF finished_at > (time::now() + {effective_lease}s)
+                        THEN finished_at
+                        ELSE (time::now() + {effective_lease}s)
+                    END,
                     version = (version ?? 1) + 1,
                     updated_at = time::now()
-                WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok
+                WHERE key = $rkey
+                  AND state = 'rag_index_cleaning'
+                  AND owner = $ctok
+                  AND finished_at != NONE
+                  AND finished_at > time::now()
                 RETURN AFTER;
                 """,
                 {
                     "rid": rid,
                     "rkey": rec_key,
                     "ctok": claim_token,
-                    "next_exp": next_exp,
                 },
                 idempotent=True,
             )
@@ -7746,7 +7756,6 @@ RETURN $tx_out;
             "reconciliation_cleared": False,
             "obligation_recoverable": True,
         }
-        cleanup_os_lock_after = False
         try:
             with os_lock_cm:
                 try:
@@ -7779,7 +7788,6 @@ RETURN $tx_out;
                         rec_key=rec_key,
                         claim_token=claim_token,
                     )
-                    cleanup_os_lock_after = bool(close_res.get("claim_closed"))
         except PreparedWriteLockBusyError as busy_exc:
             # Outro executor vivo ainda segura a trava OS local (mesmo que o lease DB tenha expirado).
             self.record_pending_rag_cleanup(
@@ -7792,11 +7800,8 @@ RETURN $tx_out;
             raise RagCleanupInProgressError(
                 "Limpeza do índice RAG ainda está ativa em outro processo (trava OS ocupada)."
             ) from busy_exc
-        finally:
-            if cleanup_os_lock_after and hasattr(
-                self.storage, "cleanup_prepared_write_lock"
-            ):
-                self.storage.cleanup_prepared_write_lock(rec_key)
+        # Não remover o arquivo de trava OS para `rec_key` determinístico/reutilizável:
+        # unlink após unlock criaria corrida POSIX flock entre tentativas concorrentes do mesmo documento.
         return close_res
 
     def _delete_document_chunks_coordinated(

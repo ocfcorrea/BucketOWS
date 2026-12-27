@@ -890,13 +890,11 @@ class SurrealBackend:
                 params["claim_rid"] = claim_guard["rid"]
                 params["claim_key"] = str(claim_guard["rkey"])
                 params["claim_owner"] = str(claim_guard["ctok"])
-                params["claim_next_exp"] = datetime.now(timezone.utc) + timedelta(
-                    seconds=lease_secs
-                )
                 guard_sql = (
+                    f"LET $candidate_exp = time::now() + {lease_secs}s;\n"
                     "LET $claim = (\n"
                     "    UPDATE $claim_rid SET\n"
-                    "        finished_at = $claim_next_exp,\n"
+                    "        finished_at = IF finished_at > $candidate_exp THEN finished_at ELSE $candidate_exp END,\n"
                     "        version = (version ?? 1) + 1,\n"
                     "        updated_at = time::now()\n"
                     "    WHERE key = $claim_key\n"

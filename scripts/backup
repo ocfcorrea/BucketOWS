@@ -156,7 +156,7 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
         sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" &
         wait $! || exit 0
         RENEW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&include_inflight=false" \
           -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
           -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
           -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"

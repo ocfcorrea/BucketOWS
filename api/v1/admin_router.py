@@ -2262,6 +2262,7 @@ async def backup_quiesce_renew(
     x_backup_fencing_token: Optional[int] = Header(default=None, alias="X-Backup-Fencing-Token"),
     ttl_seconds: int = Query(default=180, ge=15, le=900),
     holder: str = Query(default="bucketows-backup"),
+    include_inflight: bool = Query(default=True),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     if request.headers.get("x-bucketows-via-web-proxy") == "1":
@@ -2276,7 +2277,8 @@ async def backup_quiesce_renew(
         )
     _verify_backup_coord_token(x_backup_coord_token)
     try:
-        lease = rt.renew_backup_quiesce_lease(
+        lease = await asyncio.to_thread(
+            rt.renew_backup_quiesce_lease,
             holder=holder,
             ttl_seconds=ttl_seconds,
             owner_token=x_backup_owner_token,
@@ -2288,20 +2290,24 @@ async def backup_quiesce_renew(
         # Renovação é heartbeat de coordenação durante o snapshot: não gravar eventos
         # de negócio/auditoria no banco enquanto a fronteira de backup está congelada.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    inflight_vault_ops: Dict[str, int]
-    try:
-        inflight_vault_ops = rt.count_inflight_vault_physical_ops()
-    except Exception:
-        inflight_vault_ops = {"total": -1}
-    return {
+    payload: Dict[str, Any] = {
         "quiesce_active": True,
         "holder": lease.holder,
         "owner_token": lease.owner_token,
         "fencing_token": lease.fencing_token,
         "version": lease.version,
         "until": lease.expires_at.isoformat(),
-        "inflight_vault_ops": inflight_vault_ops,
     }
+    if include_inflight:
+        inflight_timeout = float(os.environ.get("BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS", "10.0"))
+        try:
+            payload["inflight_vault_ops"] = await asyncio.wait_for(
+                asyncio.to_thread(rt.count_inflight_vault_physical_ops),
+                timeout=max(0.1, inflight_timeout),
+            )
+        except Exception:
+            payload["inflight_vault_ops"] = {"total": -1}
+    return payload
 
 
 @internal_backup_router.post("/resume")

@@ -166,11 +166,17 @@ async def test_f14_02_in_memory_post_purge_rag_respects_quiesce_and_drains(
         orig_remove(did)
 
     monkeypatch.setattr(rt.rag, "remove_document_index", _slow_remove)
-    t_op = threading.Thread(
-        target=lambda: rt.library.execute_post_purge_rag_cleanup(
-            document_id=doc.id, rag_engine=rt.rag, actor_id=sup.id
-        )
-    )
+    op_errors: List[BaseException] = []
+
+    def _run_post_purge() -> None:
+        try:
+            rt.library.execute_post_purge_rag_cleanup(
+                document_id=doc.id, rag_engine=rt.rag, actor_id=sup.id
+            )
+        except BaseException as exc:  # noqa: BLE001
+            op_errors.append(exc)
+
+    t_op = threading.Thread(target=_run_post_purge)
     t_op.start()
     assert entered.wait(timeout=5.0)
 
@@ -182,12 +188,17 @@ async def test_f14_02_in_memory_post_purge_rag_respects_quiesce_and_drains(
 
     lease2 = rt.acquire_backup_quiesce_lease(holder="bkp-f14-02-drain", ttl_seconds=60)
     drain_out: Dict[str, Any] = {}
-    t_drain = threading.Thread(
-        target=lambda: drain_out.setdefault(
-            "res",
-            rt.wait_for_backup_quiesce_drain(timeout_seconds=5.0, poll_interval=0.05),
-        )
-    )
+    drain_errors: List[BaseException] = []
+
+    def _run_drain() -> None:
+        try:
+            drain_out["res"] = rt.wait_for_backup_quiesce_drain(
+                timeout_seconds=5.0, poll_interval=0.05
+            )
+        except BaseException as exc:  # noqa: BLE001
+            drain_errors.append(exc)
+
+    t_drain = threading.Thread(target=_run_drain)
     t_drain.start()
     time.sleep(0.15)
     assert t_drain.is_alive()
@@ -195,6 +206,10 @@ async def test_f14_02_in_memory_post_purge_rag_respects_quiesce_and_drains(
     release_op.set()
     t_op.join(timeout=5.0)
     t_drain.join(timeout=5.0)
+    assert not t_op.is_alive()
+    assert not t_drain.is_alive()
+    assert not op_errors, f"Exceção inesperada na thread de limpeza RAG: {op_errors!r}"
+    assert not drain_errors, f"Exceção inesperada na thread de drenagem: {drain_errors!r}"
     assert drain_out["res"]["drained"] is True
     assert doc.id not in rt.rag.chunks_by_doc
     rt.release_backup_quiesce(
@@ -268,7 +283,18 @@ async def test_f14_03_rag_cleanup_differentiates_closed_probe_pending_and_indete
         def query_with_retry(self, sql: str, params: Any = None, **_kw: Any) -> Any:
             if "DELETE $rid WHERE key = $rkey AND state = 'rag_index_cleaning'" in sql:
                 if self.mode == "ok":
+                    deleted = self.record
                     self.record = None
+                    return [deleted] if deleted is not None else []
+                if self.mode == "empty_delete_still_pending":
+                    # Simula expiração/reversão concorrente durante on_success_audit:
+                    # DELETE não remove linha (retorna []), mas obrigação continua no banco!
+                    self.record = {
+                        "id": f"system_state:{rec_key}",
+                        "key": rec_key,
+                        "state": "rag_index_pending_cleanup",
+                        "value": doc.id,
+                    }
                     return []
                 if self.mode == "fail_before_delete":
                     raise RuntimeError("falha simulada antes do DELETE")
@@ -326,7 +352,18 @@ async def test_f14_03_rag_cleanup_differentiates_closed_probe_pending_and_indete
     assert resp_indet["obligation_recoverable"] is True
     assert "indeterminada" in resp_indet["message"]
 
-    # 4. Caminho nominal -> encerrado diretamente
+    # 4. DELETE retorna vazio enquanto registro foi revertido a pendente -> NÃO confirma encerramento! (CR-R1-03)
+    stub.mode = "empty_delete_still_pending"
+    resp_empty = await api_reconcile_rag_cleanup(
+        document_id=doc.id, actor=sup_actor, rt=rt
+    )
+    assert resp_empty["rag_index_deleted"] is True
+    assert resp_empty["reconciliation_cleared"] is False
+    assert resp_empty["claim_closed"] is False
+    assert resp_empty["claim_close_status"] == "pending_recovery"
+    assert resp_empty["obligation_recoverable"] is True
+
+    # 5. Caminho nominal -> DELETE RETURN BEFORE retorna linha removida -> encerrado diretamente
     stub.mode = "ok"
     resp_ok = await api_reconcile_rag_cleanup(
         document_id=doc.id, actor=sup_actor, rt=rt
@@ -336,7 +373,86 @@ async def test_f14_03_rag_cleanup_differentiates_closed_probe_pending_and_indete
     assert resp_ok["claim_closed"] is True
     assert resp_ok["claim_close_status"] == "closed"
     assert resp_ok["obligation_recoverable"] is False
-    assert len(removed_calls) == 4
+    assert len(removed_calls) == 5
+
+
+@pytest.mark.asyncio
+async def test_f14_r1_01_backup_renew_offloads_inflight_and_respects_include_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR-R1-01: /internal/backup/renew suporta include_inflight=false e limita espera sem travar event loop."""
+    import asyncio
+
+    from starlette.requests import Request
+
+    from api.v1.admin_router import backup_quiesce_renew
+
+    rt, _sup, _lib = _make_memory_runtime(tmp_path, monkeypatch)
+    monkeypatch.setenv("BACKUP_COORD_TOKEN", "coord-secret-f14-r1")
+    monkeypatch.setenv("BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS", "0.2")
+    lease = rt.acquire_backup_quiesce_lease(holder="bkp-r1-01", ttl_seconds=60)
+    req = Request({"type": "http", "method": "POST", "path": "/api/v1/internal/backup/renew", "headers": [], "query_string": b""})
+
+    # 1. include_inflight=False não executa consulta extra de operações em andamento
+    calls = [0]
+
+    def _counting_inflight() -> Dict[str, int]:
+        calls[0] += 1
+        return {"total": 0}
+
+    monkeypatch.setattr(rt, "count_inflight_vault_physical_ops", _counting_inflight)
+    res_no_inflight = await backup_quiesce_renew(
+        request=req,
+        x_backup_coord_token="coord-secret-f14-r1",
+        x_backup_owner_token=lease.owner_token,
+        x_backup_fencing_token=lease.fencing_token,
+        ttl_seconds=60,
+        holder="bkp-r1-01",
+        include_inflight=False,
+        rt=rt,
+    )
+    assert res_no_inflight["quiesce_active"] is True
+    assert "inflight_vault_ops" not in res_no_inflight
+    assert calls[0] == 0
+
+    # 2. include_inflight=True com consulta lenta retorna fail-closed em tempo limitado sem bloquear o event loop
+    unblock = threading.Event()
+
+    def _slow_inflight() -> Dict[str, int]:
+        unblock.wait(timeout=2.0)
+        return {"total": 0}
+
+    monkeypatch.setattr(rt, "count_inflight_vault_physical_ops", _slow_inflight)
+    loop_ticks = [0]
+
+    async def _ticker() -> None:
+        for _ in range(3):
+            await asyncio.sleep(0.03)
+            loop_ticks[0] += 1
+
+    try:
+        res_timeout, _ = await asyncio.gather(
+            backup_quiesce_renew(
+                request=req,
+                x_backup_coord_token="coord-secret-f14-r1",
+                x_backup_owner_token=lease.owner_token,
+                x_backup_fencing_token=lease.fencing_token,
+                ttl_seconds=60,
+                holder="bkp-r1-01",
+                include_inflight=True,
+                rt=rt,
+            ),
+            _ticker(),
+        )
+    finally:
+        unblock.set()
+    assert res_timeout["inflight_vault_ops"] == {"total": -1}
+    assert loop_ticks[0] == 3
+    rt.release_backup_quiesce(
+        holder="bkp-r1-01",
+        owner_token=lease.owner_token,
+        fencing_token=lease.fencing_token,
+    )
 
 
 def test_f14_02_heartbeat_monitor_assert_healthy_enforces_authority_and_deadline() -> None:
