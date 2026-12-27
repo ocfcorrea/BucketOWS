@@ -7416,7 +7416,7 @@ RETURN $tx_out;
                         AND $expected_owner != NONE
                         AND $cur[0].state == 'rag_index_cleaning'
                         AND $cur[0].owner == $expected_owner;
-                    LET $outcome = IF $is_active_claim AND NOT $is_same_owner THEN {
+                    LET $outcome = IF $is_active_claim AND !$is_same_owner THEN {
                         UPDATE $rid SET
                             last_error = $err,
                             updated_at = time::now()
