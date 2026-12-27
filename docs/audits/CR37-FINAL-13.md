@@ -1,6 +1,8 @@
 # CR37-FINAL-13 — Integridade do Vault, coordenação operacional e revisão local independente (`PR #37`)
 
-> **Veredito:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(todos os 8 achados obrigatórios `F13-01..F13-08`, os 9 achados da Rodada 1 e os 2 achados `minor` da Rodada 2 do CodeRabbit CLI corrigidos e validados sobre a árvore final `251668f`, com `0` regressões em Memory, RocksDB e E2E Coolify; bloqueio exclusivo de merge/release mantido pela dependência externa **`pillow 13.0.0 / CVE-2026-137940`** em `pip-audit` estrito `exit 1`, além das decisões arquiteturais pendentes do mantenedor)*.
+> **Nota histórica (`2026-12-27`):** esta etapa foi qualificada e sucedida por **[CR37-FINAL-14.md](./CR37-FINAL-14.md)** (encerramento direcionado do protocolo RAG, backup, cobertura de regressões e correções documentais sobre `b186cbe`, mantendo o bloqueio externo exclusivo `pillow 13.0.0 / CVE-2026-137940`).
+>
+> **Veredito histórico da etapa:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(todos os 8 achados obrigatórios `F13-01..F13-08`, os 9 achados da Rodada 1 e os 2 achados `minor` da Rodada 2 do CodeRabbit CLI corrigidos e validados sobre a árvore final `251668f`, com `0` regressões em Memory, RocksDB e E2E Coolify; bloqueio exclusivo de merge/release mantido pela dependência externa **`pillow 13.0.0 / CVE-2026-137940`** em `pip-audit` estrito `exit 1`, além das decisões arquiteturais pendentes do mantenedor)*.
 > **Não apto para merge na `main` nem publicação em produção enquanto `pip-audit` permanecer reprovado.**
 >
 > **Data:** 2026-12-26  
