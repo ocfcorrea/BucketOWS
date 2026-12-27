@@ -416,10 +416,15 @@ async def test_f14_r1_01_backup_renew_offloads_inflight_and_respects_include_fla
     assert calls[0] == 0
 
     # 2. include_inflight=True com consulta lenta retorna fail-closed em tempo limitado sem bloquear o event loop
+    event_loop_tid = threading.get_ident()
+    worker_tids: List[int] = []
     unblock = threading.Event()
+    slow_finished = threading.Event()
 
     def _slow_inflight() -> Dict[str, int]:
+        worker_tids.append(threading.get_ident())
         unblock.wait(timeout=2.0)
+        slow_finished.set()
         return {"total": 0}
 
     monkeypatch.setattr(rt, "count_inflight_vault_physical_ops", _slow_inflight)
@@ -430,6 +435,8 @@ async def test_f14_r1_01_backup_renew_offloads_inflight_and_respects_include_fla
             await asyncio.sleep(0.03)
             loop_ticks[0] += 1
 
+    t0 = time.monotonic()
+    returned_while_slow_still_running = False
     try:
         res_timeout, _ = await asyncio.gather(
             backup_quiesce_renew(
@@ -444,10 +451,30 @@ async def test_f14_r1_01_backup_renew_offloads_inflight_and_respects_include_fla
             ),
             _ticker(),
         )
+        elapsed = time.monotonic() - t0
+        returned_while_slow_still_running = not slow_finished.is_set()
     finally:
         unblock.set()
     assert res_timeout["inflight_vault_ops"] == {"total": -1}
+    assert worker_tids and worker_tids[0] != event_loop_tid
+    assert returned_while_slow_still_running is True
+    assert elapsed < 1.0
     assert loop_ticks[0] == 3
+
+    # 3. Valor inválido em BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS segue o fallback fail-closed (CR-R2-01)
+    monkeypatch.setenv("BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS", "invalido")
+    res_bad_env = await backup_quiesce_renew(
+        request=req,
+        x_backup_coord_token="coord-secret-f14-r1",
+        x_backup_owner_token=lease.owner_token,
+        x_backup_fencing_token=lease.fencing_token,
+        ttl_seconds=60,
+        holder="bkp-r1-01",
+        include_inflight=True,
+        rt=rt,
+    )
+    assert res_bad_env["quiesce_active"] is True
+    assert res_bad_env["inflight_vault_ops"] == {"total": -1}
     rt.release_backup_quiesce(
         holder="bkp-r1-01",
         owner_token=lease.owner_token,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import math
 import os
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional, Set, Tuple
@@ -2299,8 +2300,11 @@ async def backup_quiesce_renew(
         "until": lease.expires_at.isoformat(),
     }
     if include_inflight:
-        inflight_timeout = float(os.environ.get("BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS", "10.0"))
         try:
+            raw_timeout = os.environ.get("BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS", "10.0")
+            inflight_timeout = float(raw_timeout)
+            if not math.isfinite(inflight_timeout) or inflight_timeout <= 0:
+                raise ValueError("Timeout inválido para consulta de operações em andamento.")
             payload["inflight_vault_ops"] = await asyncio.wait_for(
                 asyncio.to_thread(rt.count_inflight_vault_physical_ops),
                 timeout=max(0.1, inflight_timeout),
