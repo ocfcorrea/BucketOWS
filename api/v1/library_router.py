@@ -836,6 +836,41 @@ async def upload_document_stream(
     )
 
 
+def _ensure_confined_original_path(file_path: Path, rt: BucketOWSRuntime) -> Path:
+    """Defesa em profundidade no router HTTP: garante confinamento estrito sob `originals/`."""
+    raw = Path(file_path)
+    if raw.is_symlink():
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso a link simbólico fora do cofre de originais bloqueado.",
+        )
+    allowed_root = os.path.realpath(str(rt.storage.subdir("originals")))
+    allowed_prefix = allowed_root if allowed_root.endswith(os.sep) else f"{allowed_root}{os.sep}"
+    resolved = os.path.realpath(str(raw))
+    if not resolved.startswith(allowed_prefix):
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso a caminho fora do cofre de originais bloqueado.",
+        )
+    try:
+        common = os.path.commonpath([allowed_root, resolved])
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso a caminho fora do cofre de originais bloqueado.",
+        ) from exc
+    if (
+        common != allowed_root
+        or resolved == allowed_root
+        or not os.path.isfile(resolved)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso a caminho fora do cofre de originais bloqueado.",
+        )
+    return Path(resolved)
+
+
 @router.get("/documents/{document_id}/download")
 async def download_document(
     document_id: str,
@@ -855,13 +890,14 @@ async def download_document(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    safe_file_path = _ensure_confined_original_path(file_path, rt)
     raw_name = "".join(ch for ch in (doc.original_filename or "documento") if ord(ch) >= 32 and ch != "\x7f")
     raw_name = raw_name.replace("/", "_").replace("\\", "_").replace('"', "").replace(";", "_").strip() or "documento"
     ascii_fallback = "".join(ch if 32 <= ord(ch) < 127 else "_" for ch in raw_name) or "documento"
     encoded_utf8 = quote(raw_name, safe="")
 
     def _iter_file():
-        with open(file_path, "rb") as fh:
+        with open(safe_file_path, "rb") as fh:
             while True:
                 chunk = fh.read(UPLOAD_CHUNK_SIZE_BYTES)
                 if not chunk:
@@ -955,6 +991,7 @@ async def stream_document(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    safe_file_path = _ensure_confined_original_path(file_path, rt)
     fmt = (doc.format or "").lower()
     media_type = _STREAM_MEDIA_TYPES.get(fmt)
     if media_type is None:
@@ -963,7 +1000,7 @@ async def stream_document(
             detail="Formato não suportado para reprodução em streaming.",
         )
 
-    total = file_path.stat().st_size
+    total = safe_file_path.stat().st_size
     range_header = request.headers.get("range") or request.headers.get("Range") or ""
     start, end = 0, total - 1
     status_code = 200
@@ -982,7 +1019,7 @@ async def stream_document(
 
     def _iter_range():
         remaining = length
-        with open(file_path, "rb") as fh:
+        with open(safe_file_path, "rb") as fh:
             fh.seek(start)
             while remaining > 0:
                 chunk = fh.read(min(UPLOAD_CHUNK_SIZE_BYTES, remaining))

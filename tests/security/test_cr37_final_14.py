@@ -497,3 +497,43 @@ def test_f14_02_heartbeat_monitor_assert_healthy_enforces_authority_and_deadline
     with pytest.raises(RagClaimAuthorityLostError):
         mon2.assert_healthy(safety_margin_seconds=0.5)
     assert mon2.renewal_failed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_snyk_pt_router_blocks_file_outside_originals_and_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Snyk Code (python/PT): download e stream rejeitam caminho fora de originals/ ou symlink no router."""
+    from starlette.requests import Request
+
+    from api.v1.library_router import download_document, stream_document
+
+    rt, sup, lib = _make_memory_runtime(tmp_path, monkeypatch)
+    sup_actor = AuthenticatedActor(actor_id=sup.id, username=sup.username, user=sup)
+    doc, _ = rt.library.upload_document(
+        actor_id=sup.id, library_id=lib.id, filename="sample.pdf", content=b"%PDF-1.4\nok"
+    )
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("segredo-fora-do-cofre", encoding="utf-8")
+
+    monkeypatch.setattr(
+        rt.library,
+        "resolve_document_file",
+        lambda **_kw: (outside, doc),
+    )
+    with pytest.raises(HTTPException) as exc_dl:
+        await download_document(document_id=doc.id, actor=sup_actor, rt=rt)
+    assert exc_dl.value.status_code == 403
+
+    req = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": f"/api/v1/documents/{doc.id}/stream",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+    with pytest.raises(HTTPException) as exc_st:
+        await stream_document(document_id=doc.id, request=req, actor=sup_actor, rt=rt)
+    assert exc_st.value.status_code == 403
