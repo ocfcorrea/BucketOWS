@@ -109,42 +109,79 @@ def test_f13_01_in_memory_reconcile_and_cleanup_capture_immutable_storage_key(
         )
     assert rt.storage.resolve_safe_path("originals", old_key).exists()
 
-    # Coordena determinísticamente reconciliador (claim de old_key) e upload concorrente (gera new_key)
-    reconciler_entered_unlink = threading.Event()
-    allow_reconciler_unlink = threading.Event()
+    # F14-04: checkpoint determinístico NA SAÍDA DE `_file_ref_lock` (após o claim e ANTES
+    # de qualquer leitura desprotegida de `storage_key` para `delete_original_if_unreferenced`).
+    # Se a regressão de ler `cand.storage_key` fora do lock for reintroduzida, o upload
+    # concorrente dispara ANTES dessa leitura e o reconciliador apagará `new_key`, fazendo
+    # o teste falhar deterministicamente.
+    real_lock = rt.library._file_ref_lock
     deleted_keys: List[str] = []
+    lock_exit_uploads: List[str] = []
 
-    def _gated_del(key: str, rc: int) -> bool:
+    class _LockExitUploadHook:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self._armed_for_fobj_id: Any = None
+            self._callback: Any = None
+
+        def arm(self, fobj_id: str, callback: Any) -> None:
+            self._armed_for_fobj_id = fobj_id
+            self._callback = callback
+
+        def __enter__(self) -> Any:
+            return self._inner.__enter__()
+
+        def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+            should_fire = False
+            cb = None
+            if self._armed_for_fobj_id is not None:
+                cur = rt.library.file_objects_by_id.get(self._armed_for_fobj_id)
+                if (
+                    cur is not None
+                    and cur.quarantine_status == QuarantineStatus.DELETING.value
+                    and cur.delete_claim_token is not None
+                ):
+                    should_fire = True
+                    cb = self._callback
+                    # Desarma ANTES de liberar e invocar o upload para evitar recursão
+                    self._armed_for_fobj_id = None
+                    self._callback = None
+            res = self._inner.__exit__(exc_type, exc, tb)
+            if should_fire and cb is not None:
+                cb()
+            return res
+
+    lock_hook = _LockExitUploadHook(real_lock)
+    rt.library._file_ref_lock = lock_hook  # type: ignore[assignment]
+
+    def _record_del(key: str, rc: int) -> bool:
         deleted_keys.append(key)
-        reconciler_entered_unlink.set()
-        assert allow_reconciler_unlink.wait(timeout=5.0)
         return orig_del(key, rc)
 
-    monkeypatch.setattr(rt.storage, "delete_original_if_unreferenced", _gated_del)
+    monkeypatch.setattr(rt.storage, "delete_original_if_unreferenced", _record_del)
 
-    reconcile_out: Dict[str, Any] = {}
+    uploaded_doc2: Dict[str, Any] = {}
 
-    def _run_reconcile() -> None:
-        reconcile_out["summary"] = rt.library.reconcile_pending_file_unlinks(
-            require_operational=False
+    def _trigger_concurrent_upload_on_lock_exit() -> None:
+        # Executa upload concorrente com o mesmo SHA-256 imediatamente após a saída do lock
+        # (substituindo `storage_key` no objeto em memória antes da chamada a delete_original)
+        d2, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="v2.txt", content=payload
         )
+        v2 = rt.library.versions[d2.current_version_id or ""]
+        nk = rt.library.file_objects_by_id[v2.file_object_id].storage_key
+        uploaded_doc2["doc"] = d2
+        uploaded_doc2["ver"] = v2
+        uploaded_doc2["new_key"] = nk
+        lock_exit_uploads.append(nk)
 
-    t_rec = threading.Thread(target=_run_reconcile)
-    t_rec.start()
-    assert reconciler_entered_unlink.wait(timeout=5.0)
+    lock_hook.arm(old_fobj.id, _trigger_concurrent_upload_on_lock_exit)
+    rt.library.reconcile_pending_file_unlinks(require_operational=False)
 
-    # Durante o unlink da cópia antiga, novo upload com mesmo SHA substitui storage_key em memória
-    doc2, _ = rt.library.upload_document(
-        actor_id=sup.id, library_id=lib.id, filename="v2.txt", content=payload
-    )
-    ver2 = rt.library.versions[doc2.current_version_id or ""]
-    new_fobj = rt.library.file_objects_by_id[ver2.file_object_id]
-    new_key = new_fobj.storage_key
+    assert len(lock_exit_uploads) == 1, "Checkpoint pós-claim na saída de _file_ref_lock não disparou!"
+    ver2 = uploaded_doc2["ver"]
+    new_key = uploaded_doc2["new_key"]
     assert new_key != old_key
-
-    allow_reconciler_unlink.set()
-    t_rec.join(timeout=5.0)
-    assert not t_rec.is_alive()
 
     # Apenas old_key foi passada para delete_original_if_unreferenced; new_key permanece íntegra!
     assert deleted_keys == [old_key]
@@ -158,6 +195,51 @@ def test_f13_01_in_memory_reconcile_and_cleanup_capture_immutable_storage_key(
     assert live.ref_count == 1
     assert live.quarantine_status == QuarantineStatus.APPROVED.value
     assert rt.library.file_objects_by_sha[expected_sha].storage_key == new_key
+
+    # Também verifica `cleanup_pending_unlinks` no MESMO checkpoint pré-leitura na saída do lock
+    payload_clean = b"conteudo-deterministico-f14-04-cleanup-lock-exit"
+    sha_clean = hashlib.sha256(payload_clean).hexdigest()
+    doc_c1, _ = rt.library.upload_document(
+        actor_id=sup.id, library_id=lib.id, filename="c1.txt", content=payload_clean
+    )
+    ver_c1 = rt.library.versions[doc_c1.current_version_id or ""]
+    old_fobj_c1 = rt.library.file_objects_by_id[ver_c1.file_object_id]
+    old_key_c1 = old_fobj_c1.storage_key
+    monkeypatch.setattr(rt.storage, "delete_original_if_unreferenced", _fail_once)
+    with pytest.raises(OSError):
+        rt.library.purge_document(
+            actor_id=sup.id, document_id=doc_c1.id, confirmed=True
+        )
+
+    deleted_clean_keys: List[str] = []
+
+    def _record_clean_del(key: str, rc: int) -> bool:
+        deleted_clean_keys.append(key)
+        return orig_del(key, rc)
+
+    monkeypatch.setattr(rt.storage, "delete_original_if_unreferenced", _record_clean_del)
+    uploaded_c2: Dict[str, Any] = {}
+
+    def _trigger_upload_c2() -> None:
+        dc2, _ = rt.library.upload_document(
+            actor_id=sup.id, library_id=lib.id, filename="c2.txt", content=payload_clean
+        )
+        vc2 = rt.library.versions[dc2.current_version_id or ""]
+        uploaded_c2["ver"] = vc2
+        uploaded_c2["new_key"] = rt.library.file_objects_by_id[vc2.file_object_id].storage_key
+
+    lock_hook.arm(old_fobj_c1.id, _trigger_upload_c2)
+    rt.library.cleanup_pending_unlinks(raise_on_unlink_error=False)
+    assert uploaded_c2.get("new_key") and uploaded_c2["new_key"] != old_key_c1
+    assert old_key_c1 in deleted_clean_keys
+    assert uploaded_c2["new_key"] not in deleted_clean_keys
+    assert set(deleted_clean_keys) <= {old_key_c1, old_key}
+    assert not rt.storage.resolve_safe_path("originals", old_key_c1).exists()
+    assert rt.storage.resolve_safe_path("originals", uploaded_c2["new_key"]).exists()
+    assert rt.storage.verify_original_integrity(uploaded_c2["new_key"], sha_clean) is True
+
+    # Restaura lock real para a verificação subsequente de erro de E/S durante unlink
+    rt.library._file_ref_lock = real_lock
 
     # Verifica também que erro de E/S na chave antiga durante cleanup_pending_unlinks
     # não reverte o estado APPROVED da chave nova.

@@ -403,7 +403,7 @@ async def test_f13_02_prepared_original_lifecycle_and_all_failure_modes(
         assert rec_after_kill["removed"] >= 1
         assert not rt.storage.resolve_safe_path("originals", prep_5.storage_key).exists()
 
-        # 6. Perda de resposta pós-commit na adoção -> arquivo preservado e classificado como referenciado
+        # 6A. Marcador sintético apontando para chave já referenciada -> reconciliador preserva arquivo
         payload_6 = b"f13-02-lost-response-post-commit"
         doc_6, _ = rt.library.upload_document(
             actor_id=sup.id, library_id=lib.id, filename="d6.txt", content=payload_6
@@ -437,6 +437,86 @@ async def test_f13_02_prepared_original_lifecycle_and_all_failure_modes(
         assert key_6 in inv_6["referenced_by_file_object"]
         # Limpa marcador sintético da simulação
         backend.query("DELETE $rid;", {"rid": to_record_id("system_state", orphan_rec_key)})
+
+        # 6B (F14-05). Perda REAL de resposta após COMMIT real da transação de adoção no SurrealDB:
+        #              executa a transação de adoção até o commit efetivo, lança ConnectionError
+        #              antes de devolver a resposta ao chamador e comprova recuperação sem duplicação.
+        payload_6b = b"f14-05-real-lost-response-after-adoption-commit"
+        sha_6b = hashlib.sha256(payload_6b).hexdigest()
+        orig_run_tx_6b = backend.run_transaction
+        adoption_commits_dropped = 0
+
+        def _drop_response_after_real_adoption_commit(
+            sql: str, params: Any = None, *a: Any, **kw: Any
+        ) -> Any:
+            nonlocal adoption_commits_dropped
+            res = orig_run_tx_6b(sql, params, *a, **kw)
+            if (
+                adoption_commits_dropped == 0
+                and "prepared_original_active" in sql
+                and "CREATE $rid" in sql
+                and "DELETE $prep_rid" in sql
+            ):
+                adoption_commits_dropped += 1
+                raise ConnectionError(
+                    "resposta perdida simulada apos commit real da transacao de adocao (F14-05)"
+                )
+            return res
+
+        monkeypatch.setattr(
+            backend, "run_transaction", _drop_response_after_real_adoption_commit
+        )
+        try:
+            doc_6b, _ = rt.library.upload_document(
+                actor_id=sup.id,
+                library_id=lib.id,
+                filename="d6b_real_lost.txt",
+                content=payload_6b,
+            )
+        finally:
+            monkeypatch.setattr(backend, "run_transaction", orig_run_tx_6b)
+
+        assert adoption_commits_dropped == 1, "Transação real de adoção não foi interceptada após commit!"
+        ver_6b = rt.library.versions[doc_6b.current_version_id or ""]
+        fo_6b = rt.library.file_objects_by_id[ver_6b.file_object_id]
+        key_6b = fo_6b.storage_key
+        assert rt.storage.resolve_safe_path("originals", key_6b).exists()
+        assert rt.storage.verify_original_integrity(key_6b, sha_6b) is True
+        # Sem referências duplicadas: exatamente 1 file_object (ref_count=1) e 1 versão
+        fo_rows_6b = backend.query(
+            "SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha_6b}
+        )
+        assert len(fo_rows_6b) == 1
+        assert int(fo_rows_6b[0]["ref_count"]) == 1
+        assert str(fo_rows_6b[0]["storage_key"]) == key_6b
+        # Obrigação prep_orig_* consumida atomicamente no commit (zero marcadores órfãos)
+        prep_left_6b = backend.query(
+            "SELECT * FROM system_state WHERE value = $skey;", {"skey": key_6b}
+        )
+        assert prep_left_6b == []
+        # Reconciliação de referências e de unlinks preserva o original e mantém ref_count=1
+        rec_ref_6b = rt.library.reconcile_file_object_references(
+            fo_6b.id, require_operational=True
+        )
+        assert rec_ref_6b["actual_refs"] == 1
+        assert rec_ref_6b["reconciled"] is False
+        rt.library.reconcile_pending_file_unlinks(require_operational=True)
+        assert rt.storage.resolve_safe_path("originals", key_6b).exists()
+        # Novo upload autorizado com o mesmo conteúdo deduplica corretamente (ref_count=2, mesma chave)
+        doc_6b_dup, _ = rt.library.upload_document(
+            actor_id=sup.id,
+            library_id=lib.id,
+            filename="d6b_retry_dedup.txt",
+            content=payload_6b,
+        )
+        ver_6b_dup = rt.library.versions[doc_6b_dup.current_version_id or ""]
+        assert ver_6b_dup.file_object_id == fo_6b.id
+        fo_rows_6b_after = backend.query(
+            "SELECT * FROM file_object WHERE sha256 = $sha;", {"sha": sha_6b}
+        )
+        assert len(fo_rows_6b_after) == 1
+        assert int(fo_rows_6b_after[0]["ref_count"]) == 2
+        assert str(fo_rows_6b_after[0]["storage_key"]) == key_6b
 
         # 7A (R1-09): falha na transação de descarte (após aquisição da trava distribuída) ->
         #             confirma que run_transaction foi efetivamente alcançada e preserva bytes + marcador.
