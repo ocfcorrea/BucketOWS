@@ -5,7 +5,7 @@ from __future__ import annotations
 import hmac
 import os
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Any, Iterable, List, Optional
 
 from fastapi import FastAPI, Request
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
@@ -31,6 +31,22 @@ from open_notebook.security.headers import (
     CSRFProtectionMiddleware,
     SecurityHeadersMiddleware,
 )
+
+
+def iter_registered_routes(routes: Iterable[Any]) -> List[Any]:
+    """Itera todas as rotas efetivamente montadas no FastAPI (inclui `_IncludedRouter` do FastAPI >=0.168)."""
+    collected: List[Any] = []
+    for route in routes:
+        eff_fn = getattr(route, "effective_route_contexts", None)
+        if callable(eff_fn):
+            collected.extend(eff_fn())
+            continue
+        sub_routes = getattr(route, "routes", None)
+        if isinstance(sub_routes, (list, tuple)):
+            collected.extend(iter_registered_routes(sub_routes))
+            continue
+        collected.append(route)
+    return collected
 
 
 def _resolve_session_csrf(

@@ -96,7 +96,10 @@ def test_legacy_unscoped_routers_disabled_by_default_and_bootstrap_token_enforce
         "/api/chat/sessions",
         "/api/settings",
     ]
-    registered_paths = {getattr(r, "path", "") for r in app.routes}
+    from api.bucketows_app import iter_registered_routes
+
+    registered_paths = {getattr(r, "path", "") for r in iter_registered_routes(app.routes)}
+    assert any(p.startswith("/api/v1/") for p in registered_paths)
     for lp in legacy_paths:
         assert lp not in registered_paths, f"Endpoint legado não deveria estar montado: {lp}"
 

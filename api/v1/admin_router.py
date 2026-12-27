@@ -2144,9 +2144,11 @@ async def routes_inventory(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     """Inventário real das rotas registradas no aplicativo FastAPI para auditoria de autorização."""
+    from api.bucketows_app import iter_registered_routes
+
     require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
     items = []
-    for route in request.app.routes:
+    for route in iter_registered_routes(request.app.routes):
         path = getattr(route, "path", None)
         methods = sorted(getattr(route, "methods", set()) or [])
         if not path or not methods:
