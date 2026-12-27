@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import random
 import threading
 import time
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -33,6 +34,7 @@ from open_notebook.auth.rbac import PolicyDecisionPoint, ResourceNode
 from open_notebook.database.state_store import (
     PersistentModelList,
     PersistentModelMap,
+    RagClaimAuthorityLostError,
     SurrealBackend,
 )
 from open_notebook.security.audit import AuditLogger
@@ -145,6 +147,41 @@ class PurgeAuditError(RuntimeError):
         self.original_error = original_error
         self.logical_deleted = logical_deleted
         self.physical_deleted = physical_deleted
+
+
+class RagCleanupBlockedError(RuntimeError):
+    """Limpeza RAG bloqueada por quiesce de backup ou modo de manutenção ativo."""
+
+
+class RagCleanupInProgressError(RuntimeError):
+    """Outro executor ativo já detém o claim `rag_index_cleaning` para o documento."""
+
+
+@dataclass
+class _HeartbeatMonitor:
+    """Monitor de liveness do heartbeat independente de operações físicas/RAG (F14-02)."""
+
+    renewals_ok: int = 0
+    consecutive_failures: int = 0
+    last_error: Optional[Exception] = None
+    authority_lost: threading.Event = field(default_factory=threading.Event)
+    renewal_failed: threading.Event = field(default_factory=threading.Event)
+    last_confirmed_expiry_mono: float = 0.0
+
+    def assert_healthy(self, *, safety_margin_seconds: float = 1.0) -> None:
+        if self.authority_lost.is_set():
+            raise RagClaimAuthorityLostError(
+                "Autoridade do claim perdida durante a operação (heartbeat revogado/expirado)."
+            )
+        if (
+            self.last_confirmed_expiry_mono > 0.0
+            and time.monotonic()
+            >= (self.last_confirmed_expiry_mono - max(0.0, float(safety_margin_seconds)))
+        ):
+            self.renewal_failed.set()
+            raise RagClaimAuthorityLostError(
+                "Lease da operação expirou sem confirmação de renovação; execução interrompida (fail-closed)."
+            )
 
 
 _FILE_SHA_GUARD_LEASE_SECONDS = 15
@@ -394,6 +431,7 @@ class LibraryService:
         self._inflight_physical_ops: int = 0
         self._backup_quiesce_checker: Optional[Callable[[], bool]] = None
         self._pending_rag_cleanups: Dict[str, str] = {}
+        self._active_rag_cleanups: Dict[str, str] = {}
         self._last_reconcile_cursor: Optional[str] = None
         self._last_unlink_reconcile_cursor: Optional[str] = None
         self._last_rag_reconcile_cursor: Optional[str] = None
@@ -448,37 +486,109 @@ class LibraryService:
             return int(self._inflight_physical_ops)
 
     @contextmanager
+    def _track_inflight_physical_op(self) -> Iterator[None]:
+        """Contabiliza operação física/RAG admitida em andamento no processo atual."""
+        with self._file_ref_lock:
+            self._inflight_physical_ops += 1
+        try:
+            yield
+        finally:
+            with self._file_ref_lock:
+                self._inflight_physical_ops = max(0, self._inflight_physical_ops - 1)
+
+    @contextmanager
     def _physical_op_heartbeat(
         self,
-        renew_fn: Callable[[], None],
+        renew_fn: Callable[..., Any],
         *,
         interval_seconds: float,
-    ) -> Iterator[None]:
-        """Mantém o lease da operação física renovado em thread daemon durante syscalls bloqueantes."""
+        lease_seconds: Optional[float] = None,
+        use_independent_connection: bool = False,
+        track_local_inflight: bool = True,
+    ) -> Iterator[_HeartbeatMonitor]:
+        """Mantém o lease renovado em thread daemon (com conexão independente e retry).
+
+        - Quando ``use_independent_connection=True`` e o backend é ``SurrealBackend``, abre
+          uma conexão isolada (lock e WebSocket próprios) para não disputar ``self.backend._lock``
+          com queries em andamento na thread principal.
+        - Se ``renew_fn`` retornar explicitamente ``False``, sinaliza ``authority_lost`` e encerra.
+        - Se ``renew_fn`` lançar exceção transitória, registra ``renewal_failed`` e continua
+          tentando com backoff reduzido em vez de abandonar permanentemente o heartbeat.
+        - Contabiliza ``_inflight_physical_ops`` durante todo o bloco para que o dreno
+          intra-processo nunca libere backup enquanto a operação segue ativa.
+        """
+        monitor = _HeartbeatMonitor(
+            last_confirmed_expiry_mono=(
+                time.monotonic() + float(lease_seconds)
+                if lease_seconds is not None and float(lease_seconds) > 0
+                else 0.0
+            )
+        )
+        local_cm = (
+            self._track_inflight_physical_op() if track_local_inflight else nullcontext()
+        )
         if not isinstance(self.backend, SurrealBackend):
-            yield
+            with local_cm:
+                yield monitor
             return
+
+        hb_backend: Optional[SurrealBackend] = None
+        if use_independent_connection:
+            hb_backend = self.backend.open_independent_backend()
+
         stop_evt = threading.Event()
-        step = max(0.5, min(10.0, float(interval_seconds)))
+        step = max(0.05, min(10.0, float(interval_seconds)))
+        retry_step = max(0.05, min(1.0, step / 2.0))
 
         def _beat() -> None:
-            while not stop_evt.wait(timeout=step):
+            wait_for = step
+            while not stop_evt.wait(timeout=wait_for):
                 try:
-                    renew_fn()
-                except Exception:
-                    return
+                    res = (
+                        renew_fn(hb_backend)
+                        if hb_backend is not None
+                        else renew_fn()
+                    )
+                    if res is False:
+                        monitor.authority_lost.set()
+                        return
+                    monitor.renewals_ok += 1
+                    monitor.consecutive_failures = 0
+                    monitor.last_error = None
+                    monitor.renewal_failed.clear()
+                    if lease_seconds is not None and float(lease_seconds) > 0:
+                        monitor.last_confirmed_expiry_mono = time.monotonic() + float(
+                            lease_seconds
+                        )
+                    wait_for = step
+                except Exception as exc:
+                    monitor.consecutive_failures += 1
+                    monitor.last_error = exc
+                    monitor.renewal_failed.set()
+                    logger.warning(
+                        "Falha transitória no heartbeat da operação física/RAG (tentativa {}): {}",
+                        monitor.consecutive_failures,
+                        exc,
+                    )
+                    wait_for = retry_step
 
         thread = threading.Thread(
             target=_beat,
             name="vault-phys-heartbeat",
             daemon=True,
         )
-        thread.start()
-        try:
-            yield
-        finally:
-            stop_evt.set()
-            thread.join(timeout=1.0)
+        with local_cm:
+            thread.start()
+            try:
+                yield monitor
+            finally:
+                stop_evt.set()
+                thread.join(timeout=2.0)
+                if hb_backend is not None:
+                    try:
+                        hb_backend.reset_connection()
+                    except Exception:
+                        pass
 
     def _require(
         self,
@@ -7081,25 +7191,28 @@ RETURN $tx_out;
                 else:
                     self.versions.pop(ver_id, None)
 
-            # Remove metadado do documento e chunks persistidos antes do unlink estrito
-            # restrito exclusivamente aos file_object deste documento.
+            # Remove metadado do documento e chunks persistidos sob protocolo coordenado
+            # (admissão contra backup_lock, heartbeat independente e exclusão paginada)
+            # antes do unlink estrito restrito exclusivamente aos file_object deste documento.
             self.documents.pop(document_id, None)
             rag_chunk_exc: Optional[Exception] = None
             rag_chunk_queued = False
             if self.backend is not None:
                 try:
-                    self.backend.delete_where(
-                        "extracted_chunk",
-                        "document_id",
-                        document_id,
-                        target_table="document",
+                    self._delete_document_chunks_coordinated(
+                        document_id=document_id,
+                        actor_id=actor_id,
                     )
                 except Exception as chunk_exc:
                     rag_chunk_exc = chunk_exc
-                    rag_chunk_queued = self.record_pending_rag_cleanup(
-                        document_id=document_id,
-                        actor_id=actor_id,
-                        error=chunk_exc,
+                    rag_chunk_queued = (
+                        bool(getattr(chunk_exc, "reconciliation_queued", False))
+                        if isinstance(chunk_exc, RagIndexCleanupError)
+                        else self.record_pending_rag_cleanup(
+                            document_id=document_id,
+                            actor_id=actor_id,
+                            error=chunk_exc,
+                        )
                     )
                     logger.error(
                         "Falha ao remover extracted_chunk do documento '{}' no purge "
@@ -7192,54 +7305,178 @@ RETURN $tx_out;
         digest = hashlib.sha256(document_id.encode("utf-8")).hexdigest()[:32]
         return f"rag_cleanup_{digest}"
 
+    @staticmethod
+    def _invoke_rag_remove(
+        rag_engine: Any,
+        document_id: str,
+        *,
+        batch_size: int = 200,
+        before_batch: Optional[Callable[[], None]] = None,
+        claim_guard: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        remove_fn = rag_engine.remove_document_index
+        supports_coordinated = False
+        try:
+            sig = inspect.signature(remove_fn)
+            params = sig.parameters
+            supports_coordinated = (
+                any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                or ("batch_size" in params and "before_batch" in params and "claim_guard" in params)
+            )
+        except (TypeError, ValueError):
+            supports_coordinated = False
+        if supports_coordinated:
+            remove_fn(
+                document_id,
+                batch_size=max(1, int(batch_size)),
+                before_batch=before_batch,
+                claim_guard=claim_guard,
+            )
+        else:
+            if before_batch is not None:
+                before_batch()
+            remove_fn(document_id)
+            if before_batch is not None:
+                before_batch()
+
     def record_pending_rag_cleanup(
         self,
         *,
         document_id: str,
         actor_id: Optional[str] = None,
         error: Optional[BaseException] = None,
+        expected_owner: Optional[str] = None,
+        rec_key_override: Optional[str] = None,
     ) -> bool:
-        """Registra obrigação durável e idempotente para limpeza posterior do índice RAG (F13-04)."""
+        """Registra obrigação durável e idempotente para limpeza posterior do índice RAG (F13-04/F14-01).
+
+        Diferencia atomicamente:
+        - falha registrada por terceiro enquanto outro executor detém claim ativo vigente
+          (preserva `state='rag_index_cleaning'`, `owner`, `finished_at` e `details`);
+        - falha do próprio titular (`expected_owner == owner`), retornando com segurança
+          para `rag_index_pending_cleanup` sem deixar claim artificialmente ativo;
+        - claim expirado ou obrigação já pendente/ausente, persistindo `rag_index_pending_cleanup`.
+        """
         clean_doc = str(document_id or "").strip()
         if not clean_doc:
             return False
         err_text = (
             f"{type(error).__name__}: {error}" if error is not None else "falha de limpeza RAG"
         )[:500]
+        clean_expected_owner = (
+            str(expected_owner).strip() if expected_owner is not None else None
+        ) or None
         if self.backend is None:
             with self._file_ref_lock:
+                active_owner = self._active_rag_cleanups.get(clean_doc)
+                if (
+                    active_owner is not None
+                    and (
+                        clean_expected_owner is None
+                        or active_owner != clean_expected_owner
+                    )
+                ):
+                    # Outro executor ativo em memória: preserva titularidade vigente.
+                    self._pending_rag_cleanups[clean_doc] = err_text
+                    return True
+                if clean_expected_owner is not None and active_owner == clean_expected_owner:
+                    self._active_rag_cleanups.pop(clean_doc, None)
                 self._pending_rag_cleanups[clean_doc] = err_text
             return True
 
         from open_notebook.database.state_store import to_record_id
 
-        rec_key = self._rag_cleanup_record_key(clean_doc)
+        rec_key = (
+            str(rec_key_override).strip()
+            if rec_key_override is not None and str(rec_key_override).strip()
+            else self._rag_cleanup_record_key(clean_doc)
+        )
         rid = to_record_id("system_state", rec_key)
+        params = {
+            "rid": rid,
+            "rkey": rec_key,
+            "doc_id": clean_doc,
+            "actor_id": str(actor_id or ""),
+            "err": err_text,
+            "expected_owner": clean_expected_owner,
+        }
         try:
-            self.backend.query_with_retry(
-                """
-                UPSERT $rid SET
-                    key = $rkey,
-                    state = 'rag_index_pending_cleanup',
-                    value = $doc_id,
-                    details = {
-                        document_id: $doc_id,
-                        actor_id: $actor_id
-                    },
-                    owner = NONE,
-                    last_error = $err,
-                    version = (version ?? 0) + 1,
-                    updated_at = time::now();
-                """,
-                {
-                    "rid": rid,
-                    "rkey": rec_key,
-                    "doc_id": clean_doc,
-                    "actor_id": str(actor_id or ""),
-                    "err": err_text,
-                },
-                idempotent=True,
-            )
+            if hasattr(self.backend, "run_transaction"):
+                self.backend.run_transaction(
+                    """
+                    BEGIN TRANSACTION;
+                    LET $cur = (SELECT * FROM $rid LIMIT 1);
+                    LET $has_cur = array::len($cur) == 1;
+                    LET $is_active_claim = $has_cur
+                        AND $cur[0].state == 'rag_index_cleaning'
+                        AND $cur[0].owner != NONE
+                        AND $cur[0].finished_at != NONE
+                        AND $cur[0].finished_at > time::now();
+                    LET $is_same_owner = $has_cur
+                        AND $expected_owner != NONE
+                        AND $cur[0].state == 'rag_index_cleaning'
+                        AND $cur[0].owner == $expected_owner;
+                    LET $outcome = IF $is_active_claim AND NOT $is_same_owner THEN {
+                        UPDATE $rid SET
+                            last_error = $err,
+                            updated_at = time::now()
+                        WHERE key = $rkey
+                          AND state = 'rag_index_cleaning'
+                          AND owner = $cur[0].owner;
+                        RETURN 'preserved_active_claim';
+                    } ELSE IF $is_same_owner THEN {
+                        UPDATE $rid SET
+                            state = 'rag_index_pending_cleanup',
+                            owner = NONE,
+                            finished_at = NONE,
+                            last_error = $err,
+                            version = (version ?? 1) + 1,
+                            updated_at = time::now()
+                        WHERE key = $rkey
+                          AND state = 'rag_index_cleaning'
+                          AND owner = $expected_owner;
+                        RETURN 'owner_reverted_to_pending';
+                    } ELSE {
+                        UPSERT $rid SET
+                            key = $rkey,
+                            state = 'rag_index_pending_cleanup',
+                            value = $doc_id,
+                            details = {
+                                document_id: $doc_id,
+                                actor_id: $actor_id
+                            },
+                            owner = NONE,
+                            finished_at = NONE,
+                            last_error = $err,
+                            version = (version ?? 0) + 1,
+                            updated_at = time::now();
+                        RETURN 'recorded_pending';
+                    } END;
+                    COMMIT TRANSACTION;
+                    RETURN $outcome;
+                    """,
+                    params,
+                )
+            else:
+                self.backend.query_with_retry(
+                    """
+                    UPSERT $rid SET
+                        key = $rkey,
+                        state = 'rag_index_pending_cleanup',
+                        value = $doc_id,
+                        details = {
+                            document_id: $doc_id,
+                            actor_id: $actor_id
+                        },
+                        owner = NONE,
+                        finished_at = NONE,
+                        last_error = $err,
+                        version = (version ?? 0) + 1,
+                        updated_at = time::now();
+                    """,
+                    params,
+                    idempotent=True,
+                )
             return True
         except Exception as persist_exc:
             logger.error(
@@ -7249,18 +7486,26 @@ RETURN $tx_out;
             )
             return False
 
-    def clear_pending_rag_cleanup(self, document_id: str) -> None:
-        """Remove obrigação pendente de limpeza RAG após remoção confirmada."""
+    def clear_pending_rag_cleanup(
+        self, document_id: str, *, rec_key_override: Optional[str] = None
+    ) -> bool:
+        """Remove obrigação pendente de limpeza RAG sem interferir em claims `rag_index_cleaning` ativos."""
         clean_doc = str(document_id or "").strip()
         if not clean_doc:
-            return
+            return True
         if self.backend is None:
             with self._file_ref_lock:
+                if clean_doc in self._active_rag_cleanups:
+                    return False
                 self._pending_rag_cleanups.pop(clean_doc, None)
-            return
+            return True
         from open_notebook.database.state_store import to_record_id
 
-        rec_key = self._rag_cleanup_record_key(clean_doc)
+        rec_key = (
+            str(rec_key_override).strip()
+            if rec_key_override is not None and str(rec_key_override).strip()
+            else self._rag_cleanup_record_key(clean_doc)
+        )
         rid = to_record_id("system_state", rec_key)
         try:
             self.backend.query_with_retry(
@@ -7268,12 +7513,72 @@ RETURN $tx_out;
                 {"rid": rid, "rkey": rec_key},
                 idempotent=True,
             )
+            return True
         except Exception as exc:
             logger.warning(
                 "Não foi possível remover marcador de limpeza RAG '{}' após sucesso: {}",
                 rec_key,
                 exc,
             )
+            return False
+
+    def _close_rag_cleanup_claim(
+        self,
+        *,
+        rec_key: str,
+        claim_token: str,
+    ) -> Dict[str, Any]:
+        """Encerra claim `rag_index_cleaning` diferenciando confirmação, pendência e indeterminação (F14-03)."""
+        assert self.backend is not None
+        from open_notebook.database.state_store import to_record_id
+
+        rid = to_record_id("system_state", rec_key)
+        try:
+            self.backend.query_with_retry(
+                "DELETE $rid WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok RETURN BEFORE;",
+                {"rid": rid, "rkey": rec_key, "ctok": claim_token},
+                idempotent=True,
+            )
+            return {
+                "claim_closed": True,
+                "claim_close_status": "closed",
+                "reconciliation_cleared": True,
+                "obligation_recoverable": False,
+            }
+        except Exception as del_exc:
+            logger.warning(
+                "Não foi possível encerrar claim de limpeza RAG '{}': {}",
+                rec_key,
+                del_exc,
+            )
+            # Sonda read-only para distinguir falha pré-commit de perda de resposta pós-commit
+            try:
+                probe = self.backend.get_by_id(rec_key, table="system_state")
+            except Exception as probe_exc:
+                logger.warning(
+                    "Sonda pós-DELETE do claim RAG '{}' também falhou (encerramento indeterminado): {}",
+                    rec_key,
+                    probe_exc,
+                )
+                return {
+                    "claim_closed": False,
+                    "claim_close_status": "indeterminate",
+                    "reconciliation_cleared": False,
+                    "obligation_recoverable": True,
+                }
+            if probe is None:
+                return {
+                    "claim_closed": True,
+                    "claim_close_status": "closed_confirmed_by_probe",
+                    "reconciliation_cleared": True,
+                    "obligation_recoverable": False,
+                }
+            return {
+                "claim_closed": False,
+                "claim_close_status": "pending_recovery",
+                "reconciliation_cleared": False,
+                "obligation_recoverable": True,
+            }
 
     def has_pending_rag_cleanup(self, document_id: str) -> bool:
         """Indica se existe obrigação pendente de limpeza RAG para o documento informado."""
@@ -7291,6 +7596,338 @@ RETURN $tx_out;
             and str(row.get("value") or "") == clean_doc
         )
 
+    def _has_any_rag_cleanup_obligation(self, document_id: str) -> bool:
+        clean_doc = str(document_id or "").strip()
+        if not clean_doc:
+            return False
+        if self.backend is None:
+            with self._file_ref_lock:
+                return (
+                    clean_doc in self._pending_rag_cleanups
+                    or clean_doc in self._active_rag_cleanups
+                )
+        rec_key = self._rag_cleanup_record_key(clean_doc)
+        row = self.backend.get_by_id(rec_key, table="system_state")
+        return (
+            isinstance(row, dict)
+            and str(row.get("state") or "")
+            in ("rag_index_pending_cleanup", "rag_index_cleaning")
+            and str(row.get("value") or "") == clean_doc
+        )
+
+    def _run_coordinated_rag_cleanup_surreal(
+        self,
+        *,
+        clean_doc: str,
+        actor_id: Optional[str],
+        delete_fn: Callable[..., None],
+        lease_seconds: int = 60,
+        require_operational: bool = False,
+        preclaimed_token: Optional[str] = None,
+        preclaimed_rec_key: Optional[str] = None,
+        on_success_audit: Optional[Callable[[], None]] = None,
+    ) -> Dict[str, Any]:
+        """Executa limpeza RAG sob protocolo unificado de admissão, trava OS, heartbeat independente e fechamento confirmado (F14-01/F14-02/F14-03)."""
+        assert self.backend is not None
+        from open_notebook.database.state_store import (
+            SurrealTransactionError,
+            to_record_id,
+        )
+
+        rec_key = (
+            str(preclaimed_rec_key).strip()
+            if preclaimed_rec_key is not None and str(preclaimed_rec_key).strip()
+            else self._rag_cleanup_record_key(clean_doc)
+        )
+        rid = to_record_id("system_state", rec_key)
+        effective_lease = max(5, int(lease_seconds))
+        claim_token = preclaimed_token or f"ragdel:{uuid4().hex}"
+
+        if preclaimed_token is None:
+            lease_until = datetime.now(timezone.utc) + timedelta(
+                seconds=effective_lease
+            )
+            try:
+                self.backend.run_transaction(
+                    """
+                    BEGIN TRANSACTION;
+                    LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
+                    IF array::len($bl) = 1
+                       AND $bl[0].lock_state IN ['active', 'pending']
+                       AND $bl[0].expires_at > time::now() {
+                        THROW "RAG_CLEANUP_BLOCKED";
+                    };
+                    IF $require_operational {
+                        LET $mt = (SELECT state FROM system_state:maintenance LIMIT 1);
+                        IF array::len($mt) != 1 OR $mt[0].state != 'normal' {
+                            THROW "RAG_CLEANUP_BLOCKED";
+                        };
+                    };
+                    LET $cur = (SELECT * FROM $rid LIMIT 1);
+                    IF array::len($cur) == 1
+                       AND $cur[0].state == 'rag_index_cleaning'
+                       AND $cur[0].owner != NONE
+                       AND $cur[0].finished_at != NONE
+                       AND $cur[0].finished_at > time::now() {
+                        THROW "RAG_CLEANUP_IN_PROGRESS";
+                    };
+                    UPSERT $rid SET
+                        key = $rkey,
+                        state = 'rag_index_cleaning',
+                        value = $doc_id,
+                        details = {
+                            document_id: $doc_id,
+                            actor_id: $actor_id
+                        },
+                        owner = $ctok,
+                        finished_at = $lease,
+                        version = (version ?? 0) + 1,
+                        updated_at = time::now();
+                    COMMIT TRANSACTION;
+                    """,
+                    {
+                        "rid": rid,
+                        "rkey": rec_key,
+                        "doc_id": clean_doc,
+                        "actor_id": str(actor_id or ""),
+                        "ctok": claim_token,
+                        "lease": lease_until,
+                        "require_operational": require_operational,
+                    },
+                )
+            except SurrealTransactionError as exc:
+                if exc.has_marker("RAG_CLEANUP_BLOCKED"):
+                    raise RagCleanupBlockedError(
+                        "Limpeza do índice RAG bloqueada durante quiesce de backup ou manutenção ativa."
+                    ) from exc
+                if exc.has_marker("RAG_CLEANUP_IN_PROGRESS"):
+                    raise RagCleanupInProgressError(
+                        "Limpeza do índice RAG já está em andamento por outro executor."
+                    ) from exc
+                raise
+
+        def _renew_rag_claim(hb_backend: Optional[SurrealBackend] = None) -> bool:
+            target = hb_backend if hb_backend is not None else self.backend
+            assert target is not None
+            next_exp = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
+            rows = target.query_with_retry(
+                """
+                UPDATE $rid SET
+                    finished_at = $next_exp,
+                    version = (version ?? 1) + 1,
+                    updated_at = time::now()
+                WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok
+                RETURN AFTER;
+                """,
+                {
+                    "rid": rid,
+                    "rkey": rec_key,
+                    "ctok": claim_token,
+                    "next_exp": next_exp,
+                },
+                idempotent=True,
+            )
+            return bool(rows)
+
+        claim_guard: Dict[str, Any] = {
+            "rid": rid,
+            "rkey": rec_key,
+            "ctok": claim_token,
+            "lease_seconds": effective_lease,
+        }
+        os_lock_cm = (
+            self.storage.try_acquire_prepared_write_lock(rec_key, blocking=False)
+            if hasattr(self.storage, "try_acquire_prepared_write_lock")
+            else nullcontext()
+        )
+        close_res: Dict[str, Any] = {
+            "claim_closed": False,
+            "claim_close_status": "pending_recovery",
+            "reconciliation_cleared": False,
+            "obligation_recoverable": True,
+        }
+        cleanup_os_lock_after = False
+        try:
+            with os_lock_cm:
+                try:
+                    with self._physical_op_heartbeat(
+                        _renew_rag_claim,
+                        interval_seconds=float(effective_lease) / 3.0,
+                        lease_seconds=float(effective_lease),
+                        use_independent_connection=True,
+                        track_local_inflight=True,
+                    ) as hb:
+                        delete_fn(
+                            before_batch=hb.assert_healthy,
+                            claim_guard=claim_guard,
+                        )
+                except Exception as exc:
+                    self.record_pending_rag_cleanup(
+                        document_id=clean_doc,
+                        actor_id=actor_id,
+                        error=exc,
+                        expected_owner=claim_token,
+                        rec_key_override=rec_key,
+                    )
+                    raise
+
+                try:
+                    if on_success_audit is not None:
+                        on_success_audit()
+                finally:
+                    close_res = self._close_rag_cleanup_claim(
+                        rec_key=rec_key,
+                        claim_token=claim_token,
+                    )
+                    cleanup_os_lock_after = bool(close_res.get("claim_closed"))
+        except PreparedWriteLockBusyError as busy_exc:
+            # Outro executor vivo ainda segura a trava OS local (mesmo que o lease DB tenha expirado).
+            self.record_pending_rag_cleanup(
+                document_id=clean_doc,
+                actor_id=actor_id,
+                error=busy_exc,
+                expected_owner=claim_token,
+                rec_key_override=rec_key,
+            )
+            raise RagCleanupInProgressError(
+                "Limpeza do índice RAG ainda está ativa em outro processo (trava OS ocupada)."
+            ) from busy_exc
+        finally:
+            if cleanup_os_lock_after and hasattr(
+                self.storage, "cleanup_prepared_write_lock"
+            ):
+                self.storage.cleanup_prepared_write_lock(rec_key)
+        return close_res
+
+    def _delete_document_chunks_coordinated(
+        self,
+        *,
+        document_id: str,
+        actor_id: Optional[str] = None,
+        lease_seconds: int = 60,
+        batch_size: int = 200,
+    ) -> Dict[str, Any]:
+        """Remove `extracted_chunk` no purge sob protocolo coordenado com backup_lock, heartbeat independente e lotes paginados."""
+        assert self.backend is not None
+        clean_doc = str(document_id or "").strip()
+
+        def _delete_chunks(
+            *,
+            before_batch: Optional[Callable[[], None]] = None,
+            claim_guard: Optional[Dict[str, Any]] = None,
+        ) -> None:
+            assert self.backend is not None
+            del_fn = self.backend.delete_where
+            supports_paginated = False
+            try:
+                sig = inspect.signature(del_fn)
+                params = sig.parameters
+                supports_paginated = (
+                    any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    or ("batch_size" in params and "claim_guard" in params)
+                )
+            except (TypeError, ValueError):
+                supports_paginated = False
+            if supports_paginated:
+                del_fn(
+                    "extracted_chunk",
+                    "document_id",
+                    clean_doc,
+                    target_table="document",
+                    batch_size=max(1, int(batch_size)),
+                    before_batch=before_batch,
+                    claim_guard=claim_guard,
+                )
+            else:
+                if before_batch is not None:
+                    before_batch()
+                del_fn(
+                    "extracted_chunk",
+                    "document_id",
+                    clean_doc,
+                    target_table="document",
+                )
+                if before_batch is not None:
+                    before_batch()
+
+        return self._run_coordinated_rag_cleanup_surreal(
+            clean_doc=clean_doc,
+            actor_id=actor_id,
+            delete_fn=_delete_chunks,
+            lease_seconds=lease_seconds,
+            require_operational=False,
+        )
+
+    def execute_post_purge_rag_cleanup(
+        self,
+        *,
+        document_id: str,
+        rag_engine: Any,
+        actor_id: Optional[str] = None,
+        lease_seconds: int = 60,
+        batch_size: int = 200,
+    ) -> Dict[str, Any]:
+        """Executa limpeza RAG pós-purge (chamada pela API) sob o mesmo protocolo de admissão, autoridade e drenagem (F14-02)."""
+        clean_doc = str(document_id or "").strip()
+        if self.backend is None:
+            claim_token = f"ragmem:{uuid4().hex}"
+            with self._file_ref_lock:
+                if self._is_in_memory_backup_quiesce_active():
+                    raise RagCleanupBlockedError(
+                        "Limpeza do índice RAG bloqueada durante quiesce de backup ativo."
+                    )
+                if clean_doc in self._active_rag_cleanups:
+                    raise RagCleanupInProgressError(
+                        "Limpeza do índice RAG já está em andamento por outro executor."
+                    )
+                self._active_rag_cleanups[clean_doc] = claim_token
+            try:
+                with self._track_inflight_physical_op():
+                    try:
+                        self._invoke_rag_remove(
+                            rag_engine, clean_doc, batch_size=batch_size
+                        )
+                    except Exception:
+                        with self._file_ref_lock:
+                            if self._active_rag_cleanups.get(clean_doc) == claim_token:
+                                self._active_rag_cleanups.pop(clean_doc, None)
+                        raise
+                    with self._file_ref_lock:
+                        if self._active_rag_cleanups.get(clean_doc) == claim_token:
+                            self._active_rag_cleanups.pop(clean_doc, None)
+                        self._pending_rag_cleanups.pop(clean_doc, None)
+            finally:
+                with self._file_ref_lock:
+                    if self._active_rag_cleanups.get(clean_doc) == claim_token:
+                        self._active_rag_cleanups.pop(clean_doc, None)
+            return {
+                "claim_closed": True,
+                "claim_close_status": "closed",
+                "reconciliation_cleared": True,
+                "obligation_recoverable": False,
+            }
+
+        def _delete_via_engine(
+            *,
+            before_batch: Optional[Callable[[], None]] = None,
+            claim_guard: Optional[Dict[str, Any]] = None,
+        ) -> None:
+            self._invoke_rag_remove(
+                rag_engine,
+                clean_doc,
+                batch_size=batch_size,
+                before_batch=before_batch,
+                claim_guard=claim_guard,
+            )
+
+        return self._run_coordinated_rag_cleanup_surreal(
+            clean_doc=clean_doc,
+            actor_id=actor_id,
+            delete_fn=_delete_via_engine,
+            lease_seconds=lease_seconds,
+            require_operational=False,
+        )
+
     def reconcile_document_rag_cleanup(
         self,
         *,
@@ -7298,11 +7935,14 @@ RETURN $tx_out;
         document_id: str,
         rag_engine: Any,
         token_scopes: Optional[Set[str]] = None,
+        lease_seconds: int = 60,
+        batch_size: int = 200,
     ) -> Dict[str, Any]:
-        """Reexecuta limpeza do índice RAG para documento já purgado sem exigir sua existência (F13-04).
+        """Reexecuta limpeza do índice RAG para documento já purgado sem exigir sua existência (F13-04/F14-01..03).
 
-        Exige permissão administrativa `documents:purge` (fail-closed), preserva tombstones
-        e limpa a obrigação durável em `system_state` somente após confirmação da remoção.
+        Exige permissão administrativa `documents:purge` (fail-closed), preserva tombstones,
+        usa protocolo coordenado com backup_lock/heartbeat independente/exclusão paginada e
+        reporta honestamente se o encerramento do claim foi confirmado, pendente ou indeterminado.
         """
         self._require(
             actor_id,
@@ -7321,156 +7961,123 @@ RETURN $tx_out;
             t.target_type == "document" and t.target_id == clean_doc
             for t in self.tombstones
         )
-        has_obligation = self.has_pending_rag_cleanup(clean_doc)
+        has_obligation = self._has_any_rag_cleanup_obligation(clean_doc)
         if not has_tombstone and not has_obligation:
             raise KeyError(
                 "Documento não encontrado e sem tombstone ou obrigação pendente de limpeza RAG."
             )
 
         if self.backend is None:
+            claim_token = f"ragmem:{uuid4().hex}"
             with self._file_ref_lock:
                 if self._is_in_memory_backup_quiesce_active():
-                    raise RuntimeError(
+                    raise RagCleanupBlockedError(
                         "Limpeza do índice RAG bloqueada durante quiesce de backup ativo."
                     )
-                self._inflight_physical_ops += 1
-            try:
-                try:
-                    rag_engine.remove_document_index(clean_doc)
-                except Exception as exc:
-                    queued = self.record_pending_rag_cleanup(
-                        document_id=clean_doc,
-                        actor_id=actor_id,
-                        error=exc,
+                if clean_doc in self._active_rag_cleanups:
+                    raise RagCleanupInProgressError(
+                        "Limpeza do índice RAG já está em andamento por outro executor."
                     )
+                self._active_rag_cleanups[clean_doc] = claim_token
+            try:
+                with self._track_inflight_physical_op():
+                    try:
+                        self._invoke_rag_remove(
+                            rag_engine, clean_doc, batch_size=batch_size
+                        )
+                    except Exception as exc:
+                        queued = self.record_pending_rag_cleanup(
+                            document_id=clean_doc,
+                            actor_id=actor_id,
+                            error=exc,
+                            expected_owner=claim_token,
+                        )
+                        self.audit.record(
+                            action="rag.index.cleanup",
+                            resource_type="document",
+                            resource_id=clean_doc,
+                            outcome="failure",
+                            actor_id=actor_id,
+                            reason=(
+                                f"Nova tentativa autorizada de limpeza RAG falhou "
+                                f"(reconciliação_enfileirada={queued}): {exc}"
+                            ),
+                        )
+                        raise RagIndexCleanupError(
+                            "Falha ao reconciliar limpeza do índice RAG do documento purgado.",
+                            document_id=clean_doc,
+                            original_error=exc,
+                            logical_deleted=True,
+                            physical_deleted=True,
+                            reconciliation_queued=queued,
+                        ) from exc
+
+                    with self._file_ref_lock:
+                        if self._active_rag_cleanups.get(clean_doc) == claim_token:
+                            self._active_rag_cleanups.pop(clean_doc, None)
+                        self._pending_rag_cleanups.pop(clean_doc, None)
                     self.audit.record(
                         action="rag.index.cleanup",
                         resource_type="document",
                         resource_id=clean_doc,
-                        outcome="failure",
+                        outcome="success",
                         actor_id=actor_id,
-                        reason=(
-                            f"Nova tentativa autorizada de limpeza RAG falhou "
-                            f"(reconciliação_enfileirada={queued}): {exc}"
-                        ),
+                        reason="Limpeza do índice RAG reconciliada com sucesso; tombstone preservado.",
                     )
-                    raise RagIndexCleanupError(
-                        "Falha ao reconciliar limpeza do índice RAG do documento purgado.",
-                        document_id=clean_doc,
-                        original_error=exc,
-                        logical_deleted=True,
-                        physical_deleted=True,
-                        reconciliation_queued=queued,
-                    ) from exc
-
-                self.clear_pending_rag_cleanup(clean_doc)
-                self.audit.record(
-                    action="rag.index.cleanup",
-                    resource_type="document",
-                    resource_id=clean_doc,
-                    outcome="success",
-                    actor_id=actor_id,
-                    reason="Limpeza do índice RAG reconciliada com sucesso; tombstone preservado.",
-                )
             finally:
                 with self._file_ref_lock:
-                    self._inflight_physical_ops = max(0, self._inflight_physical_ops - 1)
+                    if self._active_rag_cleanups.get(clean_doc) == claim_token:
+                        self._active_rag_cleanups.pop(clean_doc, None)
             return {
                 "document_id": clean_doc,
                 "logical_deleted": True,
                 "rag_index_deleted": True,
                 "tombstone_preserved": has_tombstone,
                 "reconciliation_cleared": True,
+                "claim_closed": True,
+                "claim_close_status": "closed",
+                "obligation_recoverable": False,
             }
 
-        from open_notebook.database.state_store import (
-            SurrealTransactionError,
-            to_record_id,
-        )
-
-        rec_key = self._rag_cleanup_record_key(clean_doc)
-        rid = to_record_id("system_state", rec_key)
-        claim_token = f"ragdel:{uuid4().hex}"
-        effective_lease = 60
-        lease_until = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
-        try:
-            self.backend.run_transaction(
-                """
-                BEGIN TRANSACTION;
-                LET $bl = (SELECT lock_state, expires_at FROM backup_lock:singleton LIMIT 1);
-                IF array::len($bl) = 1
-                   AND $bl[0].lock_state IN ['active', 'pending']
-                   AND $bl[0].expires_at > time::now() {
-                    THROW "RAG_CLEANUP_BLOCKED";
-                };
-                LET $cur = (SELECT * FROM $rid LIMIT 1);
-                IF array::len($cur) == 1
-                   AND $cur[0].state == 'rag_index_cleaning'
-                   AND $cur[0].owner != NONE
-                   AND $cur[0].finished_at != NONE
-                   AND $cur[0].finished_at > time::now() {
-                    THROW "RAG_CLEANUP_IN_PROGRESS";
-                };
-                UPSERT $rid SET
-                    key = $rkey,
-                    state = 'rag_index_cleaning',
-                    value = $doc_id,
-                    details = {
-                        document_id: $doc_id,
-                        actor_id: $actor_id
-                    },
-                    owner = $ctok,
-                    finished_at = $lease,
-                    version = (version ?? 0) + 1,
-                    updated_at = time::now();
-                COMMIT TRANSACTION;
-                """,
-                {
-                    "rid": rid,
-                    "rkey": rec_key,
-                    "doc_id": clean_doc,
-                    "actor_id": str(actor_id),
-                    "ctok": claim_token,
-                    "lease": lease_until,
-                },
-            )
-        except SurrealTransactionError as exc:
-            if exc.has_marker("RAG_CLEANUP_BLOCKED"):
-                raise RuntimeError(
-                    "Limpeza do índice RAG bloqueada durante quiesce de backup ativo."
-                ) from exc
-            if exc.has_marker("RAG_CLEANUP_IN_PROGRESS"):
-                raise RuntimeError(
-                    "Limpeza do índice RAG já está em andamento por outro executor."
-                ) from exc
-            raise
-
-        def _renew_manual_rag_claim() -> None:
-            assert self.backend is not None
-            next_exp = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
-            self.backend.query_with_retry(
-                """
-                UPDATE $rid SET
-                    finished_at = $next_exp,
-                    version = (version ?? 1) + 1,
-                    updated_at = time::now()
-                WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok;
-                """,
-                {"rid": rid, "rkey": rec_key, "ctok": claim_token, "next_exp": next_exp},
-                idempotent=True,
-            )
-
-        try:
-            with self._physical_op_heartbeat(
-                _renew_manual_rag_claim, interval_seconds=float(effective_lease) / 3.0
-            ):
-                rag_engine.remove_document_index(clean_doc)
-        except Exception as exc:
-            queued = self.record_pending_rag_cleanup(
-                document_id=clean_doc,
+        def _audit_manual_success() -> None:
+            self.audit.record(
+                action="rag.index.cleanup",
+                resource_type="document",
+                resource_id=clean_doc,
+                outcome="success",
                 actor_id=actor_id,
-                error=exc,
+                reason="Limpeza do índice RAG reconciliada com sucesso; tombstone preservado.",
             )
+
+        def _delete_manual(
+            *,
+            before_batch: Optional[Callable[[], None]] = None,
+            claim_guard: Optional[Dict[str, Any]] = None,
+        ) -> None:
+            self._invoke_rag_remove(
+                rag_engine,
+                clean_doc,
+                batch_size=batch_size,
+                before_batch=before_batch,
+                claim_guard=claim_guard,
+            )
+
+        try:
+            close_res = self._run_coordinated_rag_cleanup_surreal(
+                clean_doc=clean_doc,
+                actor_id=actor_id,
+                delete_fn=_delete_manual,
+                lease_seconds=lease_seconds,
+                require_operational=False,
+                on_success_audit=_audit_manual_success,
+            )
+        except (RagCleanupBlockedError, RagCleanupInProgressError):
+            raise
+        except Exception as exc:
+            try:
+                queued = self._has_any_rag_cleanup_obligation(clean_doc)
+            except Exception:
+                queued = False
             self.audit.record(
                 action="rag.index.cleanup",
                 resource_type="document",
@@ -7491,34 +8098,15 @@ RETURN $tx_out;
                 reconciliation_queued=queued,
             ) from exc
 
-        try:
-            self.audit.record(
-                action="rag.index.cleanup",
-                resource_type="document",
-                resource_id=clean_doc,
-                outcome="success",
-                actor_id=actor_id,
-                reason="Limpeza do índice RAG reconciliada com sucesso; tombstone preservado.",
-            )
-        finally:
-            try:
-                self.backend.query_with_retry(
-                    "DELETE $rid WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok;",
-                    {"rid": rid, "rkey": rec_key, "ctok": claim_token},
-                    idempotent=True,
-                )
-            except Exception as del_exc:
-                logger.warning(
-                    "Não foi possível encerrar claim de limpeza RAG '{}': {}",
-                    rec_key,
-                    del_exc,
-                )
         return {
             "document_id": clean_doc,
             "logical_deleted": True,
             "rag_index_deleted": True,
             "tombstone_preserved": has_tombstone,
-            "reconciliation_cleared": True,
+            "reconciliation_cleared": bool(close_res["reconciliation_cleared"]),
+            "claim_closed": bool(close_res["claim_closed"]),
+            "claim_close_status": str(close_res["claim_close_status"]),
+            "obligation_recoverable": bool(close_res["obligation_recoverable"]),
         }
 
     def reconcile_pending_rag_cleanups(
@@ -7530,13 +8118,17 @@ RETURN $tx_out;
         after_cursor: Any = _UNSET_CURSOR,
         stop_event: Optional[threading.Event] = None,
         require_operational: bool = True,
+        lease_seconds: int = 60,
+        batch_size: int = 200,
     ) -> Dict[str, Any]:
-        """Reconciliador periódico limitado e idempotente para obrigações pendentes de limpeza RAG (F13-04)."""
+        """Reconciliador periódico limitado e idempotente para obrigações pendentes de limpeza RAG (F13-04/F14-01..03)."""
         summary: Dict[str, Any] = {
             "scanned": 0,
             "removed": 0,
             "skipped": 0,
             "failed": 0,
+            "claim_close_pending": 0,
+            "claim_close_indeterminate": 0,
             "errors": [],
             "blocked": False,
             "stopped_early": False,
@@ -7575,11 +8167,15 @@ RETURN $tx_out;
                     summary["stopped_early"] = True
                     break
                 admitted_mem = False
+                mem_ctok = f"ragmem:{uuid4().hex}"
                 with self._file_ref_lock:
                     if require_operational and self._is_in_memory_backup_quiesce_active():
                         summary["blocked"] = True
-                    elif doc_id in self._pending_rag_cleanups:
-                        self._inflight_physical_ops += 1
+                    elif (
+                        doc_id in self._pending_rag_cleanups
+                        and doc_id not in self._active_rag_cleanups
+                    ):
+                        self._active_rag_cleanups[doc_id] = mem_ctok
                         admitted_mem = True
                 if summary["blocked"]:
                     break
@@ -7589,50 +8185,55 @@ RETURN $tx_out;
                     continue
                 summary["scanned"] += 1
                 try:
-                    if self.documents.get(doc_id) is not None:
-                        last_cursor = doc_id
-                        summary["skipped"] += 1
-                        continue
-                    try:
-                        rag_engine.remove_document_index(doc_id)
-                    except Exception as exc:
-                        with self._file_ref_lock:
-                            self._pending_rag_cleanups[doc_id] = (
-                                f"{type(exc).__name__}: {exc}"[:500]
+                    with self._track_inflight_physical_op():
+                        if self.documents.get(doc_id) is not None:
+                            last_cursor = doc_id
+                            summary["skipped"] += 1
+                            continue
+                        try:
+                            self._invoke_rag_remove(
+                                rag_engine, doc_id, batch_size=batch_size
                             )
+                        except Exception as exc:
+                            self.record_pending_rag_cleanup(
+                                document_id=doc_id,
+                                error=exc,
+                                expected_owner=mem_ctok,
+                            )
+                            self.audit.record(
+                                action="rag.index.cleanup.reconciled",
+                                resource_type="document",
+                                resource_id=doc_id,
+                                outcome="failure",
+                                reason=f"Falha ao reconciliar limpeza RAG para '{doc_id}': {exc}",
+                            )
+                            last_cursor = doc_id
+                            summary["failed"] += 1
+                            summary["errors"].append(
+                                {
+                                    "document_id": doc_id,
+                                    "error_type": type(exc).__name__,
+                                    "error": str(exc),
+                                }
+                            )
+                            continue
+                        with self._file_ref_lock:
+                            if self._active_rag_cleanups.get(doc_id) == mem_ctok:
+                                self._active_rag_cleanups.pop(doc_id, None)
+                            self._pending_rag_cleanups.pop(doc_id, None)
                         self.audit.record(
                             action="rag.index.cleanup.reconciled",
                             resource_type="document",
                             resource_id=doc_id,
-                            outcome="failure",
-                            reason=f"Falha ao reconciliar limpeza RAG para '{doc_id}': {exc}",
+                            outcome="success",
+                            reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
                         )
                         last_cursor = doc_id
-                        summary["failed"] += 1
-                        summary["errors"].append(
-                            {
-                                "document_id": doc_id,
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                            }
-                        )
-                        continue
-                    with self._file_ref_lock:
-                        self._pending_rag_cleanups.pop(doc_id, None)
-                    self.audit.record(
-                        action="rag.index.cleanup.reconciled",
-                        resource_type="document",
-                        resource_id=doc_id,
-                        outcome="success",
-                        reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
-                    )
-                    last_cursor = doc_id
-                    summary["removed"] += 1
+                        summary["removed"] += 1
                 finally:
                     with self._file_ref_lock:
-                        self._inflight_physical_ops = max(
-                            0, self._inflight_physical_ops - 1
-                        )
+                        if self._active_rag_cleanups.get(doc_id) == mem_ctok:
+                            self._active_rag_cleanups.pop(doc_id, None)
 
             if summary["blocked"] or summary["stopped_early"] or has_more:
                 summary["exhausted"] = False
@@ -7715,6 +8316,7 @@ RETURN $tx_out;
             if isinstance(r, dict)
         ]
         has_more = len(rows) > batch_limit
+        rag_lease_seconds = max(5, int(lease_seconds))
         for row in rows[:batch_limit]:
             if stop_event is not None and stop_event.is_set():
                 summary["stopped_early"] = True
@@ -7737,9 +8339,17 @@ RETURN $tx_out;
                 summary["skipped"] += 1
                 continue
 
+            # Se outro processo vivo ainda detém trava OS local para este claim expirado, não rouba.
+            if (
+                hasattr(self.storage, "is_operation_lock_held")
+                and self.storage.is_operation_lock_held(rec_key)
+            ):
+                last_cursor = rec_key
+                summary["skipped"] += 1
+                continue
+
             rid = to_record_id("system_state", rec_key)
             claim_token = f"ragdel:{uuid4().hex}"
-            rag_lease_seconds = 60
             rag_lease_until = datetime.now(timezone.utc) + timedelta(
                 seconds=rag_lease_seconds
             )
@@ -7808,55 +8418,45 @@ RETURN $tx_out;
                 summary["skipped"] += 1
                 continue
 
-            def _renew_reconcile_rag_claim(
-                _rid: Any = rid,
-                _rkey: str = rec_key,
-                _ctok: str = claim_token,
-                _ttl: int = rag_lease_seconds,
+            def _audit_worker_success(_doc_id: str = doc_id) -> None:
+                self.audit.record(
+                    action="rag.index.cleanup.reconciled",
+                    resource_type="document",
+                    resource_id=_doc_id,
+                    outcome="success",
+                    reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
+                )
+
+            def _delete_worker(
+                *,
+                before_batch: Optional[Callable[[], None]] = None,
+                claim_guard: Optional[Dict[str, Any]] = None,
+                _doc_id: str = doc_id,
             ) -> None:
-                assert self.backend is not None
-                next_exp = datetime.now(timezone.utc) + timedelta(seconds=_ttl)
-                self.backend.query_with_retry(
-                    """
-                    UPDATE $rid SET
-                        finished_at = $next_exp,
-                        version = (version ?? 1) + 1,
-                        updated_at = time::now()
-                    WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok;
-                    """,
-                    {"rid": _rid, "rkey": _rkey, "ctok": _ctok, "next_exp": next_exp},
-                    idempotent=True,
+                self._invoke_rag_remove(
+                    rag_engine,
+                    _doc_id,
+                    batch_size=batch_size,
+                    before_batch=before_batch,
+                    claim_guard=claim_guard,
                 )
 
             try:
-                with self._physical_op_heartbeat(
-                    _renew_reconcile_rag_claim,
-                    interval_seconds=float(rag_lease_seconds) / 3.0,
-                ):
-                    rag_engine.remove_document_index(doc_id)
+                close_res = self._run_coordinated_rag_cleanup_surreal(
+                    clean_doc=doc_id,
+                    actor_id=None,
+                    delete_fn=_delete_worker,
+                    lease_seconds=rag_lease_seconds,
+                    require_operational=require_operational,
+                    preclaimed_token=claim_token,
+                    preclaimed_rec_key=rec_key,
+                    on_success_audit=_audit_worker_success,
+                )
+            except RagCleanupInProgressError:
+                last_cursor = rec_key
+                summary["skipped"] += 1
+                continue
             except Exception as exc:
-                try:
-                    self.backend.query_with_retry(
-                        """
-                        UPDATE $rid SET
-                            state = 'rag_index_pending_cleanup',
-                            owner = NONE,
-                            finished_at = NONE,
-                            last_error = $err,
-                            version = (version ?? 1) + 1,
-                            updated_at = time::now()
-                        WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok;
-                        """,
-                        {
-                            "rid": rid,
-                            "rkey": rec_key,
-                            "ctok": claim_token,
-                            "err": f"{type(exc).__name__}: {exc}"[:500],
-                        },
-                        idempotent=True,
-                    )
-                except Exception:
-                    pass
                 self.audit.record(
                     action="rag.index.cleanup.reconciled",
                     resource_type="document",
@@ -7876,27 +8476,10 @@ RETURN $tx_out;
                 )
                 continue
 
-            try:
-                self.audit.record(
-                    action="rag.index.cleanup.reconciled",
-                    resource_type="document",
-                    resource_id=doc_id,
-                    outcome="success",
-                    reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
-                )
-            finally:
-                try:
-                    self.backend.query_with_retry(
-                        "DELETE $rid WHERE key = $rkey AND state = 'rag_index_cleaning' AND owner = $ctok;",
-                        {"rid": rid, "rkey": rec_key, "ctok": claim_token},
-                        idempotent=True,
-                    )
-                except Exception as del_exc:
-                    logger.warning(
-                        "Não foi possível encerrar claim de limpeza RAG '{}': {}",
-                        rec_key,
-                        del_exc,
-                    )
+            if close_res.get("claim_close_status") == "pending_recovery":
+                summary["claim_close_pending"] += 1
+            elif close_res.get("claim_close_status") == "indeterminate":
+                summary["claim_close_indeterminate"] += 1
             last_cursor = rec_key
             summary["removed"] += 1
 

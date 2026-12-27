@@ -415,6 +415,10 @@ class DistributedLockConflictError(RuntimeError):
     """Indica conflito, expiração ou perda de exclusividade em trava distribuída."""
 
 
+class RagClaimAuthorityLostError(RuntimeError):
+    """Autoridade do claim `rag_index_cleaning` perdida ou expirada durante remoção paginada."""
+
+
 class DistributedLockOwnershipError(PermissionError):
     """Indica tentativa de operação de trava por proprietário ou fence inválido."""
 
@@ -499,6 +503,22 @@ class SurrealBackend:
     @property
     def is_memory_engine(self) -> bool:
         return self.storage_engine == "memory"
+
+    def open_independent_backend(self) -> "SurrealBackend":
+        """Cria instância independente de SurrealBackend com `_lock` e conexão WebSocket próprios.
+
+        Reutiliza o cache de JWT em `session_tokens` (sem novo SIGNIN Argon2) e deve ser
+        encerrada explicitamente via `reset_connection()` ao final do uso.
+        """
+        return SurrealBackend(
+            url=self.url,
+            namespace=self.namespace,
+            database=self.database,
+            username=self.username,
+            password=self.password,
+            auth_scope=self.auth_scope,
+            storage_engine=self.storage_engine,
+        )
 
     def _connect(self) -> Any:
         db = Surreal(self.url)
@@ -844,15 +864,75 @@ class SurrealBackend:
         value: Any,
         *,
         target_table: Optional[str] = None,
+        batch_size: Optional[int] = None,
+        before_batch: Optional[Callable[[], None]] = None,
+        claim_guard: Optional[Dict[str, Any]] = None,
     ) -> int:
         safe_table = _validate_surreal_ident(table, "tabela")
         safe_field = _validate_surreal_ident(field, "campo")
         val = _to_surreal_value(value, target_table=target_table)
-        rows = self.query(
-            f"DELETE FROM {safe_table} WHERE {safe_field} = $val RETURN BEFORE;",
-            {"val": val},
-        )
-        return len(rows)
+        if batch_size is None and before_batch is None and claim_guard is None:
+            rows = self.query(
+                f"DELETE FROM {safe_table} WHERE {safe_field} = $val RETURN BEFORE;",
+                {"val": val},
+            )
+            return len(rows)
+
+        limit = max(1, int(batch_size or 200))
+        total_deleted = 0
+        while True:
+            if before_batch is not None:
+                before_batch()
+            params: Dict[str, Any] = {"val": val, "batch_limit": limit}
+            guard_sql = ""
+            if claim_guard is not None:
+                lease_secs = max(5, int(claim_guard.get("lease_seconds") or 60))
+                params["claim_rid"] = claim_guard["rid"]
+                params["claim_key"] = str(claim_guard["rkey"])
+                params["claim_owner"] = str(claim_guard["ctok"])
+                params["claim_next_exp"] = datetime.now(timezone.utc) + timedelta(
+                    seconds=lease_secs
+                )
+                guard_sql = (
+                    "LET $claim = (\n"
+                    "    UPDATE $claim_rid SET\n"
+                    "        finished_at = $claim_next_exp,\n"
+                    "        version = (version ?? 1) + 1,\n"
+                    "        updated_at = time::now()\n"
+                    "    WHERE key = $claim_key\n"
+                    "      AND state = 'rag_index_cleaning'\n"
+                    "      AND owner = $claim_owner\n"
+                    "      AND finished_at != NONE\n"
+                    "      AND finished_at > time::now()\n"
+                    "    RETURN AFTER\n"
+                    ");\n"
+                    "IF array::len($claim) != 1 {\n"
+                    "    THROW \"RAG_CLAIM_AUTHORITY_LOST\";\n"
+                    "};\n"
+                )
+            tx_sql = (
+                "BEGIN TRANSACTION;\n"
+                + guard_sql
+                + f"LET $ids = (SELECT VALUE id FROM {safe_table} WHERE {safe_field} = $val LIMIT $batch_limit);\n"
+                + "IF array::len($ids) > 0 {\n"
+                + f"    DELETE FROM {safe_table} WHERE id IN $ids;\n"
+                + "};\n"
+                + "COMMIT TRANSACTION;\n"
+                + "RETURN array::len($ids);\n"
+            )
+            try:
+                res = self.run_transaction(tx_sql, params)
+            except SurrealTransactionError as exc:
+                if exc.has_marker("RAG_CLAIM_AUTHORITY_LOST"):
+                    raise RagClaimAuthorityLostError(
+                        "Autoridade do claim RAG expirada ou revogada no SurrealDB durante exclusão paginada."
+                    ) from exc
+                raise
+            batch_deleted = int(res[0] or 0) if res else 0
+            total_deleted += batch_deleted
+            if batch_deleted < limit:
+                break
+        return total_deleted
 
     def _gpu_lock(self) -> "DistributedLeaseLock":
         return DistributedLeaseLock(

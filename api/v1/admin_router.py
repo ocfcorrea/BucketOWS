@@ -2288,6 +2288,11 @@ async def backup_quiesce_renew(
         # Renovação é heartbeat de coordenação durante o snapshot: não gravar eventos
         # de negócio/auditoria no banco enquanto a fronteira de backup está congelada.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    inflight_vault_ops: Dict[str, int]
+    try:
+        inflight_vault_ops = rt.count_inflight_vault_physical_ops()
+    except Exception:
+        inflight_vault_ops = {"total": -1}
     return {
         "quiesce_active": True,
         "holder": lease.holder,
@@ -2295,6 +2300,7 @@ async def backup_quiesce_renew(
         "fencing_token": lease.fencing_token,
         "version": lease.version,
         "until": lease.expires_at.isoformat(),
+        "inflight_vault_ops": inflight_vault_ops,
     }
 
 

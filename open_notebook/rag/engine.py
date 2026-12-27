@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import hashlib
 import html
+import inspect
 import json
 import math
 import re
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Literal, Optional, Sequence, Set, Tuple
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Literal,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+)
 from uuid import uuid4
 
 import httpx
@@ -108,6 +120,9 @@ class CitationValidationResult(BaseModel):
     valid_citations: List[str]
     invalid_citations: List[str]
     all_valid: bool
+
+
+DEFAULT_RAG_DELETE_BATCH_SIZE = 200
 
 
 class IsolatedRAGEngine:
@@ -249,13 +264,52 @@ class IsolatedRAGEngine:
             self.chunks_by_doc[document_id] = prepared
         self.invalidate_cache()
 
-    def remove_document_index(self, document_id: str) -> None:
+    def remove_document_index(
+        self,
+        document_id: str,
+        *,
+        batch_size: int = DEFAULT_RAG_DELETE_BATCH_SIZE,
+        before_batch: Optional[Callable[[], None]] = None,
+        claim_guard: Optional[Dict[str, Any]] = None,
+    ) -> None:
         if self.backend is not None:
-            self.backend.delete_where(
-                "extracted_chunk", "document_id", document_id, target_table="document"
-            )
+            del_fn = self.backend.delete_where
+            supports_paginated = False
+            try:
+                sig = inspect.signature(del_fn)
+                params = sig.parameters
+                supports_paginated = (
+                    any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                    or ("batch_size" in params and "claim_guard" in params)
+                )
+            except (TypeError, ValueError):
+                supports_paginated = False
+
+            if supports_paginated:
+                del_fn(
+                    "extracted_chunk",
+                    "document_id",
+                    document_id,
+                    target_table="document",
+                    batch_size=max(1, int(batch_size)),
+                    before_batch=before_batch,
+                    claim_guard=claim_guard,
+                )
+            else:
+                if before_batch is not None:
+                    before_batch()
+                del_fn(
+                    "extracted_chunk",
+                    "document_id",
+                    document_id,
+                    target_table="document",
+                )
+            if before_batch is not None:
+                before_batch()
             self._bump_remote_epoch()
         else:
+            if before_batch is not None:
+                before_batch()
             self.chunks_by_doc.pop(document_id, None)
         self.invalidate_cache()
 

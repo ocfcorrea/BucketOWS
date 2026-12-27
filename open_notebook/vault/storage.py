@@ -704,6 +704,26 @@ class VaultStorage:
             if tlock is not None and not tlock.locked():
                 self._prep_locks.pop(clean_key, None)
 
+    def is_operation_lock_held(self, record_key: str) -> bool:
+        """Verifica sem bloquear se existe thread ou processo vivo segurando a trava OS de `record_key`."""
+        clean_key = "".join(ch for ch in (record_key or "") if ch.isalnum() or ch == "_")[:64]
+        if not clean_key:
+            return False
+        with self._prep_locks_guard:
+            tlock = self._prep_locks.get(clean_key)
+            if tlock is not None and tlock.locked():
+                return True
+        lock_path = self.subdir("tmp") / "prep_locks" / f"{clean_key}.lock"
+        if not lock_path.exists():
+            return False
+        try:
+            with self.try_acquire_prepared_write_lock(clean_key, blocking=False):
+                return False
+        except PreparedWriteLockBusyError:
+            return True
+        except OSError:
+            return False
+
     @contextmanager
     def preallocated_original_key(
         self,

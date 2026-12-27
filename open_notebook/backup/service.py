@@ -221,7 +221,25 @@ class BackupService:
                       AND finished_at != NONE
                       AND finished_at > time::now()
                     GROUP ALL
-                )[0].total ?? 0
+                )[0].total ?? 0,
+                expired_rag_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'rag_index_cleaning'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                expired_prep_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE (
+                        state = 'prepared_original_deleting'
+                        AND owner != NONE
+                        AND (finished_at == NONE OR finished_at <= time::now())
+                    ) OR (
+                        state = 'prepared_original_active'
+                        AND lease_until != NONE
+                        AND lease_until <= time::now()
+                    )
+                )
             };
             """
         )
@@ -230,16 +248,33 @@ class BackupService:
                 "Backup recusado: falha ao consultar operações físicas do Vault em andamento (fail-closed)."
             )
         vo = vault_ops_rows[0]
+        live_expired_rag = 0
+        live_expired_prep = 0
+        storage = getattr(self.library_service, "storage", None)
+        if storage is not None and hasattr(storage, "is_operation_lock_held"):
+            for rk in vo.get("expired_rag_keys") or []:
+                if rk and storage.is_operation_lock_held(str(rk)):
+                    live_expired_rag += 1
+            for pk in vo.get("expired_prep_keys") or []:
+                if pk and storage.is_operation_lock_held(str(pk)):
+                    live_expired_prep += 1
+        local_inflight = (
+            self.library_service.inflight_physical_ops_count()
+            if self.library_service is not None
+            else 0
+        )
         vo_counts = {
             "file_object_deleting": int(vo.get("file_object_deleting") or 0),
             "physical_unlink_inflight": int(vo.get("physical_unlink_inflight") or 0),
             "replaced_original_deleting": int(vo.get("replaced_original_deleting") or 0),
-            "prepared_original_deleting": int(vo.get("prepared_original_deleting") or 0),
+            "prepared_original_deleting": int(vo.get("prepared_original_deleting") or 0)
+            + live_expired_prep,
             "prepared_original_publishing": int(vo.get("prepared_original_publishing") or 0),
-            "rag_index_cleaning": int(vo.get("rag_index_cleaning") or 0),
+            "rag_index_cleaning": int(vo.get("rag_index_cleaning") or 0) + live_expired_rag,
         }
-        vo_total = sum(vo_counts.values())
+        vo_total = max(sum(vo_counts.values()), local_inflight)
         if vo_total > 0:
+            vo_counts["local_inflight_ops"] = local_inflight
             raise BackupNotQuiescedError(
                 f"Backup recusado: {vo_total} operação(ões) física(s) do Vault em andamento "
                 f"durante a janela de quiesce ({vo_counts})."

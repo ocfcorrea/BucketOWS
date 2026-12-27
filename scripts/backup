@@ -239,7 +239,28 @@ while true; do
     exit 1
   fi
   if [[ "${ACTIVE_JOBS}" == "0" && "${ACTIVE_VAULT_OPS}" == "0" ]]; then
-    break
+    if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
+      DRAIN_CHECK_CODE="$(curl -sS -o "$STAGING/quiesce_drain_check.json" -w '%{http_code}' -X POST \
+        "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+        -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+        -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+        -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
+      if [[ "$DRAIN_CHECK_CODE" != "200" ]]; then
+        echo "ERRO CRÍTICO: Falha ao confirmar drenagem de operações na API (HTTP ${DRAIN_CHECK_CODE}); backup abortado." >&2
+        exit 1
+      fi
+      API_VAULT_OPS="$(jq -er 'if (.inflight_vault_ops | type) == "object" and (.inflight_vault_ops.total | type) == "number" and .inflight_vault_ops.total >= 0 then (.inflight_vault_ops.total | floor) else error("inflight_vault_ops inválido") end' "$STAGING/quiesce_drain_check.json" 2>/dev/null || echo 'invalid')"
+      if ! [[ "$API_VAULT_OPS" =~ ^[0-9]+$ ]]; then
+        echo "ERRO CRÍTICO: Resposta inválida de inflight_vault_ops na API ('${API_VAULT_OPS}'); backup abortado." >&2
+        exit 1
+      fi
+      if [[ "$API_VAULT_OPS" == "0" ]]; then
+        break
+      fi
+      ACTIVE_VAULT_OPS="$API_VAULT_OPS"
+    else
+      break
+    fi
   fi
   if [[ "$WAIT_ELAPSED" -ge "$BACKUP_QUIESCE_WAIT_SECONDS" ]]; then
     if [[ "$BACKUP_FAIL_ON_BUSY" == "true" || "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then

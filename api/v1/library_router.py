@@ -1238,7 +1238,11 @@ async def purge_document(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except RagIndexCleanupError as chunk_err:
         try:
-            rt.rag.remove_document_index(document_id)
+            close_res = rt.library.execute_post_purge_rag_cleanup(
+                document_id=document_id,
+                rag_engine=rt.rag,
+                actor_id=actor.actor_id,
+            )
         except Exception as rag_exc:
             queued = rt.library.record_pending_rag_cleanup(
                 document_id=document_id,
@@ -1286,7 +1290,6 @@ async def purge_document(
                     "rag_cleanup_error": f"{type(rag_exc).__name__}: {rag_exc}",
                 },
             ) from chunk_err
-        rt.library.clear_pending_rag_cleanup(document_id)
         rt.audit.record(
             action="rag.index.cleanup",
             resource_type="document",
@@ -1300,14 +1303,21 @@ async def purge_document(
             "logical_deleted": True,
             "physical_deleted": True,
             "rag_index_deleted": True,
+            "reconciliation_cleared": bool(close_res.get("reconciliation_cleared", True)),
+            "claim_closed": bool(close_res.get("claim_closed", True)),
+            "claim_close_status": str(close_res.get("claim_close_status", "closed")),
+            "obligation_recoverable": bool(close_res.get("obligation_recoverable", False)),
         }
     except PurgeAuditError as audit_err:
         rag_deleted = False
         rag_queued = False
         rag_err_str: Optional[str] = None
         try:
-            rt.rag.remove_document_index(document_id)
-            rt.library.clear_pending_rag_cleanup(document_id)
+            rt.library.execute_post_purge_rag_cleanup(
+                document_id=document_id,
+                rag_engine=rt.rag,
+                actor_id=actor.actor_id,
+            )
             rag_deleted = True
         except Exception as rag_exc:
             rag_queued = rt.library.record_pending_rag_cleanup(
@@ -1353,7 +1363,11 @@ async def purge_document(
     except Exception as orig_exc:
         if had_doc and rt.library.documents.get(document_id) is None:
             try:
-                rt.rag.remove_document_index(document_id)
+                rt.library.execute_post_purge_rag_cleanup(
+                    document_id=document_id,
+                    rag_engine=rt.rag,
+                    actor_id=actor.actor_id,
+                )
             except Exception as rag_exc:
                 queued = rt.library.record_pending_rag_cleanup(
                     document_id=document_id,
@@ -1404,7 +1418,6 @@ async def purge_document(
                         "rag_cleanup_error": f"{type(rag_exc).__name__}: {rag_exc}",
                     },
                 ) from orig_exc
-            rt.library.clear_pending_rag_cleanup(document_id)
             rt.audit.record(
                 action="rag.index.cleanup",
                 resource_type="document",
@@ -1416,7 +1429,11 @@ async def purge_document(
         raise
 
     try:
-        rt.rag.remove_document_index(document_id)
+        close_res = rt.library.execute_post_purge_rag_cleanup(
+            document_id=document_id,
+            rag_engine=rt.rag,
+            actor_id=actor.actor_id,
+        )
     except Exception as rag_exc:
         queued = rt.library.record_pending_rag_cleanup(
             document_id=document_id,
@@ -1462,12 +1479,15 @@ async def purge_document(
             },
         ) from rag_exc
 
-    rt.library.clear_pending_rag_cleanup(document_id)
     return {
         "message": "Documento excluído definitivamente e tombstone registrado.",
         "logical_deleted": True,
         "physical_deleted": True,
         "rag_index_deleted": True,
+        "reconciliation_cleared": bool(close_res.get("reconciliation_cleared", True)),
+        "claim_closed": bool(close_res.get("claim_closed", True)),
+        "claim_close_status": str(close_res.get("claim_close_status", "closed")),
+        "obligation_recoverable": bool(close_res.get("obligation_recoverable", False)),
     }
 
 
@@ -1477,7 +1497,7 @@ async def reconcile_document_rag_cleanup(
     actor: AuthenticatedActor = Depends(get_current_actor),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    """Reexecuta limpeza autorizada do índice RAG de um documento já purgado (F13-04)."""
+    """Reexecuta limpeza autorizada do índice RAG de um documento já purgado (F13-04/F14-01..03)."""
     _ensure_writable(rt)
     try:
         result = rt.library.reconcile_document_rag_cleanup(
@@ -1486,9 +1506,22 @@ async def reconcile_document_rag_cleanup(
             rag_engine=rt.rag,
             token_scopes=actor.token_scopes,
         )
+        close_status = str(result.get("claim_close_status") or "closed")
+        if result.get("reconciliation_cleared"):
+            msg = "Limpeza do índice RAG concluída e obrigação encerrada; tombstone preservado."
+        elif close_status == "indeterminate":
+            msg = (
+                "Índice RAG removido e tombstone preservado, mas a confirmação do encerramento "
+                "do claim ficou indeterminada; a obrigação durável permanece recuperável."
+            )
+        else:
+            msg = (
+                "Índice RAG removido e tombstone preservado, mas o encerramento do claim não "
+                "pôde ser confirmado agora; a obrigação durável permanece recuperável."
+            )
         return {
             **result,
-            "message": "Limpeza do índice RAG concluída e tombstone preservado.",
+            "message": msg,
         }
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

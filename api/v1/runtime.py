@@ -949,7 +949,25 @@ class BucketOWSRuntime:
                       AND finished_at != NONE
                       AND finished_at > time::now()
                     GROUP ALL
-                )[0].total ?? 0
+                )[0].total ?? 0,
+                expired_rag_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'rag_index_cleaning'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                expired_prep_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE (
+                        state = 'prepared_original_deleting'
+                        AND owner != NONE
+                        AND (finished_at == NONE OR finished_at <= time::now())
+                    ) OR (
+                        state = 'prepared_original_active'
+                        AND lease_until != NONE
+                        AND lease_until <= time::now()
+                    )
+                )
             };
             """
         )
@@ -958,15 +976,27 @@ class BucketOWSRuntime:
                 "Falha ao consultar operações físicas do Vault em andamento no SurrealDB (fail-closed)."
             )
         raw = rows[0]
+        live_expired_rag = 0
+        for rk in raw.get("expired_rag_keys") or []:
+            if rk and self.storage.is_operation_lock_held(str(rk)):
+                live_expired_rag += 1
+        live_expired_prep = 0
+        for pk in raw.get("expired_prep_keys") or []:
+            if pk and self.storage.is_operation_lock_held(str(pk)):
+                live_expired_prep += 1
+        local_inflight = self.library.inflight_physical_ops_count()
         counts = {
             "file_object_deleting": int(raw.get("file_object_deleting") or 0),
             "physical_unlink_inflight": int(raw.get("physical_unlink_inflight") or 0),
             "replaced_original_deleting": int(raw.get("replaced_original_deleting") or 0),
-            "prepared_original_deleting": int(raw.get("prepared_original_deleting") or 0),
+            "prepared_original_deleting": int(raw.get("prepared_original_deleting") or 0)
+            + live_expired_prep,
             "prepared_original_publishing": int(raw.get("prepared_original_publishing") or 0),
-            "rag_index_cleaning": int(raw.get("rag_index_cleaning") or 0),
+            "rag_index_cleaning": int(raw.get("rag_index_cleaning") or 0) + live_expired_rag,
         }
-        counts["total"] = sum(counts.values())
+        db_total = sum(counts.values())
+        counts["local_inflight_ops"] = local_inflight
+        counts["total"] = max(db_total, local_inflight)
         return counts
 
     def wait_for_backup_quiesce_drain(
