@@ -1,6 +1,7 @@
 # CR37-FINAL-12 — Encerramento estrutural do ciclo de vida de arquivos do Vault (`PR #37`)
 
-> **Veredito:** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(com ressalva explícita dos riscos residuais conhecidos mantidos fora do escopo para decisão futura do mantenedor e do bloqueio externo **`pillow 13.0.0 / CVE-2026-137940`**)*.
+> **Veredito (histórico — sucedido e qualificado em [CR37-FINAL-13.md](./CR37-FINAL-13.md)):** **`FUNCTIONAL_PASS / BLOCKED_EXTERNAL_DEPENDENCY`** *(com ressalva explícita dos riscos residuais conhecidos mantidos fora do escopo para decisão futura do mantenedor e do bloqueio externo **`pillow 13.0.0 / CVE-2026-137940`**)*.
+> **Nota histórica (`CR37-FINAL-13`, 2026-12-26):** garantias descritas neste relatório foram subsequentemente endurecidas em [CR37-FINAL-13.md](./CR37-FINAL-13.md) nos seguintes pontos identificados pela revisão `PRR_kwDOWTXOdc8AAAABhGjxoA`: (i) captura imutável de `storage_key` no claim em memória `backend=None` (`F13-01`); (ii) coordenação da fase de publicação física `prepared_original_publishing` contra escrita tardia pós-expiração de lease (`F13-02`); (iii) drenagem de operações físicas admitidas no Vault antes do snapshot de backup (`F13-03`); (iv) eliminação de descarte silencioso de falhas de limpeza RAG com obrigação durável reconciliável (`F13-04`); (v) equidade round-robin e teto compartilhado estrito de reconciliação no worker (`F13-05`/`F13-06`); (vi) inventário `dry-run` em complexidade linear $O(N)$ (`F13-07`); e (vii) limpeza de `backup_lock:prep_*` com predicado real `lock_state = 'idle'` (`F13-08`).
 > **Não apto para merge na `main` enquanto `pip-audit` permanecer reprovado.**
 >
 > **Data:** 2026-12-25
