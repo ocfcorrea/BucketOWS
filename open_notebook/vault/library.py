@@ -36,6 +36,8 @@ from open_notebook.database.state_store import (
     PersistentModelMap,
     RagClaimAuthorityLostError,
     SurrealBackend,
+    SurrealTransportAbortedError,
+    get_surreal_heartbeat_timeout,
 )
 from open_notebook.security.audit import AuditLogger
 from open_notebook.security.egress import DataClassification
@@ -49,6 +51,68 @@ from open_notebook.vault.storage import (
     StoredFileMetadata,
     VaultStorage,
 )
+
+
+def finalize_vault_inflight_ops_counts(
+    raw: Dict[str, Any],
+    *,
+    storage: Any,
+    local_inflight: int,
+    fail_closed_error_cls: type[Exception] = RuntimeError,
+    include_totals: bool = True,
+) -> Dict[str, int]:
+    """Consolida contadores DB + sondagem fail-closed de travas OS + atividade local em processo."""
+    expired_rag = [str(k) for k in (raw.get("expired_rag_keys") or []) if k]
+    expired_phys_unlink = [str(k) for k in (raw.get("expired_phys_unlink_keys") or []) if k]
+    expired_repdel = [str(k) for k in (raw.get("expired_repdel_keys") or []) if k]
+    expired_prep = [str(k) for k in (raw.get("expired_prep_keys") or []) if k]
+    pending_prep = [str(k) for k in (raw.get("pending_prep_keys") or []) if k]
+
+    all_probe_keys = (
+        expired_rag + expired_phys_unlink + expired_repdel + expired_prep + pending_prep
+    )
+    probed_cache: Dict[str, bool] = {}
+    if all_probe_keys:
+        if storage is None or not hasattr(storage, "is_operation_lock_held"):
+            raise fail_closed_error_cls(
+                "Storage indisponível para sondar travas OS de operações físicas do Vault (fail-closed)."
+            )
+        for key in all_probe_keys:
+            if key in probed_cache:
+                continue
+            try:
+                probed_cache[key] = bool(storage.is_operation_lock_held(key))
+            except Exception as exc:
+                raise fail_closed_error_cls(
+                    f"Falha ao sondar trava OS '{key}' durante drenagem do Vault (fail-closed): {exc}"
+                ) from exc
+
+    live_expired_rag = sum(1 for k in expired_rag if probed_cache.get(k, False))
+    live_expired_phys_unlink = sum(
+        1 for k in expired_phys_unlink if probed_cache.get(k, False)
+    )
+    live_expired_repdel = sum(1 for k in expired_repdel if probed_cache.get(k, False))
+    live_expired_prep = sum(1 for k in expired_prep if probed_cache.get(k, False))
+    live_pending_prep = sum(1 for k in pending_prep if probed_cache.get(k, False))
+
+    counts: Dict[str, int] = {
+        "file_object_deleting": int(raw.get("file_object_deleting") or 0),
+        "physical_unlink_inflight": int(raw.get("physical_unlink_inflight") or 0)
+        + live_expired_phys_unlink,
+        "replaced_original_deleting": int(raw.get("replaced_original_deleting") or 0)
+        + live_expired_repdel,
+        "prepared_original_deleting": int(raw.get("prepared_original_deleting") or 0)
+        + live_expired_prep,
+        "prepared_original_publishing": int(raw.get("prepared_original_publishing") or 0)
+        + live_pending_prep,
+        "rag_index_cleaning": int(raw.get("rag_index_cleaning") or 0)
+        + live_expired_rag,
+    }
+    if include_totals:
+        db_total = sum(counts.values())
+        counts["local_inflight_ops"] = int(local_inflight)
+        counts["total"] = max(db_total, int(local_inflight))
+    return counts
 
 
 class LibraryKind(str, Enum):
@@ -534,7 +598,11 @@ class LibraryService:
 
         hb_backend: Optional[SurrealBackend] = None
         if use_independent_connection:
-            hb_backend = self.backend.open_independent_backend()
+            hb_timeout = get_surreal_heartbeat_timeout()
+            hb_backend = self.backend.open_independent_backend(
+                rpc_timeout=hb_timeout,
+                connect_timeout=hb_timeout,
+            )
 
         stop_evt = threading.Event()
         step = max(0.05, min(10.0, float(interval_seconds)))
@@ -543,12 +611,18 @@ class LibraryService:
         def _beat() -> None:
             wait_for = step
             while not stop_evt.wait(timeout=wait_for):
+                if stop_evt.is_set() or (
+                    hb_backend is not None and hb_backend.is_aborted()
+                ):
+                    return
                 try:
                     res = (
                         renew_fn(hb_backend)
                         if hb_backend is not None
                         else renew_fn()
                     )
+                    if stop_evt.is_set():
+                        return
                     if res is False:
                         monitor.authority_lost.set()
                         return
@@ -561,7 +635,11 @@ class LibraryService:
                             lease_seconds
                         )
                     wait_for = step
+                except SurrealTransportAbortedError:
+                    return
                 except Exception as exc:
+                    if stop_evt.is_set():
+                        return
                     monitor.consecutive_failures += 1
                     monitor.last_error = exc
                     monitor.renewal_failed.set()
@@ -583,12 +661,26 @@ class LibraryService:
                 yield monitor
             finally:
                 stop_evt.set()
-                thread.join(timeout=2.0)
                 if hb_backend is not None:
-                    try:
-                        hb_backend.reset_connection()
-                    except Exception:
-                        pass
+                    thread.join(timeout=0.15)
+                    if hasattr(hb_backend, "abort_connection"):
+                        hb_backend.abort_connection(permanent=True)
+                    if thread.is_alive():
+                        thread.join(timeout=2.0)
+                    if not thread.is_alive() and not hasattr(
+                        hb_backend, "abort_connection"
+                    ):
+                        try:
+                            hb_backend.reset_connection()
+                        except Exception:
+                            pass
+                else:
+                    thread.join(timeout=0.25)
+                    if thread.is_alive() and isinstance(self.backend, SurrealBackend):
+                        # Interrompe recv() travado sem esperar _lock nem inutilizar permanentemente
+                        # o backend compartilhado caso a próxima operação abra nova conexão.
+                        self.backend.abort_connection(permanent=False)
+                        thread.join(timeout=2.0)
 
     def _require(
         self,
@@ -5988,8 +6080,18 @@ RETURN $tx_out;
         )
 
         frid = to_record_id("file_object", fobj.id)
+        clean_fobj_id = "".join(
+            ch for ch in str(fobj.id) if ch.isalnum() or ch == "_"
+        )[:52]
+        os_lock_key = (
+            f"phys_fobj_{clean_fobj_id}"
+            if clean_fobj_id
+            else ""
+        )
         claim_token = f"del:{uuid4().hex}"
         op_key = f"phys_unlink_{claim_token.replace(':', '_')}"
+        if not os_lock_key:
+            os_lock_key = op_key
         op_rid = to_record_id("system_state", op_key)
         effective_lease = max(5, int(lease_seconds))
         lease_until = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
@@ -6009,242 +6111,323 @@ RETURN $tx_out;
                     };
 """
 
-        with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
-            sha_lock_sql = (
-                guard_lease.lock_guard_sql() if guard_lease is not None else ""
-            )
-            sha_lock_params = (
-                guard_lease.lock_params() if guard_lease is not None else {}
-            )
-            try:
-                if guard_lease is not None:
-                    guard_lease.ensure_owned()
-                self.backend.run_transaction(
-                    "BEGIN TRANSACTION;\n"
-                    + sha_lock_sql
-                    + op_guard_sql
-                    + """
-                    LET $refs = (
-                        SELECT count() AS c FROM document_version
-                        WHERE file_object_id = $frid
-                           OR string::concat(file_object_id ?? '') = string::concat($frid)
-                        GROUP ALL
-                    );
-                    LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
-                    IF $ref_total > 0 {
-                        THROW "FILE_STILL_REFERENCED";
-                    };
-                    LET $leases = (
-                        SELECT count() AS c FROM system_state
-                        WHERE state = 'upload_reserved'
-                          AND value = string::concat($frid)
-                          AND finished_at != NONE
-                          AND finished_at > time::now()
-                        GROUP ALL
-                    );
-                    LET $lease_total = IF array::len($leases) > 0 THEN ($leases[0].c ?? 0) ELSE 0 END;
-                    IF $lease_total > 0 {
-                        THROW "UPLOAD_IN_FLIGHT";
-                    };
-                    LET $claimed = (
-                        UPDATE $frid SET
-                            quarantine_status = 'deleting',
-                            delete_claim_token = $ctok,
-                            delete_claim_expires_at = $lease,
-                            version = (version ?? 1) + 1
-                        WHERE ref_count = 0
-                          AND (
-                            (quarantine_status = 'pending_delete' AND delete_claim_token = NONE)
-                            OR (quarantine_status = 'deleting' AND delete_claim_expires_at != NONE AND delete_claim_expires_at <= time::now())
-                          )
-                        RETURN AFTER
-                    );
-                    IF array::len($claimed) != 1 {
-                        THROW "DELETE_CLAIM_CONFLICT";
-                    };
-                    CREATE $op_rid SET
-                        key = $op_key,
-                        state = 'physical_unlink_inflight',
-                        value = string::concat($claimed[0].storage_key ?? ''),
-                        details = {
-                            file_object_id: string::concat($frid),
-                            claim_token: $ctok
-                        },
-                        owner = $ctok,
-                        finished_at = $lease,
-                        version = 1,
-                        updated_at = time::now();
-                    COMMIT TRANSACTION;
-                    RETURN $claimed[0];
-                    """,
-                    {
-                        "frid": frid,
-                        "op_rid": op_rid,
-                        "op_key": op_key,
-                        "ctok": claim_token,
-                        "lease": lease_until,
-                        "require_operational": require_operational,
-                        **sha_lock_params,
-                    },
-                )
-            except SurrealTransactionError as exc:
-                if (require_operational or raise_on_unlink_error) and exc.has_marker("FILE_CLEANUP_BLOCKED"):
-                    raise
-                return 0
-            except Exception as exc:
-                if (require_operational or raise_on_unlink_error) and "FILE_CLEANUP_BLOCKED" in str(exc):
-                    raise SurrealTransactionError(["FILE_CLEANUP_BLOCKED"]) from exc
-                return 0
-
-            verified = self.backend.get_by_id(fobj.id, table="file_object")
-            if not isinstance(verified, dict):
-                try:
-                    self.backend.query_with_retry(
-                        "DELETE $op_rid WHERE key = $op_key AND owner = $ctok;",
-                        {"op_rid": op_rid, "op_key": op_key, "ctok": claim_token},
-                        idempotent=True,
+        unlink_os_lock_cm = (
+            self.storage.try_acquire_prepared_write_lock(os_lock_key, blocking=False)
+            if hasattr(self.storage, "try_acquire_prepared_write_lock")
+            else nullcontext()
+        )
+        try:
+            with unlink_os_lock_cm:
+                with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
+                    sha_lock_sql = (
+                        guard_lease.lock_guard_sql() if guard_lease is not None else ""
                     )
-                except Exception:
-                    pass
-                return 0
-            if (
-                str(verified.get("quarantine_status") or "") != QuarantineStatus.DELETING.value
-                or str(verified.get("delete_claim_token") or "") != claim_token
-                or int(verified.get("ref_count") or 0) != 0
-            ):
-                try:
-                    self.backend.query_with_retry(
-                        "DELETE $op_rid WHERE key = $op_key AND owner = $ctok;",
-                        {"op_rid": op_rid, "op_key": op_key, "ctok": claim_token},
-                        idempotent=True,
+                    sha_lock_params = (
+                        guard_lease.lock_params() if guard_lease is not None else {}
                     )
-                except Exception:
-                    pass
-                return 0
-            claimed_storage_key = str(verified.get("storage_key") or "").strip()
-            if not claimed_storage_key:
-                try:
-                    self.backend.query_with_retry(
-                        "DELETE $op_rid WHERE key = $op_key AND owner = $ctok;",
-                        {"op_rid": op_rid, "op_key": op_key, "ctok": claim_token},
-                        idempotent=True,
-                    )
-                except Exception:
-                    pass
-                return 0
+                    try:
+                        if guard_lease is not None:
+                            guard_lease.ensure_owned()
+                        self.backend.run_transaction(
+                            "BEGIN TRANSACTION;\n"
+                            + sha_lock_sql
+                            + op_guard_sql
+                            + """
+                            LET $refs = (
+                                SELECT count() AS c FROM document_version
+                                WHERE file_object_id = $frid
+                                   OR string::concat(file_object_id ?? '') = string::concat($frid)
+                                GROUP ALL
+                            );
+                            LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+                            IF $ref_total > 0 {
+                                THROW "FILE_STILL_REFERENCED";
+                            };
+                            LET $leases = (
+                                SELECT count() AS c FROM system_state
+                                WHERE state = 'upload_reserved'
+                                  AND value = string::concat($frid)
+                                  AND finished_at != NONE
+                                  AND finished_at > time::now()
+                                GROUP ALL
+                            );
+                            LET $lease_total = IF array::len($leases) > 0 THEN ($leases[0].c ?? 0) ELSE 0 END;
+                            IF $lease_total > 0 {
+                                THROW "UPLOAD_IN_FLIGHT";
+                            };
+                            LET $claimed = (
+                                UPDATE $frid SET
+                                    quarantine_status = 'deleting',
+                                    delete_claim_token = $ctok,
+                                    delete_claim_expires_at = $lease,
+                                    version = (version ?? 1) + 1
+                                WHERE ref_count = 0
+                                  AND (
+                                    (quarantine_status = 'pending_delete' AND delete_claim_token = NONE)
+                                    OR (quarantine_status = 'deleting' AND delete_claim_expires_at != NONE AND delete_claim_expires_at <= time::now())
+                                  )
+                                RETURN AFTER
+                            );
+                            IF array::len($claimed) != 1 {
+                                THROW "DELETE_CLAIM_CONFLICT";
+                            };
+                            CREATE $op_rid SET
+                                key = $op_key,
+                                state = 'physical_unlink_inflight',
+                                value = string::concat($claimed[0].storage_key ?? ''),
+                                details = {
+                                    file_object_id: string::concat($frid),
+                                    claim_token: $ctok,
+                                    os_lock_key: $os_lock_key
+                                },
+                                owner = $ctok,
+                                finished_at = $lease,
+                                version = 1,
+                                updated_at = time::now();
+                            COMMIT TRANSACTION;
+                            RETURN $claimed[0];
+                            """,
+                            {
+                                "frid": frid,
+                                "op_rid": op_rid,
+                                "op_key": op_key,
+                                "os_lock_key": os_lock_key,
+                                "ctok": claim_token,
+                                "lease": lease_until,
+                                "require_operational": require_operational,
+                                **sha_lock_params,
+                            },
+                        )
+                    except SurrealTransactionError as exc:
+                        if (require_operational or raise_on_unlink_error) and exc.has_marker("FILE_CLEANUP_BLOCKED"):
+                            raise
+                        return 0
+                    except Exception as exc:
+                        if (require_operational or raise_on_unlink_error) and "FILE_CLEANUP_BLOCKED" in str(exc):
+                            raise SurrealTransactionError(["FILE_CLEANUP_BLOCKED"]) from exc
+                        return 0
 
-        def _clear_inflight_op() -> None:
-            assert self.backend is not None
-            try:
-                self.backend.query_with_retry(
-                    "DELETE $op_rid WHERE key = $op_key AND owner = $ctok;",
-                    {"op_rid": op_rid, "op_key": op_key, "ctok": claim_token},
-                    idempotent=True,
-                )
-            except Exception:
-                pass
+                    verified = self.backend.get_by_id(fobj.id, table="file_object")
+                    if not isinstance(verified, dict):
+                        try:
+                            self.backend.query_with_retry(
+                                "DELETE $op_rid WHERE key = $op_key AND owner = $ctok;",
+                                {"op_rid": op_rid, "op_key": op_key, "ctok": claim_token},
+                                idempotent=True,
+                            )
+                        except Exception:
+                            pass
+                        return 0
+                    if (
+                        str(verified.get("quarantine_status") or "") != QuarantineStatus.DELETING.value
+                        or str(verified.get("delete_claim_token") or "") != claim_token
+                        or int(verified.get("ref_count") or 0) != 0
+                    ):
+                        try:
+                            self.backend.query_with_retry(
+                                "DELETE $op_rid WHERE key = $op_key AND owner = $ctok;",
+                                {"op_rid": op_rid, "op_key": op_key, "ctok": claim_token},
+                                idempotent=True,
+                            )
+                        except Exception:
+                            pass
+                        return 0
+                    claimed_storage_key = str(verified.get("storage_key") or "").strip()
+                    if not claimed_storage_key:
+                        try:
+                            self.backend.query_with_retry(
+                                "DELETE $op_rid WHERE key = $op_key AND owner = $ctok;",
+                                {"op_rid": op_rid, "op_key": op_key, "ctok": claim_token},
+                                idempotent=True,
+                            )
+                        except Exception:
+                            pass
+                        return 0
 
-        claim_margin = min(1.0, effective_lease * 0.1)
-        if time.monotonic() >= (claim_local_deadline - claim_margin):
-            with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
-                sha_lock_sql = (
-                    guard_lease.lock_guard_sql() if guard_lease is not None else ""
-                )
-                sha_lock_params = (
-                    guard_lease.lock_params() if guard_lease is not None else {}
-                )
-                try:
-                    if guard_lease is not None:
-                        guard_lease.ensure_owned()
-                    self.backend.query_with_retry(
-                        "BEGIN TRANSACTION;\n"
-                        + sha_lock_sql
-                        + """
-                        UPDATE $frid SET
-                            quarantine_status = 'deleting',
-                            delete_claim_token = NONE,
-                            delete_claim_expires_at = time::now(),
-                            version = (version ?? 1) + 1
-                        WHERE quarantine_status = 'deleting'
-                          AND delete_claim_token = $ctok
-                          AND storage_key = $claimed_key;
-                        DELETE $op_rid WHERE key = $op_key AND owner = $ctok;
-                        COMMIT TRANSACTION;
+                def _clear_inflight_op() -> None:
+                    assert self.backend is not None
+                    try:
+                        self.backend.query_with_retry(
+                            "DELETE $op_rid WHERE key = $op_key AND owner = $ctok;",
+                            {"op_rid": op_rid, "op_key": op_key, "ctok": claim_token},
+                            idempotent=True,
+                        )
+                    except Exception:
+                        pass
+
+                claim_margin = min(1.0, effective_lease * 0.1)
+                if time.monotonic() >= (claim_local_deadline - claim_margin):
+                    with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
+                        sha_lock_sql = (
+                            guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                        )
+                        sha_lock_params = (
+                            guard_lease.lock_params() if guard_lease is not None else {}
+                        )
+                        try:
+                            if guard_lease is not None:
+                                guard_lease.ensure_owned()
+                            self.backend.query_with_retry(
+                                "BEGIN TRANSACTION;\n"
+                                + sha_lock_sql
+                                + """
+                                UPDATE $frid SET
+                                    quarantine_status = 'deleting',
+                                    delete_claim_token = NONE,
+                                    delete_claim_expires_at = time::now(),
+                                    version = (version ?? 1) + 1
+                                WHERE quarantine_status = 'deleting'
+                                  AND delete_claim_token = $ctok
+                                  AND storage_key = $claimed_key;
+                                DELETE $op_rid WHERE key = $op_key AND owner = $ctok;
+                                COMMIT TRANSACTION;
+                                """,
+                                {
+                                    "frid": frid,
+                                    "op_rid": op_rid,
+                                    "op_key": op_key,
+                                    "ctok": claim_token,
+                                    "claimed_key": claimed_storage_key,
+                                    **sha_lock_params,
+                                },
+                            )
+                        except Exception:
+                            _clear_inflight_op()
+                    if raise_on_unlink_error:
+                        raise TimeoutError(
+                            f"Claim de exclusão física para '{fobj.id}' expirou antes da remoção em disco."
+                        )
+                    return 0
+
+                def _renew_unlink_op(hb_backend: Optional[SurrealBackend] = None) -> bool:
+                    target = hb_backend if hb_backend is not None else self.backend
+                    assert target is not None
+                    rows = target.query_with_retry(
+                        f"""
+                        LET $u1 = (
+                            UPDATE $op_rid SET
+                                finished_at = IF finished_at > (time::now() + {effective_lease}s)
+                                    THEN finished_at
+                                    ELSE (time::now() + {effective_lease}s)
+                                END,
+                                version = (version ?? 1) + 1,
+                                updated_at = time::now()
+                            WHERE key = $op_key
+                              AND state = 'physical_unlink_inflight'
+                              AND owner = $ctok
+                              AND finished_at != NONE
+                              AND finished_at > time::now()
+                            RETURN AFTER
+                        );
+                        LET $u2 = (
+                            UPDATE $frid SET
+                                delete_claim_expires_at = IF delete_claim_expires_at > (time::now() + {effective_lease}s)
+                                    THEN delete_claim_expires_at
+                                    ELSE (time::now() + {effective_lease}s)
+                                END,
+                                version = (version ?? 1) + 1
+                            WHERE quarantine_status = 'deleting'
+                              AND delete_claim_token = $ctok
+                              AND storage_key = $claimed_key
+                              AND delete_claim_expires_at != NONE
+                              AND delete_claim_expires_at > time::now()
+                            RETURN AFTER
+                        );
+                        RETURN {{ op_ok: array::len($u1) = 1, fobj_ok: array::len($u2) = 1 }};
                         """,
                         {
-                            "frid": frid,
                             "op_rid": op_rid,
                             "op_key": op_key,
+                            "frid": frid,
                             "ctok": claim_token,
                             "claimed_key": claimed_storage_key,
-                            **sha_lock_params,
                         },
+                        idempotent=True,
                     )
-                except Exception:
-                    _clear_inflight_op()
-            if raise_on_unlink_error:
-                raise TimeoutError(
-                    f"Claim de exclusão física para '{fobj.id}' expirou antes da remoção em disco."
-                )
-            return 0
+                    if not rows or not isinstance(rows[0], dict):
+                        return False
+                    return bool(rows[0].get("op_ok")) and bool(rows[0].get("fobj_ok"))
 
-        def _renew_unlink_op() -> None:
-            assert self.backend is not None
-            next_exp = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
-            self.backend.query_with_retry(
-                """
-                UPDATE $op_rid SET
-                    finished_at = $next_exp,
-                    version = (version ?? 1) + 1,
-                    updated_at = time::now()
-                WHERE key = $op_key AND state = 'physical_unlink_inflight' AND owner = $ctok;
-                UPDATE $frid SET
-                    delete_claim_expires_at = $next_exp,
-                    version = (version ?? 1) + 1
-                WHERE quarantine_status = 'deleting'
-                  AND delete_claim_token = $ctok
-                  AND storage_key = $claimed_key;
-                """,
-                {
-                    "op_rid": op_rid,
-                    "op_key": op_key,
-                    "frid": frid,
-                    "ctok": claim_token,
-                    "claimed_key": claimed_storage_key,
-                    "next_exp": next_exp,
-                },
-                idempotent=True,
-            )
-
-        try:
-            with self._physical_op_heartbeat(
-                _renew_unlink_op, interval_seconds=float(effective_lease) / 3.0
-            ):
-                self.storage.delete_original_if_unreferenced(claimed_storage_key, 0)
-        except Exception as exc:
-            _clear_inflight_op()
-            with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
-                sha_lock_sql = (
-                    guard_lease.lock_guard_sql() if guard_lease is not None else ""
-                )
-                sha_lock_params = (
-                    guard_lease.lock_params() if guard_lease is not None else {}
-                )
                 try:
+                    with self._physical_op_heartbeat(
+                        _renew_unlink_op,
+                        interval_seconds=float(effective_lease) / 3.0,
+                        lease_seconds=float(effective_lease),
+                        use_independent_connection=True,
+                        track_local_inflight=True,
+                    ) as hb:
+                        self.storage.delete_original_if_unreferenced(claimed_storage_key, 0)
+                        if hb.authority_lost.is_set():
+                            raise RuntimeError(
+                                f"Autoridade do claim de exclusão física para '{fobj.id}' perdida durante remoção em disco."
+                            )
+                except Exception as exc:
+                    _clear_inflight_op()
+                    with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
+                        sha_lock_sql = (
+                            guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                        )
+                        sha_lock_params = (
+                            guard_lease.lock_params() if guard_lease is not None else {}
+                        )
+                        try:
+                            if guard_lease is not None:
+                                guard_lease.ensure_owned()
+                            self.backend.query_with_retry(
+                                "BEGIN TRANSACTION;\n"
+                                + sha_lock_sql
+                                + """
+                                UPDATE $frid SET
+                                    quarantine_status = 'deleting',
+                                    delete_claim_token = NONE,
+                                    delete_claim_expires_at = time::now(),
+                                    version = (version ?? 1) + 1
+                                WHERE quarantine_status = 'deleting'
+                                  AND delete_claim_token = $ctok
+                                  AND storage_key = $claimed_key;
+                                COMMIT TRANSACTION;
+                                """,
+                                {
+                                    "frid": frid,
+                                    "ctok": claim_token,
+                                    "claimed_key": claimed_storage_key,
+                                    **sha_lock_params,
+                                },
+                            )
+                        except Exception:
+                            pass
+                    self.audit.record(
+                        action="vault.cleanup.unlink_failed",
+                        resource_type="file_object",
+                        resource_id=fobj.id,
+                        outcome="denied",
+                        reason=f"Falha ao remover arquivo físico '{claimed_storage_key}': {exc}",
+                    )
+                    if raise_on_unlink_error:
+                        raise
+                    return 0
+                finally:
+                    _clear_inflight_op()
+
+                with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
+                    sha_lock_sql = (
+                        guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                    )
+                    sha_lock_params = (
+                        guard_lease.lock_params() if guard_lease is not None else {}
+                    )
                     if guard_lease is not None:
                         guard_lease.ensure_owned()
                     self.backend.query_with_retry(
                         "BEGIN TRANSACTION;\n"
                         + sha_lock_sql
                         + """
-                        UPDATE $frid SET
-                            quarantine_status = 'deleting',
-                            delete_claim_token = NONE,
-                            delete_claim_expires_at = time::now(),
-                            version = (version ?? 1) + 1
+                        DELETE $frid
                         WHERE quarantine_status = 'deleting'
                           AND delete_claim_token = $ctok
-                          AND storage_key = $claimed_key;
+                          AND storage_key = $claimed_key
+                          AND ref_count = 0
+                        RETURN BEFORE;
                         COMMIT TRANSACTION;
                         """,
                         {
@@ -6254,50 +6437,9 @@ RETURN $tx_out;
                             **sha_lock_params,
                         },
                     )
-                except Exception:
-                    pass
-            self.audit.record(
-                action="vault.cleanup.unlink_failed",
-                resource_type="file_object",
-                resource_id=fobj.id,
-                outcome="denied",
-                reason=f"Falha ao remover arquivo físico '{claimed_storage_key}': {exc}",
-            )
-            if raise_on_unlink_error:
-                raise
+                return 1
+        except PreparedWriteLockBusyError:
             return 0
-        finally:
-            _clear_inflight_op()
-
-        with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
-            sha_lock_sql = (
-                guard_lease.lock_guard_sql() if guard_lease is not None else ""
-            )
-            sha_lock_params = (
-                guard_lease.lock_params() if guard_lease is not None else {}
-            )
-            if guard_lease is not None:
-                guard_lease.ensure_owned()
-            self.backend.query_with_retry(
-                "BEGIN TRANSACTION;\n"
-                + sha_lock_sql
-                + """
-                DELETE $frid
-                WHERE quarantine_status = 'deleting'
-                  AND delete_claim_token = $ctok
-                  AND storage_key = $claimed_key
-                  AND ref_count = 0
-                RETURN BEFORE;
-                COMMIT TRANSACTION;
-                """,
-                {
-                    "frid": frid,
-                    "ctok": claim_token,
-                    "claimed_key": claimed_storage_key,
-                    **sha_lock_params,
-                },
-            )
-        return 1
 
     def _cleanup_single_replaced_original_surreal(
         self,
@@ -6352,274 +6494,308 @@ RETURN $tx_out;
                     };
 """
 
-        with self._file_sha_distributed_guard(sha256) as guard_lease:
-            sha_lock_sql = (
-                guard_lease.lock_guard_sql() if guard_lease is not None else ""
-            )
-            sha_lock_params = (
-                guard_lease.lock_params() if guard_lease is not None else {}
-            )
-            try:
-                if guard_lease is not None:
-                    guard_lease.ensure_owned()
-                if not target_key:
-                    self.backend.run_transaction(
+        rep_os_lock_cm = (
+            self.storage.try_acquire_prepared_write_lock(rec_key, blocking=False)
+            if hasattr(self.storage, "try_acquire_prepared_write_lock")
+            else nullcontext()
+        )
+        deleted_db_record = False
+        try:
+            with rep_os_lock_cm:
+                with self._file_sha_distributed_guard(sha256) as guard_lease:
+                    sha_lock_sql = (
+                        guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                    )
+                    sha_lock_params = (
+                        guard_lease.lock_params() if guard_lease is not None else {}
+                    )
+                    try:
+                        if guard_lease is not None:
+                            guard_lease.ensure_owned()
+                        if not target_key:
+                            del_rows = self.backend.run_transaction(
+                                "BEGIN TRANSACTION;\n"
+                                + sha_lock_sql
+                                + op_guard_sql
+                                + """
+                                DELETE $rrid
+                                WHERE key = $rkey
+                                  AND (
+                                    (state = 'replaced_original_pending_unlink' AND owner = NONE)
+                                    OR (state = 'replaced_original_deleting' AND finished_at != NONE AND finished_at <= time::now())
+                                  )
+                                RETURN BEFORE;
+                                COMMIT TRANSACTION;
+                                """,
+                                {
+                                    "rrid": rrid,
+                                    "rkey": rec_key,
+                                    "require_operational": require_operational,
+                                    **sha_lock_params,
+                                },
+                            )
+                            deleted_db_record = bool(del_rows)
+                            return 0
+
+                        self.backend.run_transaction(
+                            "BEGIN TRANSACTION;\n"
+                            + sha_lock_sql
+                            + op_guard_sql
+                            + """
+                            LET $refs = (
+                                SELECT count() AS c FROM file_object
+                                WHERE storage_key = $target_key
+                                GROUP ALL
+                            );
+                            LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
+                            IF $ref_total > 0 {
+                                THROW "REPLACED_ORIGINAL_STILL_REFERENCED";
+                            };
+                            LET $claimed = (
+                                UPDATE $rrid SET
+                                    state = 'replaced_original_deleting',
+                                    owner = $ctok,
+                                    finished_at = $lease,
+                                    version = (version ?? 1) + 1,
+                                    updated_at = time::now()
+                                WHERE key = $rkey
+                                  AND (
+                                    (state = 'replaced_original_pending_unlink' AND owner = NONE)
+                                    OR (
+                                        state = 'replaced_original_deleting'
+                                        AND finished_at != NONE
+                                        AND finished_at <= time::now()
+                                    )
+                                  )
+                                RETURN AFTER
+                            );
+                            IF array::len($claimed) != 1 {
+                                THROW "REPLACED_CLAIM_CONFLICT";
+                            };
+                            COMMIT TRANSACTION;
+                            RETURN $claimed[0];
+                            """,
+                            {
+                                "rrid": rrid,
+                                "rkey": rec_key,
+                                "target_key": target_key,
+                                "ctok": claim_token,
+                                "lease": lease_until,
+                                "require_operational": require_operational,
+                                **sha_lock_params,
+                            },
+                        )
+                    except SurrealTransactionError as exc:
+                        if (require_operational or raise_on_unlink_error) and exc.has_marker("FILE_CLEANUP_BLOCKED"):
+                            raise
+                        if exc.has_marker("REPLACED_ORIGINAL_STILL_REFERENCED"):
+                            self.audit.record(
+                                action="vault.cleanup.replaced_still_referenced",
+                                resource_type="file_object",
+                                resource_id=file_object_id or rec_key,
+                                outcome="denied",
+                                reason=f"Original '{target_key}' ainda referenciado por file_object; unlink recusado.",
+                            )
+                        return 0
+                    except Exception as exc:
+                        if (require_operational or raise_on_unlink_error) and "FILE_CLEANUP_BLOCKED" in str(exc):
+                            raise SurrealTransactionError(["FILE_CLEANUP_BLOCKED"]) from exc
+                        if "REPLACED_ORIGINAL_STILL_REFERENCED" in str(exc):
+                            self.audit.record(
+                                action="vault.cleanup.replaced_still_referenced",
+                                resource_type="file_object",
+                                resource_id=file_object_id or rec_key,
+                                outcome="denied",
+                                reason=f"Original '{target_key}' ainda referenciado por file_object; unlink recusado.",
+                            )
+                        return 0
+
+                    verified = self.backend.get_by_id(rec_key, table="system_state")
+                    if not isinstance(verified, dict):
+                        return 0
+                    if (
+                        str(verified.get("state") or "") != "replaced_original_deleting"
+                        or str(verified.get("owner") or "") != claim_token
+                    ):
+                        return 0
+
+                    ref_probe = self.backend.query_with_retry(
+                        "SELECT count() AS c FROM file_object WHERE storage_key = $target_key GROUP ALL;",
+                        {"target_key": target_key},
+                        idempotent=True,
+                    )
+                    if (
+                        isinstance(ref_probe, list)
+                        and len(ref_probe) > 0
+                        and isinstance(ref_probe[0], dict)
+                        and int(ref_probe[0].get("c") or 0) > 0
+                    ):
+                        return 0
+
+                claim_margin = min(1.0, effective_lease * 0.1)
+                if time.monotonic() >= (claim_local_deadline - claim_margin):
+                    with self._file_sha_distributed_guard(sha256) as guard_lease:
+                        sha_lock_sql = (
+                            guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                        )
+                        sha_lock_params = (
+                            guard_lease.lock_params() if guard_lease is not None else {}
+                        )
+                        try:
+                            if guard_lease is not None:
+                                guard_lease.ensure_owned()
+                            self.backend.query_with_retry(
+                                "BEGIN TRANSACTION;\n"
+                                + sha_lock_sql
+                                + """
+                                UPDATE $rrid SET
+                                    state = 'replaced_original_pending_unlink',
+                                    owner = NONE,
+                                    finished_at = NONE,
+                                    last_error = 'Claim de exclusão física expirou localmente antes do unlink.',
+                                    version = (version ?? 1) + 1,
+                                    updated_at = time::now()
+                                WHERE key = $rkey
+                                  AND state = 'replaced_original_deleting'
+                                  AND owner = $ctok;
+                                COMMIT TRANSACTION;
+                                """,
+                                {
+                                    "rrid": rrid,
+                                    "rkey": rec_key,
+                                    "ctok": claim_token,
+                                    **sha_lock_params,
+                                },
+                            )
+                        except Exception:
+                            pass
+                    if raise_on_unlink_error:
+                        raise TimeoutError(
+                            f"Claim de exclusão física substituída '{rec_key}' expirou antes da remoção em disco."
+                        )
+                    return 0
+
+                def _renew_replaced_claim(
+                    hb_backend: Optional[SurrealBackend] = None,
+                ) -> bool:
+                    target = hb_backend if hb_backend is not None else self.backend
+                    assert target is not None
+                    rows = target.query_with_retry(
+                        f"""
+                        UPDATE $rrid SET
+                            finished_at = IF finished_at > (time::now() + {effective_lease}s)
+                                THEN finished_at
+                                ELSE (time::now() + {effective_lease}s)
+                            END,
+                            version = (version ?? 1) + 1,
+                            updated_at = time::now()
+                        WHERE key = $rkey
+                          AND state = 'replaced_original_deleting'
+                          AND owner = $ctok
+                          AND finished_at != NONE
+                          AND finished_at > time::now()
+                        RETURN AFTER;
+                        """,
+                        {"rrid": rrid, "rkey": rec_key, "ctok": claim_token},
+                        idempotent=True,
+                    )
+                    return bool(rows)
+
+                try:
+                    with self._physical_op_heartbeat(
+                        _renew_replaced_claim,
+                        interval_seconds=float(effective_lease) / 3.0,
+                        lease_seconds=float(effective_lease),
+                        use_independent_connection=True,
+                        track_local_inflight=True,
+                    ) as hb:
+                        deleted = self.storage.delete_original_if_unreferenced(target_key, 0)
+                        if hb.authority_lost.is_set():
+                            raise RuntimeError(
+                                f"Autoridade do claim de cópia substituída '{rec_key}' perdida durante remoção em disco."
+                            )
+                except Exception as exc:
+                    with self._file_sha_distributed_guard(sha256) as guard_lease:
+                        sha_lock_sql = (
+                            guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                        )
+                        sha_lock_params = (
+                            guard_lease.lock_params() if guard_lease is not None else {}
+                        )
+                        try:
+                            if guard_lease is not None:
+                                guard_lease.ensure_owned()
+                            self.backend.query_with_retry(
+                                "BEGIN TRANSACTION;\n"
+                                + sha_lock_sql
+                                + """
+                                UPDATE $rrid SET
+                                    state = 'replaced_original_pending_unlink',
+                                    owner = NONE,
+                                    finished_at = NONE,
+                                    last_error = $err,
+                                    version = (version ?? 1) + 1,
+                                    updated_at = time::now()
+                                WHERE key = $rkey
+                                  AND state = 'replaced_original_deleting'
+                                  AND owner = $ctok;
+                                COMMIT TRANSACTION;
+                                """,
+                                {
+                                    "rrid": rrid,
+                                    "rkey": rec_key,
+                                    "ctok": claim_token,
+                                    "err": str(exc)[:500],
+                                    **sha_lock_params,
+                                },
+                            )
+                        except Exception:
+                            pass
+                    self.audit.record(
+                        action="vault.cleanup.unlink_failed",
+                        resource_type="file_object",
+                        resource_id=file_object_id or rec_key,
+                        outcome="denied",
+                        reason=f"Falha ao remover cópia física substituída '{target_key}': {exc}",
+                    )
+                    if raise_on_unlink_error:
+                        raise
+                    return 0
+
+                with self._file_sha_distributed_guard(sha256) as guard_lease:
+                    sha_lock_sql = (
+                        guard_lease.lock_guard_sql() if guard_lease is not None else ""
+                    )
+                    sha_lock_params = (
+                        guard_lease.lock_params() if guard_lease is not None else {}
+                    )
+                    if guard_lease is not None:
+                        guard_lease.ensure_owned()
+                    del_rows = self.backend.query_with_retry(
                         "BEGIN TRANSACTION;\n"
                         + sha_lock_sql
-                        + op_guard_sql
                         + """
                         DELETE $rrid
                         WHERE key = $rkey
-                          AND (
-                            (state = 'replaced_original_pending_unlink' AND owner = NONE)
-                            OR (state = 'replaced_original_deleting' AND finished_at != NONE AND finished_at <= time::now())
-                          )
+                          AND state = 'replaced_original_deleting'
+                          AND owner = $ctok
                         RETURN BEFORE;
                         COMMIT TRANSACTION;
                         """,
                         {
                             "rrid": rrid,
                             "rkey": rec_key,
-                            "require_operational": require_operational,
-                            **sha_lock_params,
-                        },
-                    )
-                    return 0
-
-                self.backend.run_transaction(
-                    "BEGIN TRANSACTION;\n"
-                    + sha_lock_sql
-                    + op_guard_sql
-                    + """
-                    LET $refs = (
-                        SELECT count() AS c FROM file_object
-                        WHERE storage_key = $target_key
-                        GROUP ALL
-                    );
-                    LET $ref_total = IF array::len($refs) > 0 THEN ($refs[0].c ?? 0) ELSE 0 END;
-                    IF $ref_total > 0 {
-                        THROW "REPLACED_ORIGINAL_STILL_REFERENCED";
-                    };
-                    LET $claimed = (
-                        UPDATE $rrid SET
-                            state = 'replaced_original_deleting',
-                            owner = $ctok,
-                            finished_at = $lease,
-                            version = (version ?? 1) + 1,
-                            updated_at = time::now()
-                        WHERE key = $rkey
-                          AND (
-                            (state = 'replaced_original_pending_unlink' AND owner = NONE)
-                            OR (
-                                state = 'replaced_original_deleting'
-                                AND finished_at != NONE
-                                AND finished_at <= time::now()
-                            )
-                          )
-                        RETURN AFTER
-                    );
-                    IF array::len($claimed) != 1 {
-                        THROW "REPLACED_CLAIM_CONFLICT";
-                    };
-                    COMMIT TRANSACTION;
-                    RETURN $claimed[0];
-                    """,
-                    {
-                        "rrid": rrid,
-                        "rkey": rec_key,
-                        "target_key": target_key,
-                        "ctok": claim_token,
-                        "lease": lease_until,
-                        "require_operational": require_operational,
-                        **sha_lock_params,
-                    },
-                )
-            except SurrealTransactionError as exc:
-                if (require_operational or raise_on_unlink_error) and exc.has_marker("FILE_CLEANUP_BLOCKED"):
-                    raise
-                if exc.has_marker("REPLACED_ORIGINAL_STILL_REFERENCED"):
-                    self.audit.record(
-                        action="vault.cleanup.replaced_still_referenced",
-                        resource_type="file_object",
-                        resource_id=file_object_id or rec_key,
-                        outcome="denied",
-                        reason=f"Original '{target_key}' ainda referenciado por file_object; unlink recusado.",
-                    )
-                return 0
-            except Exception as exc:
-                if (require_operational or raise_on_unlink_error) and "FILE_CLEANUP_BLOCKED" in str(exc):
-                    raise SurrealTransactionError(["FILE_CLEANUP_BLOCKED"]) from exc
-                if "REPLACED_ORIGINAL_STILL_REFERENCED" in str(exc):
-                    self.audit.record(
-                        action="vault.cleanup.replaced_still_referenced",
-                        resource_type="file_object",
-                        resource_id=file_object_id or rec_key,
-                        outcome="denied",
-                        reason=f"Original '{target_key}' ainda referenciado por file_object; unlink recusado.",
-                    )
-                return 0
-
-            verified = self.backend.get_by_id(rec_key, table="system_state")
-            if not isinstance(verified, dict):
-                return 0
-            if (
-                str(verified.get("state") or "") != "replaced_original_deleting"
-                or str(verified.get("owner") or "") != claim_token
-            ):
-                return 0
-
-            ref_probe = self.backend.query_with_retry(
-                "SELECT count() AS c FROM file_object WHERE storage_key = $target_key GROUP ALL;",
-                {"target_key": target_key},
-                idempotent=True,
-            )
-            if (
-                isinstance(ref_probe, list)
-                and len(ref_probe) > 0
-                and isinstance(ref_probe[0], dict)
-                and int(ref_probe[0].get("c") or 0) > 0
-            ):
-                return 0
-
-        claim_margin = min(1.0, effective_lease * 0.1)
-        if time.monotonic() >= (claim_local_deadline - claim_margin):
-            with self._file_sha_distributed_guard(sha256) as guard_lease:
-                sha_lock_sql = (
-                    guard_lease.lock_guard_sql() if guard_lease is not None else ""
-                )
-                sha_lock_params = (
-                    guard_lease.lock_params() if guard_lease is not None else {}
-                )
-                try:
-                    if guard_lease is not None:
-                        guard_lease.ensure_owned()
-                    self.backend.query_with_retry(
-                        "BEGIN TRANSACTION;\n"
-                        + sha_lock_sql
-                        + """
-                        UPDATE $rrid SET
-                            state = 'replaced_original_pending_unlink',
-                            owner = NONE,
-                            finished_at = NONE,
-                            last_error = 'Claim de exclusão física expirou localmente antes do unlink.',
-                            version = (version ?? 1) + 1,
-                            updated_at = time::now()
-                        WHERE key = $rkey
-                          AND state = 'replaced_original_deleting'
-                          AND owner = $ctok;
-                        COMMIT TRANSACTION;
-                        """,
-                        {
-                            "rrid": rrid,
-                            "rkey": rec_key,
                             "ctok": claim_token,
                             **sha_lock_params,
                         },
                     )
-                except Exception:
-                    pass
-            if raise_on_unlink_error:
-                raise TimeoutError(
-                    f"Claim de exclusão física substituída '{rec_key}' expirou antes da remoção em disco."
-                )
+                    deleted_db_record = bool(del_rows)
+                return 1 if deleted else 0
+        except PreparedWriteLockBusyError:
             return 0
-
-        def _renew_replaced_claim() -> None:
-            assert self.backend is not None
-            next_exp = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
-            self.backend.query_with_retry(
-                """
-                UPDATE $rrid SET
-                    finished_at = $next_exp,
-                    version = (version ?? 1) + 1,
-                    updated_at = time::now()
-                WHERE key = $rkey AND state = 'replaced_original_deleting' AND owner = $ctok;
-                """,
-                {"rrid": rrid, "rkey": rec_key, "ctok": claim_token, "next_exp": next_exp},
-                idempotent=True,
-            )
-
-        try:
-            with self._physical_op_heartbeat(
-                _renew_replaced_claim, interval_seconds=float(effective_lease) / 3.0
-            ):
-                deleted = self.storage.delete_original_if_unreferenced(target_key, 0)
-        except Exception as exc:
-            with self._file_sha_distributed_guard(sha256) as guard_lease:
-                sha_lock_sql = (
-                    guard_lease.lock_guard_sql() if guard_lease is not None else ""
-                )
-                sha_lock_params = (
-                    guard_lease.lock_params() if guard_lease is not None else {}
-                )
-                try:
-                    if guard_lease is not None:
-                        guard_lease.ensure_owned()
-                    self.backend.query_with_retry(
-                        "BEGIN TRANSACTION;\n"
-                        + sha_lock_sql
-                        + """
-                        UPDATE $rrid SET
-                            state = 'replaced_original_pending_unlink',
-                            owner = NONE,
-                            finished_at = NONE,
-                            last_error = $err,
-                            version = (version ?? 1) + 1,
-                            updated_at = time::now()
-                        WHERE key = $rkey
-                          AND state = 'replaced_original_deleting'
-                          AND owner = $ctok;
-                        COMMIT TRANSACTION;
-                        """,
-                        {
-                            "rrid": rrid,
-                            "rkey": rec_key,
-                            "ctok": claim_token,
-                            "err": str(exc)[:500],
-                            **sha_lock_params,
-                        },
-                    )
-                except Exception:
-                    pass
-            self.audit.record(
-                action="vault.cleanup.unlink_failed",
-                resource_type="file_object",
-                resource_id=file_object_id or rec_key,
-                outcome="denied",
-                reason=f"Falha ao remover cópia física substituída '{target_key}': {exc}",
-            )
-            if raise_on_unlink_error:
-                raise
-            return 0
-
-        with self._file_sha_distributed_guard(sha256) as guard_lease:
-            sha_lock_sql = (
-                guard_lease.lock_guard_sql() if guard_lease is not None else ""
-            )
-            sha_lock_params = (
-                guard_lease.lock_params() if guard_lease is not None else {}
-            )
-            if guard_lease is not None:
-                guard_lease.ensure_owned()
-            self.backend.query_with_retry(
-                "BEGIN TRANSACTION;\n"
-                + sha_lock_sql
-                + """
-                DELETE $rrid
-                WHERE key = $rkey
-                  AND state = 'replaced_original_deleting'
-                  AND owner = $ctok
-                RETURN BEFORE;
-                COMMIT TRANSACTION;
-                """,
-                {
-                    "rrid": rrid,
-                    "rkey": rec_key,
-                    "ctok": claim_token,
-                    **sha_lock_params,
-                },
-            )
-        return 1 if deleted else 0
+        finally:
+            if deleted_db_record and hasattr(self.storage, "cleanup_prepared_write_lock"):
+                self.storage.cleanup_prepared_write_lock(rec_key)
 
     def _cleanup_single_prepared_original_surreal(
         self,
@@ -6895,20 +7071,31 @@ RETURN $tx_out;
                 )
             return 0
 
-        def _renew_prepared_claim() -> None:
-            assert self.backend is not None
-            next_exp = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
-            self.backend.query_with_retry(
-                """
+        def _renew_prepared_claim(
+            hb_backend: Optional[SurrealBackend] = None,
+        ) -> bool:
+            target = hb_backend if hb_backend is not None else self.backend
+            assert target is not None
+            rows = target.query_with_retry(
+                f"""
                 UPDATE $prid SET
-                    finished_at = $next_exp,
+                    finished_at = IF finished_at > (time::now() + {effective_lease}s)
+                        THEN finished_at
+                        ELSE (time::now() + {effective_lease}s)
+                    END,
                     version = (version ?? 1) + 1,
                     updated_at = time::now()
-                WHERE key = $pkey AND state = 'prepared_original_deleting' AND owner = $ctok;
+                WHERE key = $pkey
+                  AND state = 'prepared_original_deleting'
+                  AND owner = $ctok
+                  AND finished_at != NONE
+                  AND finished_at > time::now()
+                RETURN AFTER;
                 """,
-                {"prid": prid, "pkey": rec_key, "ctok": claim_token, "next_exp": next_exp},
+                {"prid": prid, "pkey": rec_key, "ctok": claim_token},
                 idempotent=True,
             )
+            return bool(rows)
 
         try:
             lock_cm_cleanup = (
@@ -6920,9 +7107,17 @@ RETURN $tx_out;
             )
             with lock_cm_cleanup:
                 with self._physical_op_heartbeat(
-                    _renew_prepared_claim, interval_seconds=float(effective_lease) / 3.0
-                ):
+                    _renew_prepared_claim,
+                    interval_seconds=float(effective_lease) / 3.0,
+                    lease_seconds=float(effective_lease),
+                    use_independent_connection=True,
+                    track_local_inflight=True,
+                ) as hb:
                     deleted = self.storage.delete_prepared_original_artifacts(target_key)
+                    if hb.authority_lost.is_set():
+                        raise RuntimeError(
+                            f"Autoridade do claim de cópia preparada '{rec_key}' perdida durante remoção em disco."
+                        )
         except PreparedWriteLockBusyError:
             # Produtor vivo ainda está na janela física de publicação: mantém revogação
             # em prepared_original_pending_unlink (sem deletar o marcador) até o produtor
@@ -7886,25 +8081,26 @@ RETURN $tx_out;
                         "Limpeza do índice RAG já está em andamento por outro executor."
                     )
                 self._active_rag_cleanups[clean_doc] = claim_token
+                self._inflight_physical_ops += 1
             try:
-                with self._track_inflight_physical_op():
-                    try:
-                        self._invoke_rag_remove(
-                            rag_engine, clean_doc, batch_size=batch_size
-                        )
-                    except Exception:
-                        with self._file_ref_lock:
-                            if self._active_rag_cleanups.get(clean_doc) == claim_token:
-                                self._active_rag_cleanups.pop(clean_doc, None)
-                        raise
+                try:
+                    self._invoke_rag_remove(
+                        rag_engine, clean_doc, batch_size=batch_size
+                    )
+                except Exception:
                     with self._file_ref_lock:
                         if self._active_rag_cleanups.get(clean_doc) == claim_token:
                             self._active_rag_cleanups.pop(clean_doc, None)
-                        self._pending_rag_cleanups.pop(clean_doc, None)
+                    raise
+                with self._file_ref_lock:
+                    if self._active_rag_cleanups.get(clean_doc) == claim_token:
+                        self._active_rag_cleanups.pop(clean_doc, None)
+                    self._pending_rag_cleanups.pop(clean_doc, None)
             finally:
                 with self._file_ref_lock:
                     if self._active_rag_cleanups.get(clean_doc) == claim_token:
                         self._active_rag_cleanups.pop(clean_doc, None)
+                    self._inflight_physical_ops = max(0, self._inflight_physical_ops - 1)
             return {
                 "claim_closed": True,
                 "claim_close_status": "closed",
@@ -7984,55 +8180,56 @@ RETURN $tx_out;
                         "Limpeza do índice RAG já está em andamento por outro executor."
                     )
                 self._active_rag_cleanups[clean_doc] = claim_token
+                self._inflight_physical_ops += 1
             try:
-                with self._track_inflight_physical_op():
-                    try:
-                        self._invoke_rag_remove(
-                            rag_engine, clean_doc, batch_size=batch_size
-                        )
-                    except Exception as exc:
-                        queued = self.record_pending_rag_cleanup(
-                            document_id=clean_doc,
-                            actor_id=actor_id,
-                            error=exc,
-                            expected_owner=claim_token,
-                        )
-                        self.audit.record(
-                            action="rag.index.cleanup",
-                            resource_type="document",
-                            resource_id=clean_doc,
-                            outcome="failure",
-                            actor_id=actor_id,
-                            reason=(
-                                f"Nova tentativa autorizada de limpeza RAG falhou "
-                                f"(reconciliação_enfileirada={queued}): {exc}"
-                            ),
-                        )
-                        raise RagIndexCleanupError(
-                            "Falha ao reconciliar limpeza do índice RAG do documento purgado.",
-                            document_id=clean_doc,
-                            original_error=exc,
-                            logical_deleted=True,
-                            physical_deleted=True,
-                            reconciliation_queued=queued,
-                        ) from exc
-
-                    with self._file_ref_lock:
-                        if self._active_rag_cleanups.get(clean_doc) == claim_token:
-                            self._active_rag_cleanups.pop(clean_doc, None)
-                        self._pending_rag_cleanups.pop(clean_doc, None)
+                try:
+                    self._invoke_rag_remove(
+                        rag_engine, clean_doc, batch_size=batch_size
+                    )
+                except Exception as exc:
+                    queued = self.record_pending_rag_cleanup(
+                        document_id=clean_doc,
+                        actor_id=actor_id,
+                        error=exc,
+                        expected_owner=claim_token,
+                    )
                     self.audit.record(
                         action="rag.index.cleanup",
                         resource_type="document",
                         resource_id=clean_doc,
-                        outcome="success",
+                        outcome="failure",
                         actor_id=actor_id,
-                        reason="Limpeza do índice RAG reconciliada com sucesso; tombstone preservado.",
+                        reason=(
+                            f"Nova tentativa autorizada de limpeza RAG falhou "
+                            f"(reconciliação_enfileirada={queued}): {exc}"
+                        ),
                     )
+                    raise RagIndexCleanupError(
+                        "Falha ao reconciliar limpeza do índice RAG do documento purgado.",
+                        document_id=clean_doc,
+                        original_error=exc,
+                        logical_deleted=True,
+                        physical_deleted=True,
+                        reconciliation_queued=queued,
+                    ) from exc
+
+                with self._file_ref_lock:
+                    if self._active_rag_cleanups.get(clean_doc) == claim_token:
+                        self._active_rag_cleanups.pop(clean_doc, None)
+                    self._pending_rag_cleanups.pop(clean_doc, None)
+                self.audit.record(
+                    action="rag.index.cleanup",
+                    resource_type="document",
+                    resource_id=clean_doc,
+                    outcome="success",
+                    actor_id=actor_id,
+                    reason="Limpeza do índice RAG reconciliada com sucesso; tombstone preservado.",
+                )
             finally:
                 with self._file_ref_lock:
                     if self._active_rag_cleanups.get(clean_doc) == claim_token:
                         self._active_rag_cleanups.pop(clean_doc, None)
+                    self._inflight_physical_ops = max(0, self._inflight_physical_ops - 1)
             return {
                 "document_id": clean_doc,
                 "logical_deleted": True,
@@ -8181,6 +8378,7 @@ RETURN $tx_out;
                         and doc_id not in self._active_rag_cleanups
                     ):
                         self._active_rag_cleanups[doc_id] = mem_ctok
+                        self._inflight_physical_ops += 1
                         admitted_mem = True
                 if summary["blocked"]:
                     break
@@ -8190,55 +8388,57 @@ RETURN $tx_out;
                     continue
                 summary["scanned"] += 1
                 try:
-                    with self._track_inflight_physical_op():
-                        if self.documents.get(doc_id) is not None:
-                            last_cursor = doc_id
-                            summary["skipped"] += 1
-                            continue
-                        try:
-                            self._invoke_rag_remove(
-                                rag_engine, doc_id, batch_size=batch_size
-                            )
-                        except Exception as exc:
-                            self.record_pending_rag_cleanup(
-                                document_id=doc_id,
-                                error=exc,
-                                expected_owner=mem_ctok,
-                            )
-                            self.audit.record(
-                                action="rag.index.cleanup.reconciled",
-                                resource_type="document",
-                                resource_id=doc_id,
-                                outcome="failure",
-                                reason=f"Falha ao reconciliar limpeza RAG para '{doc_id}': {exc}",
-                            )
-                            last_cursor = doc_id
-                            summary["failed"] += 1
-                            summary["errors"].append(
-                                {
-                                    "document_id": doc_id,
-                                    "error_type": type(exc).__name__,
-                                    "error": str(exc),
-                                }
-                            )
-                            continue
-                        with self._file_ref_lock:
-                            if self._active_rag_cleanups.get(doc_id) == mem_ctok:
-                                self._active_rag_cleanups.pop(doc_id, None)
-                            self._pending_rag_cleanups.pop(doc_id, None)
+                    if self.documents.get(doc_id) is not None:
+                        last_cursor = doc_id
+                        summary["skipped"] += 1
+                        continue
+                    try:
+                        self._invoke_rag_remove(
+                            rag_engine, doc_id, batch_size=batch_size
+                        )
+                    except Exception as exc:
+                        self.record_pending_rag_cleanup(
+                            document_id=doc_id,
+                            error=exc,
+                            expected_owner=mem_ctok,
+                        )
                         self.audit.record(
                             action="rag.index.cleanup.reconciled",
                             resource_type="document",
                             resource_id=doc_id,
-                            outcome="success",
-                            reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
+                            outcome="failure",
+                            reason=f"Falha ao reconciliar limpeza RAG para '{doc_id}': {exc}",
                         )
                         last_cursor = doc_id
-                        summary["removed"] += 1
+                        summary["failed"] += 1
+                        summary["errors"].append(
+                            {
+                                "document_id": doc_id,
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            }
+                        )
+                        continue
+                    with self._file_ref_lock:
+                        if self._active_rag_cleanups.get(doc_id) == mem_ctok:
+                            self._active_rag_cleanups.pop(doc_id, None)
+                        self._pending_rag_cleanups.pop(doc_id, None)
+                    self.audit.record(
+                        action="rag.index.cleanup.reconciled",
+                        resource_type="document",
+                        resource_id=doc_id,
+                        outcome="success",
+                        reason="Limpeza pendente do índice RAG concluída pelo reconciliador.",
+                    )
+                    last_cursor = doc_id
+                    summary["removed"] += 1
                 finally:
                     with self._file_ref_lock:
                         if self._active_rag_cleanups.get(doc_id) == mem_ctok:
                             self._active_rag_cleanups.pop(doc_id, None)
+                        self._inflight_physical_ops = max(
+                            0, self._inflight_physical_ops - 1
+                        )
 
             if summary["blocked"] or summary["stopped_early"] or has_more:
                 summary["exhausted"] = False

@@ -251,6 +251,10 @@ while true; do
       fi
       API_VAULT_OPS="$(jq -er 'if (.inflight_vault_ops | type) == "object" and (.inflight_vault_ops.total | type) == "number" and .inflight_vault_ops.total >= 0 then (.inflight_vault_ops.total | floor) else error("inflight_vault_ops inválido") end' "$STAGING/quiesce_drain_check.json" 2>/dev/null || echo 'invalid')"
       if ! [[ "$API_VAULT_OPS" =~ ^[0-9]+$ ]]; then
+        if jq -e '(.quiesce_active == true) and ((has("inflight_vault_ops") | not) or .inflight_vault_ops == null)' "$STAGING/quiesce_drain_check.json" >/dev/null 2>&1; then
+          echo "ERRO CRÍTICO: /api/v1/internal/backup/renew retornou quiesce_active=true sem 'inflight_vault_ops' (versão de API anterior incompatível com verificação de drenagem física do Vault; nunca misture bucketows-backup novo com API antiga em backup vivo — execute o backup com a versão em execução antes do upgrade ou com todos os writers parados)." >&2
+          exit 1
+        fi
         echo "ERRO CRÍTICO: Resposta inválida de inflight_vault_ops na API ('${API_VAULT_OPS}'); backup abortado." >&2
         exit 1
       fi

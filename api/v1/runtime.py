@@ -762,12 +762,26 @@ class BucketOWSRuntime:
                 )
 
         try:
-            lease = self._backup_lock().renew(
-                holder=clean_holder,
-                ttl_seconds=ttl,
-                owner_token=owner_token,
-                fencing_token=fencing_token,
+            from open_notebook.database.state_store import (
+                SurrealBackend,
+                get_surreal_backup_coord_timeout,
             )
+
+            if isinstance(self.backend, SurrealBackend):
+                with self.backend.timeout_scope(get_surreal_backup_coord_timeout()):
+                    lease = self._backup_lock().renew(
+                        holder=clean_holder,
+                        ttl_seconds=ttl,
+                        owner_token=owner_token,
+                        fencing_token=fencing_token,
+                    )
+            else:
+                lease = self._backup_lock().renew(
+                    holder=clean_holder,
+                    ttl_seconds=ttl,
+                    owner_token=owner_token,
+                    fencing_token=fencing_token,
+                )
         except DistributedLockConflictError as exc:
             raise BackupLockConflictError(str(exc)) from exc
         with self._flag_lock:
@@ -958,15 +972,30 @@ class BucketOWSRuntime:
                 ),
                 expired_prep_keys: (
                     SELECT VALUE key FROM system_state
-                    WHERE (
-                        state = 'prepared_original_deleting'
-                        AND owner != NONE
-                        AND (finished_at == NONE OR finished_at <= time::now())
-                    ) OR (
-                        state = 'prepared_original_active'
-                        AND lease_until != NONE
-                        AND lease_until <= time::now()
-                    )
+                    WHERE state = 'prepared_original_deleting'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                pending_prep_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'prepared_original_pending_unlink'
+                       OR (
+                           state = 'prepared_original_active'
+                           AND lease_until != NONE
+                           AND lease_until <= time::now()
+                       )
+                ),
+                expired_phys_unlink_keys: (
+                    SELECT VALUE (details.os_lock_key ?? key) FROM system_state
+                    WHERE state = 'physical_unlink_inflight'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                expired_repdel_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'replaced_original_deleting'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
                 )
             };
             """
@@ -975,29 +1004,15 @@ class BucketOWSRuntime:
             raise RuntimeError(
                 "Falha ao consultar operações físicas do Vault em andamento no SurrealDB (fail-closed)."
             )
-        raw = rows[0]
-        live_expired_rag = 0
-        for rk in raw.get("expired_rag_keys") or []:
-            if rk and self.storage.is_operation_lock_held(str(rk)):
-                live_expired_rag += 1
-        live_expired_prep = 0
-        for pk in raw.get("expired_prep_keys") or []:
-            if pk and self.storage.is_operation_lock_held(str(pk)):
-                live_expired_prep += 1
-        local_inflight = self.library.inflight_physical_ops_count()
-        counts = {
-            "file_object_deleting": int(raw.get("file_object_deleting") or 0),
-            "physical_unlink_inflight": int(raw.get("physical_unlink_inflight") or 0),
-            "replaced_original_deleting": int(raw.get("replaced_original_deleting") or 0),
-            "prepared_original_deleting": int(raw.get("prepared_original_deleting") or 0)
-            + live_expired_prep,
-            "prepared_original_publishing": int(raw.get("prepared_original_publishing") or 0),
-            "rag_index_cleaning": int(raw.get("rag_index_cleaning") or 0) + live_expired_rag,
-        }
-        db_total = sum(counts.values())
-        counts["local_inflight_ops"] = local_inflight
-        counts["total"] = max(db_total, local_inflight)
-        return counts
+        from open_notebook.vault.library import finalize_vault_inflight_ops_counts
+
+        return finalize_vault_inflight_ops_counts(
+            rows[0],
+            storage=self.storage,
+            local_inflight=self.library.inflight_physical_ops_count(),
+            fail_closed_error_cls=RuntimeError,
+            include_totals=True,
+        )
 
     def wait_for_backup_quiesce_drain(
         self,

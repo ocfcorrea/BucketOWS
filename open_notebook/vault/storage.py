@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import shutil
@@ -653,9 +654,15 @@ class VaultStorage:
                     fcntl.flock(fd, flags)
                     os_locked = True
                 except OSError as exc:
-                    raise PreparedWriteLockBusyError(
-                        f"Trava OS de publicação física ocupada para '{clean_key}'."
-                    ) from exc
+                    if isinstance(exc, BlockingIOError) or exc.errno in (
+                        errno.EACCES,
+                        errno.EAGAIN,
+                        errno.EWOULDBLOCK,
+                    ):
+                        raise PreparedWriteLockBusyError(
+                            f"Trava OS de publicação física ocupada para '{clean_key}'."
+                        ) from exc
+                    raise
             else:
                 import msvcrt
 
@@ -664,9 +671,16 @@ class VaultStorage:
                     msvcrt.locking(fd, mode, 1)
                     os_locked = True
                 except OSError as exc:
-                    raise PreparedWriteLockBusyError(
-                        f"Trava OS de publicação física ocupada para '{clean_key}'."
-                    ) from exc
+                    if isinstance(exc, (BlockingIOError, PermissionError)) or exc.errno in (
+                        errno.EACCES,
+                        errno.EAGAIN,
+                        errno.EWOULDBLOCK,
+                        getattr(errno, "EDEADLK", 36),
+                    ):
+                        raise PreparedWriteLockBusyError(
+                            f"Trava OS de publicação física ocupada para '{clean_key}'."
+                        ) from exc
+                    raise
             yield
         finally:
             if fd is not None:
@@ -714,15 +728,25 @@ class VaultStorage:
             if tlock is not None and tlock.locked():
                 return True
         lock_path = self.subdir("tmp") / "prep_locks" / f"{clean_key}.lock"
-        if not lock_path.exists():
+        try:
+            os.stat(lock_path)
+        except FileNotFoundError:
             return False
+        except OSError as exc:
+            raise RuntimeError(
+                f"Falha indeterminada ao inspecionar trava OS '{clean_key}': {exc}"
+            ) from exc
         try:
             with self.try_acquire_prepared_write_lock(clean_key, blocking=False):
                 return False
         except PreparedWriteLockBusyError:
             return True
-        except OSError:
+        except FileNotFoundError:
             return False
+        except OSError as exc:
+            raise RuntimeError(
+                f"Falha indeterminada ao sondar trava OS '{clean_key}': {exc}"
+            ) from exc
 
     @contextmanager
     def preallocated_original_key(

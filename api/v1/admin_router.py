@@ -2279,13 +2279,22 @@ async def backup_quiesce_renew(
             detail="Tokens de coordenação não devem ser enviados na query string; utilize cabeçalhos HTTP.",
         )
     _verify_backup_coord_token(x_backup_coord_token)
+    from open_notebook.database.state_store import get_surreal_backup_coord_timeout
+
     try:
-        lease = await asyncio.to_thread(
-            rt.renew_backup_quiesce_lease,
-            holder=holder,
-            ttl_seconds=ttl_seconds,
-            owner_token=x_backup_owner_token,
-            fencing_token=x_backup_fencing_token,
+        coord_timeout = get_surreal_backup_coord_timeout()
+    except ValueError:
+        coord_timeout = 5.0
+    try:
+        lease = await asyncio.wait_for(
+            asyncio.to_thread(
+                rt.renew_backup_quiesce_lease,
+                holder=holder,
+                ttl_seconds=ttl_seconds,
+                owner_token=x_backup_owner_token,
+                fencing_token=x_backup_fencing_token,
+            ),
+            timeout=max(0.2, coord_timeout + 0.5),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2293,6 +2302,17 @@ async def backup_quiesce_renew(
         # Renovação é heartbeat de coordenação durante o snapshot: não gravar eventos
         # de negócio/auditoria no banco enquanto a fronteira de backup está congelada.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+        abort_fn = getattr(getattr(rt, "backend", None), "abort_connection", None)
+        if callable(abort_fn):
+            try:
+                abort_fn(permanent=False)
+            except Exception:
+                pass
+        raise HTTPException(
+            status_code=503,
+            detail=f"Falha/timeout de transporte ao renovar trava de quiesce de backup no banco: {exc}",
+        ) from exc
     payload: Dict[str, Any] = {
         "quiesce_active": True,
         "holder": lease.holder,
@@ -2307,10 +2327,26 @@ async def backup_quiesce_renew(
             inflight_timeout = float(raw_timeout)
             if not math.isfinite(inflight_timeout) or inflight_timeout <= 0:
                 raise ValueError("Timeout inválido para consulta de operações em andamento.")
+            timeout_scope_fn = getattr(getattr(rt, "backend", None), "timeout_scope", None)
+
+            def _count_inflight() -> Dict[str, int]:
+                if callable(timeout_scope_fn):
+                    with timeout_scope_fn(inflight_timeout):
+                        return rt.count_inflight_vault_physical_ops()
+                return rt.count_inflight_vault_physical_ops()
+
             payload["inflight_vault_ops"] = await asyncio.wait_for(
-                asyncio.to_thread(rt.count_inflight_vault_physical_ops),
-                timeout=max(0.1, inflight_timeout),
+                asyncio.to_thread(_count_inflight),
+                timeout=max(0.2, inflight_timeout + 0.5),
             )
+        except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError):
+            abort_fn = getattr(getattr(rt, "backend", None), "abort_connection", None)
+            if callable(abort_fn):
+                try:
+                    abort_fn(permanent=False)
+                except Exception:
+                    pass
+            payload["inflight_vault_ops"] = {"total": -1}
         except Exception:
             payload["inflight_vault_ops"] = {"total": -1}
     return payload
