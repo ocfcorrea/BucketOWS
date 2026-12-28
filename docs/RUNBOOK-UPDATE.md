@@ -25,6 +25,7 @@
    reverso/TLS, as redes internas nem `TRUSTED_PROXY_IPS`/`TRUSTED_PROXY_HOSTS` durante a atualização.
 5. **Backup obrigatório e consistente:** parar/aguardar writers quando exigido pelo procedimento e executar
    `bucketows-backup` com `BACKUP_QUIESCE_URL` e `BACKUP_COORD_TOKEN` (ou procedimento offline equivalente).
+   **Emparelhamento de versão em upgrades (`F15-06`):** `scripts/backup` exige estritamente `inflight_vault_ops.total` na resposta de `/api/v1/internal/backup/renew`; execute o backup pré-upgrade com a versão/imagem **atualmente instalada** antes da troca de containers ou, alternativamente, com todos os writers (`bucketows-api`, `bucketows-worker`, `bucketows-transcriber`) parados — **nunca** execute `bucketows-backup` novo contra API antiga em modo live-quiesce, pois o script abortará de forma fail-closed (`exit 1`).
    O manifesto oficial só pode ser aceito com `consistent=true`, `quiesce_coordinated=true`,
    `quiesce_verified=true`, `restore_epoch`/`operation_revision` registrados, `quiesce_fencing_token` coerente
    com a trava real `backup_lock:singleton`, `restic_snapshot_confirmed=true` e `integrity_verified=true`.
