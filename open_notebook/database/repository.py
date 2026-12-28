@@ -195,26 +195,33 @@ def _install_async_bounded_transport(
         fut = db.loop.create_future()
         query_id = message.id
         db.qry[query_id] = fut
+        deadline = db.loop.time() + rpc_timeout
+        send_attempted = False
         sent_to_wire = False
         try:
+            send_attempted = True
             await asyncio.wait_for(
                 db.socket.send(message.WS_CBOR_DESCRIPTOR),
                 timeout=rpc_timeout,
             )
             sent_to_wire = True
             del message
-            response = await asyncio.wait_for(fut, timeout=rpc_timeout)
+            rem = deadline - db.loop.time()
+            if rem <= 0:
+                raise asyncio.TimeoutError("Deadline RPC excedido após envio AsyncSurreal.")
+            response = await asyncio.wait_for(fut, timeout=rem)
         except (asyncio.TimeoutError, TimeoutError) as exc:
             await _abort_async_ws_connection(db)
-            if sent_to_wire and process == "query":
+            possibly_sent = bool(sent_to_wire or send_attempted)
+            if possibly_sent and process == "query":
                 raise SurrealMutationIndeterminateError(
-                    f"Timeout AsyncSurreal após envio de '{process}' ({rpc_timeout:.2f}s); estado no servidor é indeterminado.",
+                    f"Timeout AsyncSurreal durante/após envio de '{process}' ({rpc_timeout:.2f}s); estado no servidor é indeterminado.",
                     operation=process,
                 ) from exc
             raise SurrealTransportTimeoutError(
                 f"Timeout AsyncSurreal durante '{process}' ({rpc_timeout:.2f}s).",
                 operation=process,
-                indeterminate=sent_to_wire,
+                indeterminate=possibly_sent,
             ) from exc
         finally:
             db.qry.pop(query_id, None)

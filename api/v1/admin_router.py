@@ -2286,23 +2286,48 @@ async def backup_quiesce_renew(
     except ValueError:
         coord_timeout = 5.0
     backend_obj = getattr(rt, "backend", None)
-    abort_fn = getattr(backend_obj, "abort_connection", None)
+    open_indep_fn = getattr(backend_obj, "open_independent_backend", None)
+    scoped_backend_fn = getattr(rt, "_scoped_backend", None)
 
-    def _abort_used_connections(used_connections: List[Any]) -> None:
-        if not callable(abort_fn):
+    def _safe_abort_backend(
+        be: Any, *, permanent: bool = True, op_token: Optional[str] = None
+    ) -> None:
+        fn = getattr(be, "abort_connection", None)
+        if not callable(fn):
             return
-        for used_conn in list(used_connections):
-            try:
-                abort_fn(permanent=False, expected_conn=used_conn)
-            except Exception:
-                pass
+        try:
+            if permanent:
+                fn(permanent=True)
+            else:
+                fn(permanent=False, expected_op_token=op_token)
+        except Exception:
+            pass
 
-    renew_used_connections: List[Any] = []
+    renew_dedicated_be: Any = (
+        open_indep_fn(connect_timeout=coord_timeout, rpc_timeout=coord_timeout)
+        if callable(open_indep_fn) and callable(scoped_backend_fn)
+        else None
+    )
+    renew_op_token: Optional[str] = None
+    if renew_dedicated_be is None and callable(
+        getattr(backend_obj, "operation_scope", None)
+    ):
+        renew_op_token = f"renew:{os.urandom(8).hex()}"
 
     def _renew_lease() -> Any:
-        tracker = getattr(backend_obj, "track_connection_usage", None)
-        if callable(tracker):
-            with tracker(renew_used_connections):
+        if renew_dedicated_be is not None and callable(scoped_backend_fn):
+            try:
+                with scoped_backend_fn(renew_dedicated_be):
+                    return rt.renew_backup_quiesce_lease(
+                        holder=holder,
+                        ttl_seconds=ttl_seconds,
+                        owner_token=x_backup_owner_token,
+                        fencing_token=x_backup_fencing_token,
+                    )
+            finally:
+                _safe_abort_backend(renew_dedicated_be, permanent=True)
+        if renew_op_token is not None and backend_obj is not None:
+            with backend_obj.operation_scope(renew_op_token):
                 return rt.renew_backup_quiesce_lease(
                     holder=holder,
                     ttl_seconds=ttl_seconds,
@@ -2328,11 +2353,17 @@ async def backup_quiesce_renew(
         # de negócio/auditoria no banco enquanto a fronteira de backup está congelada.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
-        _abort_used_connections(renew_used_connections)
+        if renew_dedicated_be is not None:
+            _safe_abort_backend(renew_dedicated_be, permanent=True)
+        elif renew_op_token is not None and backend_obj is not None:
+            _safe_abort_backend(backend_obj, permanent=False, op_token=renew_op_token)
         raise HTTPException(
             status_code=503,
             detail=f"Falha/timeout de transporte ao renovar trava de quiesce de backup no banco: {exc}",
         ) from exc
+    finally:
+        if renew_dedicated_be is not None:
+            _safe_abort_backend(renew_dedicated_be, permanent=True)
     payload: Dict[str, Any] = {
         "quiesce_active": True,
         "holder": lease.holder,
@@ -2342,18 +2373,31 @@ async def backup_quiesce_renew(
         "until": lease.expires_at.isoformat(),
     }
     if include_inflight:
-        inflight_used_connections: List[Any] = []
+        inflight_dedicated_be: Any = None
+        inflight_op_token: Optional[str] = None
         try:
             raw_timeout = os.environ.get("BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS", "10.0")
             inflight_timeout = float(raw_timeout)
             if not math.isfinite(inflight_timeout) or inflight_timeout <= 0:
                 raise ValueError("Timeout inválido para consulta de operações em andamento.")
+            if callable(open_indep_fn) and callable(scoped_backend_fn):
+                inflight_dedicated_be = open_indep_fn(
+                    connect_timeout=inflight_timeout,
+                    rpc_timeout=inflight_timeout,
+                )
+            elif callable(getattr(backend_obj, "operation_scope", None)):
+                inflight_op_token = f"inflight:{os.urandom(8).hex()}"
             timeout_scope_fn = getattr(backend_obj, "timeout_scope", None)
-            tracker = getattr(backend_obj, "track_connection_usage", None)
 
             def _count_inflight() -> Dict[str, int]:
-                if callable(tracker):
-                    with tracker(inflight_used_connections):
+                if inflight_dedicated_be is not None and callable(scoped_backend_fn):
+                    try:
+                        with scoped_backend_fn(inflight_dedicated_be):
+                            return rt.count_inflight_vault_physical_ops()
+                    finally:
+                        _safe_abort_backend(inflight_dedicated_be, permanent=True)
+                if inflight_op_token is not None and backend_obj is not None:
+                    with backend_obj.operation_scope(inflight_op_token):
                         if callable(timeout_scope_fn):
                             with timeout_scope_fn(inflight_timeout):
                                 return rt.count_inflight_vault_physical_ops()
@@ -2368,10 +2412,20 @@ async def backup_quiesce_renew(
                 timeout=max(0.2, inflight_timeout + 0.5),
             )
         except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError):
-            _abort_used_connections(inflight_used_connections)
+            if inflight_dedicated_be is not None:
+                _safe_abort_backend(inflight_dedicated_be, permanent=True)
+            elif inflight_op_token is not None and backend_obj is not None:
+                _safe_abort_backend(
+                    backend_obj, permanent=False, op_token=inflight_op_token
+                )
             payload["inflight_vault_ops"] = {"total": -1}
         except Exception:
+            if inflight_dedicated_be is not None:
+                _safe_abort_backend(inflight_dedicated_be, permanent=True)
             payload["inflight_vault_ops"] = {"total": -1}
+        finally:
+            if inflight_dedicated_be is not None:
+                _safe_abort_backend(inflight_dedicated_be, permanent=True)
     return payload
 
 

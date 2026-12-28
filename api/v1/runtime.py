@@ -10,10 +10,11 @@ import secrets
 import stat
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Iterator, Optional, Set
 from uuid import uuid4
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request
@@ -324,6 +325,7 @@ class BucketOWSRuntime:
         )
         self._readiness_lock = threading.Lock()
         self._readiness_inflight: Optional[concurrent.futures.Future] = None
+        self._op_backend_local = threading.local()
         self._flag_lock = threading.RLock()
         self._maintenance_mode: bool = False
         self._uploads_blocked: bool = False
@@ -558,11 +560,26 @@ class BucketOWSRuntime:
             "last_published_count": reconciler.last_published_count,
         }
 
+    def _effective_backend(self) -> Any:
+        scoped = getattr(self._op_backend_local, "backend", None)
+        return scoped if scoped is not None else self.backend
+
+    @contextmanager
+    def _scoped_backend(self, backend: Any) -> Iterator[None]:
+        """Sobrescreve temporariamente o backend utilizado pela thread atual em operações isoladas."""
+        prev = getattr(self._op_backend_local, "backend", None)
+        self._op_backend_local.backend = backend
+        try:
+            yield
+        finally:
+            self._op_backend_local.backend = prev
+
     def _backup_lock(self) -> DistributedLeaseLock:
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             raise RuntimeError("Backend SurrealDB indisponível para trava distribuída.")
         return DistributedLeaseLock(
-            backend=self.backend,
+            backend=be,
             table="backup_lock",
             record_key="singleton",
             holder_field="holder",
@@ -738,7 +755,8 @@ class BucketOWSRuntime:
         if not clean_holder:
             raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
         ttl = max(1, int(ttl_seconds))
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             with self._flag_lock:
                 now = datetime.now(timezone.utc)
                 until = now + timedelta(seconds=ttl)
@@ -767,8 +785,8 @@ class BucketOWSRuntime:
                 get_surreal_backup_coord_timeout,
             )
 
-            if isinstance(self.backend, SurrealBackend):
-                with self.backend.timeout_scope(get_surreal_backup_coord_timeout()):
+            if isinstance(be, SurrealBackend):
+                with be.timeout_scope(get_surreal_backup_coord_timeout()):
                     lease = self._backup_lock().renew(
                         holder=clean_holder,
                         ttl_seconds=ttl,
@@ -903,7 +921,8 @@ class BucketOWSRuntime:
 
     def count_inflight_vault_physical_ops(self) -> Dict[str, int]:
         """Conta operações físicas do Vault e limpezas RAG admitidas e em andamento."""
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             in_mem = self.library.inflight_physical_ops_count()
             return {
                 "file_object_deleting": in_mem,
@@ -914,7 +933,7 @@ class BucketOWSRuntime:
                 "rag_index_cleaning": 0,
                 "total": in_mem,
             }
-        rows = self.backend.query(
+        rows = be.query(
             """
             RETURN {
                 file_object_deleting: (

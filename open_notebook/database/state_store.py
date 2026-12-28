@@ -455,6 +455,9 @@ DEFAULT_SURREAL_BACKUP_COORD_TIMEOUT_SECONDS = 5.0
 _SURREAL_RPC_TIMEOUT_OVERRIDE: ContextVar[Optional[float]] = ContextVar(
     "bucketows_surreal_rpc_timeout", default=None
 )
+_SURREAL_OP_TOKEN: ContextVar[Optional[str]] = ContextVar(
+    "bucketows_surreal_op_token", default=None
+)
 
 
 def _validate_positive_timeout(value: float, name: str) -> float:
@@ -595,6 +598,9 @@ class SurrealBackend:
         self._aborted = threading.Event()
         self._conn_generation = 0
         self._conn: Any = None
+        self._connecting_conns: Dict[int, Tuple[Any, Optional[str]]] = {}
+        self._active_op_token: Optional[str] = None
+        self._aborted_op_tokens: set[str] = set()
 
     @property
     def is_memory_engine(self) -> bool:
@@ -700,24 +706,71 @@ class SurrealBackend:
         self._hard_close_ws_socket(cur)
 
     def abort_connection(
-        self, *, permanent: bool = False, expected_conn: Any = None
+        self,
+        *,
+        permanent: bool = False,
+        expected_conn: Any = None,
+        expected_op_token: Optional[str] = None,
     ) -> bool:
-        """Aborta a conexão ativa sem bloquear em `self._lock` nem `close_timeout`.
+        """Aborta a conexão ativa (e conexões em estabelecimento) sem bloquear em `self._lock`.
 
-        Quando ``expected_conn`` é informado, a conexão só é encerrada se ainda
-        corresponder à instância ativa, evitando atingir uma operação concorrente
-        que já tenha aberto uma nova conexão.
+        Quando ``expected_conn`` e/ou ``expected_op_token`` são informados, só encerra
+        conexões que ainda pertençam exatamente à instância/operação esperada, evitando
+        interromper requisições concorrentes que reutilizaram o backend compartilhado.
         """
-        if permanent:
-            self._aborted.set()
+        connecting_to_abort: List[Any] = []
         with self._socket_ref_lock:
+            if permanent:
+                self._aborted.set()
+                connecting_to_abort.extend(
+                    entry_db for entry_db, _tok in self._connecting_conns.values()
+                )
+                self._connecting_conns.clear()
+            elif expected_op_token is not None:
+                connecting_hit = False
+                for cid, (entry_db, entry_tok) in list(self._connecting_conns.items()):
+                    if entry_tok == expected_op_token:
+                        connecting_to_abort.append(entry_db)
+                        self._connecting_conns.pop(cid, None)
+                        connecting_hit = True
+                if connecting_hit or self._active_op_token == expected_op_token:
+                    if len(self._aborted_op_tokens) >= 256:
+                        self._aborted_op_tokens.clear()
+                    self._aborted_op_tokens.add(expected_op_token)
+
             conn = self._conn
+            matches = True
             if expected_conn is not None and conn is not expected_conn:
-                return False
-            self._conn = None
-            self._conn_generation += 1
-        self._hard_close_ws_socket(conn)
-        return True
+                matches = False
+            if expected_op_token is not None and self._active_op_token != expected_op_token:
+                matches = False
+            if matches:
+                self._conn = None
+                self._conn_generation += 1
+            else:
+                conn = None
+
+        for c_db in connecting_to_abort:
+            self._hard_close_ws_socket(c_db)
+        if conn is not None:
+            self._hard_close_ws_socket(conn)
+        return (
+            conn is not None
+            or bool(connecting_to_abort)
+            or (expected_conn is None and expected_op_token is None)
+        )
+
+    @contextmanager
+    def operation_scope(self, op_token: Optional[str] = None) -> Iterator[str]:
+        """Associa token único de operação à thread/corrotina atual para fencing de abort."""
+        tok = op_token or f"op:{uuid4().hex}"
+        ctx_tok = _SURREAL_OP_TOKEN.set(tok)
+        try:
+            yield tok
+        finally:
+            _SURREAL_OP_TOKEN.reset(ctx_tok)
+            with self._socket_ref_lock:
+                self._aborted_op_tokens.discard(tok)
 
     @contextmanager
     def track_connection_usage(self, bucket: List[Any]) -> Iterator[None]:
@@ -901,11 +954,17 @@ class SurrealBackend:
         return db
 
     def _connect(self) -> Any:
-        if self._aborted.is_set():
-            raise SurrealTransportAbortedError(
-                "Instância SurrealBackend já foi abortada e não aceita novas conexões."
-            )
+        op_token = _SURREAL_OP_TOKEN.get()
         db = self._install_bounded_transport(Surreal(self.url))
+        conn_key = id(db)
+        with self._socket_ref_lock:
+            if self._aborted.is_set() or (
+                op_token is not None and op_token in self._aborted_op_tokens
+            ):
+                raise SurrealTransportAbortedError(
+                    "Instância ou operação SurrealBackend já foi abortada e não aceita novas conexões."
+                )
+            self._connecting_conns[conn_key] = (db, op_token)
 
         def _cache_key(scope: str):
             return credential_cache_key(
@@ -988,31 +1047,48 @@ class SurrealBackend:
                         else:
                             raise
             db.use(self.namespace, self.database)
+            with self._socket_ref_lock:
+                op_aborted = self._aborted.is_set() or (
+                    op_token is not None and op_token in self._aborted_op_tokens
+                )
+            if op_aborted:
+                raise SurrealTransportAbortedError(
+                    "Conexão SurrealDB abortada durante estabelecimento da sessão."
+                )
             return db
         except BaseException:
-            try:
-                db.close()
-            except Exception:
-                pass
+            self._hard_close_ws_socket(db)
             raise
+        finally:
+            with self._socket_ref_lock:
+                self._connecting_conns.pop(conn_key, None)
 
     def _get_conn(self) -> Any:
+        cur_op_tok = _SURREAL_OP_TOKEN.get()
         with self._socket_ref_lock:
+            if self._aborted.is_set() or (
+                cur_op_tok is not None and cur_op_tok in self._aborted_op_tokens
+            ):
+                raise SurrealTransportAbortedError(
+                    "Conexão SurrealDB abortada durante estabelecimento da sessão."
+                )
             existing = self._conn
         if existing is not None:
             return existing
         new_conn = self._connect()
-        if self._aborted.is_set():
-            self._hard_close_ws_socket(new_conn)
+        with self._socket_ref_lock:
+            op_aborted = self._aborted.is_set() or (
+                cur_op_tok is not None and cur_op_tok in self._aborted_op_tokens
+            )
+            if not op_aborted and self._conn is None:
+                self._conn = new_conn
+                return new_conn
+            chosen = None if op_aborted else self._conn
+        self._hard_close_ws_socket(new_conn)
+        if chosen is None:
             raise SurrealTransportAbortedError(
                 "Conexão SurrealDB abortada durante estabelecimento da sessão."
             )
-        with self._socket_ref_lock:
-            if self._conn is None:
-                self._conn = new_conn
-                return new_conn
-            chosen = self._conn
-        self._hard_close_ws_socket(new_conn)
         return chosen
 
     def reset_connection(self) -> None:
@@ -1038,10 +1114,15 @@ class SurrealBackend:
         is_read_only = sql.lstrip().upper().startswith(("SELECT", "RETURN", "INFO"))
         with self._lock:
             for attempt in range(2):
-                if self._aborted.is_set():
-                    raise SurrealTransportAbortedError(
-                        "Instância SurrealBackend abortada; consulta recusada."
-                    )
+                cur_op_tok = _SURREAL_OP_TOKEN.get()
+                with self._socket_ref_lock:
+                    if self._aborted.is_set() or (
+                        cur_op_tok is not None and cur_op_tok in self._aborted_op_tokens
+                    ):
+                        raise SurrealTransportAbortedError(
+                            "Instância ou operação SurrealBackend abortada; consulta recusada."
+                        )
+                    self._active_op_token = cur_op_tok
                 conn: Any = None
                 try:
                     conn = self._get_conn()
@@ -1079,6 +1160,15 @@ class SurrealBackend:
                     )
                     if is_conn_err:
                         self._discard_conn_on_error(expected_conn=conn)
+                        with self._socket_ref_lock:
+                            op_aborted = self._aborted.is_set() or (
+                                cur_op_tok is not None
+                                and cur_op_tok in self._aborted_op_tokens
+                            )
+                        if op_aborted:
+                            raise SurrealTransportAbortedError(
+                                "Operação ou conexão SurrealBackend abortada durante consulta."
+                            ) from exc
                         if isinstance(exc, SurrealMutationIndeterminateError) and not (
                             is_read_only or idempotent
                         ):
@@ -1086,11 +1176,15 @@ class SurrealBackend:
                         if (
                             attempt == 0
                             and (is_read_only or idempotent)
-                            and not self._aborted.is_set()
+                            and not op_aborted
                         ):
                             logger.warning("Reconectando ao SurrealDB após erro transitório: {}", exc)
                             continue
                     raise
+                finally:
+                    with self._socket_ref_lock:
+                        if self._active_op_token == cur_op_tok:
+                            self._active_op_token = None
             return []
 
     def run_transaction(
@@ -1110,10 +1204,15 @@ class SurrealBackend:
             with self.timeout_scope(timeout):
                 return self.run_transaction(sql, params)
         with self._lock:
-            if self._aborted.is_set():
-                raise SurrealTransportAbortedError(
-                    "Instância SurrealBackend abortada; transação recusada."
-                )
+            cur_op_tok = _SURREAL_OP_TOKEN.get()
+            with self._socket_ref_lock:
+                if self._aborted.is_set() or (
+                    cur_op_tok is not None and cur_op_tok in self._aborted_op_tokens
+                ):
+                    raise SurrealTransportAbortedError(
+                        "Instância ou operação SurrealBackend abortada; transação recusada."
+                    )
+                self._active_op_token = cur_op_tok
             conn: Any = None
             try:
                 conn = self._get_conn()
@@ -1129,6 +1228,10 @@ class SurrealBackend:
                 ):
                     self._discard_conn_on_error(expected_conn=conn)
                 raise
+            finally:
+                with self._socket_ref_lock:
+                    if self._active_op_token == cur_op_tok:
+                        self._active_op_token = None
             if isinstance(raw, str):
                 raise SurrealTransactionError([raw])
             if isinstance(raw, dict):
