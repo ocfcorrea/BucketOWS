@@ -627,60 +627,119 @@ class VaultStorage:
         Combina ``threading.Lock`` por chave (isolamento intra-processo) e trava exclusiva
         de arquivo do sistema operacional (``fcntl.flock`` em POSIX, ``msvcrt.locking`` em
         Windows) em ``tmp/prep_locks/``, liberada automaticamente pelo kernel em ``SIGKILL``.
+        Valida identidade de inode após obter a trava OS para eliminar corrida ``flock``+``unlink``.
         """
         clean_key, lock_path = self._prepared_lock_file_path(record_key)
-        with self._prep_locks_guard:
-            tlock = self._prep_locks.get(clean_key)
-            if tlock is None:
-                tlock = threading.Lock()
-                self._prep_locks[clean_key] = tlock
-        if not tlock.acquire(blocking=blocking):
-            raise PreparedWriteLockBusyError(
-                f"Produtor ainda ativo na publicação física de '{clean_key}'."
-            )
+        while True:
+            with self._prep_locks_guard:
+                tlock = self._prep_locks.get(clean_key)
+                if tlock is None:
+                    tlock = threading.Lock()
+                    self._prep_locks[clean_key] = tlock
+            if not tlock.acquire(blocking=blocking):
+                raise PreparedWriteLockBusyError(
+                    f"Produtor ainda ativo na publicação física de '{clean_key}'."
+                )
+            with self._prep_locks_guard:
+                if self._prep_locks.get(clean_key) is tlock:
+                    break
+            tlock.release()
+
         fd: Optional[int] = None
         os_locked = False
         try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-            self._restrict_file_mode(lock_path)
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"1")
-            os.lseek(fd, 0, os.SEEK_SET)
-            if sys.platform != "win32":
-                import fcntl
-
-                flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for _attempt in range(8):
+                cur_fd: Optional[int] = None
+                cur_locked = False
                 try:
-                    fcntl.flock(fd, flags)
-                    os_locked = True
-                except OSError as exc:
-                    if isinstance(exc, BlockingIOError) or exc.errno in (
-                        errno.EACCES,
-                        errno.EAGAIN,
-                        errno.EWOULDBLOCK,
-                    ):
-                        raise PreparedWriteLockBusyError(
-                            f"Trava OS de publicação física ocupada para '{clean_key}'."
-                        ) from exc
-                    raise
-            else:
-                import msvcrt
+                    cur_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                    self._restrict_file_mode(lock_path)
+                    if os.fstat(cur_fd).st_size == 0:
+                        os.write(cur_fd, b"1")
+                    os.lseek(cur_fd, 0, os.SEEK_SET)
+                    if sys.platform != "win32":
+                        import fcntl
 
-                mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
-                try:
-                    msvcrt.locking(fd, mode, 1)
-                    os_locked = True
-                except OSError as exc:
-                    if isinstance(exc, (BlockingIOError, PermissionError)) or exc.errno in (
-                        errno.EACCES,
-                        errno.EAGAIN,
-                        errno.EWOULDBLOCK,
-                        getattr(errno, "EDEADLK", 36),
-                    ):
-                        raise PreparedWriteLockBusyError(
-                            f"Trava OS de publicação física ocupada para '{clean_key}'."
-                        ) from exc
+                        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        try:
+                            fcntl.flock(cur_fd, flags)
+                            cur_locked = True
+                        except OSError as exc:
+                            if isinstance(exc, BlockingIOError) or exc.errno in (
+                                errno.EACCES,
+                                errno.EAGAIN,
+                                errno.EWOULDBLOCK,
+                            ):
+                                raise PreparedWriteLockBusyError(
+                                    f"Trava OS de publicação física ocupada para '{clean_key}'."
+                                ) from exc
+                            raise
+                        try:
+                            st_fd = os.fstat(cur_fd)
+                            st_path = os.stat(lock_path)
+                        except FileNotFoundError:
+                            st_fd = None
+                            st_path = None
+                        if (
+                            st_fd is None
+                            or st_path is None
+                            or (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino)
+                        ):
+                            try:
+                                os.lseek(cur_fd, 0, os.SEEK_SET)
+                                fcntl.flock(cur_fd, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                            try:
+                                os.close(cur_fd)
+                            except OSError:
+                                pass
+                            continue
+                    else:
+                        import msvcrt
+
+                        mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+                        try:
+                            msvcrt.locking(cur_fd, mode, 1)
+                            cur_locked = True
+                        except OSError as exc:
+                            if isinstance(exc, (BlockingIOError, PermissionError)) or exc.errno in (
+                                errno.EACCES,
+                                errno.EAGAIN,
+                                errno.EWOULDBLOCK,
+                                getattr(errno, "EDEADLK", 36),
+                            ):
+                                raise PreparedWriteLockBusyError(
+                                    f"Trava OS de publicação física ocupada para '{clean_key}'."
+                                ) from exc
+                            raise
+                    fd = cur_fd
+                    os_locked = cur_locked
+                    break
+                except BaseException:
+                    if cur_fd is not None:
+                        if cur_locked:
+                            try:
+                                os.lseek(cur_fd, 0, os.SEEK_SET)
+                                if sys.platform != "win32":
+                                    import fcntl
+
+                                    fcntl.flock(cur_fd, fcntl.LOCK_UN)
+                                else:
+                                    import msvcrt
+
+                                    msvcrt.locking(cur_fd, msvcrt.LK_UNLCK, 1)
+                            except OSError:
+                                pass
+                        try:
+                            os.close(cur_fd)
+                        except OSError:
+                            pass
                     raise
+            if fd is None:
+                raise PreparedWriteLockBusyError(
+                    f"Contenção concorrente na remoção do arquivo de trava '{clean_key}'."
+                )
             yield
         finally:
             if fd is not None:
@@ -704,19 +763,107 @@ class VaultStorage:
             tlock.release()
 
     def cleanup_prepared_write_lock(self, record_key: str) -> None:
-        """Remove arquivo de trava física de preparação já encerrada (UUID de uso único)."""
+        """Remove com segurança arquivo de trava e entrada `_prep_locks` somente quando ociosos."""
         try:
             clean_key, lock_path = self._prepared_lock_file_path(record_key)
         except ValueError:
             return
-        try:
-            lock_path.unlink(missing_ok=True)
-        except OSError:
-            pass
         with self._prep_locks_guard:
             tlock = self._prep_locks.get(clean_key)
-            if tlock is not None and not tlock.locked():
-                self._prep_locks.pop(clean_key, None)
+            if tlock is None:
+                tlock = threading.Lock()
+                tlock.acquire()
+                self._prep_locks[clean_key] = tlock
+            elif not tlock.acquire(blocking=False):
+                return
+
+        fd: Optional[int] = None
+        os_locked = False
+        should_pop = False
+        try:
+            try:
+                fd = os.open(str(lock_path), os.O_RDWR)
+            except FileNotFoundError:
+                should_pop = True
+                return
+            except OSError:
+                return
+
+            try:
+                if sys.platform != "win32":
+                    import fcntl
+
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        os_locked = True
+                    except OSError:
+                        return
+                    try:
+                        st_fd = os.fstat(fd)
+                        st_path = os.stat(lock_path)
+                    except FileNotFoundError:
+                        should_pop = True
+                        return
+                    except OSError:
+                        return
+                    if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                        return
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        return
+                    should_pop = not lock_path.exists()
+                else:
+                    import msvcrt
+
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        os_locked = True
+                    except OSError:
+                        return
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        os_locked = False
+                    except OSError:
+                        pass
+                    try:
+                        os.close(fd)
+                        fd = None
+                    except OSError:
+                        return
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        return
+                    should_pop = not lock_path.exists()
+            finally:
+                if fd is not None:
+                    if os_locked:
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            if sys.platform != "win32":
+                                import fcntl
+
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                            else:
+                                import msvcrt
+
+                                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        finally:
+            if should_pop:
+                with self._prep_locks_guard:
+                    if self._prep_locks.get(clean_key) is tlock:
+                        self._prep_locks.pop(clean_key, None)
+            tlock.release()
 
     def is_operation_lock_held(self, record_key: str) -> bool:
         """Verifica sem bloquear se existe thread ou processo vivo segurando a trava OS de `record_key`."""

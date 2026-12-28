@@ -6114,6 +6114,7 @@ RETURN $tx_out;
             if hasattr(self.storage, "try_acquire_prepared_write_lock")
             else nullcontext()
         )
+        db_deleted = False
         try:
             with unlink_os_lock_cm:
                 with self._file_sha_distributed_guard(fobj.sha256) as guard_lease:
@@ -6416,7 +6417,7 @@ RETURN $tx_out;
                     )
                     if guard_lease is not None:
                         guard_lease.ensure_owned()
-                    self.backend.query_with_retry(
+                    del_rows = self.backend.run_transaction(
                         "BEGIN TRANSACTION;\n"
                         + sha_lock_sql
                         + """
@@ -6435,9 +6436,13 @@ RETURN $tx_out;
                             **sha_lock_params,
                         },
                     )
-                return 1
+                    db_deleted = isinstance(del_rows, list) and len(del_rows) > 0
+                return 1 if db_deleted else 0
         except PreparedWriteLockBusyError:
             return 0
+        finally:
+            if db_deleted and hasattr(self.storage, "cleanup_prepared_write_lock"):
+                self.storage.cleanup_prepared_write_lock(os_lock_key)
 
     def _cleanup_single_replaced_original_surreal(
         self,
@@ -6769,7 +6774,7 @@ RETURN $tx_out;
                     )
                     if guard_lease is not None:
                         guard_lease.ensure_owned()
-                    del_rows = self.backend.query_with_retry(
+                    del_rows = self.backend.run_transaction(
                         "BEGIN TRANSACTION;\n"
                         + sha_lock_sql
                         + """
@@ -6876,7 +6881,7 @@ RETURN $tx_out;
                                 else nullcontext()
                             )
                             with lock_cm_empty:
-                                self.backend.run_transaction(
+                                del_empty_rows = self.backend.run_transaction(
                                     "BEGIN TRANSACTION;\n"
                                     + sha_lock_sql
                                     + prep_lock_sql
@@ -6903,7 +6908,10 @@ RETURN $tx_out;
                                         **prep_lock_params,
                                     },
                                 )
-                            empty_cleaned = True
+                            empty_cleaned = (
+                                isinstance(del_empty_rows, list)
+                                and len(del_empty_rows) > 0
+                            )
                         except PreparedWriteLockBusyError:
                             return 0
                     else:
@@ -7229,6 +7237,7 @@ RETURN $tx_out;
             return 0
 
         cleanup_lock_fence: Optional[int] = None
+        deleted_prep_record = False
         with self._file_sha_distributed_guard(sha256) as sha_guard:
             with self._prepared_record_distributed_guard(rec_key) as prep_guard:
                 sha_lock_sql = (
@@ -7248,7 +7257,7 @@ RETURN $tx_out;
                 if prep_guard is not None:
                     prep_guard.ensure_owned()
                     cleanup_lock_fence = prep_guard.fencing_token
-                self.backend.query_with_retry(
+                del_prep_rows = self.backend.run_transaction(
                     "BEGIN TRANSACTION;\n"
                     + sha_lock_sql
                     + prep_lock_sql
@@ -7268,12 +7277,17 @@ RETURN $tx_out;
                         **prep_lock_params,
                     },
                 )
-        if hasattr(self.storage, "cleanup_prepared_write_lock"):
-            self.storage.cleanup_prepared_write_lock(rec_key)
-        self._cleanup_released_prepared_lock(
-            rec_key, expected_fencing_token=cleanup_lock_fence
-        )
-        return 1 if deleted else 0
+                deleted_prep_record = (
+                    isinstance(del_prep_rows, list) and len(del_prep_rows) > 0
+                )
+        if deleted_prep_record:
+            if hasattr(self.storage, "cleanup_prepared_write_lock"):
+                self.storage.cleanup_prepared_write_lock(rec_key)
+            self._cleanup_released_prepared_lock(
+                rec_key, expected_fencing_token=cleanup_lock_fence
+            )
+            return 1 if deleted else 0
+        return 0
 
     def purge_document(
         self,
