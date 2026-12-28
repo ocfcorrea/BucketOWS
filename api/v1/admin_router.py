@@ -2285,15 +2285,40 @@ async def backup_quiesce_renew(
         coord_timeout = get_surreal_backup_coord_timeout()
     except ValueError:
         coord_timeout = 5.0
+    backend_obj = getattr(rt, "backend", None)
+    abort_fn = getattr(backend_obj, "abort_connection", None)
+
+    def _abort_used_connections(used_connections: List[Any]) -> None:
+        if not callable(abort_fn):
+            return
+        for used_conn in list(used_connections):
+            try:
+                abort_fn(permanent=False, expected_conn=used_conn)
+            except Exception:
+                pass
+
+    renew_used_connections: List[Any] = []
+
+    def _renew_lease() -> Any:
+        tracker = getattr(backend_obj, "track_connection_usage", None)
+        if callable(tracker):
+            with tracker(renew_used_connections):
+                return rt.renew_backup_quiesce_lease(
+                    holder=holder,
+                    ttl_seconds=ttl_seconds,
+                    owner_token=x_backup_owner_token,
+                    fencing_token=x_backup_fencing_token,
+                )
+        return rt.renew_backup_quiesce_lease(
+            holder=holder,
+            ttl_seconds=ttl_seconds,
+            owner_token=x_backup_owner_token,
+            fencing_token=x_backup_fencing_token,
+        )
+
     try:
         lease = await asyncio.wait_for(
-            asyncio.to_thread(
-                rt.renew_backup_quiesce_lease,
-                holder=holder,
-                ttl_seconds=ttl_seconds,
-                owner_token=x_backup_owner_token,
-                fencing_token=x_backup_fencing_token,
-            ),
+            asyncio.to_thread(_renew_lease),
             timeout=max(0.2, coord_timeout + 0.5),
         )
     except ValueError as exc:
@@ -2303,12 +2328,7 @@ async def backup_quiesce_renew(
         # de negócio/auditoria no banco enquanto a fronteira de backup está congelada.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
-        abort_fn = getattr(getattr(rt, "backend", None), "abort_connection", None)
-        if callable(abort_fn):
-            try:
-                abort_fn(permanent=False)
-            except Exception:
-                pass
+        _abort_used_connections(renew_used_connections)
         raise HTTPException(
             status_code=503,
             detail=f"Falha/timeout de transporte ao renovar trava de quiesce de backup no banco: {exc}",
@@ -2322,14 +2342,22 @@ async def backup_quiesce_renew(
         "until": lease.expires_at.isoformat(),
     }
     if include_inflight:
+        inflight_used_connections: List[Any] = []
         try:
             raw_timeout = os.environ.get("BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS", "10.0")
             inflight_timeout = float(raw_timeout)
             if not math.isfinite(inflight_timeout) or inflight_timeout <= 0:
                 raise ValueError("Timeout inválido para consulta de operações em andamento.")
-            timeout_scope_fn = getattr(getattr(rt, "backend", None), "timeout_scope", None)
+            timeout_scope_fn = getattr(backend_obj, "timeout_scope", None)
+            tracker = getattr(backend_obj, "track_connection_usage", None)
 
             def _count_inflight() -> Dict[str, int]:
+                if callable(tracker):
+                    with tracker(inflight_used_connections):
+                        if callable(timeout_scope_fn):
+                            with timeout_scope_fn(inflight_timeout):
+                                return rt.count_inflight_vault_physical_ops()
+                        return rt.count_inflight_vault_physical_ops()
                 if callable(timeout_scope_fn):
                     with timeout_scope_fn(inflight_timeout):
                         return rt.count_inflight_vault_physical_ops()
@@ -2340,12 +2368,7 @@ async def backup_quiesce_renew(
                 timeout=max(0.2, inflight_timeout + 0.5),
             )
         except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError):
-            abort_fn = getattr(getattr(rt, "backend", None), "abort_connection", None)
-            if callable(abort_fn):
-                try:
-                    abort_fn(permanent=False)
-                except Exception:
-                    pass
+            _abort_used_connections(inflight_used_connections)
             payload["inflight_vault_ops"] = {"total": -1}
         except Exception:
             payload["inflight_vault_ops"] = {"total": -1}

@@ -32,6 +32,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, List
 from unittest.mock import patch
 
@@ -390,6 +391,9 @@ def test_f15_04_heartbeat_teardown_never_blocks_on_stalled_socket_or_leaks_mutat
             backend=backend,
         )
 
+        # Limpa o evento do warmup para aguardar a consulta real do heartbeat
+        srv.query_entered.clear()
+        srv.queries.clear()
         # Configura servidor para silenciar respostas na próxima query do heartbeat
         srv.blackhole_after_queries = True
         hb_started = threading.Event()
@@ -413,6 +417,7 @@ def test_f15_04_heartbeat_teardown_never_blocks_on_stalled_socket_or_leaks_mutat
         ):
             assert hb_started.wait(timeout=3.0)
             assert srv.query_entered.wait(timeout=3.0)
+            assert any("UPDATE system_state:x" in q for q in srv.queries)
             t_exit_start = time.monotonic()
 
         teardown_elapsed = time.monotonic() - t_exit_start
@@ -549,6 +554,138 @@ def test_f15_05_transport_timeouts_socket_discard_indeterminate_and_async(
         asyncio.run(_check_async())
     finally:
         rpc_srv.stop()
+
+
+def test_f15_05_send_watchdog_bounds_blocked_send_and_expected_conn_abort() -> None:
+    """CR-R1-01: envio bloqueado respeita o prazo RPC e só a conexão esperada é abortada."""
+    class _BlockingSendConn:
+        def __init__(self) -> None:
+            self.closed = threading.Event()
+            self.sent = False
+
+        def send(self, data: bytes) -> None:
+            self.sent = True
+            assert self.closed.wait(timeout=5.0), "watchdog não fechou o socket durante send bloqueado"
+            raise OSError("socket encerrado pelo watchdog de envio")
+
+        def close_socket(self) -> None:
+            self.closed.set()
+
+    class _FakeSurrealDB:
+        def __init__(self) -> None:
+            self.raw_url = "ws://127.0.0.1:1/rpc"
+            self._lock = threading.Lock()
+            self.socket: Any = _BlockingSendConn()
+            self._send: Any = lambda *a, **k: None
+
+        def check_response_for_error(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+    backend = SurrealBackend(
+        url="ws://127.0.0.1:1/rpc",
+        username="u",
+        password="p",
+        auth_scope="root",
+        connect_timeout=0.1,
+        rpc_timeout=0.2,
+    )
+    fake_db = _FakeSurrealDB()
+    backend._install_bounded_transport(fake_db)
+    blocking_conn = fake_db.socket
+    used_connections: List[Any] = []
+    msg = SimpleNamespace(id="send-watchdog", WS_CBOR_DESCRIPTOR=b"payload")
+
+    t0 = time.monotonic()
+    with backend.track_connection_usage(used_connections):
+        with pytest.raises(SurrealMutationIndeterminateError) as ei:
+            fake_db._send(msg, "query")
+    assert ei.value.indeterminate is True
+    assert time.monotonic() - t0 < 1.0
+    assert blocking_conn.sent is True
+    assert blocking_conn.closed.is_set()
+    assert fake_db.socket is None
+    assert fake_db._lock.locked() is False
+    assert used_connections == [fake_db]
+
+    class _FakeSocket:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close_socket(self) -> None:
+            self.closed = True
+
+    class _FakeConn:
+        def __init__(self) -> None:
+            self.socket = _FakeSocket()
+
+    current = _FakeConn()
+    stale = _FakeConn()
+    current_socket = current.socket
+    backend._conn = current
+    assert backend.abort_connection(permanent=False, expected_conn=stale) is False
+    assert current_socket.closed is False
+    assert backend._conn is current
+    assert backend.abort_connection(permanent=False, expected_conn=current) is True
+    assert current_socket.closed is True
+    assert backend._conn is None
+
+
+@pytest.mark.asyncio
+async def test_f15_05_async_close_fallback_aborts_captured_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR-R1-04: close cancelado que limpa db.socket ainda aborta o transporte capturado."""
+    import open_notebook.database.repository as repo_module
+
+    class _Transport:
+        def __init__(self) -> None:
+            self.aborted = False
+
+        def abort(self) -> None:
+            self.aborted = True
+
+    class _Socket:
+        def __init__(self) -> None:
+            self.transport = _Transport()
+
+        async def close(self) -> None:
+            return None
+
+    class _FakeAsyncDB:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.socket: Any = _Socket()
+            self.recv_task: Any = None
+
+        async def signin(self, vars: Dict[str, Any]) -> str:
+            return "jwt-local-token"
+
+        async def authenticate(self, token: str) -> None:
+            return None
+
+        async def use(self, namespace: str, database: str) -> None:
+            return None
+
+        async def close(self) -> None:
+            self.socket = None
+            await asyncio.sleep(10)
+
+    monkeypatch.setattr(repo_module, "AsyncSurreal", _FakeAsyncDB)
+    monkeypatch.setenv("SURREAL_URL", "ws://127.0.0.1:1/rpc")
+    monkeypatch.setenv("SURREAL_USER", "u")
+    monkeypatch.setenv("SURREAL_PASSWORD", "p")
+    monkeypatch.setenv("SURREAL_NAMESPACE", "ns")
+    monkeypatch.setenv("SURREAL_DATABASE", "db")
+    monkeypatch.setenv("SURREAL_AUTH_SCOPE", "root")
+    monkeypatch.setenv("SURREAL_RPC_TIMEOUT_SECONDS", "0.2")
+    monkeypatch.setenv("SURREAL_CONNECT_TIMEOUT_SECONDS", "0.2")
+
+    captured_socket: List[Any] = []
+    t0 = time.monotonic()
+    async with repo_module.db_connection() as adb:
+        captured_socket.append(adb.socket)
+        assert captured_socket[0] is not None
+    assert time.monotonic() - t0 < 1.5
+    assert captured_socket[0].transport.aborted is True
 
 
 @pytest.mark.asyncio

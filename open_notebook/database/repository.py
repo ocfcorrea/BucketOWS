@@ -126,16 +126,24 @@ def ensure_record_id(value: Union[str, RecordID]) -> RecordID:
     return RecordID.parse(value)
 
 
-async def _abort_async_ws_connection(db: Any) -> None:
-    """Encerra o transporte WebSocket assíncrono sem aguardar indefinidamente close handshake."""
-    recv_task = getattr(db, "recv_task", None)
+async def _abort_async_ws_connection(
+    db: Any, *, sock: Any = None, recv_task: Any = None
+) -> None:
+    """Encerra o transporte WebSocket assíncrono sem aguardar indefinidamente close handshake.
+
+    ``sock``/``recv_task`` podem ser capturados antes de ``db.close()`` porque o
+    ``finally`` do SDK limpa esses atributos mesmo quando o fechamento é cancelado.
+    """
+    if recv_task is None:
+        recv_task = getattr(db, "recv_task", None)
+    if sock is None:
+        sock = getattr(db, "socket", None)
     if recv_task is not None and not recv_task.done():
         recv_task.cancel()
         try:
             await asyncio.wait_for(recv_task, timeout=0.5)
         except Exception:
             pass
-    sock = getattr(db, "socket", None)
     if sock is not None:
         transport = getattr(sock, "transport", None)
         if transport is not None and hasattr(transport, "abort"):
@@ -326,18 +334,26 @@ async def db_connection():
 
         await db.use(ns, db_name)
     except BaseException:
+        captured_sock = getattr(db, "socket", None)
+        captured_recv_task = getattr(db, "recv_task", None)
         try:
-            await db.close()
+            await asyncio.wait_for(db.close(), timeout=min(2.0, rpc_timeout))
         except Exception:
-            pass
+            await _abort_async_ws_connection(
+                db, sock=captured_sock, recv_task=captured_recv_task
+            )
         raise
     try:
         yield db
     finally:
+        captured_sock = getattr(db, "socket", None)
+        captured_recv_task = getattr(db, "recv_task", None)
         try:
             await asyncio.wait_for(db.close(), timeout=min(2.0, rpc_timeout))
         except Exception:
-            await _abort_async_ws_connection(db)
+            await _abort_async_ws_connection(
+                db, sock=captured_sock, recv_task=captured_recv_task
+            )
 
 
 async def repo_query(

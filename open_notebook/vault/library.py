@@ -567,20 +567,22 @@ class LibraryService:
         *,
         interval_seconds: float,
         lease_seconds: Optional[float] = None,
-        use_independent_connection: bool = False,
+        use_independent_connection: bool = True,
         track_local_inflight: bool = True,
     ) -> Iterator[_HeartbeatMonitor]:
         """Mantém o lease renovado em thread daemon (com conexão independente e retry).
 
-        - Quando ``use_independent_connection=True`` e o backend é ``SurrealBackend``, abre
-          uma conexão isolada (lock e WebSocket próprios) para não disputar ``self.backend._lock``
-          com queries em andamento na thread principal.
+        - O heartbeat sempre usa uma conexão isolada (lock e WebSocket próprios) quando
+          o backend é ``SurrealBackend``, para não disputar ``self.backend._lock`` com a
+          operação principal e permitir teardown que encerre somente o próprio transporte.
+          O parâmetro ``use_independent_connection`` é mantido por compatibilidade.
         - Se ``renew_fn`` retornar explicitamente ``False``, sinaliza ``authority_lost`` e encerra.
         - Se ``renew_fn`` lançar exceção transitória, registra ``renewal_failed`` e continua
           tentando com backoff reduzido em vez de abandonar permanentemente o heartbeat.
         - Contabiliza ``_inflight_physical_ops`` durante todo o bloco para que o dreno
           intra-processo nunca libere backup enquanto a operação segue ativa.
         """
+        _ = use_independent_connection
         monitor = _HeartbeatMonitor(
             last_confirmed_expiry_mono=(
                 time.monotonic() + float(lease_seconds)
@@ -596,13 +598,11 @@ class LibraryService:
                 yield monitor
             return
 
-        hb_backend: Optional[SurrealBackend] = None
-        if use_independent_connection:
-            hb_timeout = get_surreal_heartbeat_timeout()
-            hb_backend = self.backend.open_independent_backend(
-                rpc_timeout=hb_timeout,
-                connect_timeout=hb_timeout,
-            )
+        hb_timeout = get_surreal_heartbeat_timeout()
+        hb_backend: SurrealBackend = self.backend.open_independent_backend(
+            rpc_timeout=hb_timeout,
+            connect_timeout=hb_timeout,
+        )
 
         stop_evt = threading.Event()
         step = max(0.05, min(10.0, float(interval_seconds)))
@@ -616,11 +616,7 @@ class LibraryService:
                 ):
                     return
                 try:
-                    res = (
-                        renew_fn(hb_backend)
-                        if hb_backend is not None
-                        else renew_fn()
-                    )
+                    res = renew_fn(hb_backend)
                     if stop_evt.is_set():
                         return
                     if res is False:
@@ -661,26 +657,12 @@ class LibraryService:
                 yield monitor
             finally:
                 stop_evt.set()
-                if hb_backend is not None:
-                    thread.join(timeout=0.15)
-                    if hasattr(hb_backend, "abort_connection"):
-                        hb_backend.abort_connection(permanent=True)
-                    if thread.is_alive():
-                        thread.join(timeout=2.0)
-                    if not thread.is_alive() and not hasattr(
-                        hb_backend, "abort_connection"
-                    ):
-                        try:
-                            hb_backend.reset_connection()
-                        except Exception:
-                            pass
-                else:
-                    thread.join(timeout=0.25)
-                    if thread.is_alive() and isinstance(self.backend, SurrealBackend):
-                        # Interrompe recv() travado sem esperar _lock nem inutilizar permanentemente
-                        # o backend compartilhado caso a próxima operação abra nova conexão.
-                        self.backend.abort_connection(permanent=False)
-                        thread.join(timeout=2.0)
+                thread.join(timeout=0.15)
+                # Encerra somente o transporte independente do heartbeat; nunca aborta
+                # a conexão compartilhada de outra operação concorrente.
+                hb_backend.abort_connection(permanent=True)
+                if thread.is_alive():
+                    thread.join(timeout=2.0)
 
     def _require(
         self,
@@ -2096,12 +2078,15 @@ RETURN $out;
                     pass
                 prep.discarded = True
                 return
-            def _renew_rev_claim() -> None:
-                assert self.backend is not None
+            def _renew_rev_claim(
+                hb_backend: Optional[SurrealBackend] = None,
+            ) -> None:
+                target = hb_backend if hb_backend is not None else self.backend
+                assert target is not None
                 next_exp = datetime.now(timezone.utc) + timedelta(
                     seconds=rev_lease_seconds
                 )
-                self.backend.query_with_retry(
+                target.query_with_retry(
                     """
                     UPDATE $prid SET
                         finished_at = $next_exp,
@@ -2115,7 +2100,9 @@ RETURN $out;
 
             try:
                 with self._physical_op_heartbeat(
-                    _renew_rev_claim, interval_seconds=float(rev_lease_seconds) / 3.0
+                    _renew_rev_claim,
+                    interval_seconds=float(rev_lease_seconds) / 3.0,
+                    use_independent_connection=True,
                 ):
                     self.storage.delete_prepared_original_artifacts(target_key)
             except Exception as unlink_exc:
@@ -2302,11 +2289,14 @@ RETURN $out;
                                 raise
                         last_renew_at = time.monotonic()
 
-                    def _renew_publish_lease_bg() -> None:
+                    def _renew_publish_lease_bg(
+                        hb_backend: Optional[SurrealBackend] = None,
+                    ) -> None:
                         self._renew_prepared_original_lease(
                             prep,
                             lease_seconds=prep_ttl,
                             physical_write_lease_seconds=_PREPARED_PHYSICAL_WRITE_LEASE_SECONDS,
+                            backend=hb_backend,
                         )
 
                     in_publish_write = True
@@ -2314,6 +2304,7 @@ RETURN $out;
                         with self._physical_op_heartbeat(
                             _renew_publish_lease_bg,
                             interval_seconds=float(_PREPARED_PHYSICAL_WRITE_LEASE_SECONDS) / 3.0,
+                            use_independent_connection=True,
                         ):
                             yield
                     except BaseException:
@@ -2477,9 +2468,11 @@ RETURN $out;
         *,
         lease_seconds: int,
         physical_write_lease_seconds: Optional[int] = None,
+        backend: Optional[SurrealBackend] = None,
     ) -> None:
         """Renova e confirma titularidade ativa da cópia preparada sem ocultar limpeza pendente."""
-        if not isinstance(self.backend, SurrealBackend):
+        target = backend if backend is not None else self.backend
+        if not isinstance(target, SurrealBackend):
             return
         from open_notebook.database.state_store import to_record_id
 
@@ -2499,7 +2492,7 @@ RETURN $out;
             params["write_lease"] = now_utc + timedelta(
                 seconds=max(5, int(physical_write_lease_seconds))
             )
-        rows = self.backend.query_with_retry(
+        rows = target.query_with_retry(
             f"""
             UPDATE $prid SET
                 finished_at = $until{write_lease_sql},
@@ -2890,10 +2883,13 @@ RETURN $tx_out;
                 pass
             return False
 
-        def _renew_discard_claim() -> None:
-            assert self.backend is not None
+        def _renew_discard_claim(
+            hb_backend: Optional[SurrealBackend] = None,
+        ) -> None:
+            target = hb_backend if hb_backend is not None else self.backend
+            assert target is not None
             next_exp = datetime.now(timezone.utc) + timedelta(seconds=effective_lease)
-            self.backend.query_with_retry(
+            target.query_with_retry(
                 """
                 UPDATE $prid SET
                     finished_at = $next_exp,
@@ -2915,7 +2911,9 @@ RETURN $tx_out;
             )
             with lock_cm_del:
                 with self._physical_op_heartbeat(
-                    _renew_discard_claim, interval_seconds=float(effective_lease) / 3.0
+                    _renew_discard_claim,
+                    interval_seconds=float(effective_lease) / 3.0,
+                    use_independent_connection=True,
                 ):
                     removed = self.storage.delete_prepared_original_artifacts(
                         prep.storage_key

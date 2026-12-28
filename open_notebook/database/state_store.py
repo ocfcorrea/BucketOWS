@@ -591,6 +591,7 @@ class SurrealBackend:
             self.storage_engine = "rocksdb"
         self._lock = threading.RLock()
         self._socket_ref_lock = threading.Lock()
+        self._conn_usage_local = threading.local()
         self._aborted = threading.Event()
         self._conn_generation = 0
         self._conn: Any = None
@@ -698,15 +699,35 @@ class SurrealBackend:
             self._conn_generation += 1
         self._hard_close_ws_socket(cur)
 
-    def abort_connection(self, *, permanent: bool = False) -> None:
-        """Aborta imediatamente a conexão ativa sem bloquear em `self._lock` nem `close_timeout`."""
+    def abort_connection(
+        self, *, permanent: bool = False, expected_conn: Any = None
+    ) -> bool:
+        """Aborta a conexão ativa sem bloquear em `self._lock` nem `close_timeout`.
+
+        Quando ``expected_conn`` é informado, a conexão só é encerrada se ainda
+        corresponder à instância ativa, evitando atingir uma operação concorrente
+        que já tenha aberto uma nova conexão.
+        """
         if permanent:
             self._aborted.set()
         with self._socket_ref_lock:
             conn = self._conn
+            if expected_conn is not None and conn is not expected_conn:
+                return False
             self._conn = None
             self._conn_generation += 1
         self._hard_close_ws_socket(conn)
+        return True
+
+    @contextmanager
+    def track_connection_usage(self, bucket: List[Any]) -> Iterator[None]:
+        """Registra na thread atual as conexões internas usadas dentro do bloco."""
+        previous = getattr(self._conn_usage_local, "bucket", None)
+        self._conn_usage_local.bucket = bucket
+        try:
+            yield
+        finally:
+            self._conn_usage_local.bucket = previous
 
     def _install_bounded_transport(self, db: Any) -> Any:
         """Instala limites finitos de conexão/envio/recepção no cliente WS 1.0.8 sem alterar semântica RPC."""
@@ -731,6 +752,11 @@ class SurrealBackend:
             conn_budget = backend_ref.connect_timeout
             deadline = time.monotonic() + rpc_budget
             with db._lock:
+                usage_bucket = getattr(backend_ref._conn_usage_local, "bucket", None)
+                if usage_bucket is not None and not any(
+                    existing is db for existing in usage_bucket
+                ):
+                    usage_bucket.append(db)
                 if backend_ref._aborted.is_set():
                     backend_ref._hard_close_ws_socket(db)
                     raise SurrealTransportAbortedError(
@@ -787,12 +813,38 @@ class SurrealBackend:
                         indeterminate=False,
                     )
                 sent_to_wire = False
+                send_attempted = False
+                send_timeout = threading.Event()
+                send_state_lock = threading.Lock()
+                send_finished = False
+
+                def _expire_send() -> None:
+                    nonlocal send_finished
+                    with send_state_lock:
+                        if send_finished:
+                            return
+                        send_timeout.set()
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+
+                send_timer = threading.Timer(
+                    max(0.001, rem_before_send), _expire_send
+                )
+                send_timer.daemon = True
+                send_timer.start()
                 try:
-                    sock.send(message.WS_CBOR_DESCRIPTOR)
-                    sent_to_wire = True
+                    try:
+                        send_attempted = True
+                        sock.send(message.WS_CBOR_DESCRIPTOR)
+                        sent_to_wire = True
+                    finally:
+                        with send_state_lock:
+                            send_finished = True
+                        send_timer.cancel()
+                    if send_timeout.is_set():
+                        raise TimeoutError("Deadline RPC excedido durante a transmissão.")
                     rem_after_send = deadline - time.monotonic()
-                    if rem_after_send <= 0:
-                        raise TimeoutError("Deadline RPC excedido após transmissão.")
+                    if send_timeout.is_set() or rem_after_send <= 0:
+                        raise TimeoutError("Deadline RPC excedido durante/após transmissão.")
                     try:
                         data = sock.recv(timeout=rem_after_send)
                     except TypeError:
@@ -800,19 +852,31 @@ class SurrealBackend:
                 except TimeoutError as exc:
                     backend_ref._hard_close_ws_socket(db, expected_sock=sock)
                     backend_ref._discard_conn_on_error(expected_conn=db)
-                    if sent_to_wire and process == "query":
+                    possibly_sent = bool(sent_to_wire or send_attempted or send_timeout.is_set())
+                    if possibly_sent and process == "query":
                         raise SurrealMutationIndeterminateError(
                             f"Timeout SurrealDB após envio da operação '{process}' ({rpc_budget:.2f}s); estado no servidor é indeterminado.",
                             operation=process,
                         ) from exc
                     raise SurrealTransportTimeoutError(
-                        f"Timeout SurrealDB aguardando resposta de '{process}' ({rpc_budget:.2f}s).",
+                        f"Timeout SurrealDB durante '{process}' ({rpc_budget:.2f}s).",
                         operation=process,
-                        indeterminate=sent_to_wire,
+                        indeterminate=possibly_sent,
                     ) from exc
                 except (websockets.exceptions.WebSocketException, OSError) as exc:
                     backend_ref._hard_close_ws_socket(db, expected_sock=sock)
                     backend_ref._discard_conn_on_error(expected_conn=db)
+                    if send_timeout.is_set():
+                        if process == "query":
+                            raise SurrealMutationIndeterminateError(
+                                f"Timeout SurrealDB durante envio da operação '{process}' ({rpc_budget:.2f}s); estado no servidor é indeterminado.",
+                                operation=process,
+                            ) from exc
+                        raise SurrealTransportTimeoutError(
+                            f"Timeout SurrealDB durante envio de '{process}' ({rpc_budget:.2f}s).",
+                            operation=process,
+                            indeterminate=True,
+                        ) from exc
                     if backend_ref._aborted.is_set():
                         raise SurrealTransportAbortedError(
                             f"Conexão SurrealDB abortada durante '{process}'."
