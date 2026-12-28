@@ -409,11 +409,12 @@ def test_f16_01_operation_scope_prevents_cross_operation_abort_and_aborts_connec
         be_shared._conn.socket = _SlowSendSocket(be_shared._conn.socket)
 
         op_b_errors: List[Exception] = []
+        op_b_results: List[Any] = []
 
         def _run_op_b() -> None:
             try:
                 with be_shared.operation_scope("op-b"):
-                    be_shared.query("RETURN 2;")
+                    op_b_results.append(be_shared.query("RETURN 2;"))
             except Exception as exc:
                 op_b_errors.append(exc)
 
@@ -424,7 +425,9 @@ def test_f16_01_operation_scope_prevents_cross_operation_abort_and_aborts_connec
         assert be_shared._conn is conn_before
         release_op_b.set()
         tb.join(timeout=2.0)
+        assert not tb.is_alive()
         assert op_b_errors == []
+        assert op_b_results == [[{"ok": True, "sql": "RETURN 2;"}]]
         be_shared.abort_connection(permanent=True)
     finally:
         srv_ok.stop()
@@ -959,6 +962,14 @@ def test_f16_03_backup_script_curl_timeouts_positive_validation_and_doc_sync(
             elapsed = time.monotonic() - t0
             assert res_bh.returncode != 0
             assert elapsed < 7.0
+            assert len(accepted) >= 1
+            bh_out = (res_bh.stdout + "\n" + res_bh.stderr).lower()
+            assert "adquirindo trava exclusiva de quiesce" in bh_out
+            assert (
+                "timed out" in bh_out
+                or "timeout" in bh_out
+                or "falha ao obter quiesce consistente" in bh_out
+            )
         finally:
             stop_bh.set()
             for s in accepted:

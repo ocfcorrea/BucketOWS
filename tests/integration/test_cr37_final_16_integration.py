@@ -302,9 +302,14 @@ def test_f16_02_integration_real_surreal_fobj_lock_cleanup_os_race_and_20_cycles
         assert rt.backend.get_by_id(fobj_id2, table="file_object") is not None
     finally:
         release_flag.write_text("go", encoding="utf-8")
-        proc.wait(timeout=5.0)
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
         if proc.poll() is None:
             proc.kill()
+            proc.wait(timeout=5.0)
 
     # Após saída do filho OS, reconciliação remove registro no SurrealDB, arquivo original e `phys_fobj_*.lock`
     assert rt.library.cleanup_pending_unlinks(target_file_object_ids={fobj_id2}) == 1
