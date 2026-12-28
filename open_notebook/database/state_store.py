@@ -600,7 +600,15 @@ class SurrealBackend:
         self._conn: Any = None
         self._connecting_conns: Dict[int, Tuple[Any, Optional[str]]] = {}
         self._active_op_token: Optional[str] = None
+        self._live_op_tokens: Dict[str, int] = {}
         self._aborted_op_tokens: set[str] = set()
+
+    def _is_op_or_backend_aborted(self, op_token: Optional[str] = None) -> bool:
+        tok = _SURREAL_OP_TOKEN.get() if op_token is None else op_token
+        with self._socket_ref_lock:
+            return self._aborted.is_set() or (
+                tok is not None and tok in self._aborted_op_tokens
+            )
 
     @property
     def is_memory_engine(self) -> bool:
@@ -719,6 +727,7 @@ class SurrealBackend:
         interromper requisições concorrentes que reutilizaram o backend compartilhado.
         """
         connecting_to_abort: List[Any] = []
+        op_marked_aborted = False
         with self._socket_ref_lock:
             if permanent:
                 self._aborted.set()
@@ -733,10 +742,13 @@ class SurrealBackend:
                         connecting_to_abort.append(entry_db)
                         self._connecting_conns.pop(cid, None)
                         connecting_hit = True
-                if connecting_hit or self._active_op_token == expected_op_token:
+                active_hit = self._active_op_token == expected_op_token
+                live_hit = expected_op_token in self._live_op_tokens
+                if connecting_hit or active_hit or live_hit:
                     if len(self._aborted_op_tokens) >= 256:
                         self._aborted_op_tokens.clear()
                     self._aborted_op_tokens.add(expected_op_token)
+                    op_marked_aborted = True
 
             conn = self._conn
             matches = True
@@ -757,6 +769,7 @@ class SurrealBackend:
         return (
             conn is not None
             or bool(connecting_to_abort)
+            or op_marked_aborted
             or (expected_conn is None and expected_op_token is None)
         )
 
@@ -764,13 +777,20 @@ class SurrealBackend:
     def operation_scope(self, op_token: Optional[str] = None) -> Iterator[str]:
         """Associa token único de operação à thread/corrotina atual para fencing de abort."""
         tok = op_token or f"op:{uuid4().hex}"
+        with self._socket_ref_lock:
+            self._live_op_tokens[tok] = self._live_op_tokens.get(tok, 0) + 1
         ctx_tok = _SURREAL_OP_TOKEN.set(tok)
         try:
             yield tok
         finally:
             _SURREAL_OP_TOKEN.reset(ctx_tok)
             with self._socket_ref_lock:
-                self._aborted_op_tokens.discard(tok)
+                remaining = self._live_op_tokens.get(tok, 1) - 1
+                if remaining <= 0:
+                    self._live_op_tokens.pop(tok, None)
+                    self._aborted_op_tokens.discard(tok)
+                else:
+                    self._live_op_tokens[tok] = remaining
 
     @contextmanager
     def track_connection_usage(self, bucket: List[Any]) -> Iterator[None]:
@@ -797,9 +817,9 @@ class SurrealBackend:
         def _bounded_send(
             message: Any, process: str, bypass: bool = False
         ) -> Dict[str, Any]:
-            if backend_ref._aborted.is_set():
+            if backend_ref._is_op_or_backend_aborted():
                 raise SurrealTransportAbortedError(
-                    f"Operação SurrealDB '{process}' recusada: conexão abortada."
+                    f"Operação SurrealDB '{process}' recusada: conexão ou operação abortada."
                 )
             rpc_budget = backend_ref.effective_rpc_timeout()
             conn_budget = backend_ref.connect_timeout
@@ -810,7 +830,7 @@ class SurrealBackend:
                     existing is db for existing in usage_bucket
                 ):
                     usage_bucket.append(db)
-                if backend_ref._aborted.is_set():
+                if backend_ref._is_op_or_backend_aborted():
                     backend_ref._hard_close_ws_socket(db)
                     raise SurrealTransportAbortedError(
                         f"Operação SurrealDB '{process}' abortada antes do envio."
@@ -834,12 +854,12 @@ class SurrealBackend:
                         ) from exc
                     except (websockets.exceptions.WebSocketException, OSError) as exc:
                         backend_ref._hard_close_ws_socket(db)
-                        if backend_ref._aborted.is_set():
+                        if backend_ref._is_op_or_backend_aborted():
                             raise SurrealTransportAbortedError(
                                 f"Conexão SurrealDB abortada durante '{process}'."
                             ) from exc
                         raise
-                    if backend_ref._aborted.is_set():
+                    if backend_ref._is_op_or_backend_aborted():
                         close_fn = getattr(ws_conn, "close_socket", None)
                         if callable(close_fn):
                             try:
@@ -930,7 +950,7 @@ class SurrealBackend:
                             operation=process,
                             indeterminate=True,
                         ) from exc
-                    if backend_ref._aborted.is_set():
+                    if backend_ref._is_op_or_backend_aborted():
                         raise SurrealTransportAbortedError(
                             f"Conexão SurrealDB abortada durante '{process}'."
                         ) from exc

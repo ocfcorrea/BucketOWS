@@ -70,6 +70,7 @@ class _ScriptedCborServer:
         self.signin_entered = threading.Event()
         self.unblock = threading.Event()
         self.queries: List[str] = []
+        self.methods: List[str] = []
         self._server: Any = None
         self.port: int = 0
         self._thread: threading.Thread | None = None
@@ -82,6 +83,7 @@ class _ScriptedCborServer:
                 )
                 rid = req.get("id")
                 method = str(req.get("method") or "")
+                self.methods.append(method)
                 if method in ("signin", "authenticate"):
                     if self.stall_signin:
                         self.signin_entered.set()
@@ -428,6 +430,83 @@ def test_f16_01_operation_scope_prevents_cross_operation_abort_and_aborts_connec
         assert not tb.is_alive()
         assert op_b_errors == []
         assert op_b_results == [[{"ok": True, "sql": "RETURN 2;"}]]
+
+        # Caso 3 (R2-01): Operação esperando em `_lock` durante `operation_scope` é cancelada
+        # sem interromper a operação detentora de `_lock`, e rejeita executar SQL depois.
+        be_shared._conn.socket = _SlowSendSocket(be_shared._conn.socket)
+        in_op_b.clear()
+        release_op_b.clear()
+        op_lock_holder_res: List[Any] = []
+        op_waiter_errs: List[BaseException] = []
+        queries_before_waiter = len(srv_ok.queries)
+
+        def _hold_lock_a() -> None:
+            with be_shared.operation_scope("op-hold-a"):
+                op_lock_holder_res.append(be_shared.query("RETURN 10;"))
+
+        ta = threading.Thread(target=_hold_lock_a, daemon=True)
+        ta.start()
+        assert in_op_b.wait(timeout=2.0)
+
+        entered_waiter_scope = threading.Event()
+
+        def _waiter_b() -> None:
+            try:
+                with be_shared.operation_scope("op-wait-b"):
+                    entered_waiter_scope.set()
+                    be_shared.query("RETURN 99;")
+            except BaseException as exc:
+                op_waiter_errs.append(exc)
+
+        tb_wait = threading.Thread(target=_waiter_b, daemon=True)
+        tb_wait.start()
+        assert entered_waiter_scope.wait(timeout=2.0)
+        time.sleep(0.05)  # garante que waiter atingiu `_lock` aguardando A
+
+        assert be_shared.abort_connection(permanent=False, expected_op_token="op-wait-b") is True
+        release_op_b.set()
+        ta.join(timeout=2.0)
+        tb_wait.join(timeout=2.0)
+        assert not ta.is_alive() and not tb_wait.is_alive()
+        assert op_lock_holder_res == [[{"ok": True, "sql": "RETURN 10;"}]]
+        assert op_waiter_errs and isinstance(op_waiter_errs[0], SurrealTransportAbortedError)
+        assert "RETURN 99;" not in srv_ok.queries[queries_before_waiter:]
+
+        # Caso 4 (R2-02): Aborto por token logo após handshake WebSocket impede enviar `signin`/`use`.
+        srv_hs = _ScriptedCborServer(stall_signin=False)
+        hs_port = srv_hs.start()
+        try:
+            be_hs = SurrealBackend(
+                url=f"ws://127.0.0.1:{hs_port}/rpc",
+                namespace="ns",
+                database="db",
+                username="u",
+                password="p",
+                connect_timeout=2.0,
+                rpc_timeout=2.0,
+            )
+            import open_notebook.database.state_store as _ss_mod
+
+            orig_ws_connect = _ss_mod.ws_sync.connect
+
+            def _connect_then_abort(*args: Any, **kwargs: Any) -> Any:
+                ws_conn = orig_ws_connect(*args, **kwargs)
+                be_hs.abort_connection(permanent=False, expected_op_token="op-hs-abort")
+                return ws_conn
+
+            hs_errors: List[BaseException] = []
+            with patch.object(_ss_mod.ws_sync, "connect", side_effect=_connect_then_abort):
+                try:
+                    with be_hs.operation_scope("op-hs-abort"):
+                        be_hs.query("RETURN 77;")
+                except BaseException as exc:
+                    hs_errors.append(exc)
+            assert hs_errors and isinstance(hs_errors[0], SurrealTransportAbortedError)
+            assert srv_hs.methods == []
+            assert srv_hs.queries == []
+        finally:
+            srv_hs.stop()
+
         be_shared.abort_connection(permanent=True)
     finally:
         srv_ok.stop()
