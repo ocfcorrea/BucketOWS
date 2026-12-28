@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 from contextlib import asynccontextmanager
@@ -13,6 +14,12 @@ from open_notebook.database.session_tokens import (
     get_cached_token,
     invalidate_token,
     store_token,
+)
+from open_notebook.database.state_store import (
+    SurrealMutationIndeterminateError,
+    SurrealTransportTimeoutError,
+    get_surreal_connect_timeout,
+    get_surreal_rpc_timeout,
 )
 from open_notebook.exceptions import DatabaseOperationError
 from open_notebook.utils.proxy import ensure_internal_no_proxy
@@ -119,10 +126,112 @@ def ensure_record_id(value: Union[str, RecordID]) -> RecordID:
     return RecordID.parse(value)
 
 
+async def _abort_async_ws_connection(db: Any) -> None:
+    """Encerra o transporte WebSocket assíncrono sem aguardar indefinidamente close handshake."""
+    recv_task = getattr(db, "recv_task", None)
+    if recv_task is not None and not recv_task.done():
+        recv_task.cancel()
+        try:
+            await asyncio.wait_for(recv_task, timeout=0.5)
+        except Exception:
+            pass
+    sock = getattr(db, "socket", None)
+    if sock is not None:
+        transport = getattr(sock, "transport", None)
+        if transport is not None and hasattr(transport, "abort"):
+            try:
+                transport.abort()
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(sock.close(), timeout=0.5)
+        except Exception:
+            pass
+    try:
+        db.socket = None
+        db.recv_task = None
+    except Exception:
+        pass
+
+
+def _install_async_bounded_transport(
+    db: Any, *, connect_timeout: float, rpc_timeout: float
+) -> Any:
+    """Aplica timeouts finitos e descarte de socket comprometido no AsyncWsSurrealConnection."""
+    if not (
+        hasattr(db, "_send")
+        and hasattr(db, "connect")
+        and hasattr(db, "raw_url")
+        and hasattr(db, "qry")
+    ):
+        return db
+
+    orig_connect = db.connect
+
+    async def _bounded_connect(url_arg: Optional[str] = None) -> None:
+        try:
+            await asyncio.wait_for(orig_connect(url_arg), timeout=connect_timeout)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            await _abort_async_ws_connection(db)
+            raise SurrealTransportTimeoutError(
+                f"Timeout ao conectar AsyncSurreal após {connect_timeout:.2f}s.",
+                operation="connect",
+                indeterminate=False,
+            ) from exc
+
+    async def _bounded_send(
+        message: Any, process: str, bypass: bool = False
+    ) -> Dict[str, Any]:
+        await db.connect()
+        assert db.socket is not None and db.loop is not None
+        fut = db.loop.create_future()
+        query_id = message.id
+        db.qry[query_id] = fut
+        sent_to_wire = False
+        try:
+            await asyncio.wait_for(
+                db.socket.send(message.WS_CBOR_DESCRIPTOR),
+                timeout=rpc_timeout,
+            )
+            sent_to_wire = True
+            del message
+            response = await asyncio.wait_for(fut, timeout=rpc_timeout)
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            await _abort_async_ws_connection(db)
+            if sent_to_wire and process == "query":
+                raise SurrealMutationIndeterminateError(
+                    f"Timeout AsyncSurreal após envio de '{process}' ({rpc_timeout:.2f}s); estado no servidor é indeterminado.",
+                    operation=process,
+                ) from exc
+            raise SurrealTransportTimeoutError(
+                f"Timeout AsyncSurreal durante '{process}' ({rpc_timeout:.2f}s).",
+                operation=process,
+                indeterminate=sent_to_wire,
+            ) from exc
+        finally:
+            db.qry.pop(query_id, None)
+
+        if bypass is False:
+            db.check_response_for_error(response, process)
+        if not isinstance(response, dict):
+            return {}
+        return response
+
+    db.connect = _bounded_connect
+    db._send = _bounded_send
+    return db
+
+
 @asynccontextmanager
 async def db_connection():
     url = get_database_url()
-    db = AsyncSurreal(url)
+    connect_timeout = get_surreal_connect_timeout()
+    rpc_timeout = get_surreal_rpc_timeout()
+    db = _install_async_bounded_transport(
+        AsyncSurreal(url),
+        connect_timeout=connect_timeout,
+        rpc_timeout=rpc_timeout,
+    )
     username = os.environ.get("SURREAL_USER")
     password = get_database_password()
     ns = get_database_namespace()
@@ -225,7 +334,10 @@ async def db_connection():
     try:
         yield db
     finally:
-        await db.close()
+        try:
+            await asyncio.wait_for(db.close(), timeout=min(2.0, rpc_timeout))
+        except Exception:
+            await _abort_async_ws_connection(db)
 
 
 async def repo_query(

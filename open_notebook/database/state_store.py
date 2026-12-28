@@ -7,11 +7,14 @@ garantindo consistência entre API, worker, transcriber e reinicializações.
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -31,9 +34,12 @@ from typing import (
 )
 from uuid import uuid4
 
+import websockets
+import websockets.sync.client as ws_sync
 from loguru import logger
 from pydantic import BaseModel
 from surrealdb import RecordID, Surreal  # type: ignore
+from surrealdb.data.cbor import decode as _cbor_decode  # type: ignore
 from surrealdb.data.types.datetime import Datetime as SurrealDatetime  # type: ignore
 
 from open_notebook.database.session_tokens import (
@@ -415,6 +421,80 @@ class DistributedLockConflictError(RuntimeError):
     """Indica conflito, expiração ou perda de exclusividade em trava distribuída."""
 
 
+class SurrealTransportTimeoutError(TimeoutError):
+    """Timeout explícito de conexão ou RPC WebSocket contra o SurrealDB."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation: str = "",
+        indeterminate: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.operation = operation
+        self.indeterminate = indeterminate
+
+
+class SurrealMutationIndeterminateError(SurrealTransportTimeoutError):
+    """Timeout após transmissão de mutação/transação ao SurrealDB (resultado no servidor indeterminado)."""
+
+    def __init__(self, message: str, *, operation: str = "query") -> None:
+        super().__init__(message, operation=operation, indeterminate=True)
+
+
+class SurrealTransportAbortedError(ConnectionError):
+    """Conexão WebSocket SurrealDB abortada explicitamente sem aguardar fila travada."""
+
+
+DEFAULT_SURREAL_CONNECT_TIMEOUT_SECONDS = 10.0
+DEFAULT_SURREAL_RPC_TIMEOUT_SECONDS = 30.0
+DEFAULT_SURREAL_HEARTBEAT_TIMEOUT_SECONDS = 5.0
+DEFAULT_SURREAL_BACKUP_COORD_TIMEOUT_SECONDS = 5.0
+
+_SURREAL_RPC_TIMEOUT_OVERRIDE: ContextVar[Optional[float]] = ContextVar(
+    "bucketows_surreal_rpc_timeout", default=None
+)
+
+
+def _validate_positive_timeout(value: float, name: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"{name} deve ser um número positivo e finito; recebido={value!r}.")
+    return parsed
+
+
+def _parse_timeout_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return _validate_positive_timeout(float(raw.strip()), name)
+
+
+def get_surreal_connect_timeout() -> float:
+    return _parse_timeout_env(
+        "SURREAL_CONNECT_TIMEOUT_SECONDS", DEFAULT_SURREAL_CONNECT_TIMEOUT_SECONDS
+    )
+
+
+def get_surreal_rpc_timeout() -> float:
+    return _parse_timeout_env(
+        "SURREAL_RPC_TIMEOUT_SECONDS", DEFAULT_SURREAL_RPC_TIMEOUT_SECONDS
+    )
+
+
+def get_surreal_heartbeat_timeout() -> float:
+    rpc_default = min(DEFAULT_SURREAL_HEARTBEAT_TIMEOUT_SECONDS, get_surreal_rpc_timeout())
+    return _parse_timeout_env("SURREAL_HEARTBEAT_TIMEOUT_SECONDS", rpc_default)
+
+
+def get_surreal_backup_coord_timeout() -> float:
+    rpc_default = min(
+        DEFAULT_SURREAL_BACKUP_COORD_TIMEOUT_SECONDS, get_surreal_rpc_timeout()
+    )
+    return _parse_timeout_env("SURREAL_BACKUP_COORD_TIMEOUT_SECONDS", rpc_default)
+
+
 class RagClaimAuthorityLostError(RuntimeError):
     """Autoridade do claim `rag_index_cleaning` perdida ou expirada durante remoção paginada."""
 
@@ -479,6 +559,8 @@ class SurrealBackend:
         password: Optional[str] = None,
         auth_scope: Optional[str] = None,
         storage_engine: Optional[str] = None,
+        connect_timeout: Optional[float] = None,
+        rpc_timeout: Optional[float] = None,
     ) -> None:
         self.url = url or _get_database_url()
         self.namespace = namespace or _get_database_namespace()
@@ -486,6 +568,16 @@ class SurrealBackend:
         self.username = username or os.environ.get("SURREAL_USER", "bucketows_app")
         self.password = password or _get_database_password()
         self.auth_scope = (auth_scope or os.environ.get("SURREAL_AUTH_SCOPE", "auto")).strip().lower()
+        self.connect_timeout = (
+            _validate_positive_timeout(connect_timeout, "connect_timeout")
+            if connect_timeout is not None
+            else get_surreal_connect_timeout()
+        )
+        self.rpc_timeout = (
+            _validate_positive_timeout(rpc_timeout, "rpc_timeout")
+            if rpc_timeout is not None
+            else get_surreal_rpc_timeout()
+        )
         raw_engine = (
             storage_engine
             if storage_engine is not None
@@ -498,17 +590,44 @@ class SurrealBackend:
         else:
             self.storage_engine = "rocksdb"
         self._lock = threading.RLock()
+        self._socket_ref_lock = threading.Lock()
+        self._aborted = threading.Event()
+        self._conn_generation = 0
         self._conn: Any = None
 
     @property
     def is_memory_engine(self) -> bool:
         return self.storage_engine == "memory"
 
-    def open_independent_backend(self) -> "SurrealBackend":
+    def is_aborted(self) -> bool:
+        return self._aborted.is_set()
+
+    def effective_rpc_timeout(self) -> float:
+        override = _SURREAL_RPC_TIMEOUT_OVERRIDE.get()
+        if override is not None:
+            return override
+        return self.rpc_timeout
+
+    @contextmanager
+    def timeout_scope(self, seconds: float) -> Iterator[None]:
+        """Sobrescreve o timeout RPC por thread/coroutine sem vazar entre chamadores."""
+        validated = _validate_positive_timeout(seconds, "timeout")
+        token = _SURREAL_RPC_TIMEOUT_OVERRIDE.set(validated)
+        try:
+            yield
+        finally:
+            _SURREAL_RPC_TIMEOUT_OVERRIDE.reset(token)
+
+    def open_independent_backend(
+        self,
+        *,
+        rpc_timeout: Optional[float] = None,
+        connect_timeout: Optional[float] = None,
+    ) -> "SurrealBackend":
         """Cria instância independente de SurrealBackend com `_lock` e conexão WebSocket próprios.
 
         Reutiliza o cache de JWT em `session_tokens` (sem novo SIGNIN Argon2) e deve ser
-        encerrada explicitamente via `reset_connection()` ao final do uso.
+        encerrada explicitamente via `abort_connection(permanent=True)` ao final do uso.
         """
         return SurrealBackend(
             url=self.url,
@@ -518,10 +637,211 @@ class SurrealBackend:
             password=self.password,
             auth_scope=self.auth_scope,
             storage_engine=self.storage_engine,
+            connect_timeout=(
+                connect_timeout if connect_timeout is not None else self.connect_timeout
+            ),
+            rpc_timeout=rpc_timeout if rpc_timeout is not None else self.rpc_timeout,
         )
 
+    @staticmethod
+    def _hard_close_ws_socket(conn: Any, *, expected_sock: Any = None) -> None:
+        """Fecha o socket subjacente imediatamente sem aguardar handshake close nem adquirir locks de I/O."""
+        if conn is None:
+            return
+        sock = getattr(conn, "socket", None)
+        if sock is None:
+            if expected_sock is None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return
+        if expected_sock is not None and sock is not expected_sock:
+            return
+        try:
+            conn.socket = None
+        except Exception:
+            pass
+        close_sock_fn = getattr(sock, "close_socket", None)
+        if callable(close_sock_fn):
+            try:
+                close_sock_fn()
+                return
+            except Exception:
+                pass
+        raw_sock = getattr(sock, "socket", None)
+        if raw_sock is not None:
+            try:
+                import socket as _stdlib_socket
+
+                raw_sock.shutdown(_stdlib_socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+        else:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+    def _discard_conn_on_error(self, *, expected_conn: Any = None) -> None:
+        with self._socket_ref_lock:
+            cur = self._conn
+            if cur is None:
+                return
+            if expected_conn is not None and cur is not expected_conn:
+                return
+            self._conn = None
+            self._conn_generation += 1
+        self._hard_close_ws_socket(cur)
+
+    def abort_connection(self, *, permanent: bool = False) -> None:
+        """Aborta imediatamente a conexão ativa sem bloquear em `self._lock` nem `close_timeout`."""
+        if permanent:
+            self._aborted.set()
+        with self._socket_ref_lock:
+            conn = self._conn
+            self._conn = None
+            self._conn_generation += 1
+        self._hard_close_ws_socket(conn)
+
+    def _install_bounded_transport(self, db: Any) -> Any:
+        """Instala limites finitos de conexão/envio/recepção no cliente WS 1.0.8 sem alterar semântica RPC."""
+        if not (
+            hasattr(db, "raw_url")
+            and hasattr(db, "_lock")
+            and hasattr(db, "check_response_for_error")
+            and hasattr(db, "_send")
+        ):
+            return db
+
+        backend_ref = self
+
+        def _bounded_send(
+            message: Any, process: str, bypass: bool = False
+        ) -> Dict[str, Any]:
+            if backend_ref._aborted.is_set():
+                raise SurrealTransportAbortedError(
+                    f"Operação SurrealDB '{process}' recusada: conexão abortada."
+                )
+            rpc_budget = backend_ref.effective_rpc_timeout()
+            conn_budget = backend_ref.connect_timeout
+            deadline = time.monotonic() + rpc_budget
+            with db._lock:
+                if backend_ref._aborted.is_set():
+                    backend_ref._hard_close_ws_socket(db)
+                    raise SurrealTransportAbortedError(
+                        f"Operação SurrealDB '{process}' abortada antes do envio."
+                    )
+                if db.socket is None:
+                    open_rem = min(conn_budget, max(0.05, deadline - time.monotonic()))
+                    try:
+                        ws_conn = ws_sync.connect(
+                            db.raw_url,
+                            max_size=None,
+                            subprotocols=[websockets.Subprotocol("cbor")],
+                            open_timeout=open_rem,
+                            close_timeout=min(1.0, open_rem),
+                        )
+                    except TimeoutError as exc:
+                        backend_ref._hard_close_ws_socket(db)
+                        raise SurrealTransportTimeoutError(
+                            f"Timeout ao conectar WebSocket SurrealDB ({process}) após {open_rem:.2f}s.",
+                            operation=process,
+                            indeterminate=False,
+                        ) from exc
+                    except (websockets.exceptions.WebSocketException, OSError) as exc:
+                        backend_ref._hard_close_ws_socket(db)
+                        if backend_ref._aborted.is_set():
+                            raise SurrealTransportAbortedError(
+                                f"Conexão SurrealDB abortada durante '{process}'."
+                            ) from exc
+                        raise
+                    if backend_ref._aborted.is_set():
+                        close_fn = getattr(ws_conn, "close_socket", None)
+                        if callable(close_fn):
+                            try:
+                                close_fn()
+                            except Exception:
+                                pass
+                        raise SurrealTransportAbortedError(
+                            f"Conexão SurrealDB abortada imediatamente após handshake ('{process}')."
+                        )
+                    db.socket = ws_conn
+
+                sock = db.socket
+                if sock is None:
+                    raise SurrealTransportAbortedError(
+                        f"Socket WebSocket SurrealDB indisponível durante '{process}'."
+                    )
+                rem_before_send = deadline - time.monotonic()
+                if rem_before_send <= 0:
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+                    backend_ref._discard_conn_on_error(expected_conn=db)
+                    raise SurrealTransportTimeoutError(
+                        f"Tempo limite RPC SurrealDB esgotado antes de transmitir '{process}' ({rpc_budget:.2f}s).",
+                        operation=process,
+                        indeterminate=False,
+                    )
+                sent_to_wire = False
+                try:
+                    sock.send(message.WS_CBOR_DESCRIPTOR)
+                    sent_to_wire = True
+                    rem_after_send = deadline - time.monotonic()
+                    if rem_after_send <= 0:
+                        raise TimeoutError("Deadline RPC excedido após transmissão.")
+                    try:
+                        data = sock.recv(timeout=rem_after_send)
+                    except TypeError:
+                        data = sock.recv()
+                except TimeoutError as exc:
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+                    backend_ref._discard_conn_on_error(expected_conn=db)
+                    if sent_to_wire and process == "query":
+                        raise SurrealMutationIndeterminateError(
+                            f"Timeout SurrealDB após envio da operação '{process}' ({rpc_budget:.2f}s); estado no servidor é indeterminado.",
+                            operation=process,
+                        ) from exc
+                    raise SurrealTransportTimeoutError(
+                        f"Timeout SurrealDB aguardando resposta de '{process}' ({rpc_budget:.2f}s).",
+                        operation=process,
+                        indeterminate=sent_to_wire,
+                    ) from exc
+                except (websockets.exceptions.WebSocketException, OSError) as exc:
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+                    backend_ref._discard_conn_on_error(expected_conn=db)
+                    if backend_ref._aborted.is_set():
+                        raise SurrealTransportAbortedError(
+                            f"Conexão SurrealDB abortada durante '{process}'."
+                        ) from exc
+                    raise
+
+                response = _cbor_decode(
+                    data if isinstance(data, bytes) else data.encode()
+                )
+                response_id = response.get("id")
+                if response_id is not None and response_id != message.id:
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+                    backend_ref._discard_conn_on_error(expected_conn=db)
+                    raise RuntimeError(
+                        f"Response ID mismatch: expected {message.id}, got {response_id}."
+                    )
+                if bypass is False:
+                    db.check_response_for_error(response, process)
+                return response
+
+        db._send = _bounded_send
+        return db
+
     def _connect(self) -> Any:
-        db = Surreal(self.url)
+        if self._aborted.is_set():
+            raise SurrealTransportAbortedError(
+                "Instância SurrealBackend já foi abortada e não aceita novas conexões."
+            )
+        db = self._install_bounded_transport(Surreal(self.url))
 
         def _cache_key(scope: str):
             return credential_cache_key(
@@ -613,18 +933,32 @@ class SurrealBackend:
             raise
 
     def _get_conn(self) -> Any:
-        if self._conn is None:
-            self._conn = self._connect()
-        return self._conn
+        with self._socket_ref_lock:
+            existing = self._conn
+        if existing is not None:
+            return existing
+        new_conn = self._connect()
+        if self._aborted.is_set():
+            self._hard_close_ws_socket(new_conn)
+            raise SurrealTransportAbortedError(
+                "Conexão SurrealDB abortada durante estabelecimento da sessão."
+            )
+        with self._socket_ref_lock:
+            if self._conn is None:
+                self._conn = new_conn
+                return new_conn
+            chosen = self._conn
+        self._hard_close_ws_socket(new_conn)
+        return chosen
 
     def reset_connection(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except Exception:
-                    pass
+            with self._socket_ref_lock:
+                conn = self._conn
                 self._conn = None
+                self._conn_generation += 1
+            if conn is not None:
+                self._hard_close_ws_socket(conn)
 
     def query(
         self,
@@ -632,10 +966,19 @@ class SurrealBackend:
         params: Optional[Dict[str, Any]] = None,
         *,
         idempotent: bool = False,
+        timeout: Optional[float] = None,
     ) -> List[Any]:
+        if timeout is not None:
+            with self.timeout_scope(timeout):
+                return self.query(sql, params, idempotent=idempotent)
         is_read_only = sql.lstrip().upper().startswith(("SELECT", "RETURN", "INFO"))
         with self._lock:
             for attempt in range(2):
+                if self._aborted.is_set():
+                    raise SurrealTransportAbortedError(
+                        "Instância SurrealBackend abortada; consulta recusada."
+                    )
+                conn: Any = None
                 try:
                     conn = self._get_conn()
                     res = conn.query(sql, params or {})
@@ -658,14 +1001,29 @@ class SurrealBackend:
                             clean_rows.append(item)
                         return clean_rows
                     return [normalized]
+                except SurrealTransportAbortedError:
+                    self._discard_conn_on_error(expected_conn=conn)
+                    raise
                 except Exception as exc:
-                    is_conn_err = any(
-                        tok in str(exc).lower()
-                        for tok in ("closed", "broken pipe", "connection", "eof", "timeout")
+                    msg_lower = str(exc).lower()
+                    is_conn_err = isinstance(
+                        exc,
+                        (TimeoutError, ConnectionError, websockets.exceptions.WebSocketException, OSError),
+                    ) or any(
+                        tok in msg_lower
+                        for tok in ("closed", "broken pipe", "connection", "eof", "timeout", "timed out")
                     )
                     if is_conn_err:
-                        self.reset_connection()
-                        if attempt == 0 and (is_read_only or idempotent):
+                        self._discard_conn_on_error(expected_conn=conn)
+                        if isinstance(exc, SurrealMutationIndeterminateError) and not (
+                            is_read_only or idempotent
+                        ):
+                            raise
+                        if (
+                            attempt == 0
+                            and (is_read_only or idempotent)
+                            and not self._aborted.is_set()
+                        ):
                             logger.warning("Reconectando ao SurrealDB após erro transitório: {}", exc)
                             continue
                     raise
@@ -675,6 +1033,8 @@ class SurrealBackend:
         self,
         sql: str,
         params: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> List[Any]:
         """Executa um script transacional SEM retentativas automáticas.
 
@@ -682,14 +1042,28 @@ class SurrealBackend:
         marcadores ``THROW`` (ex.: ``GROUP_VERSION_CONFLICT``). Transações condicionais
         nunca são repetidas com autorização/versão obsoletas (FIX-002).
         """
+        if timeout is not None:
+            with self.timeout_scope(timeout):
+                return self.run_transaction(sql, params)
         with self._lock:
+            if self._aborted.is_set():
+                raise SurrealTransportAbortedError(
+                    "Instância SurrealBackend abortada; transação recusada."
+                )
+            conn: Any = None
             try:
                 conn = self._get_conn()
                 raw = conn.query_raw(sql, params or {})
             except Exception as exc:
                 msg = str(exc).lower()
-                if any(tok in msg for tok in ("closed", "broken pipe", "connection", "eof")):
-                    self.reset_connection()
+                if isinstance(
+                    exc,
+                    (TimeoutError, ConnectionError, websockets.exceptions.WebSocketException, OSError),
+                ) or any(
+                    tok in msg
+                    for tok in ("closed", "broken pipe", "connection", "eof", "timeout", "timed out", "abort")
+                ):
+                    self._discard_conn_on_error(expected_conn=conn)
                 raise
             if isinstance(raw, str):
                 raise SurrealTransactionError([raw])
