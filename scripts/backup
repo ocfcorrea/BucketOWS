@@ -23,6 +23,17 @@ BACKUP_QUIESCE_WAIT_SECONDS="${BACKUP_QUIESCE_WAIT_SECONDS:-15}"
 BACKUP_QUIESCE_TTL_SECONDS="${BACKUP_QUIESCE_TTL_SECONDS:-120}"
 BACKUP_QUIESCE_RENEW_INTERVAL="${BACKUP_QUIESCE_RENEW_INTERVAL:-40}"
 BACKUP_FAIL_ON_BUSY="${BACKUP_FAIL_ON_BUSY:-true}"
+BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS="${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS:-5}"
+BACKUP_HTTP_MAX_TIME_SECONDS="${BACKUP_HTTP_MAX_TIME_SECONDS:-25}"
+BACKUP_RESUME_MAX_TIME_SECONDS="${BACKUP_RESUME_MAX_TIME_SECONDS:-10}"
+
+for _timeout_var_name in BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS BACKUP_HTTP_MAX_TIME_SECONDS BACKUP_RESUME_MAX_TIME_SECONDS; do
+  _timeout_val="${!_timeout_var_name}"
+  if ! [[ "$_timeout_val" =~ ^[0-9]+$ ]] || [[ "$_timeout_val" -le 0 ]]; then
+    echo "ERRO CRÍTICO: ${_timeout_var_name} inválido ('${_timeout_val}'); esperado inteiro positivo." >&2
+    exit 1
+  fi
+done
 
 RAND_SUFFIX="$(head -c 4 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' || printf '%08x' "$$")"
 HOLDER_ID="${BACKUP_LOCK_HOLDER:-bucketows-backup-${STAMP}-$$-${RAND_SUFFIX}}"
@@ -92,7 +103,7 @@ release_quiesce() {
     QUIESCE_RENEW_PID=""
   fi
   if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
-    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
+    curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_RESUME_MAX_TIME_SECONDS}" -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
       -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
       -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
       -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" >/dev/null 2>&1 || true
@@ -128,7 +139,7 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
     exit 1
   fi
   echo "[BucketOWS Backup] Adquirindo trava exclusiva de quiesce na API (holder=${HOLDER_ID}, ttl=${BACKUP_QUIESCE_TTL_SECONDS}s)..."
-  QUIESCE_HTTP_CODE="$(curl -sS -o "$STAGING/quiesce_acquire.json" -w '%{http_code}' -X POST \
+  QUIESCE_HTTP_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_acquire.json" -w '%{http_code}' -X POST \
     "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/quiesce?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
     -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
   if [[ "$QUIESCE_HTTP_CODE" == "200" ]]; then
@@ -155,7 +166,7 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
       while true; do
         sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" &
         wait $! || exit 0
-        RENEW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+        RENEW_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o /dev/null -w '%{http_code}' -X POST \
           "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&include_inflight=false" \
           -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
           -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
@@ -240,7 +251,7 @@ while true; do
   fi
   if [[ "${ACTIVE_JOBS}" == "0" && "${ACTIVE_VAULT_OPS}" == "0" ]]; then
     if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
-      DRAIN_CHECK_CODE="$(curl -sS -o "$STAGING/quiesce_drain_check.json" -w '%{http_code}' -X POST \
+      DRAIN_CHECK_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_drain_check.json" -w '%{http_code}' -X POST \
         "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
         -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
         -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
@@ -252,7 +263,7 @@ while true; do
       API_VAULT_OPS="$(jq -er 'if (.inflight_vault_ops | type) == "object" and (.inflight_vault_ops.total | type) == "number" and .inflight_vault_ops.total >= 0 then (.inflight_vault_ops.total | floor) else error("inflight_vault_ops inválido") end' "$STAGING/quiesce_drain_check.json" 2>/dev/null || echo 'invalid')"
       if ! [[ "$API_VAULT_OPS" =~ ^[0-9]+$ ]]; then
         if jq -e '(.quiesce_active == true) and ((has("inflight_vault_ops") | not) or .inflight_vault_ops == null)' "$STAGING/quiesce_drain_check.json" >/dev/null 2>&1; then
-          echo "ERRO CRÍTICO: /api/v1/internal/backup/renew retornou quiesce_active=true sem 'inflight_vault_ops' (versão de API anterior incompatível com verificação de drenagem física do Vault; nunca misture bucketows-backup novo com API antiga em backup vivo — execute o backup com a versão em execução antes do upgrade ou com todos os writers parados)." >&2
+          echo "ERRO CRÍTICO: /api/v1/internal/backup/renew retornou quiesce_active=true sem 'inflight_vault_ops' (versão de API anterior incompatível com verificação de drenagem física do Vault; nunca misture bucketows-backup novo com API antiga em backup vivo — execute o backup consistente com o conjunto compatível instalado antes de atualizar as imagens)." >&2
           exit 1
         fi
         echo "ERRO CRÍTICO: Resposta inválida de inflight_vault_ops na API ('${API_VAULT_OPS}'); backup abortado." >&2
