@@ -644,13 +644,21 @@ async def test_f12_03_prepared_originals_all_13_interruption_and_concurrency_poi
                 raise ConnectionError("queda após unlink antes de DELETE $prid")
             return orig_qwr(sql, params, **kw)
 
+        def _fail_delete_confirm_tx(sql: str, params: Any = None) -> Any:
+            if fail_confirm_10["armed"] and "DELETE $prid" in sql:
+                fail_confirm_10["armed"] = False
+                raise ConnectionError("queda após unlink antes de DELETE $prid")
+            return orig_run_tx(sql, params)
+
         monkeypatch.setattr(
             rt.storage, "delete_prepared_original_artifacts", _unlink_then_arm_crash
         )
         monkeypatch.setattr(backend, "query_with_retry", _fail_delete_confirm)
+        monkeypatch.setattr(backend, "run_transaction", _fail_delete_confirm_tx)
         s_p10_a = rt.library.reconcile_pending_file_unlinks(require_operational=False)
         monkeypatch.setattr(rt.storage, "delete_prepared_original_artifacts", orig_del_prep)
         monkeypatch.setattr(backend, "query_with_retry", orig_qwr)
+        monkeypatch.setattr(backend, "run_transaction", orig_run_tx)
         assert s_p10_a["failed"] == 1
         assert not rt.storage.resolve_safe_path("originals", key_8a).exists()
         p10_row = backend.get_by_id(str(rows_8a[0]["key"]), table="system_state")
