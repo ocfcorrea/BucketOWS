@@ -2333,8 +2333,9 @@ async def backup_quiesce_acquire(
 ):
     _validate_internal_backup_request(request, x_backup_coord_token)
     coord_timeout = _resolve_backup_coord_timeout()
-    # Aquisição executa handshake/auth + _ensure_exists + get_by_id + fases 1/2 + releitura (5+ RPCs).
-    acquire_outer_timeout = max(0.2, coord_timeout * 4.0 + 0.5)
+    # Aquisição em conexão dedicada executa handshake WS + signin + use + _ensure_exists +
+    # get_by_id + fases 1/2 + releitura (connect + 7+ RPCs) e settling/verify.
+    acquire_outer_timeout = max(0.2, coord_timeout * 8.0 + 0.5)
     audit_timeout = max(0.2, min(coord_timeout + 0.5, 2.0))
     try:
         lease = await _run_isolated_backend_call(
@@ -2464,6 +2465,8 @@ async def backup_quiesce_release(
     _validate_internal_backup_request(request, x_backup_coord_token)
     coord_timeout = _resolve_backup_coord_timeout()
     audit_timeout = max(0.2, min(coord_timeout + 0.5, 1.0))
+    # Liberação em conexão dedicada executa connect + signin + use + get_by_id + UPDATE (5 etapas).
+    release_outer_timeout = max(0.2, coord_timeout * 5.0 + 0.5)
     try:
         released = await _run_isolated_backend_call(
             rt,
@@ -2475,7 +2478,7 @@ async def backup_quiesce_release(
             timeout_seconds=coord_timeout,
             op_prefix="release",
             apply_timeout_scope=True,
-            outer_timeout=max(0.2, coord_timeout * 1.8),
+            outer_timeout=release_outer_timeout,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

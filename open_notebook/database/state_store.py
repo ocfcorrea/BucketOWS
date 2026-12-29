@@ -1798,6 +1798,8 @@ class DistributedLeaseLock:
         eff_rpc_fn = getattr(self.backend, "effective_rpc_timeout", None)
         cas_budget = max(0.2, float(eff_rpc_fn()) * 1.6) if callable(eff_rpc_fn) else 10.0
         cas_deadline = time.monotonic() + cas_budget
+        pinned_owner_token: Optional[str] = owner_token
+        pinned_fencing_token: Optional[int] = fencing_token
 
         for cas_attempt in range(8):
             if cas_attempt > 0 and time.monotonic() >= cas_deadline:
@@ -1813,16 +1815,21 @@ class DistributedLeaseLock:
                 raise DistributedLockConflictError("Trava expirada; não é possível renovar.")
             if cur.get(self.holder_field) != clean_holder:
                 raise DistributedLockConflictError("Trava pertence a outro operador.")
-            if owner_token is not None and cur.get("owner_token") != owner_token:
+            cur_tok = str(cur.get("owner_token") or "")
+            if pinned_owner_token is not None and cur_tok != pinned_owner_token:
                 raise DistributedLockConflictError("Token de propriedade divergente na renovação.")
+            if pinned_owner_token is None:
+                pinned_owner_token = cur_tok
             cur_fence = int(cur.get("fencing_token") or 0)
-            if fencing_token is not None and cur_fence != fencing_token:
+            if pinned_fencing_token is not None and cur_fence != pinned_fencing_token:
                 raise DistributedLockConflictError("Fencing token antigo ou inválido na renovação.")
+            if pinned_fencing_token is None:
+                pinned_fencing_token = cur_fence
 
             cur_ver = int(cur.get("version") or 0)
             next_ver = cur_ver + 1
             new_exp = now + timedelta(seconds=ttl)
-            tok = str(cur.get("owner_token") or "")
+            tok = cur_tok
 
             conflict_exc: Optional[Exception] = None
             try:
@@ -1896,8 +1903,8 @@ class DistributedLeaseLock:
                     latest
                     and str(latest.get("lock_state") or "") == "active"
                     and latest.get(self.holder_field) == clean_holder
-                    and latest.get("owner_token") == tok
-                    and int(latest.get("fencing_token") or -1) == cur_fence
+                    and str(latest.get("owner_token") or "") == pinned_owner_token
+                    and int(latest.get("fencing_token") or -1) == pinned_fencing_token
                     and int(latest.get("version") or 0) > cur_ver
                     and latest_exp is not None
                     and latest_exp > datetime.now(timezone.utc)

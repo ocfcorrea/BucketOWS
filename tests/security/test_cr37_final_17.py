@@ -384,7 +384,7 @@ async def test_f17_01_quiesce_acquire_isolates_inflight_preserves_tokens_and_eve
             release_inflight.set()
 
             def _slow_acquire(**_kw: Any) -> DistributedLockResult:
-                time.sleep(2.5)
+                time.sleep(4.1)
                 return expected_lease
 
             rt.acquire_backup_quiesce_lease = _slow_acquire  # type: ignore[method-assign]
@@ -399,14 +399,14 @@ async def test_f17_01_quiesce_acquire_isolates_inflight_preserves_tokens_and_eve
                 )
             assert exc_acq.value.status_code == 503
 
-            # Subcaso 3B: sequência saudável com múltiplas RPCs (4 * 0.25s = 1.0s > coord_timeout 0.4s)
-            # conclui sem aborto prematuro graças ao prazo externo dimensionado para N RPCs
+            # Subcaso 3B: sequência saudável com connect/signin/use + 5 ops (7 etapas * 0.34s = 2.38s)
+            # conclui 200 OK sem aborto prematuro nem lease órfão
             def _multistep_acquire(**kw: Any) -> DistributedLockResult:
                 eff = rt._effective_backend()
                 assert eff is not None
-                for _ in range(4):
+                for _ in range(7):
                     eff.query("RETURN 1;")
-                    time.sleep(0.25)
+                    time.sleep(0.34)
                 return DistributedLockResult(
                     holder=str(kw.get("holder") or "bucketows-backup"),
                     owner_token=str(kw.get("owner_token") or "own-multistep"),
@@ -427,6 +427,26 @@ async def test_f17_01_quiesce_acquire_isolates_inflight_preserves_tokens_and_eve
             )
             assert resp_ms["quiesce_active"] is True
             assert resp_ms["owner_token"] == "client-tok-f17"
+
+            # Liberação multi-etapa (5 etapas * 0.34s = 1.70s < release_outer_timeout 2.5s) conclui OK
+            def _multistep_release(**_kw: Any) -> bool:
+                eff = rt._effective_backend()
+                assert eff is not None
+                for _ in range(5):
+                    eff.query("RETURN 1;")
+                    time.sleep(0.34)
+                return True
+
+            rt.release_backup_quiesce = _multistep_release  # type: ignore[method-assign]
+            resp_ms_rel = await backup_quiesce_release(
+                request=_dummy_request("/api/v1/internal/backup/resume"),
+                x_backup_coord_token="coord-f17-secret",
+                x_backup_owner_token="client-tok-f17",
+                x_backup_fencing_token=20,
+                holder="bucketows-backup",
+                rt=rt,
+            )
+            assert resp_ms_rel["released"] is True
 
             # Subcaso 3C: env de timeout inválido falha explicitamente com 500 (nunca 400 de chamador)
             monkeypatch.setenv("SURREAL_BACKUP_COORD_TIMEOUT_SECONDS", "abc")
@@ -476,7 +496,7 @@ async def test_f17_01_quiesce_acquire_isolates_inflight_preserves_tokens_and_eve
             assert exc_bad_holder.value.status_code == 400
 
             def _slow_release(**_kw: Any) -> bool:
-                time.sleep(1.2)
+                time.sleep(2.9)
                 return True
 
             rt.release_backup_quiesce = _slow_release  # type: ignore[method-assign]
@@ -823,14 +843,14 @@ def test_f17_04_prepared_write_lock_uses_fchmod_under_posix_and_survives_unlink_
     chmod_calls_on_lock: List[Path] = []
     unlink_triggered = [False]
 
-    def _race_open(path_arg: str, flags: int, mode: int = 0o777) -> int:
+    def _race_open(path_arg: Any, flags: int, mode: int = 0o777) -> int:
         fd = orig_open(path_arg, flags, mode)
-        if Path(path_arg) == lock_path and not unlink_triggered[0]:
+        if os.fspath(path_arg) == str(lock_path) and not unlink_triggered[0]:
             unlink_triggered[0] = True
             # No Linux pode remover enquanto `fd` segue aberto; no Windows remove se o
             # arquivo estiver liberado ou recria caminho novo para disparar checagem de inode.
             try:
-                Path(path_arg).unlink(missing_ok=True)
+                lock_path.unlink(missing_ok=True)
             except OSError:
                 pass
         return fd
@@ -843,8 +863,8 @@ def test_f17_04_prepared_write_lock_uses_fchmod_under_posix_and_survives_unlink_
             _real_fchmod(fd, mode)
 
     def _spy_chmod(path_arg: Any, mode: int, *args: Any, **kwargs: Any) -> Any:
-        if Path(path_arg) == lock_path:
-            chmod_calls_on_lock.append(Path(path_arg))
+        if os.fspath(path_arg) == str(lock_path):
+            chmod_calls_on_lock.append(lock_path)
             raise FileNotFoundError(f"Caminho '{path_arg}' já removido antes de chmod.")
         return orig_chmod(path_arg, mode, *args, **kwargs)
 
@@ -1440,3 +1460,92 @@ def test_f17_05_distributed_lease_renew_cas_respects_deadline_under_persistent_b
     elapsed = time.monotonic() - t0
     assert be.queries < 8
     assert elapsed < 1.0
+
+
+def test_f17_05_distributed_lease_renew_pins_first_generation_when_tokens_omitted() -> None:
+    """CR-R2-02: quando `owner_token` e `fencing_token` são omitidos (caso de `renew_gpu_lease`),
+    `DistributedLeaseLock.renew` fixa a identidade da primeira leitura entre tentativas CAS."""
+    now = datetime.now(timezone.utc)
+    state: Dict[str, Any] = {
+        "id": "gpu_lease:t1000",
+        "lock_state": "active",
+        "holder": "gpu-worker-1",
+        "owner_token": "tok-gen-A",
+        "fencing_token": 5,
+        "version": 1,
+        "expires_at": now + timedelta(seconds=120),
+    }
+
+    class _GenerationSwapBackend:
+        def __init__(self) -> None:
+            self.queries = 0
+
+        def get_by_id(self, full_id: str, *, table: str | None = None) -> Dict[str, Any]:
+            return dict(state)
+
+        def query(self, sql: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+            self.queries += 1
+            if self.queries == 1:
+                # Primeiro avança versão na mesma geração (permite retentativa CAS),
+                # mas outro fluxo troca para nova geração B / fence 6 antes do próximo ciclo.
+                state["owner_token"] = "tok-gen-B"
+                state["fencing_token"] = 6
+                state["version"] = 4
+                state["expires_at"] = datetime.now(timezone.utc) + timedelta(seconds=120)
+                return []
+            raise AssertionError("Não deveria executar novo UPDATE após troca de geração!")
+
+    be = _GenerationSwapBackend()
+    lock = DistributedLeaseLock(
+        backend=be,  # type: ignore[arg-type]
+        table="gpu_lease",
+        record_key="t1000",
+        storage_engine="rocksdb",
+    )
+    with pytest.raises(DistributedLockConflictError):
+        lock.renew(holder="gpu-worker-1", ttl_seconds=90)
+    assert be.queries == 1
+
+    # Mesmo cenário quando `tok-gen-A` só avança versão e a troca acontece na leitura da iteração 1
+    state2: Dict[str, Any] = {
+        "id": "gpu_lease:t1000",
+        "lock_state": "active",
+        "holder": "gpu-worker-1",
+        "owner_token": "tok-gen-A",
+        "fencing_token": 5,
+        "version": 1,
+        "expires_at": now + timedelta(seconds=120),
+    }
+
+    class _MidRetrySwapBackend:
+        def __init__(self) -> None:
+            self.reads = 0
+            self.queries = 0
+
+        def get_by_id(self, full_id: str, *, table: str | None = None) -> Dict[str, Any]:
+            self.reads += 1
+            if self.reads == 3:
+                # Na terceira leitura (início da iteração CAS #2), outro fluxo adquiriu nova geração
+                state2["owner_token"] = "tok-gen-B"
+                state2["fencing_token"] = 6
+                state2["version"] = 7
+            return dict(state2)
+
+        def query(self, sql: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+            self.queries += 1
+            if self.queries == 1:
+                state2["version"] = 2
+                state2["expires_at"] = datetime.now(timezone.utc) + timedelta(seconds=120)
+                return []
+            raise AssertionError("Não deveria aceitar geração B/6 na iteração seguinte!")
+
+    be2 = _MidRetrySwapBackend()
+    lock2 = DistributedLeaseLock(
+        backend=be2,  # type: ignore[arg-type]
+        table="gpu_lease",
+        record_key="t1000",
+        storage_engine="rocksdb",
+    )
+    with pytest.raises(DistributedLockConflictError):
+        lock2.renew(holder="gpu-worker-1", ttl_seconds=90)
+    assert be2.queries == 1
