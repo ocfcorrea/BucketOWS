@@ -50,6 +50,7 @@ from websockets.typing import Subprotocol
 from api.v1.admin_router import (
     backup_quiesce_acquire,
     backup_quiesce_release,
+    backup_quiesce_renew,
 )
 from api.v1.runtime import BucketOWSRuntime
 from open_notebook.auth.models import RoleAssignment
@@ -383,7 +384,7 @@ async def test_f17_01_quiesce_acquire_isolates_inflight_preserves_tokens_and_eve
             release_inflight.set()
 
             def _slow_acquire(**_kw: Any) -> DistributedLockResult:
-                time.sleep(1.2)
+                time.sleep(2.5)
                 return expected_lease
 
             rt.acquire_backup_quiesce_lease = _slow_acquire  # type: ignore[method-assign]
@@ -397,6 +398,82 @@ async def test_f17_01_quiesce_acquire_isolates_inflight_preserves_tokens_and_eve
                     rt=rt,
                 )
             assert exc_acq.value.status_code == 503
+
+            # Subcaso 3B: sequência saudável com múltiplas RPCs (4 * 0.25s = 1.0s > coord_timeout 0.4s)
+            # conclui sem aborto prematuro graças ao prazo externo dimensionado para N RPCs
+            def _multistep_acquire(**kw: Any) -> DistributedLockResult:
+                eff = rt._effective_backend()
+                assert eff is not None
+                for _ in range(4):
+                    eff.query("RETURN 1;")
+                    time.sleep(0.25)
+                return DistributedLockResult(
+                    holder=str(kw.get("holder") or "bucketows-backup"),
+                    owner_token=str(kw.get("owner_token") or "own-multistep"),
+                    fencing_token=20,
+                    version=20,
+                    expires_at=datetime.now(timezone.utc) + timedelta(seconds=120),
+                )
+
+            rt.acquire_backup_quiesce_lease = _multistep_acquire  # type: ignore[method-assign]
+            rt.count_inflight_vault_physical_ops = lambda: {"total": 0}  # type: ignore[method-assign]
+            resp_ms = await backup_quiesce_acquire(
+                request=_dummy_request("/api/v1/internal/backup/quiesce"),
+                x_backup_coord_token="coord-f17-secret",
+                x_backup_owner_token="client-tok-f17",
+                ttl_seconds=120,
+                holder="bucketows-backup",
+                rt=rt,
+            )
+            assert resp_ms["quiesce_active"] is True
+            assert resp_ms["owner_token"] == "client-tok-f17"
+
+            # Subcaso 3C: env de timeout inválido falha explicitamente com 500 (nunca 400 de chamador)
+            monkeypatch.setenv("SURREAL_BACKUP_COORD_TIMEOUT_SECONDS", "abc")
+            with pytest.raises(HTTPException) as exc_cfg:
+                await backup_quiesce_acquire(
+                    request=_dummy_request("/api/v1/internal/backup/quiesce"),
+                    x_backup_coord_token="coord-f17-secret",
+                    x_backup_owner_token=None,
+                    ttl_seconds=120,
+                    holder="bucketows-backup",
+                    rt=rt,
+                )
+            assert exc_cfg.value.status_code == 500
+            with pytest.raises(HTTPException) as exc_cfg_rel:
+                await backup_quiesce_release(
+                    request=_dummy_request("/api/v1/internal/backup/resume"),
+                    x_backup_coord_token="coord-f17-secret",
+                    x_backup_owner_token="client-tok-f17",
+                    x_backup_fencing_token=20,
+                    holder="bucketows-backup",
+                    rt=rt,
+                )
+            assert exc_cfg_rel.value.status_code == 500
+            with pytest.raises(HTTPException) as exc_cfg_ren:
+                await backup_quiesce_renew(
+                    request=_dummy_request("/api/v1/internal/backup/renew"),
+                    x_backup_coord_token="coord-f17-secret",
+                    x_backup_owner_token="client-tok-f17",
+                    x_backup_fencing_token=20,
+                    ttl_seconds=120,
+                    holder="bucketows-backup",
+                    include_inflight=False,
+                    rt=rt,
+                )
+            assert exc_cfg_ren.value.status_code == 500
+            monkeypatch.setenv("SURREAL_BACKUP_COORD_TIMEOUT_SECONDS", "0.4")
+            del rt.acquire_backup_quiesce_lease
+            with pytest.raises(HTTPException) as exc_bad_holder:
+                await backup_quiesce_acquire(
+                    request=_dummy_request("/api/v1/internal/backup/quiesce"),
+                    x_backup_coord_token="coord-f17-secret",
+                    x_backup_owner_token=None,
+                    ttl_seconds=120,
+                    holder="   ",
+                    rt=rt,
+                )
+            assert exc_bad_holder.value.status_code == 400
 
             def _slow_release(**_kw: Any) -> bool:
                 time.sleep(1.2)
@@ -459,21 +536,7 @@ def test_f17_02_runbook_48ed2e6_pre_upgrade_contract_blocks_insufficient_job_cou
     repo_root = Path(__file__).resolve().parents[2]
     runbook = (repo_root / "docs" / "RUNBOOK-UPDATE.md").read_text(encoding="utf-8")
 
-    # Prova no código de origem `48ed2e6` que backup antigo checava só `processing_job`
-    # enquanto `library.py` executava `cleanup_pending_unlinks` fora de `processing_job`
-    old_backup = subprocess.check_output(
-        ["git", "show", "48ed2e6:scripts/backup"], text=True, encoding="utf-8"
-    )
-    old_library = subprocess.check_output(
-        ["git", "show", "48ed2e6:open_notebook/vault/library.py"],
-        text=True,
-        encoding="utf-8",
-    )
-    assert "FROM processing_job WHERE status = 'running'" in old_backup
-    assert "delete_claim_expires_at" not in old_backup
-    assert "cleanup_pending_unlinks" in old_library
-
-    # Contrato normativo no Runbook
+    # Contrato normativo no Runbook (executa sempre, inclusive em checkout raso)
     assert "48ed2e6" in runbook
     assert "bucketows-worker" in runbook and "bucketows-transcriber" in runbook
     assert "bucketows-web" in runbook
@@ -597,6 +660,35 @@ def test_f17_02_runbook_48ed2e6_pre_upgrade_contract_blocks_insufficient_job_cou
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+    # Evidência histórica adicional em `48ed2e6` quando o histórico git completo estiver presente
+    git_exe = shutil.which("git")
+    if (
+        git_exe is None
+        or subprocess.run(
+            [git_exe, "cat-file", "-e", "48ed2e6^{commit}"],
+            cwd=repo_root,
+            capture_output=True,
+        ).returncode
+        != 0
+    ):
+        pytest.skip("Histórico git de 48ed2e6 indisponível neste clone (ex.: shallow clone).")
+
+    old_backup = subprocess.check_output(
+        [git_exe, "show", "48ed2e6:scripts/backup"],
+        cwd=repo_root,
+        text=True,
+        encoding="utf-8",
+    )
+    old_library = subprocess.check_output(
+        [git_exe, "show", "48ed2e6:open_notebook/vault/library.py"],
+        cwd=repo_root,
+        text=True,
+        encoding="utf-8",
+    )
+    assert "FROM processing_job WHERE status = 'running'" in old_backup
+    assert "delete_claim_expires_at" not in old_backup
+    assert "cleanup_pending_unlinks" in old_library
 
 
 def test_f17_03_atomic_abort_check_and_socket_publish_prevents_race_and_deadlock() -> None:
@@ -1177,3 +1269,174 @@ def test_f17_05_scripts_backup_serializes_and_retries_409_safely(tmp_path: Path)
         },
     )
     assert res_bad_inflight.returncode != 0
+
+
+def test_f17_05_scripts_backup_owner_token_and_orphan_resume_on_quiesce_failure(
+    tmp_path: Path,
+) -> None:
+    """CR-R1-02 / F17-05: `scripts/backup` envia `X-Backup-Owner-Token` no `/quiesce`
+    e limpa possível lease órfão via `/resume` quando recebe 503/000, sem tocar 409."""
+    bash_exe = _find_native_bash()
+    if bash_exe is None or not shutil.which("curl") or not shutil.which("jq"):
+        pytest.skip("bash, curl ou jq indisponíveis neste host.")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    raw_script = (repo_root / "scripts" / "backup").read_text(encoding="utf-8")
+
+    def _run_acquire_failure(name: str, mode: str) -> tuple[subprocess.CompletedProcess[str], Dict[str, Any]]:
+        work = tmp_path / name
+        (work / "backup" / "manifests").mkdir(parents=True, exist_ok=True)
+        (work / "vault" / "originals").mkdir(parents=True, exist_ok=True)
+        (work / "repo").mkdir(parents=True, exist_ok=True)
+        bin_dir = work / "bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for tool in ("surreal", "restic"):
+            tpath = bin_dir / tool
+            tpath.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+            tpath.chmod(0o755)
+
+        rec: Dict[str, Any] = {
+            "acquire_owner_header": None,
+            "resume_calls": [],
+        }
+
+        class _QuiesceFailHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                parsed = urlparse(self.path)
+                if parsed.path == "/api/v1/internal/backup/quiesce":
+                    rec["acquire_owner_header"] = self.headers.get("X-Backup-Owner-Token")
+                    if mode == "drop":
+                        self.connection.close()
+                        return
+                    code = 409 if mode == "409" else 503
+                    raw = json.dumps({"detail": f"Simulado {mode}"}).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                elif parsed.path == "/api/v1/internal/backup/resume":
+                    rec["resume_calls"].append(
+                        {
+                            "owner": self.headers.get("X-Backup-Owner-Token"),
+                            "has_fencing": "X-Backup-Fencing-Token" in self.headers,
+                        }
+                    )
+                    raw = json.dumps({"quiesce_active": False, "released": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _QuiesceFailHandler)
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            script_copy = work / "backup.sh"
+            script_copy.write_text(
+                raw_script.replace("/data/vault/", f"{(work / 'vault').as_posix()}/")
+                .replace("/backup/staging", f"{(work / 'backup' / 'staging').as_posix()}")
+                .replace("/backup/manifests", f"{(work / 'backup' / 'manifests').as_posix()}"),
+                encoding="utf-8",
+                newline="\n",
+            )
+            env = dict(os.environ)
+            env.update(
+                {
+                    "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+                    "SURREAL_HTTP_URL": "http://127.0.0.1:9",
+                    "SURREAL_NAMESPACE": "ns",
+                    "SURREAL_DATABASE": "db",
+                    "SURREAL_USER": "u",
+                    "SURREAL_PASSWORD": "p",
+                    "RESTIC_REPOSITORY": (work / "repo").as_posix(),
+                    "RESTIC_PASSWORD": "test-password-123456",
+                    "BACKUP_QUIESCE_URL": f"http://127.0.0.1:{port}",
+                    "BACKUP_COORD_TOKEN": "tok-f17",
+                    "BACKUP_LOCK_HOLDER": "h17-own",
+                    "BACKUP_REQUIRE_QUIESCE": "true",
+                    "BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS": "2",
+                    "BACKUP_HTTP_MAX_TIME_SECONDS": "5",
+                    "BACKUP_RESUME_MAX_TIME_SECONDS": "3",
+                }
+            )
+            res = subprocess.run(
+                [bash_exe, str(script_copy)],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            return res, rec
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    res_503, rec_503 = _run_acquire_failure("acq_503", "503")
+    assert res_503.returncode != 0
+    assert rec_503["acquire_owner_header"] and rec_503["acquire_owner_header"].startswith("h17-own:")
+    assert rec_503["resume_calls"] == [
+        {"owner": rec_503["acquire_owner_header"], "has_fencing": False}
+    ]
+
+    res_drop, rec_drop = _run_acquire_failure("acq_drop", "drop")
+    assert res_drop.returncode != 0
+    assert rec_drop["acquire_owner_header"] and rec_drop["acquire_owner_header"].startswith("h17-own:")
+    assert rec_drop["resume_calls"] == [
+        {"owner": rec_drop["acquire_owner_header"], "has_fencing": False}
+    ]
+
+    res_409, rec_409 = _run_acquire_failure("acq_409", "409")
+    assert res_409.returncode != 0
+    assert rec_409["acquire_owner_header"] and rec_409["acquire_owner_header"].startswith("h17-own:")
+    assert rec_409["resume_calls"] == []
+
+
+def test_f17_05_distributed_lease_renew_cas_respects_deadline_under_persistent_bumps() -> None:
+    """CR-R1-02 / F17-05: `DistributedLeaseLock.renew` limita retentativas CAS por prazo total."""
+    now = datetime.now(timezone.utc)
+    state: Dict[str, Any] = {
+        "id": "backup_lock:singleton",
+        "lock_state": "active",
+        "holder": "bkp-1",
+        "owner_token": "tok-1",
+        "fencing_token": 5,
+        "version": 1,
+        "expires_at": now + timedelta(seconds=120),
+    }
+
+    class _SlowCASLoopBackend:
+        def __init__(self) -> None:
+            self.queries = 0
+
+        def effective_rpc_timeout(self) -> float:
+            return 0.15
+
+        def get_by_id(self, full_id: str, *, table: str | None = None) -> Dict[str, Any]:
+            return dict(state)
+
+        def query(self, sql: str, params: Dict[str, Any]) -> List[Dict[str, Any]]:
+            self.queries += 1
+            time.sleep(0.16)
+            state["version"] += 1
+            state["expires_at"] = datetime.now(timezone.utc) + timedelta(seconds=120)
+            return []
+
+    be = _SlowCASLoopBackend()
+    lock = DistributedLeaseLock(
+        backend=be,  # type: ignore[arg-type]
+        table="backup_lock",
+        record_key="singleton",
+        storage_engine="rocksdb",
+    )
+    t0 = time.monotonic()
+    with pytest.raises(DistributedLockConflictError):
+        lock.renew(holder="bkp-1", ttl_seconds=90, owner_token="tok-1", fencing_token=5)
+    elapsed = time.monotonic() - t0
+    assert be.queries < 8
+    assert elapsed < 1.0

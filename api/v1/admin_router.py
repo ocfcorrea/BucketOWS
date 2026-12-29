@@ -2234,8 +2234,11 @@ def _resolve_backup_coord_timeout() -> float:
 
     try:
         return get_surreal_backup_coord_timeout()
-    except ValueError:
-        return 5.0
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Configuração inválida de timeout de coordenação de backup no servidor: {exc}",
+        ) from exc
 
 
 async def _run_isolated_backend_call(
@@ -2245,6 +2248,7 @@ async def _run_isolated_backend_call(
     timeout_seconds: float,
     op_prefix: str,
     apply_timeout_scope: bool = False,
+    outer_timeout: Optional[float] = None,
 ) -> _T:
     """Executa operação síncrona em thread dedicada com conexão isolada e timeout finito."""
     backend_obj = getattr(rt, "backend", None)
@@ -2279,10 +2283,14 @@ async def _run_isolated_backend_call(
                 return fn()
         return fn()
 
+    effective_outer_timeout = max(
+        0.2,
+        outer_timeout if outer_timeout is not None else timeout_seconds + 0.5,
+    )
     try:
         return await asyncio.wait_for(
             asyncio.to_thread(_run),
-            timeout=max(0.2, timeout_seconds + 0.5),
+            timeout=effective_outer_timeout,
         )
     except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError):
         if dedicated_be is not None:
@@ -2325,6 +2333,9 @@ async def backup_quiesce_acquire(
 ):
     _validate_internal_backup_request(request, x_backup_coord_token)
     coord_timeout = _resolve_backup_coord_timeout()
+    # Aquisição executa handshake/auth + _ensure_exists + get_by_id + fases 1/2 + releitura (5+ RPCs).
+    acquire_outer_timeout = max(0.2, coord_timeout * 4.0 + 0.5)
+    audit_timeout = max(0.2, min(coord_timeout + 0.5, 2.0))
     try:
         lease = await _run_isolated_backend_call(
             rt,
@@ -2334,6 +2345,7 @@ async def backup_quiesce_acquire(
             timeout_seconds=coord_timeout,
             op_prefix="acquire",
             apply_timeout_scope=True,
+            outer_timeout=acquire_outer_timeout,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2349,7 +2361,7 @@ async def backup_quiesce_acquire(
                     actor_id=holder,
                     reason=str(exc),
                 ),
-                timeout=max(0.2, coord_timeout + 0.5),
+                timeout=audit_timeout,
             )
         except Exception:
             pass
@@ -2372,7 +2384,7 @@ async def backup_quiesce_acquire(
                 actor_id=holder,
                 details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
             ),
-            timeout=max(0.2, coord_timeout + 0.5),
+            timeout=audit_timeout,
         )
     except Exception:
         pass
@@ -2414,6 +2426,7 @@ async def backup_quiesce_renew(
             timeout_seconds=coord_timeout,
             op_prefix="renew",
             apply_timeout_scope=False,
+            outer_timeout=max(0.2, coord_timeout * 2.0),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2450,6 +2463,7 @@ async def backup_quiesce_release(
 ):
     _validate_internal_backup_request(request, x_backup_coord_token)
     coord_timeout = _resolve_backup_coord_timeout()
+    audit_timeout = max(0.2, min(coord_timeout + 0.5, 1.0))
     try:
         released = await _run_isolated_backend_call(
             rt,
@@ -2461,6 +2475,7 @@ async def backup_quiesce_release(
             timeout_seconds=coord_timeout,
             op_prefix="release",
             apply_timeout_scope=True,
+            outer_timeout=max(0.2, coord_timeout * 1.8),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2476,7 +2491,7 @@ async def backup_quiesce_release(
                     actor_id=holder,
                     reason=str(exc),
                 ),
-                timeout=max(0.2, coord_timeout + 0.5),
+                timeout=audit_timeout,
             )
         except Exception:
             pass
@@ -2497,7 +2512,7 @@ async def backup_quiesce_release(
                 actor_id=holder,
                 details={"released": released, "fencing_token": x_backup_fencing_token},
             ),
-            timeout=max(0.2, coord_timeout + 0.5),
+            timeout=audit_timeout,
         )
     except Exception:
         pass

@@ -194,6 +194,8 @@ renew_with_lock_and_retry() {
   return 0
 }
 
+PENDING_QUIESCE_OWNER_TOKEN=""
+
 release_quiesce() {
   if [[ -n "$QUIESCE_RENEW_PID" ]]; then
     kill "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
@@ -206,6 +208,13 @@ release_quiesce() {
       -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
       -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" >/dev/null 2>&1 || true
     QUIESCE_HELD="false"
+    PENDING_QUIESCE_OWNER_TOKEN=""
+  elif [[ -n "$PENDING_QUIESCE_OWNER_TOKEN" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
+    # Limpa possível lease órfão gravado antes de resposta 503/000/malformada sem enviar fencing vazio.
+    curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_RESUME_MAX_TIME_SECONDS}" -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
+      -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+      -H "X-Backup-Owner-Token: ${PENDING_QUIESCE_OWNER_TOKEN}" >/dev/null 2>&1 || true
+    PENDING_QUIESCE_OWNER_TOKEN=""
   fi
 }
 
@@ -237,10 +246,17 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
     echo "ERRO CRÍTICO: BACKUP_QUIESCE_URL definido sem BACKUP_COORD_TOKEN." >&2
     exit 1
   fi
+  RAND_OWN="$(od -An -tx1 -N12 /dev/urandom 2>/dev/null | tr -d ' \n\r' || true)"
+  if [[ -z "$RAND_OWN" ]]; then
+    RAND_OWN="$$-${RANDOM}-${RANDOM}"
+  fi
+  CLIENT_OWNER_TOKEN="${HOLDER_ID}:${RAND_OWN}"
+  PENDING_QUIESCE_OWNER_TOKEN="$CLIENT_OWNER_TOKEN"
   echo "[BucketOWS Backup] Adquirindo trava exclusiva de quiesce na API (holder=${HOLDER_ID}, ttl=${BACKUP_QUIESCE_TTL_SECONDS}s)..."
   QUIESCE_HTTP_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_acquire.json" -w '%{http_code}' -X POST \
     "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/quiesce?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
-    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
+    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+    -H "X-Backup-Owner-Token: ${CLIENT_OWNER_TOKEN}" || echo '000')"
   if [[ "$QUIESCE_HTTP_CODE" == "200" ]]; then
     OWNER_TOKEN="$(jq -r '.owner_token // empty' "$STAGING/quiesce_acquire.json")"
     FENCING_TOKEN="$(jq -r '.fencing_token // empty' "$STAGING/quiesce_acquire.json")"
@@ -249,6 +265,7 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
       exit 1
     fi
     QUIESCE_HELD="true"
+    PENDING_QUIESCE_OWNER_TOKEN=""
     # Confirma no banco que a trava pertence a este holder/fencing token antes do snapshot.
     if ! LOCK_CONFIRM_JSON="$(run_surreal_sql "SELECT lock_state, holder, fencing_token FROM backup_lock:singleton;")"; then
       echo "ERRO CRÍTICO: Falha ao confirmar backup_lock no SurrealDB; snapshot abortado." >&2
@@ -288,11 +305,14 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
     ) &
     QUIESCE_RENEW_PID="$!"
   elif [[ "$QUIESCE_HTTP_CODE" == "409" ]]; then
+    PENDING_QUIESCE_OWNER_TOKEN=""
     echo "ERRO CRÍTICO: Outro processo já detém a trava de quiesce de backup (HTTP 409): $(cat "$STAGING/quiesce_acquire.json" 2>/dev/null || true)" >&2
     exit 1
   elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
     echo "ERRO CRÍTICO: Falha ao obter quiesce consistente na API (HTTP ${QUIESCE_HTTP_CODE}, BACKUP_REQUIRE_QUIESCE=true)." >&2
     exit 1
+  else
+    release_quiesce
   fi
 elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
   echo "ERRO CRÍTICO: BACKUP_QUIESCE_URL ausente com BACKUP_REQUIRE_QUIESCE=true." >&2

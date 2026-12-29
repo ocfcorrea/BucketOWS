@@ -1795,8 +1795,15 @@ class DistributedLeaseLock:
         if not clean_holder:
             raise ValueError("Identificador do proprietário da trava é obrigatório.")
         ttl = max(1, int(ttl_seconds))
+        eff_rpc_fn = getattr(self.backend, "effective_rpc_timeout", None)
+        cas_budget = max(0.2, float(eff_rpc_fn()) * 1.6) if callable(eff_rpc_fn) else 10.0
+        cas_deadline = time.monotonic() + cas_budget
 
         for cas_attempt in range(8):
+            if cas_attempt > 0 and time.monotonic() >= cas_deadline:
+                raise DistributedLockConflictError(
+                    "Prazo limite excedido durante tentativas concorrentes de renovação da trava."
+                )
             cur = self.backend.get_by_id(self.full_id, table=self.table)
             now = datetime.now(timezone.utc)
             if not cur or str(cur.get("lock_state") or "") != "active":
@@ -1895,6 +1902,10 @@ class DistributedLeaseLock:
                     and latest_exp is not None
                     and latest_exp > datetime.now(timezone.utc)
                 ):
+                    if time.monotonic() >= cas_deadline:
+                        raise DistributedLockConflictError(
+                            "Prazo limite excedido durante tentativas concorrentes de renovação da trava."
+                        )
                     continue
             if conflict_exc is not None:
                 raise DistributedLockConflictError(

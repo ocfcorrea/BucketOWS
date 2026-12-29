@@ -337,212 +337,228 @@ def test_f17_02_real_surreal_48ed2e6_vault_drain_gate_and_script_validation(
     assert state_maint["maintenance_state"] == "maintenance"
     assert rt.mutations_allowed() is False
 
-    deleting_after = _surreal_http_sql(
-        db_name,
-        "SELECT count() AS total FROM file_object WHERE quarantine_status = 'deleting' "
-        "AND delete_claim_token != NONE AND delete_claim_expires_at != NONE "
-        "AND delete_claim_expires_at > time::now() GROUP ALL;",
-    )
-    assert (deleting_after[0].get("result") or [{"total": 0}])[0]["total"] == 0
-
-    # Executa exatamente o script `48ed2e6:scripts/backup` contra API `48ed2e6` (sem inflight_vault_ops)
-    bash_exe = next(
-        (
-            c
-            for c in (
-                r"C:\Program Files\Git\bin\bash.exe",
-                r"C:\Program Files (x86)\Git\bin\bash.exe",
-                "/bin/bash",
-                shutil.which("bash"),
-            )
-            if c and Path(c).exists() and "system32\\bash.exe" not in c.lower() and "windowsapps\\bash" not in c.lower()
-        ),
-        None,
-    )
-    if bash_exe and shutil.which("curl") and shutil.which("jq"):
-        old_backup_raw = subprocess.check_output(
-            ["git", "show", "48ed2e6:scripts/backup"], text=True, encoding="utf-8"
+    try:
+        deleting_after = _surreal_http_sql(
+            db_name,
+            "SELECT count() AS total FROM file_object WHERE quarantine_status = 'deleting' "
+            "AND delete_claim_token != NONE AND delete_claim_expires_at != NONE "
+            "AND delete_claim_expires_at > time::now() GROUP ALL;",
         )
-        work = tmp_path / "run_48ed2e6"
-        (work / "backup" / "manifests").mkdir(parents=True, exist_ok=True)
-        (work / "vault" / "originals").mkdir(parents=True, exist_ok=True)
-        (work / "vault" / "extracted").mkdir(parents=True, exist_ok=True)
-        (work / "vault" / "transcripts").mkdir(parents=True, exist_ok=True)
-        (work / "repo").mkdir(parents=True, exist_ok=True)
-        bin_dir = work / "bin"
-        bin_dir.mkdir(parents=True, exist_ok=True)
+        assert (deleting_after[0].get("result") or [{"total": 0}])[0]["total"] == 0
 
-        # Wrapper `surreal` via helper Python dedicado para evitar quoting frágil no shell
-        py_exe = Path(__import__("sys").executable).as_posix()
-        helper_py = bin_dir / "surreal_cli_shim.py"
-        helper_py.write_text(
-            "import base64, json, os, sys, urllib.request\n"
-            "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-            "if cmd == 'sql':\n"
-            "    sql = sys.stdin.read()\n"
-            "    auth = base64.b64encode(f\"{os.environ['SURREAL_USER']}:{os.environ['SURREAL_PASSWORD']}\".encode()).decode()\n"
-            "    req = urllib.request.Request(\n"
-            "        os.environ['SURREAL_HTTP_URL'].rstrip('/') + '/sql',\n"
-            "        data=sql.encode('utf-8'),\n"
-            "        method='POST',\n"
-            "        headers={\n"
-            "            'Accept': 'application/json',\n"
-            "            'Content-Type': 'text/plain',\n"
-            "            'surreal-ns': os.environ['SURREAL_NAMESPACE'],\n"
-            "            'surreal-db': os.environ['SURREAL_DATABASE'],\n"
-            "            'Authorization': 'Basic ' + auth,\n"
-            "        },\n"
-            "    )\n"
-            "    with urllib.request.urlopen(req, timeout=5) as resp:\n"
-            "        rows = json.loads(resp.read().decode('utf-8'))\n"
-            "        for item in rows:\n"
-            "            if isinstance(item, dict) and isinstance(item.get('result'), dict):\n"
-            "                item['result'] = [item['result']]\n"
-            "        sys.stdout.write(json.dumps(rows))\n"
-            "elif cmd == 'export':\n"
-            "    out = sys.argv[-1]\n"
-            "    with open(out, 'w', encoding='utf-8') as fh:\n"
-            "        fh.write('-- surreal export placeholder\\n')\n"
-            "else:\n"
-            "    sys.exit(1)\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        surreal_bin = bin_dir / "surreal"
-        surreal_bin.write_text(
-            "#!/usr/bin/env bash\n"
-            f"exec '{py_exe}' '{helper_py.as_posix()}' \"$@\"\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        surreal_bin.chmod(0o755)
-        snap_marker = work / "restic_48_done"
-        restic_bin = bin_dir / "restic"
-        restic_bin.write_text(
-            "#!/usr/bin/env bash\n"
-            "set -e\n"
-            "if [[ \"$1\" == \"snapshots\" ]]; then\n"
-            f"  if [[ -f '{snap_marker.as_posix()}' ]]; then\n"
-            "    printf '[{\"id\":\"snap48ed2e6\",\"short_id\":\"snap48\"}]\\n'\n"
-            "  else\n"
-            "    printf '[]\\n'\n"
-            "  fi\n"
-            "  exit 0\n"
-            "elif [[ \"$1\" == \"backup\" ]]; then\n"
-            f"  touch '{snap_marker.as_posix()}'\n"
-            "  exit 0\n"
-            "fi\n"
-            "exit 0\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        restic_bin.chmod(0o755)
-
-        # Handler que usa os métodos reais do runtime sem inflight_vault_ops (simulando API 48ed2e6)
-        class _Api48Handler(BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:
-                return
-
-            def do_POST(self) -> None:
-                from urllib.parse import parse_qs, urlparse
-
-                parsed = urlparse(self.path)
-                qs = parse_qs(parsed.query)
-                holder = qs.get("holder", ["bucketows-backup"])[0]
-                if parsed.path == "/api/v1/internal/backup/quiesce":
-                    lease = rt.acquire_backup_quiesce_lease(holder=holder, ttl_seconds=120)
-                    body = {
-                        "quiesce_active": True,
-                        "holder": lease.holder,
-                        "owner_token": lease.owner_token,
-                        "fencing_token": lease.fencing_token,
-                        "version": lease.version,
-                        "until": lease.expires_at.isoformat(),
-                    }
-                elif parsed.path == "/api/v1/internal/backup/renew":
-                    lease = rt.renew_backup_quiesce_lease(
-                        holder=holder,
-                        ttl_seconds=120,
-                        owner_token=self.headers.get("X-Backup-Owner-Token"),
-                        fencing_token=int(self.headers.get("X-Backup-Fencing-Token") or "0"),
-                    )
-                    body = {
-                        "quiesce_active": True,
-                        "holder": lease.holder,
-                        "owner_token": lease.owner_token,
-                        "fencing_token": lease.fencing_token,
-                        "version": lease.version,
-                        "until": lease.expires_at.isoformat(),
-                    }
-                else:
-                    released = rt.release_backup_quiesce(
-                        holder=holder,
-                        owner_token=self.headers.get("X-Backup-Owner-Token"),
-                        fencing_token=int(self.headers.get("X-Backup-Fencing-Token") or "0"),
-                    )
-                    body = {"quiesce_active": False, "released": released, "holder": holder}
-                raw = json.dumps(body).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
-
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Api48Handler)
-        api_port = httpd.server_address[1]
-        t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
-        t_srv.start()
-        try:
-            old_sh = work / "backup_48.sh"
-            old_sh.write_text(
-                old_backup_raw.replace("/data/vault/", f"{(work / 'vault').as_posix()}/")
-                .replace(
-                    "/backup/staging", f"{(work / 'backup' / 'staging').as_posix()}"
+        # Executa exatamente o script `48ed2e6:scripts/backup` contra API `48ed2e6` (sem inflight_vault_ops)
+        bash_exe = next(
+            (
+                c
+                for c in (
+                    r"C:\Program Files\Git\bin\bash.exe",
+                    r"C:\Program Files (x86)\Git\bin\bash.exe",
+                    "/bin/bash",
+                    shutil.which("bash"),
                 )
-                .replace(
-                    "/backup/manifests",
-                    f"{(work / 'backup' / 'manifests').as_posix()}",
-                ),
+                if c and Path(c).exists() and "system32\\bash.exe" not in c.lower() and "windowsapps\\bash" not in c.lower()
+            ),
+            None,
+        )
+        if bash_exe and shutil.which("curl") and shutil.which("jq"):
+            repo_root = Path(__file__).resolve().parents[2]
+            git_exe = shutil.which("git")
+            if (
+                git_exe is None
+                or subprocess.run(
+                    [git_exe, "cat-file", "-e", "48ed2e6^{commit}"],
+                    cwd=repo_root,
+                    capture_output=True,
+                ).returncode
+                != 0
+            ):
+                pytest.skip("Histórico git de 48ed2e6 indisponível neste clone (ex.: shallow clone).")
+            old_backup_raw = subprocess.check_output(
+                [git_exe, "show", "48ed2e6:scripts/backup"],
+                cwd=repo_root,
+                text=True,
+                encoding="utf-8",
+            )
+            work = tmp_path / "run_48ed2e6"
+            (work / "backup" / "manifests").mkdir(parents=True, exist_ok=True)
+            (work / "vault" / "originals").mkdir(parents=True, exist_ok=True)
+            (work / "vault" / "extracted").mkdir(parents=True, exist_ok=True)
+            (work / "vault" / "transcripts").mkdir(parents=True, exist_ok=True)
+            (work / "repo").mkdir(parents=True, exist_ok=True)
+            bin_dir = work / "bin"
+            bin_dir.mkdir(parents=True, exist_ok=True)
+
+            # Wrapper `surreal` via helper Python dedicado para evitar quoting frágil no shell
+            py_exe = Path(__import__("sys").executable).as_posix()
+            helper_py = bin_dir / "surreal_cli_shim.py"
+            helper_py.write_text(
+                "import base64, json, os, sys, urllib.request\n"
+                "cmd = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+                "if cmd == 'sql':\n"
+                "    sql = sys.stdin.read()\n"
+                "    auth = base64.b64encode(f\"{os.environ['SURREAL_USER']}:{os.environ['SURREAL_PASSWORD']}\".encode()).decode()\n"
+                "    req = urllib.request.Request(\n"
+                "        os.environ['SURREAL_HTTP_URL'].rstrip('/') + '/sql',\n"
+                "        data=sql.encode('utf-8'),\n"
+                "        method='POST',\n"
+                "        headers={\n"
+                "            'Accept': 'application/json',\n"
+                "            'Content-Type': 'text/plain',\n"
+                "            'surreal-ns': os.environ['SURREAL_NAMESPACE'],\n"
+                "            'surreal-db': os.environ['SURREAL_DATABASE'],\n"
+                "            'Authorization': 'Basic ' + auth,\n"
+                "        },\n"
+                "    )\n"
+                "    with urllib.request.urlopen(req, timeout=5) as resp:\n"
+                "        rows = json.loads(resp.read().decode('utf-8'))\n"
+                "        for item in rows:\n"
+                "            if isinstance(item, dict) and isinstance(item.get('result'), dict):\n"
+                "                item['result'] = [item['result']]\n"
+                "        sys.stdout.write(json.dumps(rows))\n"
+                "elif cmd == 'export':\n"
+                "    out = sys.argv[-1]\n"
+                "    with open(out, 'w', encoding='utf-8') as fh:\n"
+                "        fh.write('-- surreal export placeholder\\n')\n"
+                "else:\n"
+                "    sys.exit(1)\n",
                 encoding="utf-8",
                 newline="\n",
             )
-            env = dict(os.environ)
-            env.update(
-                {
-                    "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
-                    "SURREAL_HTTP_URL": SURREAL_HTTP_URL,
-                    "SURREAL_NAMESPACE": "bucketows_int",
-                    "SURREAL_DATABASE": db_name,
-                    "SURREAL_USER": "int_root",
-                    "SURREAL_PASSWORD": INT_PASSWORD,
-                    "RESTIC_REPOSITORY": (work / "repo").as_posix(),
-                    "RESTIC_PASSWORD": "test-password-123456",
-                    "BACKUP_QUIESCE_URL": f"http://127.0.0.1:{api_port}",
-                    "BACKUP_COORD_TOKEN": "coord-48",
-                    "BACKUP_LOCK_HOLDER": "bkp-48ed2e6",
-                    "BACKUP_REQUIRE_QUIESCE": "true",
-                    "BACKUP_QUIESCE_RENEW_INTERVAL": "2",
-                }
+            surreal_bin = bin_dir / "surreal"
+            surreal_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                f"exec '{py_exe}' '{helper_py.as_posix()}' \"$@\"\n",
+                encoding="utf-8",
+                newline="\n",
             )
-            res48 = subprocess.run(
-                [bash_exe, str(old_sh)],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=20,
+            surreal_bin.chmod(0o755)
+            snap_marker = work / "restic_48_done"
+            restic_bin = bin_dir / "restic"
+            restic_bin.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -e\n"
+                "if [[ \"$1\" == \"snapshots\" ]]; then\n"
+                f"  if [[ -f '{snap_marker.as_posix()}' ]]; then\n"
+                "    printf '[{\"id\":\"snap48ed2e6\",\"short_id\":\"snap48\"}]\\n'\n"
+                "  else\n"
+                "    printf '[]\\n'\n"
+                "  fi\n"
+                "  exit 0\n"
+                "elif [[ \"$1\" == \"backup\" ]]; then\n"
+                f"  touch '{snap_marker.as_posix()}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+                newline="\n",
             )
-            assert res48.returncode == 0, res48.stderr
-            manifests = list((work / "backup" / "manifests").glob("manifest-*.json"))
-            assert len(manifests) == 1
-            m_data = json.loads(manifests[0].read_text(encoding="utf-8"))
-            assert m_data["consistent"] is True
-            assert m_data["quiesce_verified"] is True
-            assert rt.is_backup_quiesce_active() is False
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
+            restic_bin.chmod(0o755)
 
-    leave_maintenance(rt.backend, reason="fim_teste_f17_02")
+            # Handler que usa os métodos reais do runtime sem inflight_vault_ops (simulando API 48ed2e6)
+            class _Api48Handler(BaseHTTPRequestHandler):
+                def log_message(self, format: str, *args: Any) -> None:
+                    return
+
+                def do_POST(self) -> None:
+                    from urllib.parse import parse_qs, urlparse
+
+                    parsed = urlparse(self.path)
+                    qs = parse_qs(parsed.query)
+                    holder = qs.get("holder", ["bucketows-backup"])[0]
+                    if parsed.path == "/api/v1/internal/backup/quiesce":
+                        lease = rt.acquire_backup_quiesce_lease(holder=holder, ttl_seconds=120)
+                        body = {
+                            "quiesce_active": True,
+                            "holder": lease.holder,
+                            "owner_token": lease.owner_token,
+                            "fencing_token": lease.fencing_token,
+                            "version": lease.version,
+                            "until": lease.expires_at.isoformat(),
+                        }
+                    elif parsed.path == "/api/v1/internal/backup/renew":
+                        lease = rt.renew_backup_quiesce_lease(
+                            holder=holder,
+                            ttl_seconds=120,
+                            owner_token=self.headers.get("X-Backup-Owner-Token"),
+                            fencing_token=int(self.headers.get("X-Backup-Fencing-Token") or "0"),
+                        )
+                        body = {
+                            "quiesce_active": True,
+                            "holder": lease.holder,
+                            "owner_token": lease.owner_token,
+                            "fencing_token": lease.fencing_token,
+                            "version": lease.version,
+                            "until": lease.expires_at.isoformat(),
+                        }
+                    else:
+                        released = rt.release_backup_quiesce(
+                            holder=holder,
+                            owner_token=self.headers.get("X-Backup-Owner-Token"),
+                            fencing_token=int(self.headers.get("X-Backup-Fencing-Token") or "0"),
+                        )
+                        body = {"quiesce_active": False, "released": released, "holder": holder}
+                    raw = json.dumps(body).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Api48Handler)
+            api_port = httpd.server_address[1]
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                old_sh = work / "backup_48.sh"
+                old_sh.write_text(
+                    old_backup_raw.replace("/data/vault/", f"{(work / 'vault').as_posix()}/")
+                    .replace(
+                        "/backup/staging", f"{(work / 'backup' / 'staging').as_posix()}"
+                    )
+                    .replace(
+                        "/backup/manifests",
+                        f"{(work / 'backup' / 'manifests').as_posix()}",
+                    ),
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                env = dict(os.environ)
+                env.update(
+                    {
+                        "PATH": f"{bin_dir}{os.pathsep}{env.get('PATH', '')}",
+                        "SURREAL_HTTP_URL": SURREAL_HTTP_URL,
+                        "SURREAL_NAMESPACE": "bucketows_int",
+                        "SURREAL_DATABASE": db_name,
+                        "SURREAL_USER": "int_root",
+                        "SURREAL_PASSWORD": INT_PASSWORD,
+                        "RESTIC_REPOSITORY": (work / "repo").as_posix(),
+                        "RESTIC_PASSWORD": "test-password-123456",
+                        "BACKUP_QUIESCE_URL": f"http://127.0.0.1:{api_port}",
+                        "BACKUP_COORD_TOKEN": "coord-48",
+                        "BACKUP_LOCK_HOLDER": "bkp-48ed2e6",
+                        "BACKUP_REQUIRE_QUIESCE": "true",
+                        "BACKUP_QUIESCE_RENEW_INTERVAL": "2",
+                    }
+                )
+                res48 = subprocess.run(
+                    [bash_exe, str(old_sh)],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                assert res48.returncode == 0, res48.stderr
+                manifests = list((work / "backup" / "manifests").glob("manifest-*.json"))
+                assert len(manifests) == 1
+                m_data = json.loads(manifests[0].read_text(encoding="utf-8"))
+                assert m_data["consistent"] is True
+                assert m_data["quiesce_verified"] is True
+                assert rt.is_backup_quiesce_active() is False
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+    finally:
+        leave_maintenance(rt.backend, reason="fim_teste_f17_02")
 
 
 def test_f17_04_real_surreal_prepared_lock_reconcile_and_fchmod_posix(
