@@ -694,7 +694,8 @@ class BucketOWSRuntime:
         if not clean_holder:
             raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
         ttl = max(1, int(ttl_seconds))
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             with self._flag_lock:
                 now = datetime.now(timezone.utc)
                 until = now + timedelta(seconds=ttl)
@@ -717,11 +718,24 @@ class BucketOWSRuntime:
                 )
 
         try:
-            lease = self._backup_lock().acquire(
-                holder=clean_holder,
-                ttl_seconds=ttl,
-                owner_token=owner_token,
+            from open_notebook.database.state_store import (
+                SurrealBackend,
+                get_surreal_backup_coord_timeout,
             )
+
+            if isinstance(be, SurrealBackend):
+                with be.timeout_scope(get_surreal_backup_coord_timeout()):
+                    lease = self._backup_lock().acquire(
+                        holder=clean_holder,
+                        ttl_seconds=ttl,
+                        owner_token=owner_token,
+                    )
+            else:
+                lease = self._backup_lock().acquire(
+                    holder=clean_holder,
+                    ttl_seconds=ttl,
+                    owner_token=owner_token,
+                )
         except DistributedLockConflictError as exc:
             raise BackupLockConflictError(str(exc)) from exc
 
@@ -832,7 +846,8 @@ class BucketOWSRuntime:
         clean_holder = holder.strip()
         if not clean_holder:
             raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             with self._flag_lock:
                 now = datetime.now(timezone.utc)
                 is_live = self._backup_quiesce_until is not None and self._backup_quiesce_until > now
@@ -856,11 +871,24 @@ class BucketOWSRuntime:
                 return False
 
         try:
-            released = self._backup_lock().release(
-                holder=clean_holder,
-                owner_token=owner_token,
-                fencing_token=fencing_token,
+            from open_notebook.database.state_store import (
+                SurrealBackend,
+                get_surreal_backup_coord_timeout,
             )
+
+            if isinstance(be, SurrealBackend):
+                with be.timeout_scope(get_surreal_backup_coord_timeout()):
+                    released = self._backup_lock().release(
+                        holder=clean_holder,
+                        owner_token=owner_token,
+                        fencing_token=fencing_token,
+                    )
+            else:
+                released = self._backup_lock().release(
+                    holder=clean_holder,
+                    owner_token=owner_token,
+                    fencing_token=fencing_token,
+                )
         except DistributedLockOwnershipError as exc:
             raise BackupLockOwnershipError(str(exc)) from exc
         except DistributedLockConflictError as exc:

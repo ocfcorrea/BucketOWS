@@ -23,15 +23,50 @@
    `/mnt/storage-dockers/SISTEMAS/bucketows` (referência do mantenedor; nunca apagar, mover ou recriar diretórios).
 4. **Preservação de rede/porta/domínio:** não alterar a porta `3010`, o domínio `https://bucket.ows`, o proxy
    reverso/TLS, as redes internas nem `TRUSTED_PROXY_IPS`/`TRUSTED_PROXY_HOSTS` durante a atualização.
-5. **Backup obrigatório e consistente:** parar/aguardar writers quando exigido pelo procedimento e executar
-   `bucketows-backup` com `BACKUP_QUIESCE_URL` e `BACKUP_COORD_TOKEN`.
-   **Emparelhamento de versão em upgrades (`F15-06`):** `scripts/backup` exige estritamente `inflight_vault_ops.total` na resposta de `/api/v1/internal/backup/renew`; execute o backup pré-upgrade com a versão/imagem **atualmente instalada** antes da troca de containers usando a API saudável compatível — **nunca** execute `bucketows-backup` novo contra API antiga em modo live-quiesce e não use modo offline durante upgrades que exijam quiesce consistente, pois o script abortará de forma fail-closed (`exit 1`).
-   O manifesto oficial só pode ser aceito com `consistent=true`, `quiesce_coordinated=true`,
-   `quiesce_verified=true`, `restore_epoch`/`operation_revision` registrados, `quiesce_fencing_token` coerente
-   com a trava real `backup_lock:singleton`, `restic_snapshot_confirmed=true` e `integrity_verified=true`.
-   Manifesto sem quiescência comprovada é classificado como não consistente/falho (`unquiesced_snapshot`),
-   aparece em `unquiesced_manifest_count` e **não** atualiza a saúde de backup. Executar `scripts/verify-backup`
-   (valida Restic/checksum e reconcilia manifestos legados sem promover `consistent=false`).
+5. **Backup obrigatório e consistente (inclusive procedimento pré-upgrade compatível com `48ed2e6`):**
+   - **Emparelhamento obrigatório de versão (`F15-06`):** o novo `scripts/backup` exige estritamente
+     `inflight_vault_ops.total` na resposta de `/api/v1/internal/backup/renew` e **nunca** deve ser executado
+     contra uma API anterior em modo live-quiesce (ele abortará fail-closed com `exit 1`). Execute o backup
+     pré-upgrade com o conjunto **da própria imagem instalada** antes de trocar containers.
+   - **Procedimento pré-upgrade obrigatório e validado para imagem de origem `48ed2e6` (ou anterior sem `inflight_vault_ops`, `F17-02`):**
+     na revisão `48ed2e6`, `scripts/backup` aguarda apenas `processing_job.status = 'running'` chegar a zero e **não**
+     verifica nem drena exclusões físicas do Vault (`file_object.quarantine_status = 'deleting'`, usadas por
+     `cleanup_pending_unlinks`/`purge_document`), além de `maintenance enter` e o middleware de quiesce da `48ed2e6`
+     bloquearem somente *novas* requisições mutantes sem drenar handlers HTTP já em andamento na API. Portanto,
+     apenas `processing_job running == 0` **não** comprova consistência nessa revisão; execute integralmente os
+     passos abaixo antes da troca de imagem:
+     1. **Bloquear novos writers externos e workers:** fechar/isolar o ingresso externo no proxy reverso e parar
+        `bucketows-web`, `bucketows-worker` e `bucketows-transcriber` (impedindo uploads, purgas e limpeza em background).
+     2. **Ativar barreira de manutenção na origem (`48ed2e6`):** se ainda em `normal`, executar
+        `uv run python -m open_notebook.cli.maintenance enter --reason "atualizacao"` na API `48ed2e6` (este comando já
+        cumpre a transição do item 7, drenando `processing_job` e `audit_outbox` e gravando `maintenance_state=maintenance`
+        com `mutations_allowed=false`; se já estiver em `maintenance`, confirme com `maintenance status` sem repetir `enter`).
+     3. **Drenar handlers HTTP residuais da API de origem:** mantendo o ingresso externo fechado e workers/transcriber
+        parados (com acesso à API restrito à rede interna de coordenação de backup), **reiniciar `bucketows-api` na
+        própria imagem `48ed2e6`**, aguardar `GET /health/live` e confirmar em `maintenance status` que
+        `maintenance_state=maintenance` e `mutations_allowed=false`. Como a `48ed2e6` não expõe contador de
+        `inflight_vault_ops`, o restart controlado da API isolada em manutenção elimina corrotinas HTTP de
+        `purge_document`/upload possivelmente iniciadas antes do bloqueio.
+     4. **Comprovar drenagem física do Vault no SurrealDB (obrigatório):** antes de disparar o backup `48ed2e6`,
+        executar consulta direta `surreal sql` (somente leitura) no banco de origem exigindo simultaneamente:
+        - `SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;` == `0`;
+        - `SELECT count() AS total FROM file_object WHERE quarantine_status = 'deleting' AND delete_claim_token != NONE AND delete_claim_expires_at != NONE AND delete_claim_expires_at > time::now() GROUP ALL;` == `0`.
+        Se houver erro de consulta ou qualquer valor `> 0`, **bloquear imediatamente** o backup e aguardar/investigar antes de prosseguir.
+     5. **Executar o backup com o par `48ed2e6` + reconfirmação pós-captura:** rodar `bucketows-backup` da **própria
+        versão `48ed2e6` instalada** contra a `bucketows-api` `48ed2e6` na rede interna (`BACKUP_QUIESCE_URL` +
+        `BACKUP_COORD_TOKEN` — **nunca** execute `bucketows-backup` novo contra API antiga em modo live-quiesce),
+        reconfirmar imediatamente após o snapshot as mesmas duas consultas SurrealDB (`running == 0`
+        e `deleting` ativo `== 0`) e validar o resultado com `scripts/verify-backup`.
+     6. **Critério de bloqueio (fail-closed):** é **proibido** prosseguir para a troca de imagem sem bloquear novos
+        writers (`web`/`worker`/`transcriber`/proxy fechado + `maintenance`), sem reiniciar/drenar a API isolada `48ed2e6`
+        ou aceitando apenas `processing_job running == 0` como prova de consistência. Se não for possível impedir novos
+        writers ou comprovar `deleting` ativo `== 0` antes e depois do snapshot, **abortar o upgrade e bloquear o procedimento**.
+   - **Critérios oficiais do manifesto:** só pode ser aceito com `consistent=true`, `quiesce_coordinated=true`,
+     `quiesce_verified=true`, `restore_epoch`/`operation_revision` registrados, `quiesce_fencing_token` coerente
+     com a trava real `backup_lock:singleton`, `restic_snapshot_confirmed=true` e `integrity_verified=true`.
+     Manifesto sem quiescência comprovada é classificado como não consistente/falho (`unquiesced_snapshot`),
+     aparece em `unquiesced_manifest_count` e **não** atualiza a saúde de backup. Executar `scripts/verify-backup`
+     (valida Restic/checksum e reconcilia manifestos legados sem promover `consistent=false`).
 6. **Inspeção do estado atual:** consultar `status` da manutenção/migração antes de qualquer troca de imagem
    (`uv run python -m open_notebook.cli.maintenance status` no ambiente da API) e registrar versão do schema.
    O runtime atual aceita a faixa mínima/máxima declarada (`38..40`) e exige a linha persistente
@@ -43,8 +78,9 @@
    nem o campo `persisted_verification_record` em `GET /api/v1/admin/audit/chain-verify`); a garantia
    completa de evidência durável em schema 40 é obtida **após o upgrade e antes de liberar usuários**, e
    evidência anterior/não persistida (`persisted=false`) não equivale à nova verificação.
-7. **Entrar em manutenção (drenagem com deadline):** executar
-   `uv run python -m open_notebook.cli.maintenance enter --reason "atualizacao"`.
+7. **Entrar em manutenção (drenagem com deadline):** caso ainda não tenha entrado em manutenção no item 5
+   (origem `48ed2e6`), executar `uv run python -m open_notebook.cli.maintenance enter --reason "atualizacao"`
+   (se o item 5 já concluiu `maintenance_state=maintenance`, apenas confirme com `maintenance status` sem reexecutar `enter`).
    O estado transita `normal -> draining` na mesma transação que incrementa `operation_revision` em
    `system_state:runtime`, bloqueia novas mutações/admissões/claims e grava `drain_deadline_at` nos detalhes.
    `GET /health/live` permanece `200`; `GET /health/ready` retorna `503` com resposta pública mínima

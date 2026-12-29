@@ -659,24 +659,10 @@ class SurrealBackend:
         )
 
     @staticmethod
-    def _hard_close_ws_socket(conn: Any, *, expected_sock: Any = None) -> None:
-        """Fecha o socket subjacente imediatamente sem aguardar handshake close nem adquirir locks de I/O."""
-        if conn is None:
-            return
-        sock = getattr(conn, "socket", None)
+    def _close_ws_transport_obj(sock: Any) -> None:
+        """Fecha objeto WebSocket subjacente fora de seção crítica sem handshake bloqueante."""
         if sock is None:
-            if expected_sock is None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
             return
-        if expected_sock is not None and sock is not expected_sock:
-            return
-        try:
-            conn.socket = None
-        except Exception:
-            pass
         close_sock_fn = getattr(sock, "close_socket", None)
         if callable(close_sock_fn):
             try:
@@ -701,6 +687,27 @@ class SurrealBackend:
                 sock.close()
             except Exception:
                 pass
+
+    @classmethod
+    def _hard_close_ws_socket(cls, conn: Any, *, expected_sock: Any = None) -> None:
+        """Fecha o socket subjacente imediatamente sem aguardar handshake close nem adquirir locks de I/O."""
+        if conn is None:
+            return
+        sock = getattr(conn, "socket", None)
+        if sock is None:
+            if expected_sock is None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return
+        if expected_sock is not None and sock is not expected_sock:
+            return
+        try:
+            conn.socket = None
+        except Exception:
+            pass
+        cls._close_ws_transport_obj(sock)
 
     def _discard_conn_on_error(self, *, expected_conn: Any = None) -> None:
         with self._socket_ref_lock:
@@ -859,17 +866,18 @@ class SurrealBackend:
                                 f"Conexão SurrealDB abortada durante '{process}'."
                             ) from exc
                         raise
-                    if backend_ref._is_op_or_backend_aborted():
-                        close_fn = getattr(ws_conn, "close_socket", None)
-                        if callable(close_fn):
-                            try:
-                                close_fn()
-                            except Exception:
-                                pass
+                    op_token = _SURREAL_OP_TOKEN.get()
+                    with backend_ref._socket_ref_lock:
+                        op_aborted = backend_ref._aborted.is_set() or (
+                            op_token is not None and op_token in backend_ref._aborted_op_tokens
+                        )
+                        if not op_aborted:
+                            db.socket = ws_conn
+                    if op_aborted:
+                        backend_ref._close_ws_transport_obj(ws_conn)
                         raise SurrealTransportAbortedError(
                             f"Conexão SurrealDB abortada imediatamente após handshake ('{process}')."
                         )
-                    db.socket = ws_conn
 
                 sock = db.socket
                 if sock is None:
@@ -1788,87 +1796,116 @@ class DistributedLeaseLock:
             raise ValueError("Identificador do proprietário da trava é obrigatório.")
         ttl = max(1, int(ttl_seconds))
 
-        cur = self.backend.get_by_id(self.full_id, table=self.table)
-        now = datetime.now(timezone.utc)
-        if not cur or str(cur.get("lock_state") or "") != "active":
-            raise DistributedLockConflictError("Trava inexistente ou inativa para renovação.")
-        cur_exp = _parse_utc_dt(cur.get("expires_at"))
-        if cur_exp is None or cur_exp <= now:
-            raise DistributedLockConflictError("Trava expirada; não é possível renovar.")
-        if cur.get(self.holder_field) != clean_holder:
-            raise DistributedLockConflictError("Trava pertence a outro operador.")
-        if owner_token is not None and cur.get("owner_token") != owner_token:
-            raise DistributedLockConflictError("Token de propriedade divergente na renovação.")
-        cur_fence = int(cur.get("fencing_token") or 0)
-        if fencing_token is not None and cur_fence != fencing_token:
-            raise DistributedLockConflictError("Fencing token antigo ou inválido na renovação.")
+        for cas_attempt in range(8):
+            cur = self.backend.get_by_id(self.full_id, table=self.table)
+            now = datetime.now(timezone.utc)
+            if not cur or str(cur.get("lock_state") or "") != "active":
+                raise DistributedLockConflictError("Trava inexistente ou inativa para renovação.")
+            cur_exp = _parse_utc_dt(cur.get("expires_at"))
+            if cur_exp is None or cur_exp <= now:
+                raise DistributedLockConflictError("Trava expirada; não é possível renovar.")
+            if cur.get(self.holder_field) != clean_holder:
+                raise DistributedLockConflictError("Trava pertence a outro operador.")
+            if owner_token is not None and cur.get("owner_token") != owner_token:
+                raise DistributedLockConflictError("Token de propriedade divergente na renovação.")
+            cur_fence = int(cur.get("fencing_token") or 0)
+            if fencing_token is not None and cur_fence != fencing_token:
+                raise DistributedLockConflictError("Fencing token antigo ou inválido na renovação.")
 
-        cur_ver = int(cur.get("version") or 0)
-        next_ver = cur_ver + 1
-        new_exp = now + timedelta(seconds=ttl)
-        tok = str(cur.get("owner_token") or "")
+            cur_ver = int(cur.get("version") or 0)
+            next_ver = cur_ver + 1
+            new_exp = now + timedelta(seconds=ttl)
+            tok = str(cur.get("owner_token") or "")
 
-        try:
-            rows = self.backend.query(
-                f"""
-                UPDATE $rid SET
-                    expires_at = $exp,
-                    version = $v_next,
-                    updated_at = $now
-                WHERE version == $v_cur
-                  AND lock_state == 'active'
-                  AND {self.holder_field} == $h
-                  AND owner_token == $tok
-                  AND fencing_token == $fence
-                  AND expires_at > $now
-                RETURN AFTER;
-                """,
-                {
-                    "rid": self.rid,
-                    "exp": new_exp,
-                    "v_next": next_ver,
-                    "v_cur": cur_ver,
-                    "h": clean_holder,
-                    "tok": tok,
-                    "fence": cur_fence,
-                    "now": now,
+            conflict_exc: Optional[Exception] = None
+            try:
+                rows = self.backend.query(
+                    f"""
+                    UPDATE $rid SET
+                        expires_at = $exp,
+                        version = $v_next,
+                        updated_at = $now
+                    WHERE version == $v_cur
+                      AND lock_state == 'active'
+                      AND {self.holder_field} == $h
+                      AND owner_token == $tok
+                      AND fencing_token == $fence
+                      AND expires_at > $now
+                    RETURN AFTER;
+                    """,
+                    {
+                        "rid": self.rid,
+                        "exp": new_exp,
+                        "v_next": next_ver,
+                        "v_cur": cur_ver,
+                        "h": clean_holder,
+                        "tok": tok,
+                        "fence": cur_fence,
+                        "now": now,
+                    },
+                )
+            except Exception as exc:
+                if _is_retryable_db_conflict(exc):
+                    rows = []
+                    conflict_exc = exc
+                else:
+                    raise
+
+            renewed = validate_single_record(
+                rows,
+                expected_id=self.full_id,
+                required_fields={
+                    self.holder_field: clean_holder,
+                    "owner_token": tok,
+                    "lock_state": "active",
+                    "fencing_token": cur_fence,
+                    "version": next_ver,
                 },
             )
-        except Exception as exc:
-            if _is_retryable_db_conflict(exc):
-                raise DistributedLockConflictError("Conflito concorrente durante renovação da trava.") from exc
-            raise
+            if renewed is not None:
+                verified = self.backend.get_by_id(self.full_id, table=self.table)
+                ver_exp = _parse_utc_dt(verified.get("expires_at")) if verified else None
+                if (
+                    verified
+                    and verified.get("owner_token") == tok
+                    and int(verified.get("version") or -1) == next_ver
+                    and ver_exp is not None
+                    and ver_exp > datetime.now(timezone.utc)
+                ):
+                    return DistributedLockResult(
+                        holder=clean_holder,
+                        owner_token=tok,
+                        fencing_token=cur_fence,
+                        version=next_ver,
+                        expires_at=ver_exp,
+                    )
 
-        renewed = validate_single_record(
-            rows,
-            expected_id=self.full_id,
-            required_fields={
-                self.holder_field: clean_holder,
-                "owner_token": tok,
-                "lock_state": "active",
-                "fencing_token": cur_fence,
-                "version": next_ver,
-            },
-        )
-        if renewed is None:
-            raise DistributedLockConflictError("Falha ao confirmar renovação exclusiva da trava.")
-        verified = self.backend.get_by_id(self.full_id, table=self.table)
-        ver_exp = _parse_utc_dt(verified.get("expires_at")) if verified else None
-        if (
-            not verified
-            or verified.get("owner_token") != tok
-            or int(verified.get("version") or -1) != next_ver
-            or ver_exp is None
-            or ver_exp <= datetime.now(timezone.utc)
-        ):
+            # Retry estritamente limitado somente se releitura confirmar que o mesmo
+            # proprietário ativo + owner_token + fencing_token avançaram a versão CAS.
+            if cas_attempt < 7:
+                latest = self.backend.get_by_id(self.full_id, table=self.table)
+                latest_exp = _parse_utc_dt(latest.get("expires_at")) if latest else None
+                if (
+                    latest
+                    and str(latest.get("lock_state") or "") == "active"
+                    and latest.get(self.holder_field) == clean_holder
+                    and latest.get("owner_token") == tok
+                    and int(latest.get("fencing_token") or -1) == cur_fence
+                    and int(latest.get("version") or 0) > cur_ver
+                    and latest_exp is not None
+                    and latest_exp > datetime.now(timezone.utc)
+                ):
+                    continue
+            if conflict_exc is not None:
+                raise DistributedLockConflictError(
+                    "Conflito concorrente durante renovação da trava."
+                ) from conflict_exc
+            if renewed is None:
+                raise DistributedLockConflictError(
+                    "Falha ao confirmar renovação exclusiva da trava."
+                )
             raise DistributedLockConflictError("Leitura pós-renovação não confirmou exclusividade.")
-        return DistributedLockResult(
-            holder=clean_holder,
-            owner_token=tok,
-            fencing_token=cur_fence,
-            version=next_ver,
-            expires_at=ver_exp,
-        )
+        raise DistributedLockConflictError("Falha ao confirmar renovação exclusiva da trava.")
 
     def release(
         self,

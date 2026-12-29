@@ -516,7 +516,7 @@ class VaultStorage:
         digest = hashlib.sha256()
         try:
             with open(tmp_path, "wb") as fh:
-                self._restrict_file_mode(tmp_path)
+                self._restrict_fd_mode(fh.fileno(), tmp_path)
                 fh.write(content)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -528,6 +528,17 @@ class VaultStorage:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             raise
+
+    @classmethod
+    def _restrict_fd_mode(cls, fd: int, path: Optional[Path] = None) -> None:
+        """Restringe permissões (0o640) diretamente pelo descritor aberto em POSIX."""
+        if os.name == "posix":
+            fchmod_fn = getattr(os, "fchmod", None)
+            if callable(fchmod_fn):
+                fchmod_fn(fd, 0o640)
+                return
+            if path is not None:
+                cls._restrict_file_mode(path)
 
     @staticmethod
     def _restrict_file_mode(path: Path) -> None:
@@ -559,7 +570,7 @@ class VaultStorage:
         total_bytes = 0
         try:
             with open(tmp_path, "wb") as fh:
-                self._restrict_file_mode(tmp_path)
+                self._restrict_fd_mode(fh.fileno(), tmp_path)
                 while True:
                     chunk = await read_chunk_coro(chunk_size)
                     if not chunk:
@@ -652,8 +663,9 @@ class VaultStorage:
                 cur_fd: Optional[int] = None
                 cur_locked = False
                 try:
-                    cur_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-                    self._restrict_file_mode(lock_path)
+                    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                    cur_fd = os.open(str(lock_path), open_flags, 0o600)
+                    self._restrict_fd_mode(cur_fd, lock_path)
                     if os.fstat(cur_fd).st_size == 0:
                         os.write(cur_fd, b"1")
                     os.lseek(cur_fd, 0, os.SEEK_SET)
@@ -782,7 +794,8 @@ class VaultStorage:
         should_pop = False
         try:
             try:
-                fd = os.open(str(lock_path), os.O_RDWR)
+                open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(lock_path), open_flags)
             except FileNotFoundError:
                 should_pop = True
                 return
@@ -981,7 +994,7 @@ class VaultStorage:
                     tmp_dest.unlink(missing_ok=True)
                 self.assert_writable(incoming_bytes=resolved_q.stat().st_size, area="originals")
                 with open(resolved_q, "rb") as src, open(tmp_dest, "wb") as dst:
-                    self._restrict_file_mode(tmp_dest)
+                    self._restrict_fd_mode(dst.fileno(), tmp_dest)
                     while True:
                         buf = src.read(1024 * 1024)
                         if not buf:

@@ -44,6 +44,11 @@ OWNER_TOKEN=""
 FENCING_TOKEN=""
 QUIESCE_RENEW_PID=""
 QUIESCE_LOST_FILE="$STAGING/.quiesce_lost"
+RENEW_LOCK_FILE="$STAGING/.renew.lock"
+RENEW_LOCK_DIR="$STAGING/.renew.lock.d"
+RENEW_LOCK_HELD="false"
+RENEW_FD_OPEN="false"
+LAST_RENEW_CODE=""
 STATUS_RECORDED_FAILURE="false"
 
 # Normaliza a saída JSON de `surreal sql --json` (v2.7: [[linhas], ...]) para as linhas
@@ -96,6 +101,99 @@ write_status() {
   fi
 }
 
+release_renew_lock() {
+  if [[ "$RENEW_FD_OPEN" == "true" ]]; then
+    { exec 9>&-; } 2>/dev/null || true
+    RENEW_FD_OPEN="false"
+  fi
+  if [[ "$RENEW_LOCK_HELD" == "true" ]]; then
+    rmdir "$RENEW_LOCK_DIR" >/dev/null 2>&1 || true
+    RENEW_LOCK_HELD="false"
+  fi
+}
+
+acquire_renew_lock() {
+  local max_wait=$((BACKUP_HTTP_MAX_TIME_SECONDS * 2 + 5))
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$RENEW_LOCK_FILE"
+    RENEW_FD_OPEN="true"
+    if ! flock -w "$max_wait" 9; then
+      { exec 9>&-; } 2>/dev/null || true
+      RENEW_FD_OPEN="false"
+      return 1
+    fi
+    return 0
+  fi
+  local waited_ticks=0
+  local max_ticks=$((max_wait * 20))
+  while ! mkdir "$RENEW_LOCK_DIR" >/dev/null 2>&1; do
+    if [[ "$waited_ticks" -ge "$max_ticks" ]]; then
+      return 1
+    fi
+    sleep 0.05
+    waited_ticks=$((waited_ticks + 1))
+  done
+  RENEW_LOCK_HELD="true"
+  return 0
+}
+
+_curl_renew_heartbeat() {
+  LAST_RENEW_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_heartbeat.json" -w '%{http_code}' -X POST \
+    "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&include_inflight=false" \
+    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+    -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+    -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
+}
+
+_curl_renew_drain() {
+  LAST_RENEW_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_drain_check.json" -w '%{http_code}' -X POST \
+    "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+    -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+    -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
+}
+
+# Serializa heartbeat e confirmação de drenagem e aplica retry estritamente limitado (<= 2
+# retentativas) somente em HTTP 409 transitório, sem mascarar perda real/expiração/owner/fencing.
+renew_with_lock_and_retry() {
+  local curl_fn="$1"
+  local out_file="$2"
+  LAST_RENEW_CODE="000"
+  if ! acquire_renew_lock; then
+    LAST_RENEW_CODE="409"
+    return 0
+  fi
+  local attempt=1
+  while true; do
+    "$curl_fn"
+    if [[ "$LAST_RENEW_CODE" == "200" ]]; then
+      if [[ -s "$out_file" ]]; then
+        if ! jq -e --arg holder "$HOLDER_ID" --argjson fence "$FENCING_TOKEN" '
+          (type == "object")
+          and ((has("quiesce_active") | not) or .quiesce_active == true)
+          and ((has("holder") | not) or .holder == $holder)
+          and ((has("fencing_token") | not) or ((.fencing_token | tonumber) == $fence))
+        ' "$out_file" >/dev/null 2>&1; then
+          LAST_RENEW_CODE="409"
+        fi
+      fi
+      break
+    fi
+    if [[ "$LAST_RENEW_CODE" == "409" && "$attempt" -lt 3 && ! -f "$QUIESCE_LOST_FILE" ]]; then
+      if [[ "$attempt" -eq 1 ]]; then
+        sleep 0.1
+      else
+        sleep 0.2
+      fi
+      attempt=$((attempt + 1))
+      continue
+    fi
+    break
+  done
+  release_renew_lock
+  return 0
+}
+
 release_quiesce() {
   if [[ -n "$QUIESCE_RENEW_PID" ]]; then
     kill "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
@@ -118,6 +216,7 @@ cleanup() {
     return 0
   fi
   CLEANUP_DONE="true"
+  release_renew_lock
   release_quiesce
   if [[ "$exit_code" -ne 0 && "$STATUS_RECORDED_FAILURE" != "true" ]]; then
     write_status "interrupted_or_failed" "failed" || true
@@ -162,15 +261,24 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
     fi
     QUIESCE_LOCK_CONFIRMED="true"
     (
-      trap 'exit 0' TERM INT
+      SLEEP_PID=""
+      _stop_heartbeat() {
+        if [[ -n "$SLEEP_PID" ]]; then
+          kill "$SLEEP_PID" >/dev/null 2>&1 || true
+          wait "$SLEEP_PID" >/dev/null 2>&1 || true
+          SLEEP_PID=""
+        fi
+        release_renew_lock
+        exit 0
+      }
+      trap '_stop_heartbeat' TERM INT EXIT
       while true; do
-        sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" &
-        wait $! || exit 0
-        RENEW_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o /dev/null -w '%{http_code}' -X POST \
-          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&include_inflight=false" \
-          -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
-          -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
-          -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
+        sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" </dev/null >/dev/null 2>&1 &
+        SLEEP_PID="$!"
+        wait "$SLEEP_PID" || _stop_heartbeat
+        SLEEP_PID=""
+        renew_with_lock_and_retry _curl_renew_heartbeat "$STAGING/quiesce_heartbeat.json"
+        RENEW_CODE="$LAST_RENEW_CODE"
         if [[ "$RENEW_CODE" != "200" ]]; then
           echo "ERRO CRÍTICO: Renovação da trava de backup falhou (HTTP ${RENEW_CODE}); consistência comprometida." >&2
           touch "$QUIESCE_LOST_FILE"
@@ -251,11 +359,8 @@ while true; do
   fi
   if [[ "${ACTIVE_JOBS}" == "0" && "${ACTIVE_VAULT_OPS}" == "0" ]]; then
     if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
-      DRAIN_CHECK_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_drain_check.json" -w '%{http_code}' -X POST \
-        "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
-        -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
-        -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
-        -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
+      renew_with_lock_and_retry _curl_renew_drain "$STAGING/quiesce_drain_check.json"
+      DRAIN_CHECK_CODE="$LAST_RENEW_CODE"
       if [[ "$DRAIN_CHECK_CODE" != "200" ]]; then
         echo "ERRO CRÍTICO: Falha ao confirmar drenagem de operações na API (HTTP ${DRAIN_CHECK_CODE}); backup abortado." >&2
         exit 1
