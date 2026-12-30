@@ -23,6 +23,10 @@ from typing import Any
 
 import pytest
 from starlette.requests import Request
+from surrealdb.data.cbor import decode as cbor_decode  # type: ignore
+from websockets.sync import client as ws_sync  # type: ignore
+from websockets.sync import server as ws_server_sync  # type: ignore
+from websockets.typing import Subprotocol  # type: ignore
 
 from api.v1.admin_router import backup_quiesce_acquire, backup_quiesce_renew
 from api.v1.runtime import BucketOWSRuntime
@@ -284,3 +288,235 @@ def test_f18_02_real_surreal_wait_drain_rejects_replacement_lease_when_tokens_om
     monkeypatch.setattr(rt, "count_inflight_vault_physical_ops", _swap_during_first_poll)
     with pytest.raises(BackupNotQuiescedError, match="divergente"):
         rt.wait_for_backup_quiesce_drain(timeout_seconds=1.5, poll_interval=0.02)
+
+
+def test_f18_01_real_surreal_server_delayed_create_fenced_and_drain_blocked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR18-R2-01 em SurrealDB real via proxy WS:
+    1) Atraso no servidor antes do commit permite à cerca abortar `system_state:<gk>`,
+       impedindo que o `tx_sql` tardio grave `audit_event` no SurrealDB real.
+    2) Atraso após envio com commit efetivado no servidor só libera a drenagem depois
+       que a cerca confirma `committed` no SurrealDB real.
+    """
+    db_name = f"cr37_f18_srv_{uuid.uuid4().hex[:8]}"
+    rt = _make_runtime(tmp_path, db_name, monkeypatch)
+    monkeypatch.setenv("BACKUP_COORD_TOKEN", "coord-f18-srv")
+    monkeypatch.setenv("SURREAL_BACKUP_COORD_TIMEOUT_SECONDS", "0.25")
+    assert rt.backend is not None
+
+    class _SurrealAuditDelayProxy:
+        def __init__(self, mode: str) -> None:
+            self.mode = mode
+            self.tx_intercepted = threading.Event()
+            self.allow_proceed = threading.Event()
+            self.tx_forwarded = threading.Event()
+            self.server: Any = None
+            self.port = 0
+            self.thread: threading.Thread | None = None
+
+        def start(self) -> int:
+            def _handler(client_ws: Any) -> None:
+                with ws_sync.connect(
+                    SURREAL_URL, max_size=None, subprotocols=[Subprotocol("cbor")]
+                ) as upstream:
+                    for raw_msg in client_ws:
+                        is_guard_tx = False
+                        try:
+                            req = cbor_decode(
+                                raw_msg if isinstance(raw_msg, bytes) else raw_msg.encode()
+                            )
+                            if str(req.get("method") or "") == "query":
+                                params = req.get("params") or []
+                                sql = str(params[0] if params else "")
+                                is_guard_tx = "BACKUP_AUDIT_ABORTED" in sql
+                        except Exception:
+                            pass
+                        if is_guard_tx and self.mode == "delay_forward":
+                            self.tx_intercepted.set()
+                            self.allow_proceed.wait(timeout=10.0)
+                        upstream.send(raw_msg)
+                        if is_guard_tx:
+                            self.tx_forwarded.set()
+                        resp = upstream.recv()
+                        if is_guard_tx and self.mode == "delay_response":
+                            self.tx_intercepted.set()
+                            self.allow_proceed.wait(timeout=10.0)
+                        try:
+                            client_ws.send(resp)
+                        except Exception:
+                            return
+
+            self.server = ws_server_sync.serve(
+                _handler, "127.0.0.1", 0, subprotocols=[Subprotocol("cbor")]
+            )
+            self.port = self.server.socket.getsockname()[1]
+            self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+            self.thread.start()
+            return self.port
+
+        def stop(self) -> None:
+            self.allow_proceed.set()
+            if self.server is not None:
+                try:
+                    self.server.shutdown()
+                except Exception:
+                    pass
+
+    real_be = rt.backend
+    orig_open_indep = real_be.open_independent_backend
+
+    # Caso 1: `tx_sql` atrasa antes de executar no SurrealDB real; cerca aborta e bloqueia gravação tardia.
+    proxy_late = _SurrealAuditDelayProxy("delay_forward")
+    p_late = proxy_late.start()
+    try:
+        call_idx = [0]
+
+        def _open_for_late(*, connect_timeout: float | None = None, rpc_timeout: float | None = None) -> SurrealBackend:
+            call_idx[0] += 1
+            if call_idx[0] == 2:
+                # 2ª conexão independente = _record_backup_audit_bounded (1ª = acquire, 3ª = fence_be)
+                return SurrealBackend(
+                    url=f"ws://127.0.0.1:{p_late}/rpc",
+                    namespace=real_be.namespace,
+                    database=real_be.database,
+                    username=real_be.username,
+                    password=real_be.password,
+                    auth_scope=real_be.auth_scope,
+                    storage_engine=real_be.storage_engine,
+                    connect_timeout=connect_timeout,
+                    rpc_timeout=rpc_timeout,
+                )
+            return orig_open_indep(connect_timeout=connect_timeout, rpc_timeout=rpc_timeout)
+
+        monkeypatch.setattr(real_be, "open_independent_backend", _open_for_late)
+
+        async def _run_late() -> None:
+            acq = await backup_quiesce_acquire(
+                request=_dummy_request("/api/v1/internal/backup/quiesce"),
+                x_backup_coord_token="coord-f18-srv",
+                x_backup_owner_token="own-srv-late",
+                ttl_seconds=120,
+                holder="bkp-srv-late",
+                include_inflight=False,
+                rt=rt,
+            )
+            assert acq["quiesce_active"] is True
+            fence = int(acq["fencing_token"])
+            assert proxy_late.tx_intercepted.wait(timeout=2.0)
+
+            deadline = time.monotonic() + 3.0
+            while rt.pending_backup_audit_writes_count() > 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert rt.pending_backup_audit_writes_count() == 0
+
+            # Libera o frame atrasado para o SurrealDB real executar depois do timeout
+            proxy_late.allow_proceed.set()
+            assert proxy_late.tx_forwarded.wait(timeout=3.0)
+            await asyncio.sleep(0.2)
+
+            rows = real_be.query(
+                "SELECT action, actor_id FROM audit_event "
+                "WHERE action = 'backup.quiesce.acquire' AND actor_id = 'bkp-srv-late';"
+            )
+            assert rows == []
+            rt.release_backup_quiesce(
+                holder="bkp-srv-late", owner_token="own-srv-late", fencing_token=fence
+            )
+
+        asyncio.run(_run_late())
+    finally:
+        proxy_late.stop()
+
+    # Caso 2: `tx_sql` já executou e commitou no SurrealDB real, mas resposta atrasou;
+    # cerca confirma `committed` e `/renew` vê `total == 0` com o evento já persistido.
+    proxy_resp = _SurrealAuditDelayProxy("delay_response")
+    p_resp = proxy_resp.start()
+    try:
+        call_idx2 = [0]
+
+        def _open_for_resp(*, connect_timeout: float | None = None, rpc_timeout: float | None = None) -> SurrealBackend:
+            call_idx2[0] += 1
+            if call_idx2[0] == 2:
+                return SurrealBackend(
+                    url=f"ws://127.0.0.1:{p_resp}/rpc",
+                    namespace=real_be.namespace,
+                    database=real_be.database,
+                    username=real_be.username,
+                    password=real_be.password,
+                    auth_scope=real_be.auth_scope,
+                    storage_engine=real_be.storage_engine,
+                    connect_timeout=connect_timeout,
+                    rpc_timeout=rpc_timeout,
+                )
+            return orig_open_indep(connect_timeout=connect_timeout, rpc_timeout=rpc_timeout)
+
+        monkeypatch.setattr(real_be, "open_independent_backend", _open_for_resp)
+
+        async def _run_resp() -> None:
+            acq2 = await backup_quiesce_acquire(
+                request=_dummy_request("/api/v1/internal/backup/quiesce"),
+                x_backup_coord_token="coord-f18-srv",
+                x_backup_owner_token="own-srv-resp",
+                ttl_seconds=120,
+                holder="bkp-srv-resp",
+                include_inflight=False,
+                rt=rt,
+            )
+            assert acq2["quiesce_active"] is True
+            fence2 = int(acq2["fencing_token"])
+            assert proxy_resp.tx_intercepted.wait(timeout=2.0)
+
+            deadline = time.monotonic() + 3.0
+            while rt.pending_backup_audit_writes_count() > 0 and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+            assert rt.pending_backup_audit_writes_count() == 0
+
+            renew2 = await backup_quiesce_renew(
+                request=_dummy_request("/api/v1/internal/backup/renew"),
+                x_backup_coord_token="coord-f18-srv",
+                x_backup_owner_token="own-srv-resp",
+                x_backup_fencing_token=fence2,
+                ttl_seconds=120,
+                holder="bkp-srv-resp",
+                include_inflight=True,
+                rt=rt,
+            )
+            assert renew2["inflight_vault_ops"]["total"] == 0
+            rows2 = real_be.query(
+                "SELECT action, actor_id FROM audit_event "
+                "WHERE action = 'backup.quiesce.acquire' AND actor_id = 'bkp-srv-resp';"
+            )
+            assert len(rows2) == 1
+            rt.release_backup_quiesce(
+                holder="bkp-srv-resp", owner_token="own-srv-resp", fencing_token=fence2
+            )
+
+        asyncio.run(_run_resp())
+    finally:
+        proxy_resp.stop()
+
+
+def test_f18_01_real_surreal_count_inflight_reads_pending_audit_after_db_query(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR18-R2-02 em SurrealDB real: auditoria iniciada durante `be.query` de
+    `count_inflight_vault_physical_ops` é incluída no resultado (não retorna zero)."""
+    db_name = f"cr37_f18_r2_{uuid.uuid4().hex[:8]}"
+    rt = _make_runtime(tmp_path, db_name, monkeypatch)
+    assert rt.backend is not None
+    orig_query = rt.backend.query
+
+    def _query_starting_audit(sql: str, params: dict[str, Any] | None = None, **kw: Any) -> Any:
+        res = orig_query(sql, params, **kw)
+        if "file_object_deleting" in sql:
+            rt.begin_backup_audit_write()
+        return res
+
+    monkeypatch.setattr(rt.backend, "query", _query_starting_audit)
+    try:
+        counts = rt.count_inflight_vault_physical_ops()
+        assert counts["pending_backup_audit_writes"] == 1
+        assert counts["total"] >= 1
+    finally:
+        rt.end_backup_audit_write()

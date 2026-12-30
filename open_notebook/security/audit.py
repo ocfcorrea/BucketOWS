@@ -270,6 +270,7 @@ class AuditLogger:
     def __init__(self, backend: Optional["SurrealBackend"] = None) -> None:
         self._backend = backend
         self._op_backend_local = threading.local()
+        self._backup_write_guard_local = threading.local()
         self._lock = threading.RLock()
         self._events: List[AuditEvent] = []
         self._security_events: List[SecurityEvent] = []
@@ -292,6 +293,18 @@ class AuditLogger:
             yield
         finally:
             self._op_backend_local.backend = prev
+
+    @contextmanager
+    def _backup_write_guard(
+        self, guard_key: str, state: Optional[Dict[str, Any]] = None
+    ) -> Iterator[None]:
+        """Ativa cerca transacional em `system_state` para impedir gravação expirada de auditoria."""
+        prev = getattr(self._backup_write_guard_local, "guard", None)
+        self._backup_write_guard_local.guard = (guard_key, state)
+        try:
+            yield
+        finally:
+            self._backup_write_guard_local.guard = prev
 
     def read_persisted_manual_verification(self) -> Optional[Dict[str, Any]]:
         """Lê diretamente ``system_state:audit_verification`` (fonte durável, sem cache local).
@@ -837,8 +850,12 @@ RETURN {released: $mine};
         if be is not None:
             from surrealdb import RecordID  # type: ignore
 
-            from open_notebook.database.state_store import _prepare_payload
+            from open_notebook.database.state_store import (
+                SurrealTransactionError,
+                _prepare_payload,
+            )
 
+            guard_info = getattr(self._backup_write_guard_local, "guard", None)
             last_exc: Optional[Exception] = None
             for attempt in range(16):
                 tail = be.query_with_retry(
@@ -868,9 +885,44 @@ RETURN {released: $mine};
                 rid = RecordID.parse(event.id)
                 data = _prepare_payload("audit_event", event.model_dump(mode="python"))
                 try:
-                    be.query("CREATE $rid CONTENT $data;", {"rid": rid, "data": data})
+                    if guard_info is not None and callable(getattr(be, "run_transaction", None)):
+                        guard_key, guard_state = guard_info
+                        guard_rid = RecordID.parse(f"system_state:{guard_key}")
+                        tx_sql = """
+BEGIN TRANSACTION;
+LET $g = (UPSERT $guard_rid SET
+    key = $gk,
+    state = (IF state == 'aborted' THEN 'aborted' ELSE 'committed' END),
+    updated_at = $now
+    RETURN AFTER);
+IF array::len($g) == 0 OR $g[0].state != 'committed' {
+    THROW 'BACKUP_AUDIT_ABORTED';
+};
+CREATE $rid CONTENT $data;
+COMMIT TRANSACTION;
+"""
+                        if isinstance(guard_state, dict):
+                            guard_state["sent"] = True
+                        be.run_transaction(
+                            tx_sql,
+                            {
+                                "rid": rid,
+                                "data": data,
+                                "guard_rid": guard_rid,
+                                "gk": guard_key,
+                                "now": datetime.now(timezone.utc),
+                            },
+                        )
+                    else:
+                        be.query("CREATE $rid CONTENT $data;", {"rid": rid, "data": data})
                     return event
                 except Exception as exc:
+                    if isinstance(exc, SurrealTransactionError) and exc.has_marker(
+                        "BACKUP_AUDIT_ABORTED"
+                    ):
+                        raise RuntimeError(
+                            "Gravação de auditoria cancelada por expiração de timeout de coordenação."
+                        ) from exc
                     last_exc = exc
                     msg = str(exc).lower()
                     if (

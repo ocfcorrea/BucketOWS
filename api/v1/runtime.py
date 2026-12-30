@@ -328,6 +328,7 @@ class BucketOWSRuntime:
         self._op_backend_local = threading.local()
         self._backup_audit_lock = threading.Lock()
         self._pending_backup_audit_writes: int = 0
+        self._unresolved_audit_guards: Set[str] = set()
         self._flag_lock = threading.RLock()
         self._maintenance_mode: bool = False
         self._uploads_blocked: bool = False
@@ -959,16 +960,56 @@ class BucketOWSRuntime:
                 0, self._pending_backup_audit_writes - 1
             )
 
+    def register_unresolved_audit_guard(self, guard_key: str) -> None:
+        with self._backup_audit_lock:
+            self._unresolved_audit_guards.add(guard_key)
+
+    def resolve_pending_audit_guards(self, be: Any) -> None:
+        """Liquida cercas de auditoria pendentes antes de liberar drenagem de backup."""
+        if be is None or not callable(getattr(be, "query_with_retry", None)):
+            return
+        with self._backup_audit_lock:
+            guards = list(self._unresolved_audit_guards)
+        if not guards:
+            return
+        for gk in guards:
+            try:
+                rows = be.query_with_retry(
+                    """
+                    UPSERT $guard_rid SET
+                        key = $gk,
+                        state = (IF state == 'committed' THEN 'committed' ELSE 'aborted' END),
+                        updated_at = $now
+                    RETURN AFTER;
+                    """,
+                    {
+                        "guard_rid": to_record_id("system_state", gk),
+                        "gk": gk,
+                        "now": datetime.now(timezone.utc),
+                    },
+                    retry_already_exists=True,
+                    idempotent=True,
+                )
+            except Exception:
+                continue
+            if rows and isinstance(rows[0], dict) and rows[0].get("state") in ("committed", "aborted"):
+                with self._backup_audit_lock:
+                    if gk in self._unresolved_audit_guards:
+                        self._unresolved_audit_guards.remove(gk)
+                        self._pending_backup_audit_writes = max(
+                            0, self._pending_backup_audit_writes - 1
+                        )
+
     def pending_backup_audit_writes_count(self) -> int:
         with self._backup_audit_lock:
             return int(self._pending_backup_audit_writes)
 
     def count_inflight_vault_physical_ops(self) -> Dict[str, int]:
         """Conta operações físicas do Vault e limpezas RAG admitidas e em andamento."""
-        pending_audit = self.pending_backup_audit_writes_count()
         be = self._effective_backend()
         if be is None:
             in_mem = self.library.inflight_physical_ops_count()
+            pending_audit = self.pending_backup_audit_writes_count()
             return {
                 "file_object_deleting": in_mem,
                 "physical_unlink_inflight": 0,
@@ -979,6 +1020,7 @@ class BucketOWSRuntime:
                 "pending_backup_audit_writes": pending_audit,
                 "total": in_mem + pending_audit,
             }
+        self.resolve_pending_audit_guards(be)
         rows = be.query(
             """
             RETURN {
@@ -1078,6 +1120,7 @@ class BucketOWSRuntime:
             fail_closed_error_cls=RuntimeError,
             include_totals=True,
         )
+        pending_audit = self.pending_backup_audit_writes_count()
         counts["pending_backup_audit_writes"] = pending_audit
         counts["total"] = int(counts.get("total") or 0) + pending_audit
         return counts

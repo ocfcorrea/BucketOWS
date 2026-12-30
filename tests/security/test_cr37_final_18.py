@@ -53,6 +53,7 @@ class _ControllableAuditCborServer:
         self.audit_create_entered = threading.Event()
         self.release_audit_create = threading.Event()
         self.create_audit_count = 0
+        self.guard_states: Dict[str, str] = {}
         self._lock = threading.Lock()
         self._server: Any = None
         self.port = 0
@@ -76,6 +77,7 @@ class _ControllableAuditCborServer:
                     vars_map = params[1] if len(params) > 1 and isinstance(params[1], dict) else {}
                     rid_val = vars_map.get("rid")
                     rid_table = getattr(rid_val, "table_name", None)
+                    gk = str(vars_map.get("gk") or "")
                     is_audit_create = "CREATE" in sql and (
                         "audit_event" in sql
                         or rid_table == "audit_event"
@@ -86,7 +88,37 @@ class _ControllableAuditCborServer:
                             self.audit_create_entered.set()
                             self.release_audit_create.wait(timeout=10.0)
                         with self._lock:
+                            if gk and self.guard_states.get(gk) == "aborted":
+                                ws.send(
+                                    cbor_encode(
+                                        {
+                                            "id": rid,
+                                            "result": [
+                                                {"status": "ERR", "result": "BACKUP_AUDIT_ABORTED"}
+                                            ],
+                                        }
+                                    )
+                                )
+                                continue
+                            if gk:
+                                self.guard_states[gk] = "committed"
                             self.create_audit_count += 1
+                    elif "UPSERT $guard_rid" in sql and gk:
+                        with self._lock:
+                            cur = self.guard_states.get(gk)
+                            new_state = "committed" if cur == "committed" else "aborted"
+                            self.guard_states[gk] = new_state
+                        ws.send(
+                            cbor_encode(
+                                {
+                                    "id": rid,
+                                    "result": [
+                                        {"status": "OK", "result": [{"key": gk, "state": new_state}]}
+                                    ],
+                                }
+                            )
+                        )
+                        continue
                     elif "audit_event" in sql and "ORDER BY seq DESC" in sql:
                         if self.hold_audit_create.is_set():
                             self.audit_create_entered.set()
@@ -369,12 +401,37 @@ async def test_f18_01_hung_audit_backend_is_aborted_on_timeout_without_breaking_
         while rt.pending_backup_audit_writes_count() > 0 and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert rt.pending_backup_audit_writes_count() == 0
+        # Mesmo após liberar o servidor simulado, o CREATE atrasado é barrado pela cerca ('aborted')
+        srv.release_audit_create.set()
+        time.sleep(0.05)
         assert srv.create_audit_count == 1
         assert shared_be._conn is shared_conn
         assert not shared_be._aborted.is_set()
         assert shared_be.query("RETURN 2;") == []
     finally:
         srv.stop()
+
+
+def test_f18_01_count_inflight_reads_pending_audit_after_blocking_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR18-R2-02: `count_inflight_vault_physical_ops` lê `pending_backup_audit_writes` após o
+    trabalho bloqueante para impedir falso zero quando auditoria inicia durante a consulta."""
+    rt = _make_memory_runtime(tmp_path, monkeypatch)
+    orig_local_count = rt.library.inflight_physical_ops_count
+
+    def _start_audit_during_count() -> int:
+        res = orig_local_count()
+        rt.begin_backup_audit_write()
+        return res
+
+    monkeypatch.setattr(rt.library, "inflight_physical_ops_count", _start_audit_during_count)
+    try:
+        counts = rt.count_inflight_vault_physical_ops()
+        assert counts["pending_backup_audit_writes"] == 1
+        assert counts["total"] >= 1
+    finally:
+        rt.end_backup_audit_write()
 
 
 def test_f18_02_wait_for_backup_quiesce_drain_pins_initial_lease_identity(
