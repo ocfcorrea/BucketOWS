@@ -9,8 +9,9 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Literal, Optional, Tuple
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -268,6 +269,7 @@ class AuditLogger:
 
     def __init__(self, backend: Optional["SurrealBackend"] = None) -> None:
         self._backend = backend
+        self._op_backend_local = threading.local()
         self._lock = threading.RLock()
         self._events: List[AuditEvent] = []
         self._security_events: List[SecurityEvent] = []
@@ -276,6 +278,20 @@ class AuditLogger:
         self._outbox_last_reconciliation_at: Optional[str] = None
         self._outbox_last_reconciliation_error: Optional[str] = None
         self._outbox_last_published_at: Optional[str] = None
+
+    def _effective_backend(self) -> Optional["SurrealBackend"]:
+        scoped = getattr(self._op_backend_local, "backend", None)
+        return scoped if scoped is not None else self._backend
+
+    @contextmanager
+    def _scoped_backend(self, backend: Any) -> Iterator[None]:
+        """Sobrescreve temporariamente o backend utilizado pela thread atual em operações isoladas."""
+        prev = getattr(self._op_backend_local, "backend", None)
+        self._op_backend_local.backend = backend
+        try:
+            yield
+        finally:
+            self._op_backend_local.backend = prev
 
     def read_persisted_manual_verification(self) -> Optional[Dict[str, Any]]:
         """Lê diretamente ``system_state:audit_verification`` (fonte durável, sem cache local).
@@ -327,10 +343,11 @@ class AuditLogger:
         uma falha de leitura NUNCA pode rebaixar silenciosamente novos eventos para o
         formato v1 (enfraquecendo a cobertura de ``actor_username``/``published_at``).
         """
-        if self._backend is None:
+        be = self._effective_backend()
+        if be is None:
             return False
         try:
-            rows = self._backend.query(
+            rows = be.query(
                 "SELECT schema_version FROM system_state:maintenance LIMIT 1;"
             )
             if rows and isinstance(rows[0], dict):
@@ -344,7 +361,7 @@ class AuditLogger:
             ) from exc
         # Linha de manutenção ausente: consulta a última migration aplicada.
         try:
-            rows = self._backend.query(
+            rows = be.query(
                 "SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1;"
             )
         except Exception as exc:
@@ -816,14 +833,15 @@ RETURN {released: $mine};
             occurred_ts = ts_now
         published_ts = published_at or ts_now
 
-        if self._backend is not None:
+        be = self._effective_backend()
+        if be is not None:
             from surrealdb import RecordID  # type: ignore
 
             from open_notebook.database.state_store import _prepare_payload
 
             last_exc: Optional[Exception] = None
             for attempt in range(16):
-                tail = self._backend.query_with_retry(
+                tail = be.query_with_retry(
                     "SELECT seq, event_hash FROM audit_event ORDER BY seq DESC LIMIT 1;"
                 )
                 prev_hash = str(tail[0]["event_hash"]) if tail else "GENESIS"
@@ -850,7 +868,7 @@ RETURN {released: $mine};
                 rid = RecordID.parse(event.id)
                 data = _prepare_payload("audit_event", event.model_dump(mode="python"))
                 try:
-                    self._backend.query("CREATE $rid CONTENT $data;", {"rid": rid, "data": data})
+                    be.query("CREATE $rid CONTENT $data;", {"rid": rid, "data": data})
                     return event
                 except Exception as exc:
                     last_exc = exc

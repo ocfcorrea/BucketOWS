@@ -326,6 +326,8 @@ class BucketOWSRuntime:
         self._readiness_lock = threading.Lock()
         self._readiness_inflight: Optional[concurrent.futures.Future] = None
         self._op_backend_local = threading.local()
+        self._backup_audit_lock = threading.Lock()
+        self._pending_backup_audit_writes: int = 0
         self._flag_lock = threading.RLock()
         self._maintenance_mode: bool = False
         self._uploads_blocked: bool = False
@@ -947,8 +949,23 @@ class BucketOWSRuntime:
     def is_backup_quiesce_active(self) -> bool:
         return bool(self.get_backup_quiesce_status()["active"])
 
+    def begin_backup_audit_write(self) -> None:
+        with self._backup_audit_lock:
+            self._pending_backup_audit_writes += 1
+
+    def end_backup_audit_write(self) -> None:
+        with self._backup_audit_lock:
+            self._pending_backup_audit_writes = max(
+                0, self._pending_backup_audit_writes - 1
+            )
+
+    def pending_backup_audit_writes_count(self) -> int:
+        with self._backup_audit_lock:
+            return int(self._pending_backup_audit_writes)
+
     def count_inflight_vault_physical_ops(self) -> Dict[str, int]:
         """Conta operações físicas do Vault e limpezas RAG admitidas e em andamento."""
+        pending_audit = self.pending_backup_audit_writes_count()
         be = self._effective_backend()
         if be is None:
             in_mem = self.library.inflight_physical_ops_count()
@@ -959,7 +976,8 @@ class BucketOWSRuntime:
                 "prepared_original_deleting": 0,
                 "prepared_original_publishing": 0,
                 "rag_index_cleaning": 0,
-                "total": in_mem,
+                "pending_backup_audit_writes": pending_audit,
+                "total": in_mem + pending_audit,
             }
         rows = be.query(
             """
@@ -1053,13 +1071,16 @@ class BucketOWSRuntime:
             )
         from open_notebook.vault.library import finalize_vault_inflight_ops_counts
 
-        return finalize_vault_inflight_ops_counts(
+        counts = finalize_vault_inflight_ops_counts(
             rows[0],
             storage=self.storage,
             local_inflight=self.library.inflight_physical_ops_count(),
             fail_closed_error_cls=RuntimeError,
             include_totals=True,
         )
+        counts["pending_backup_audit_writes"] = pending_audit
+        counts["total"] = int(counts.get("total") or 0) + pending_audit
+        return counts
 
     def wait_for_backup_quiesce_drain(
         self,
@@ -1075,26 +1096,44 @@ class BucketOWSRuntime:
 
         deadline = time.monotonic() + max(0.0, float(timeout_seconds))
         step = max(0.02, min(1.0, float(poll_interval)))
+        pin_holder = holder is not None
+        expected_holder: Optional[str] = holder
+        pin_owner_token = owner_token is not None
+        expected_owner_token: Optional[str] = owner_token
+        expected_fencing_token: Optional[int] = (
+            int(fencing_token) if fencing_token is not None else None
+        )
         while True:
             status = self.get_backup_quiesce_status()
             if not status.get("active"):
                 raise BackupNotQuiescedError(
                     "Trava de quiesce de backup inativa ou expirada durante a drenagem."
                 )
-            if holder is not None and status.get("holder") != holder:
+            cur_holder = status.get("holder")
+            if pin_holder and cur_holder != expected_holder:
                 raise BackupNotQuiescedError(
-                    f"Trava de quiesce pertence a '{status.get('holder')}', não a '{holder}'."
+                    f"Trava de quiesce pertence a '{cur_holder}', não a '{expected_holder}'."
                 )
-            if owner_token is not None and status.get("owner_token") != owner_token:
+            if not pin_holder:
+                expected_holder = cur_holder
+                pin_holder = True
+
+            cur_owner_token = status.get("owner_token")
+            if pin_owner_token and cur_owner_token != expected_owner_token:
                 raise BackupNotQuiescedError(
                     "Token de propriedade da trava de quiesce divergente durante a drenagem."
                 )
-            if fencing_token is not None and int(status.get("fencing_token") or 0) != int(
-                fencing_token
-            ):
+            if not pin_owner_token:
+                expected_owner_token = cur_owner_token
+                pin_owner_token = True
+
+            cur_fence = int(status.get("fencing_token") or 0)
+            if expected_fencing_token is not None and cur_fence != expected_fencing_token:
                 raise BackupNotQuiescedError(
                     "Fencing token da trava de quiesce divergente durante a drenagem."
                 )
+            if expected_fencing_token is None:
+                expected_fencing_token = cur_fence
 
             if self.backend is not None:
                 running_rows = self.backend.query(
@@ -1111,20 +1150,11 @@ class BucketOWSRuntime:
             vault_ops = self.count_inflight_vault_physical_ops()
             if running_jobs == 0 and vault_ops["total"] == 0:
                 status_after = self.get_backup_quiesce_status()
-                expected_holder = holder if holder is not None else status.get("holder")
-                expected_token = (
-                    owner_token if owner_token is not None else status.get("owner_token")
-                )
-                expected_fence = (
-                    int(fencing_token)
-                    if fencing_token is not None
-                    else int(status.get("fencing_token") or 0)
-                )
                 if (
                     not status_after.get("active")
                     or status_after.get("holder") != expected_holder
-                    or status_after.get("owner_token") != expected_token
-                    or int(status_after.get("fencing_token") or 0) != expected_fence
+                    or status_after.get("owner_token") != expected_owner_token
+                    or int(status_after.get("fencing_token") or 0) != expected_fencing_token
                 ):
                     raise BackupNotQuiescedError(
                         "Trava de quiesce de backup expirou ou mudou de titularidade durante a verificação de drenagem."
@@ -1133,7 +1163,7 @@ class BucketOWSRuntime:
                     "drained": True,
                     "running_jobs": 0,
                     "vault_physical_ops": vault_ops,
-                    "fencing_token": expected_fence,
+                    "fencing_token": expected_fencing_token,
                 }
             if time.monotonic() >= deadline:
                 raise BackupNotQuiescedError(

@@ -2310,15 +2310,108 @@ async def _isolated_count_inflight_vault_ops(rt: BucketOWSRuntime) -> Dict[str, 
         inflight_timeout = float(raw_timeout)
         if not math.isfinite(inflight_timeout) or inflight_timeout <= 0:
             raise ValueError("Timeout inválido para consulta de operações em andamento.")
-        return await _run_isolated_backend_call(
+        counts = await _run_isolated_backend_call(
             rt,
             rt.count_inflight_vault_physical_ops,
             timeout_seconds=inflight_timeout,
             op_prefix="inflight",
             apply_timeout_scope=True,
         )
+        pending_fn = getattr(rt, "pending_backup_audit_writes_count", None)
+        if (
+            isinstance(counts, dict)
+            and int(counts.get("total", -1)) >= 0
+            and "pending_backup_audit_writes" not in counts
+            and callable(pending_fn)
+        ):
+            pending_audit = int(pending_fn())
+            counts = dict(counts)
+            counts["pending_backup_audit_writes"] = pending_audit
+            counts["total"] = int(counts.get("total") or 0) + pending_audit
+        return counts
     except Exception:
         return {"total": -1}
+
+
+async def _record_backup_audit_bounded(
+    rt: BucketOWSRuntime,
+    *,
+    timeout_seconds: float,
+    op_prefix: str,
+    **audit_kwargs: Any,
+) -> None:
+    """Registra auditoria de coordenação com isolamento de backend, abort em timeout e rastreamento de drenagem."""
+    audit_obj = getattr(rt, "audit", None)
+    record_fn = getattr(audit_obj, "record", None)
+    if not callable(record_fn):
+        return
+    eff_fn = getattr(audit_obj, "_effective_backend", None)
+    audit_backend = eff_fn() if callable(eff_fn) else getattr(audit_obj, "_backend", None)
+    open_indep_fn = getattr(audit_backend, "open_independent_backend", None)
+    scoped_audit_fn = getattr(audit_obj, "_scoped_backend", None)
+    dedicated_be: Any = (
+        open_indep_fn(connect_timeout=timeout_seconds, rpc_timeout=timeout_seconds)
+        if callable(open_indep_fn) and callable(scoped_audit_fn)
+        else None
+    )
+    timeout_scope_fn = (
+        getattr(audit_backend, "timeout_scope", None) if dedicated_be is None else None
+    )
+    op_token: Optional[str] = None
+    if dedicated_be is None and callable(getattr(audit_backend, "operation_scope", None)):
+        op_token = f"{op_prefix}:{os.urandom(8).hex()}"
+
+    def _run() -> None:
+        try:
+            if dedicated_be is not None and callable(scoped_audit_fn):
+                try:
+                    with scoped_audit_fn(dedicated_be):
+                        record_fn(**audit_kwargs)
+                finally:
+                    _safe_abort_backend(dedicated_be, permanent=True)
+            elif op_token is not None and audit_backend is not None:
+                with audit_backend.operation_scope(op_token):
+                    if callable(timeout_scope_fn):
+                        with timeout_scope_fn(timeout_seconds):
+                            record_fn(**audit_kwargs)
+                    else:
+                        record_fn(**audit_kwargs)
+            elif callable(timeout_scope_fn):
+                with timeout_scope_fn(timeout_seconds):
+                    record_fn(**audit_kwargs)
+            else:
+                record_fn(**audit_kwargs)
+        finally:
+            end_fn = getattr(rt, "end_backup_audit_write", None)
+            if callable(end_fn):
+                end_fn()
+
+    begin_fn = getattr(rt, "begin_backup_audit_write", None)
+    if callable(begin_fn):
+        begin_fn()
+    loop = asyncio.get_running_loop()
+    try:
+        fut = loop.run_in_executor(None, _run)
+    except BaseException:
+        end_fn = getattr(rt, "end_backup_audit_write", None)
+        if callable(end_fn):
+            end_fn()
+        if dedicated_be is not None:
+            _safe_abort_backend(dedicated_be, permanent=True)
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(fut), timeout=max(0.2, timeout_seconds))
+    except asyncio.CancelledError:
+        if dedicated_be is not None:
+            _safe_abort_backend(dedicated_be, permanent=True)
+        elif op_token is not None and audit_backend is not None:
+            _safe_abort_backend(audit_backend, permanent=False, op_token=op_token)
+        raise
+    except Exception:
+        if dedicated_be is not None:
+            _safe_abort_backend(dedicated_be, permanent=True)
+        elif op_token is not None and audit_backend is not None:
+            _safe_abort_backend(audit_backend, permanent=False, op_token=op_token)
 
 
 @internal_backup_router.post("/quiesce")
@@ -2351,21 +2444,17 @@ async def backup_quiesce_acquire(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except BackupLockConflictError as exc:
-        try:
-            await asyncio.wait_for(
-                asyncio.to_thread(
-                    rt.audit.record,
-                    action="backup.quiesce.conflict",
-                    resource_type="backup_lock",
-                    resource_id="backup_lock:singleton",
-                    outcome="denied",
-                    actor_id=holder,
-                    reason=str(exc),
-                ),
-                timeout=audit_timeout,
-            )
-        except Exception:
-            pass
+        await _record_backup_audit_bounded(
+            rt,
+            timeout_seconds=audit_timeout,
+            op_prefix="audit-quiesce-conflict",
+            action="backup.quiesce.conflict",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
+            outcome="denied",
+            actor_id=holder,
+            reason=str(exc),
+        )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
         raise HTTPException(
@@ -2373,22 +2462,19 @@ async def backup_quiesce_acquire(
             detail=f"Falha/timeout de transporte ao adquirir trava de quiesce de backup no banco: {exc}",
         ) from exc
 
-    # Aquisição já concluída: falha na auditoria ou na contagem não pode descartar tokens nem a trava.
-    try:
-        await asyncio.wait_for(
-            asyncio.to_thread(
-                rt.audit.record,
-                action="backup.quiesce.acquire",
-                resource_type="backup_lock",
-                resource_id="backup_lock:singleton",
-                outcome="success",
-                actor_id=holder,
-                details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
-            ),
-            timeout=audit_timeout,
-        )
-    except Exception:
-        pass
+    # Aquisição já concluída: falha na auditoria ou na contagem não pode descartar tokens nem a trava;
+    # qualquer escrita de auditoria ainda pendente continua bloqueando a confirmação de drenagem em /renew.
+    await _record_backup_audit_bounded(
+        rt,
+        timeout_seconds=audit_timeout,
+        op_prefix="audit-quiesce-acquire",
+        action="backup.quiesce.acquire",
+        resource_type="backup_lock",
+        resource_id="backup_lock:singleton",
+        outcome="success",
+        actor_id=holder,
+        details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
+    )
     payload: Dict[str, Any] = {
         "quiesce_active": True,
         "holder": lease.holder,
@@ -2483,40 +2569,32 @@ async def backup_quiesce_release(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except BackupLockOwnershipError as exc:
-        try:
-            await asyncio.wait_for(
-                asyncio.to_thread(
-                    rt.audit.record,
-                    action="backup.quiesce.release_denied",
-                    resource_type="backup_lock",
-                    resource_id="backup_lock:singleton",
-                    outcome="denied",
-                    actor_id=holder,
-                    reason=str(exc),
-                ),
-                timeout=audit_timeout,
-            )
-        except Exception:
-            pass
+        await _record_backup_audit_bounded(
+            rt,
+            timeout_seconds=audit_timeout,
+            op_prefix="audit-quiesce-release-denied",
+            action="backup.quiesce.release_denied",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
+            outcome="denied",
+            actor_id=holder,
+            reason=str(exc),
+        )
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
         raise HTTPException(
             status_code=503,
             detail=f"Falha/timeout de transporte ao liberar trava de quiesce de backup no banco: {exc}",
         ) from exc
-    try:
-        await asyncio.wait_for(
-            asyncio.to_thread(
-                rt.audit.record,
-                action="backup.quiesce.release",
-                resource_type="backup_lock",
-                resource_id="backup_lock:singleton",
-                outcome="success",
-                actor_id=holder,
-                details={"released": released, "fencing_token": x_backup_fencing_token},
-            ),
-            timeout=audit_timeout,
-        )
-    except Exception:
-        pass
+    await _record_backup_audit_bounded(
+        rt,
+        timeout_seconds=audit_timeout,
+        op_prefix="audit-quiesce-release",
+        action="backup.quiesce.release",
+        resource_type="backup_lock",
+        resource_id="backup_lock:singleton",
+        outcome="success",
+        actor_id=holder,
+        details={"released": released, "fencing_token": x_backup_fencing_token},
+    )
     return {"quiesce_active": False, "released": released, "holder": holder}

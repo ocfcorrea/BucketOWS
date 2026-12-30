@@ -35,7 +35,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Callable, Dict, List
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
@@ -729,15 +729,37 @@ def test_f17_03_atomic_abort_check_and_socket_publish_prevents_race_and_deadlock
             rpc_timeout=2.0,
         )
 
-        # 1. Corrida determinística por barreira entre handshake e publicação de `db.socket`
+        # 1. Corrida determinística exatamente na janela entre checagem de aborto e publicação de `db.socket`:
+        #    em código sem seção crítica única (c6a2f779), `_is_op_or_backend_aborted()` liberava `_socket_ref_lock`
+        #    antes de `db.socket = ws_conn`; disparar `abort_connection` na saída da primeira aquisição pós-connect
+        #    faz o código antigo publicar socket já abortado (falhando o teste), enquanto a seção crítica única
+        #    atual checa e publica atomicamente sob o mesmo lock e fecha o socket após o aborto.
         orig_ws_connect = _ss_mod.ws_sync.connect
         created_sockets: List[Any] = []
 
-        def _raced_connect(*args: Any, **kwargs: Any) -> Any:
-            ws_conn = orig_ws_connect(*args, **kwargs)
-            created_sockets.append(ws_conn)
-            abort_err: List[BaseException] = []
+        class _PostConnectLockSpy:
+            def __init__(self, real_lock: threading.Lock, on_first_exit: Callable[[], None]) -> None:
+                self._real = real_lock
+                self._armed = threading.Event()
+                self._fired = False
+                self._on_first_exit = on_first_exit
 
+            def arm(self) -> None:
+                self._armed.set()
+
+            def __enter__(self) -> None:
+                self._real.acquire()
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+                self._real.release()
+                if self._armed.is_set() and not self._fired:
+                    self._fired = True
+                    self._on_first_exit()
+
+        real_lock = be._socket_ref_lock
+        abort_err: List[BaseException] = []
+
+        def _trigger_window_abort() -> None:
             def _do_abort() -> None:
                 try:
                     be.abort_connection(permanent=False, expected_op_token="op-f17-race")
@@ -748,17 +770,28 @@ def test_f17_03_atomic_abort_check_and_socket_publish_prevents_race_and_deadlock
             t_ab.start()
             t_ab.join(timeout=2.0)
             assert not t_ab.is_alive()
-            assert abort_err == []
+
+        lock_spy = _PostConnectLockSpy(real_lock, _trigger_window_abort)
+        be._socket_ref_lock = lock_spy  # type: ignore[assignment]
+
+        def _raced_connect(*args: Any, **kwargs: Any) -> Any:
+            ws_conn = orig_ws_connect(*args, **kwargs)
+            created_sockets.append(ws_conn)
+            lock_spy.arm()
             return ws_conn
 
         errors: List[BaseException] = []
-        with patch.object(_ss_mod.ws_sync, "connect", side_effect=_raced_connect):
-            try:
-                with be.operation_scope("op-f17-race"):
-                    be.query("RETURN 123;")
-            except BaseException as exc:
-                errors.append(exc)
+        try:
+            with patch.object(_ss_mod.ws_sync, "connect", side_effect=_raced_connect):
+                try:
+                    with be.operation_scope("op-f17-race"):
+                        be.query("RETURN 123;")
+                except BaseException as exc:
+                    errors.append(exc)
+        finally:
+            be._socket_ref_lock = real_lock
 
+        assert abort_err == []
         assert errors and isinstance(errors[0], SurrealTransportAbortedError)
         assert srv.methods == []
         assert srv.queries == []
@@ -772,7 +805,7 @@ def test_f17_03_atomic_abort_check_and_socket_publish_prevents_race_and_deadlock
         # 2. Operação com outro token após aborto seletivo continua funcionando e sem deadlock
         assert be.query("RETURN 456;") == [{"ok": True, "sql": "RETURN 456;"}]
 
-        # 3. Contenção repetida entre múltiplas threads (aborts + connects + queries paralelas)
+        # 3. Contenção repetida disputando a mesma janela entre check e publicação (aborts + connects + queries paralelas)
         deadlock_errs: List[BaseException] = []
         stop_stress = threading.Event()
 
@@ -785,10 +818,13 @@ def test_f17_03_atomic_abort_check_and_socket_publish_prevents_race_and_deadlock
                     deadlock_errs.append(exc)
                     return
 
-        def _raced_connect_multi(target_be: SurrealBackend, iteration_tok: str):
+        def _raced_connect_multi(
+            iter_spy: _PostConnectLockSpy, iter_sockets: List[Any]
+        ) -> Callable[..., Any]:
             def _inner(*args: Any, **kwargs: Any) -> Any:
                 ws_conn = orig_ws_connect(*args, **kwargs)
-                target_be.abort_connection(permanent=False, expected_op_token=iteration_tok)
+                iter_sockets.append(ws_conn)
+                iter_spy.arm()
                 return ws_conn
 
             return _inner
@@ -807,15 +843,37 @@ def test_f17_03_atomic_abort_check_and_socket_publish_prevents_race_and_deadlock
                     connect_timeout=2.0,
                     rpc_timeout=2.0,
                 )
-                with patch.object(
-                    _ss_mod.ws_sync,
-                    "connect",
-                    side_effect=_raced_connect_multi(be_iter, tok),
-                ):
-                    with pytest.raises(SurrealTransportAbortedError):
-                        with be_iter.operation_scope(tok):
-                            be_iter.query("RETURN 888;")
-                be_iter.abort_connection(permanent=True)
+                iter_real_lock = be_iter._socket_ref_lock
+                iter_sockets: List[Any] = []
+                def _make_iter_abort(b: SurrealBackend, t: str) -> Callable[[], None]:
+                    def _abort() -> None:
+                        b.abort_connection(permanent=False, expected_op_token=t)
+
+                    return _abort
+
+                iter_spy = _PostConnectLockSpy(
+                    iter_real_lock,
+                    _make_iter_abort(be_iter, tok),
+                )
+                be_iter._socket_ref_lock = iter_spy  # type: ignore[assignment]
+                try:
+                    with patch.object(
+                        _ss_mod.ws_sync,
+                        "connect",
+                        side_effect=_raced_connect_multi(iter_spy, iter_sockets),
+                    ):
+                        with pytest.raises(SurrealTransportAbortedError):
+                            with be_iter.operation_scope(tok):
+                                be_iter.query("RETURN 888;")
+                    assert len(iter_sockets) == 1
+                    iter_raw = getattr(iter_sockets[0], "socket", None)
+                    assert iter_sockets[0].state.name == "CLOSED" or (
+                        iter_raw is not None and iter_raw.fileno() == -1
+                    )
+                    assert be_iter._conn is None
+                finally:
+                    be_iter._socket_ref_lock = iter_real_lock
+                    be_iter.abort_connection(permanent=True)
         finally:
             stop_stress.set()
             t_unrel.join(timeout=3.0)
