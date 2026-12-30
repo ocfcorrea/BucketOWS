@@ -73,7 +73,15 @@ class _ControllableAuditCborServer:
                 elif method == "query":
                     params = req.get("params") or []
                     sql = str(params[0] if params else "")
-                    if "audit_event" in sql and "CREATE" in sql:
+                    vars_map = params[1] if len(params) > 1 and isinstance(params[1], dict) else {}
+                    rid_val = vars_map.get("rid")
+                    rid_table = getattr(rid_val, "table_name", None)
+                    is_audit_create = "CREATE" in sql and (
+                        "audit_event" in sql
+                        or rid_table == "audit_event"
+                        or str(rid_val or "").startswith("audit_event:")
+                    )
+                    if is_audit_create:
                         if self.hold_audit_create.is_set():
                             self.audit_create_entered.set()
                             self.release_audit_create.wait(timeout=10.0)
@@ -332,6 +340,16 @@ async def test_f18_01_hung_audit_backend_is_aborted_on_timeout_without_breaking_
         )
         rt.acquire_backup_quiesce_lease = lambda **_kw: active_lease  # type: ignore[method-assign]
 
+        # Primeiro confirma que o servidor isolado contabiliza uma gravação normal de auditoria
+        rt.audit.record(
+            action="backup.quiesce.probe",
+            resource_type="backup_lock",
+            resource_id="backup_lock:singleton",
+            outcome="success",
+            actor_id="probe",
+        )
+        assert srv.create_audit_count == 1
+
         srv.hold_audit_create.set()
         acq_resp = await backup_quiesce_acquire(
             request=_dummy_request("/api/v1/internal/backup/quiesce"),
@@ -351,7 +369,7 @@ async def test_f18_01_hung_audit_backend_is_aborted_on_timeout_without_breaking_
         while rt.pending_backup_audit_writes_count() > 0 and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
         assert rt.pending_backup_audit_writes_count() == 0
-        assert srv.create_audit_count == 0
+        assert srv.create_audit_count == 1
         assert shared_be._conn is shared_conn
         assert not shared_be._aborted.is_set()
         assert shared_be.query("RETURN 2;") == []

@@ -120,7 +120,9 @@ def _dummy_request(path: str) -> Request:
 def test_f18_01_real_surreal_pending_audit_blocks_drain_until_persisted(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """F18-01 em SurrealDB real: auditoria pendente mantém tokens/trava e bloqueia drenagem até persistir."""
+    """F18-01 em SurrealDB real: valida bloqueio de drenagem enquanto auditoria está pendente,
+    impedimento de escrita tardia após aborto do backend dedicado e persistência integral antes
+    do retorno quando a gravação conclui dentro do prazo."""
     db_name = f"cr37_f18_01_{uuid.uuid4().hex[:8]}"
     rt = _make_runtime(tmp_path, db_name, monkeypatch)
     monkeypatch.setenv("BACKUP_COORD_TOKEN", "coord-f18-int")
@@ -129,16 +131,23 @@ def test_f18_01_real_surreal_pending_audit_blocks_drain_until_persisted(
 
     audit_entered = threading.Event()
     audit_release = threading.Event()
+    audit_errors: list[BaseException] = []
     orig_record = rt.audit.record
 
     def _delayed_record(**kwargs: Any) -> Any:
         audit_entered.set()
         audit_release.wait(timeout=5.0)
-        return orig_record(**kwargs)
+        try:
+            return orig_record(**kwargs)
+        except BaseException as exc:
+            audit_errors.append(exc)
+            raise
 
     monkeypatch.setattr(rt.audit, "record", _delayed_record)
 
     async def _run() -> None:
+        # 1. Timeout em _record_backup_audit_bounded aborta permanentemente o backend dedicado,
+        #    mantém tokens/trava, bloqueia drenagem até a thread encerrar e impede escrita tardia.
         acq = await backup_quiesce_acquire(
             request=_dummy_request("/api/v1/internal/backup/quiesce"),
             x_backup_coord_token="coord-f18-int",
@@ -170,6 +179,7 @@ def test_f18_01_real_surreal_pending_audit_blocks_drain_until_persisted(
         deadline = time.monotonic() + 3.0
         while rt.pending_backup_audit_writes_count() > 0 and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
+        assert rt.pending_backup_audit_writes_count() == 0
 
         renew_done = await backup_quiesce_renew(
             request=_dummy_request("/api/v1/internal/backup/renew"),
@@ -184,15 +194,57 @@ def test_f18_01_real_surreal_pending_audit_blocks_drain_until_persisted(
         assert renew_done["inflight_vault_ops"]["pending_backup_audit_writes"] == 0
         assert renew_done["inflight_vault_ops"]["total"] == 0
 
+        # Como o backend dedicado foi abortado por timeout antes de orig_record escrever,
+        # nenhuma escrita tardia deve ter alcançado audit_event e rt.backend segue saudável.
+        assert audit_errors
         assert rt.backend is not None
-        rows = rt.backend.query(
+        rows_aborted = rt.backend.query(
             "SELECT action, outcome FROM audit_event WHERE action = 'backup.quiesce.acquire';"
         )
-        assert rows and rows[0]["outcome"] == "success"
+        assert rows_aborted == []
         rt.release_backup_quiesce(
             holder="bkp-f18-int",
             owner_token="own-f18-int",
             fencing_token=fence,
+        )
+
+        # 2. Quando a auditoria conclui dentro do prazo (sem aborto), o evento persiste
+        #    integralmente antes da liberação da drenagem.
+        monkeypatch.setenv("SURREAL_BACKUP_COORD_TIMEOUT_SECONDS", "2.0")
+        monkeypatch.setattr(rt.audit, "record", orig_record)
+        acq_ok = await backup_quiesce_acquire(
+            request=_dummy_request("/api/v1/internal/backup/quiesce"),
+            x_backup_coord_token="coord-f18-int",
+            x_backup_owner_token="own-f18-int-2",
+            ttl_seconds=120,
+            holder="bkp-f18-int-2",
+            include_inflight=False,
+            rt=rt,
+        )
+        assert acq_ok["quiesce_active"] is True
+        fence_ok = int(acq_ok["fencing_token"])
+        renew_ok = await backup_quiesce_renew(
+            request=_dummy_request("/api/v1/internal/backup/renew"),
+            x_backup_coord_token="coord-f18-int",
+            x_backup_owner_token="own-f18-int-2",
+            x_backup_fencing_token=fence_ok,
+            ttl_seconds=120,
+            holder="bkp-f18-int-2",
+            include_inflight=True,
+            rt=rt,
+        )
+        assert renew_ok["inflight_vault_ops"]["pending_backup_audit_writes"] == 0
+        assert renew_ok["inflight_vault_ops"]["total"] == 0
+        rows_ok = rt.backend.query(
+            "SELECT action, outcome, actor_id FROM audit_event "
+            "WHERE action = 'backup.quiesce.acquire' AND actor_id = 'bkp-f18-int-2';"
+        )
+        assert len(rows_ok) == 1
+        assert rows_ok[0]["outcome"] == "success"
+        rt.release_backup_quiesce(
+            holder="bkp-f18-int-2",
+            owner_token="own-f18-int-2",
+            fencing_token=fence_ok,
         )
 
     try:
