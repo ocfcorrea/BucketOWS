@@ -2582,6 +2582,9 @@ async def backup_quiesce_renew(
 ):
     _validate_internal_backup_request(request, x_backup_coord_token)
     coord_timeout = _resolve_backup_coord_timeout()
+    # Renovação em conexão fria executa connect + authenticate/signin + use + get_by_id +
+    # UPDATE + releitura de confirmação (6 etapas + margem CAS dentro de cas_deadline).
+    renew_outer_timeout = max(0.2, coord_timeout * 6.0 + 0.5)
     try:
         lease = await _run_isolated_backend_call(
             rt,
@@ -2594,7 +2597,7 @@ async def backup_quiesce_renew(
             timeout_seconds=coord_timeout,
             op_prefix="renew",
             apply_timeout_scope=False,
-            outer_timeout=max(0.2, coord_timeout * 2.0),
+            outer_timeout=renew_outer_timeout,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

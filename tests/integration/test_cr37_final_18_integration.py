@@ -311,6 +311,8 @@ def test_f18_01_real_surreal_server_delayed_create_fenced_and_drain_blocked(
             self.tx_intercepted = threading.Event()
             self.allow_proceed = threading.Event()
             self.tx_forwarded = threading.Event()
+            self.tx_response_received = threading.Event()
+            self.tx_response_payload: Any = None
             self.server: Any = None
             self.port = 0
             self.thread: threading.Thread | None = None
@@ -339,6 +341,14 @@ def test_f18_01_real_surreal_server_delayed_create_fenced_and_drain_blocked(
                         if is_guard_tx:
                             self.tx_forwarded.set()
                         resp = upstream.recv()
+                        if is_guard_tx:
+                            try:
+                                self.tx_response_payload = cbor_decode(
+                                    resp if isinstance(resp, bytes) else resp.encode()
+                                )
+                            except Exception:
+                                self.tx_response_payload = resp
+                            self.tx_response_received.set()
                         if is_guard_tx and self.mode == "delay_response":
                             self.tx_intercepted.set()
                             self.allow_proceed.wait(timeout=10.0)
@@ -410,10 +420,11 @@ def test_f18_01_real_surreal_server_delayed_create_fenced_and_drain_blocked(
                 await asyncio.sleep(0.02)
             assert rt.pending_backup_audit_writes_count() == 0
 
-            # Libera o frame atrasado para o SurrealDB real executar depois do timeout
+            # Libera o frame atrasado para o SurrealDB real concluir e confirma `BACKUP_AUDIT_ABORTED`
             proxy_late.allow_proceed.set()
             assert proxy_late.tx_forwarded.wait(timeout=3.0)
-            await asyncio.sleep(0.2)
+            assert proxy_late.tx_response_received.wait(timeout=5.0)
+            assert "BACKUP_AUDIT_ABORTED" in repr(proxy_late.tx_response_payload)
 
             rows = real_be.query(
                 "SELECT action, actor_id FROM audit_event "

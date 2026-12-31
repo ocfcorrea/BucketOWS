@@ -291,30 +291,34 @@ async def test_f16_01_backup_renew_post_sql_timeout_uses_dedicated_conn_and_pres
 
             # Caso 2: timeout na própria renovação devolve 503 sem derrubar `shared_be`
             release_inflight.set()
+            slow_renew_release = threading.Event()
 
             def _slow_renew(**_kw: Any) -> DistributedLockResult:
                 eff = rt._effective_backend()
                 assert eff is not None and eff is not shared_be
-                time.sleep(1.1)
+                slow_renew_release.wait(timeout=5.0)
                 return expected_lease
 
             rt.renew_backup_quiesce_lease = _slow_renew  # type: ignore[method-assign]
-            with pytest.raises(HTTPException) as exc_info:
-                await backup_quiesce_renew(
-                    request=_dummy_internal_request(),
-                    x_backup_coord_token="coord-f16-secret",
-                    x_backup_owner_token=expected_lease.owner_token,
-                    x_backup_fencing_token=expected_lease.fencing_token,
-                    ttl_seconds=120,
-                    holder="bucketows-backup",
-                    include_inflight=False,
-                    rt=rt,
-                )
-            assert exc_info.value.status_code == 503
-            assert not shared_be._aborted.is_set()
-            assert shared_be._conn is shared_conn_before
-            assert opened_dedicated[-1]._aborted.is_set()
-            assert bg_errors == []
+            try:
+                with pytest.raises(HTTPException) as exc_info:
+                    await backup_quiesce_renew(
+                        request=_dummy_internal_request(),
+                        x_backup_coord_token="coord-f16-secret",
+                        x_backup_owner_token=expected_lease.owner_token,
+                        x_backup_fencing_token=expected_lease.fencing_token,
+                        ttl_seconds=120,
+                        holder="bucketows-backup",
+                        include_inflight=False,
+                        rt=rt,
+                    )
+                assert exc_info.value.status_code == 503
+                assert not shared_be._aborted.is_set()
+                assert shared_be._conn is shared_conn_before
+                assert opened_dedicated[-1]._aborted.is_set()
+                assert bg_errors == []
+            finally:
+                slow_renew_release.set()
         finally:
             release_inflight.set()
             stop_bg.set()

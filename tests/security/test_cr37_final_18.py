@@ -677,3 +677,41 @@ def test_f18_03_scripts_backup_quiesce_uses_include_inflight_false_and_compatibl
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+@pytest.mark.asyncio
+async def test_f18_04_backup_quiesce_renew_cold_connect_multi_rpc_succeeds_without_premature_503(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR18-F01 (`5094909864`): renovação em conexão fria com múltiplas etapas abaixo de
+    `coord_timeout` (`5 * 0.28s = 1.40s > coord_timeout * 2.0 = 0.8s`) conclui sem 503 prematuro."""
+    monkeypatch.setenv("BACKUP_COORD_TOKEN", "coord-f18-renew")
+    monkeypatch.setenv("SURREAL_BACKUP_COORD_TIMEOUT_SECONDS", "0.4")
+    rt = _make_memory_runtime(tmp_path, monkeypatch)
+
+    def _multistep_cold_renew(**kw: Any) -> DistributedLockResult:
+        # Simula connect/authenticate/use + get_by_id + UPDATE + get_by_id dentro de coord_timeout cada
+        for _ in range(5):
+            time.sleep(0.28)
+        return DistributedLockResult(
+            holder=str(kw.get("holder") or "bucketows-backup"),
+            owner_token=str(kw.get("owner_token") or "own-renew-cold"),
+            fencing_token=int(kw.get("fencing_token") or 12),
+            version=14,
+            expires_at=datetime.now(timezone.utc) + timedelta(seconds=120),
+        )
+
+    rt.renew_backup_quiesce_lease = _multistep_cold_renew  # type: ignore[method-assign]
+    resp = await backup_quiesce_renew(
+        request=_dummy_request("/api/v1/internal/backup/renew"),
+        x_backup_coord_token="coord-f18-renew",
+        x_backup_owner_token="own-renew-cold",
+        x_backup_fencing_token=12,
+        ttl_seconds=120,
+        holder="bucketows-backup",
+        include_inflight=False,
+        rt=rt,
+    )
+    assert resp["quiesce_active"] is True
+    assert resp["fencing_token"] == 12
+    assert resp["version"] == 14
