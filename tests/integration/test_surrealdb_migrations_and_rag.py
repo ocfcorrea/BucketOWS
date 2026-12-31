@@ -1166,16 +1166,23 @@ def test_rg05_3_fix02_real_surrealdb_concurrent_dedup_purge_and_cleanup(
 
     # 5. UPDATE sem registros retornados (simulado) NUNCA simula reserva local — falha fechado!
     orig_qwr = rt_a.backend.query_with_retry  # type: ignore[union-attr]
+    orig_rtx = rt_a.backend.run_transaction  # type: ignore[union-attr]
     monkeypatch.setattr(
         rt_a.backend,  # type: ignore[arg-type]
         "query_with_retry",
         lambda sql, params=None, **kw: [] if "UPDATE $rid SET" in sql else orig_qwr(sql, params, **kw),
+    )
+    monkeypatch.setattr(
+        rt_a.backend,  # type: ignore[arg-type]
+        "run_transaction",
+        lambda sql, params=None: [] if "UPDATE $rid SET" in sql else orig_rtx(sql, params),
     )
     with pytest.raises(RuntimeError, match="Falha ao confirmar reserva persistente"):
         rt_a.library.upload_document(
             actor_id=sup.id, library_id=lib.id, filename=f"fail_reserve_{suffix}.txt", content=payload
         )
     monkeypatch.setattr(rt_a.backend, "query_with_retry", orig_qwr)  # type: ignore[arg-type]
+    monkeypatch.setattr(rt_a.backend, "run_transaction", orig_rtx)  # type: ignore[arg-type]
 
     # Limpeza final do último documento e confirmação de remoção física
     f4_id = rt_b.library.versions[doc4.current_version_id].file_object_id

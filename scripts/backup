@@ -23,6 +23,17 @@ BACKUP_QUIESCE_WAIT_SECONDS="${BACKUP_QUIESCE_WAIT_SECONDS:-15}"
 BACKUP_QUIESCE_TTL_SECONDS="${BACKUP_QUIESCE_TTL_SECONDS:-120}"
 BACKUP_QUIESCE_RENEW_INTERVAL="${BACKUP_QUIESCE_RENEW_INTERVAL:-40}"
 BACKUP_FAIL_ON_BUSY="${BACKUP_FAIL_ON_BUSY:-true}"
+BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS="${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS:-5}"
+BACKUP_HTTP_MAX_TIME_SECONDS="${BACKUP_HTTP_MAX_TIME_SECONDS:-55}"
+BACKUP_RESUME_MAX_TIME_SECONDS="${BACKUP_RESUME_MAX_TIME_SECONDS:-35}"
+
+for _timeout_var_name in BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS BACKUP_HTTP_MAX_TIME_SECONDS BACKUP_RESUME_MAX_TIME_SECONDS; do
+  _timeout_val="${!_timeout_var_name}"
+  if ! [[ "$_timeout_val" =~ ^[0-9]+$ ]] || [[ "$_timeout_val" -le 0 ]]; then
+    echo "ERRO CRÍTICO: ${_timeout_var_name} inválido ('${_timeout_val}'); esperado inteiro positivo." >&2
+    exit 1
+  fi
+done
 
 RAND_SUFFIX="$(head -c 4 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' || printf '%08x' "$$")"
 HOLDER_ID="${BACKUP_LOCK_HOLDER:-bucketows-backup-${STAMP}-$$-${RAND_SUFFIX}}"
@@ -33,6 +44,11 @@ OWNER_TOKEN=""
 FENCING_TOKEN=""
 QUIESCE_RENEW_PID=""
 QUIESCE_LOST_FILE="$STAGING/.quiesce_lost"
+RENEW_LOCK_FILE="$STAGING/.renew.lock"
+RENEW_LOCK_DIR="$STAGING/.renew.lock.d"
+RENEW_LOCK_HELD="false"
+RENEW_FD_OPEN="false"
+LAST_RENEW_CODE=""
 STATUS_RECORDED_FAILURE="false"
 
 # Normaliza a saída JSON de `surreal sql --json` (v2.7: [[linhas], ...]) para as linhas
@@ -85,6 +101,101 @@ write_status() {
   fi
 }
 
+release_renew_lock() {
+  if [[ "$RENEW_FD_OPEN" == "true" ]]; then
+    { exec 9>&-; } 2>/dev/null || true
+    RENEW_FD_OPEN="false"
+  fi
+  if [[ "$RENEW_LOCK_HELD" == "true" ]]; then
+    rmdir "$RENEW_LOCK_DIR" >/dev/null 2>&1 || true
+    RENEW_LOCK_HELD="false"
+  fi
+}
+
+acquire_renew_lock() {
+  local max_wait=$((BACKUP_HTTP_MAX_TIME_SECONDS * 2 + 5))
+  if command -v flock >/dev/null 2>&1; then
+    exec 9>"$RENEW_LOCK_FILE"
+    RENEW_FD_OPEN="true"
+    if ! flock -w "$max_wait" 9; then
+      { exec 9>&-; } 2>/dev/null || true
+      RENEW_FD_OPEN="false"
+      return 1
+    fi
+    return 0
+  fi
+  local waited_ticks=0
+  local max_ticks=$((max_wait * 20))
+  while ! mkdir "$RENEW_LOCK_DIR" >/dev/null 2>&1; do
+    if [[ "$waited_ticks" -ge "$max_ticks" ]]; then
+      return 1
+    fi
+    sleep 0.05
+    waited_ticks=$((waited_ticks + 1))
+  done
+  RENEW_LOCK_HELD="true"
+  return 0
+}
+
+_curl_renew_heartbeat() {
+  LAST_RENEW_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_heartbeat.json" -w '%{http_code}' -X POST \
+    "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&include_inflight=false" \
+    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+    -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+    -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
+}
+
+_curl_renew_drain() {
+  LAST_RENEW_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_drain_check.json" -w '%{http_code}' -X POST \
+    "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
+    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+    -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
+    -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
+}
+
+# Serializa heartbeat e confirmação de drenagem e aplica retry estritamente limitado (<= 2
+# retentativas) somente em HTTP 409 transitório, sem mascarar perda real/expiração/owner/fencing.
+renew_with_lock_and_retry() {
+  local curl_fn="$1"
+  local out_file="$2"
+  LAST_RENEW_CODE="000"
+  if ! acquire_renew_lock; then
+    LAST_RENEW_CODE="409"
+    return 0
+  fi
+  local attempt=1
+  while true; do
+    "$curl_fn"
+    if [[ "$LAST_RENEW_CODE" == "200" ]]; then
+      if [[ -s "$out_file" ]]; then
+        if ! jq -e --arg holder "$HOLDER_ID" --argjson fence "$FENCING_TOKEN" '
+          (type == "object")
+          and ((has("quiesce_active") | not) or .quiesce_active == true)
+          and ((has("holder") | not) or .holder == $holder)
+          and ((has("fencing_token") | not) or ((.fencing_token | tonumber) == $fence))
+        ' "$out_file" >/dev/null 2>&1; then
+          LAST_RENEW_CODE="409"
+        fi
+      fi
+      break
+    fi
+    if [[ "$LAST_RENEW_CODE" == "409" && "$attempt" -lt 3 && ! -f "$QUIESCE_LOST_FILE" ]]; then
+      if [[ "$attempt" -eq 1 ]]; then
+        sleep 0.1
+      else
+        sleep 0.2
+      fi
+      attempt=$((attempt + 1))
+      continue
+    fi
+    break
+  done
+  release_renew_lock
+  return 0
+}
+
+PENDING_QUIESCE_OWNER_TOKEN=""
+
 release_quiesce() {
   if [[ -n "$QUIESCE_RENEW_PID" ]]; then
     kill "$QUIESCE_RENEW_PID" >/dev/null 2>&1 || true
@@ -92,11 +203,18 @@ release_quiesce() {
     QUIESCE_RENEW_PID=""
   fi
   if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
-    curl -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
+    curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_RESUME_MAX_TIME_SECONDS}" -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
       -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
       -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
       -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" >/dev/null 2>&1 || true
     QUIESCE_HELD="false"
+    PENDING_QUIESCE_OWNER_TOKEN=""
+  elif [[ -n "$PENDING_QUIESCE_OWNER_TOKEN" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
+    # Limpa possível lease órfão gravado antes de resposta 503/000/malformada sem enviar fencing vazio.
+    curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_RESUME_MAX_TIME_SECONDS}" -fsS -X POST "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/resume?holder=${HOLDER_ID}" \
+      -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+      -H "X-Backup-Owner-Token: ${PENDING_QUIESCE_OWNER_TOKEN}" >/dev/null 2>&1 || true
+    PENDING_QUIESCE_OWNER_TOKEN=""
   fi
 }
 
@@ -107,6 +225,7 @@ cleanup() {
     return 0
   fi
   CLEANUP_DONE="true"
+  release_renew_lock
   release_quiesce
   if [[ "$exit_code" -ne 0 && "$STATUS_RECORDED_FAILURE" != "true" ]]; then
     write_status "interrupted_or_failed" "failed" || true
@@ -127,10 +246,17 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
     echo "ERRO CRÍTICO: BACKUP_QUIESCE_URL definido sem BACKUP_COORD_TOKEN." >&2
     exit 1
   fi
+  RAND_OWN="$(od -An -tx1 -N12 /dev/urandom 2>/dev/null | tr -d ' \n\r' || true)"
+  if [[ -z "$RAND_OWN" ]]; then
+    RAND_OWN="$$-${RANDOM}-${RANDOM}"
+  fi
+  CLIENT_OWNER_TOKEN="${HOLDER_ID}:${RAND_OWN}"
+  PENDING_QUIESCE_OWNER_TOKEN="$CLIENT_OWNER_TOKEN"
   echo "[BucketOWS Backup] Adquirindo trava exclusiva de quiesce na API (holder=${HOLDER_ID}, ttl=${BACKUP_QUIESCE_TTL_SECONDS}s)..."
-  QUIESCE_HTTP_CODE="$(curl -sS -o "$STAGING/quiesce_acquire.json" -w '%{http_code}' -X POST \
-    "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/quiesce?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
-    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" || echo '000')"
+  QUIESCE_HTTP_CODE="$(curl --connect-timeout "${BACKUP_HTTP_CONNECT_TIMEOUT_SECONDS}" --max-time "${BACKUP_HTTP_MAX_TIME_SECONDS}" -sS -o "$STAGING/quiesce_acquire.json" -w '%{http_code}' -X POST \
+    "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/quiesce?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}&include_inflight=false" \
+    -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
+    -H "X-Backup-Owner-Token: ${CLIENT_OWNER_TOKEN}" || echo '000')"
   if [[ "$QUIESCE_HTTP_CODE" == "200" ]]; then
     OWNER_TOKEN="$(jq -r '.owner_token // empty' "$STAGING/quiesce_acquire.json")"
     FENCING_TOKEN="$(jq -r '.fencing_token // empty' "$STAGING/quiesce_acquire.json")"
@@ -139,6 +265,7 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
       exit 1
     fi
     QUIESCE_HELD="true"
+    PENDING_QUIESCE_OWNER_TOKEN=""
     # Confirma no banco que a trava pertence a este holder/fencing token antes do snapshot.
     if ! LOCK_CONFIRM_JSON="$(run_surreal_sql "SELECT lock_state, holder, fencing_token FROM backup_lock:singleton;")"; then
       echo "ERRO CRÍTICO: Falha ao confirmar backup_lock no SurrealDB; snapshot abortado." >&2
@@ -151,15 +278,24 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
     fi
     QUIESCE_LOCK_CONFIRMED="true"
     (
-      trap 'exit 0' TERM INT
+      SLEEP_PID=""
+      _stop_heartbeat() {
+        if [[ -n "$SLEEP_PID" ]]; then
+          kill "$SLEEP_PID" >/dev/null 2>&1 || true
+          wait "$SLEEP_PID" >/dev/null 2>&1 || true
+          SLEEP_PID=""
+        fi
+        release_renew_lock
+        exit 0
+      }
+      trap '_stop_heartbeat' TERM INT EXIT
       while true; do
-        sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" &
-        wait $! || exit 0
-        RENEW_CODE="$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
-          "${BACKUP_QUIESCE_URL%/}/api/v1/internal/backup/renew?ttl_seconds=${BACKUP_QUIESCE_TTL_SECONDS}&holder=${HOLDER_ID}" \
-          -H "X-Backup-Coord-Token: ${BACKUP_COORD_TOKEN}" \
-          -H "X-Backup-Owner-Token: ${OWNER_TOKEN}" \
-          -H "X-Backup-Fencing-Token: ${FENCING_TOKEN}" || echo '000')"
+        sleep "$BACKUP_QUIESCE_RENEW_INTERVAL" </dev/null >/dev/null 2>&1 &
+        SLEEP_PID="$!"
+        wait "$SLEEP_PID" || _stop_heartbeat
+        SLEEP_PID=""
+        renew_with_lock_and_retry _curl_renew_heartbeat "$STAGING/quiesce_heartbeat.json"
+        RENEW_CODE="$LAST_RENEW_CODE"
         if [[ "$RENEW_CODE" != "200" ]]; then
           echo "ERRO CRÍTICO: Renovação da trava de backup falhou (HTTP ${RENEW_CODE}); consistência comprometida." >&2
           touch "$QUIESCE_LOST_FILE"
@@ -169,19 +305,49 @@ if [[ -n "$BACKUP_QUIESCE_URL" ]]; then
     ) &
     QUIESCE_RENEW_PID="$!"
   elif [[ "$QUIESCE_HTTP_CODE" == "409" ]]; then
+    PENDING_QUIESCE_OWNER_TOKEN=""
     echo "ERRO CRÍTICO: Outro processo já detém a trava de quiesce de backup (HTTP 409): $(cat "$STAGING/quiesce_acquire.json" 2>/dev/null || true)" >&2
     exit 1
   elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
     echo "ERRO CRÍTICO: Falha ao obter quiesce consistente na API (HTTP ${QUIESCE_HTTP_CODE}, BACKUP_REQUIRE_QUIESCE=true)." >&2
     exit 1
+  else
+    release_quiesce
   fi
 elif [[ "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
   echo "ERRO CRÍTICO: BACKUP_QUIESCE_URL ausente com BACKUP_REQUIRE_QUIESCE=true." >&2
   exit 1
 fi
 
-# 2. Aguarda tarefas ativas encerrarem gravações antes do export (sem mascarar falhas de consulta)
+# 2. Aguarda tarefas ativas, operações físicas do Vault e limpezas RAG encerrarem antes do export (sem mascarar falhas de consulta)
+VAULT_OPS_SQL="RETURN { file_object_deleting: (SELECT count() AS total FROM file_object WHERE quarantine_status = 'deleting' AND delete_claim_token != NONE AND delete_claim_expires_at != NONE AND delete_claim_expires_at > time::now() GROUP ALL)[0].total ?? 0, physical_unlink_inflight: (SELECT count() AS total FROM system_state WHERE state = 'physical_unlink_inflight' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, replaced_original_deleting: (SELECT count() AS total FROM system_state WHERE state = 'replaced_original_deleting' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, prepared_original_deleting: (SELECT count() AS total FROM system_state WHERE state = 'prepared_original_deleting' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0, prepared_original_publishing: (SELECT count() AS total FROM system_state WHERE state = 'prepared_original_active' AND lease_until != NONE AND lease_until > time::now() GROUP ALL)[0].total ?? 0, rag_index_cleaning: (SELECT count() AS total FROM system_state WHERE state = 'rag_index_cleaning' AND owner != NONE AND finished_at != NONE AND finished_at > time::now() GROUP ALL)[0].total ?? 0 };"
+JQ_VAULT_OPS_TOTAL='
+  if (type != "array" or length == 0) then error("resposta SurrealDB inesperada")
+  else
+    .[0] as $first |
+    (
+      if ($first | type) == "string" then error($first)
+      elif ($first | type) == "object" and ($first | has("result")) then
+        if (($first | has("status")) and ($first.status != "OK")) then error($first.result // "erro SurrealDB")
+        elif (($first.result | type) == "array") then $first.result[0]
+        else $first.result
+        end
+      elif ($first | type) == "array" then $first[0]
+      elif ($first | type) == "object" then $first
+      else error("formato inválido para operações físicas do Vault")
+      end
+    ) as $obj |
+    if ($obj | type) != "object" then error("objeto de operações físicas ausente")
+    else
+      ([$obj.file_object_deleting, $obj.physical_unlink_inflight, $obj.replaced_original_deleting, $obj.prepared_original_deleting, $obj.prepared_original_publishing, $obj.rag_index_cleaning]
+       | if any(.[]; (type != "number") or (. < 0) or (. != floor)) then error("contagem física inválida")
+         else (add | floor)
+         end)
+    end
+  end
+'
 WAIT_ELAPSED=0
+ACTIVE_VAULT_OPS="0"
 while true; do
   if [[ -f "$QUIESCE_LOST_FILE" ]]; then
     echo "ERRO CRÍTICO: Trava de quiesce perdida durante espera de tarefas." >&2
@@ -199,12 +365,46 @@ while true; do
     echo "ERRO CRÍTICO: Contagem inválida de tarefas ativas ('${ACTIVE_JOBS}'); backup abortado." >&2
     exit 1
   fi
-  if [[ "${ACTIVE_JOBS}" == "0" ]]; then
-    break
+  if ! VAULT_OPS_JSON="$(run_surreal_sql "$VAULT_OPS_SQL")"; then
+    echo "ERRO CRÍTICO: Falha ao consultar operações físicas do Vault no SurrealDB; backup abortado por segurança." >&2
+    exit 1
+  fi
+  if ! ACTIVE_VAULT_OPS="$(printf '%s' "$VAULT_OPS_JSON" | jq -er "$JQ_VAULT_OPS_TOTAL" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Não foi possível interpretar contagem de operações físicas do Vault; resposta='${VAULT_OPS_JSON}'. Backup abortado." >&2
+    exit 1
+  fi
+  if ! [[ "$ACTIVE_VAULT_OPS" =~ ^[0-9]+$ ]]; then
+    echo "ERRO CRÍTICO: Contagem inválida de operações físicas do Vault ('${ACTIVE_VAULT_OPS}'); backup abortado." >&2
+    exit 1
+  fi
+  if [[ "${ACTIVE_JOBS}" == "0" && "${ACTIVE_VAULT_OPS}" == "0" ]]; then
+    if [[ "$QUIESCE_HELD" == "true" && -n "$BACKUP_QUIESCE_URL" && -n "$BACKUP_COORD_TOKEN" ]]; then
+      renew_with_lock_and_retry _curl_renew_drain "$STAGING/quiesce_drain_check.json"
+      DRAIN_CHECK_CODE="$LAST_RENEW_CODE"
+      if [[ "$DRAIN_CHECK_CODE" != "200" ]]; then
+        echo "ERRO CRÍTICO: Falha ao confirmar drenagem de operações na API (HTTP ${DRAIN_CHECK_CODE}); backup abortado." >&2
+        exit 1
+      fi
+      API_VAULT_OPS="$(jq -er 'if (.inflight_vault_ops | type) == "object" and (.inflight_vault_ops.total | type) == "number" and .inflight_vault_ops.total >= 0 then (.inflight_vault_ops.total | floor) else error("inflight_vault_ops inválido") end' "$STAGING/quiesce_drain_check.json" 2>/dev/null || echo 'invalid')"
+      if ! [[ "$API_VAULT_OPS" =~ ^[0-9]+$ ]]; then
+        if jq -e '(.quiesce_active == true) and ((has("inflight_vault_ops") | not) or .inflight_vault_ops == null)' "$STAGING/quiesce_drain_check.json" >/dev/null 2>&1; then
+          echo "ERRO CRÍTICO: /api/v1/internal/backup/renew retornou quiesce_active=true sem 'inflight_vault_ops' (versão de API anterior incompatível com verificação de drenagem física do Vault; nunca misture bucketows-backup novo com API antiga em backup vivo — execute o backup consistente com o conjunto compatível instalado antes de atualizar as imagens)." >&2
+          exit 1
+        fi
+        echo "ERRO CRÍTICO: Resposta inválida de inflight_vault_ops na API ('${API_VAULT_OPS}'); backup abortado." >&2
+        exit 1
+      fi
+      if [[ "$API_VAULT_OPS" == "0" ]]; then
+        break
+      fi
+      ACTIVE_VAULT_OPS="$API_VAULT_OPS"
+    else
+      break
+    fi
   fi
   if [[ "$WAIT_ELAPSED" -ge "$BACKUP_QUIESCE_WAIT_SECONDS" ]]; then
     if [[ "$BACKUP_FAIL_ON_BUSY" == "true" || "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
-      echo "ERRO CRÍTICO: Existem ${ACTIVE_JOBS} tarefa(s) em execução após ${BACKUP_QUIESCE_WAIT_SECONDS}s; snapshot abortado por segurança." >&2
+      echo "ERRO CRÍTICO: Existem ${ACTIVE_JOBS} tarefa(s) e ${ACTIVE_VAULT_OPS} operação(ões) física(s) do Vault em execução após ${BACKUP_QUIESCE_WAIT_SECONDS}s; snapshot abortado por segurança." >&2
       exit 1
     fi
     break
@@ -213,12 +413,12 @@ while true; do
   WAIT_ELAPSED=$((WAIT_ELAPSED + 1))
 done
 
-# 2.1. Quiescência efetiva só é declarada se a trava foi confirmada e não restam jobs ativos.
-if [[ "$QUIESCE_LOCK_CONFIRMED" == "true" && "$ACTIVE_JOBS" == "0" && ! -f "$QUIESCE_LOST_FILE" ]]; then
+# 2.1. Quiescência efetiva só é declarada se a trava foi confirmada e não restam jobs nem operações físicas ativas.
+if [[ "$QUIESCE_LOCK_CONFIRMED" == "true" && "$ACTIVE_JOBS" == "0" && "$ACTIVE_VAULT_OPS" == "0" && ! -f "$QUIESCE_LOST_FILE" ]]; then
   QUIESCE_VERIFIED="true"
 fi
 if [[ "$QUIESCE_VERIFIED" != "true" && "$BACKUP_REQUIRE_QUIESCE" == "true" ]]; then
-  echo "ERRO CRÍTICO: Quiescência efetiva não comprovada (holder/fence/jobs); backup abortado." >&2
+  echo "ERRO CRÍTICO: Quiescência efetiva não comprovada (holder/fence/jobs/vault_ops); backup abortado." >&2
   exit 1
 fi
 if ! RUNTIME_JSON="$(run_surreal_sql "SELECT operation_revision, restore_epoch FROM system_state:runtime;")"; then
@@ -367,6 +567,18 @@ if [[ "$QUIESCE_VERIFIED" == "true" ]]; then
   RECHECK_OPERATION_REVISION="$(printf '%s' "$RUNTIME_RECHECK_ROW" | jq -er '.operation_revision | if type == "number" and . >= 0 then floor else error("operation_revision inválido") end' 2>/dev/null || true)"
   if [[ "$RECHECK_RESTORE_EPOCH" != "$RESTORE_EPOCH" || "$RECHECK_OPERATION_REVISION" != "$OPERATION_REVISION" ]]; then
     echo "ERRO CRÍTICO: Identidade runtime mudou durante o backup (antes=${RESTORE_EPOCH}/${OPERATION_REVISION}, depois=${RECHECK_RESTORE_EPOCH}/${RECHECK_OPERATION_REVISION}); manifesto recusado." >&2
+    exit 1
+  fi
+  if ! VAULT_OPS_RECHECK_JSON="$(run_surreal_sql "$VAULT_OPS_SQL")"; then
+    echo "ERRO CRÍTICO: Falha ao reconfirmar operações físicas do Vault pós-export; backup abortado." >&2
+    exit 1
+  fi
+  if ! RECHECK_VAULT_OPS="$(printf '%s' "$VAULT_OPS_RECHECK_JSON" | jq -er "$JQ_VAULT_OPS_TOTAL" 2>/dev/null)"; then
+    echo "ERRO CRÍTICO: Resposta inválida na reconfirmação de operações físicas do Vault; backup abortado." >&2
+    exit 1
+  fi
+  if [[ "$RECHECK_VAULT_OPS" != "0" ]]; then
+    echo "ERRO CRÍTICO: Detectadas ${RECHECK_VAULT_OPS} operação(ões) física(s) do Vault durante o export; manifesto consistente recusado." >&2
     exit 1
   fi
 fi

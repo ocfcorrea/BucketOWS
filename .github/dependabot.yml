@@ -6,10 +6,19 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    open-pull-requests-limit: 3
+    ignore:
+      # Suspende atualizações rotineiras de versão major; atualizações de segurança permanecem ativas.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       all-actions:
+        applies-to: version-updates
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
       actions-security:
         applies-to: security-updates
         patterns:
@@ -21,10 +30,19 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    open-pull-requests-limit: 3
+    ignore:
+      # Suspende atualizações rotineiras de versão major; atualizações de segurança permanecem ativas.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       all-python:
+        applies-to: version-updates
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
       python-security:
         applies-to: security-updates
         patterns:
@@ -36,22 +54,37 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    open-pull-requests-limit: 3
     groups:
-      # Packages that only work at matching versions move as one PR, majors
-      # included. Dependabot uses the first group a package matches, so these
-      # come before all-npm. @vitest/* pins an exact vitest peer (#1570 could
-      # not even install), and eslint-config-next follows next (#1571).
+      # Ecossistemas acoplados atualizam juntos em minor/patch; majors rotineiros ficam suspensos.
       vitest:
+        applies-to: version-updates
         patterns:
           - "vitest"
           - "@vitest/*"
+        update-types:
+          - "minor"
+          - "patch"
       next:
+        applies-to: version-updates
         patterns:
           - "next"
+          - "@next/*"
           - "eslint-config-next"
-      # Minor and patch updates travel together; majors arrive as their own PRs
-      # so one breaking package can't block the rest (#1371, #1410 failed whole).
+        update-types:
+          - "minor"
+          - "patch"
+      eslint:
+        applies-to: version-updates
+        patterns:
+          - "eslint"
+          - "@eslint/*"
+          - "eslint-*"
+        update-types:
+          - "minor"
+          - "patch"
       all-npm:
+        applies-to: version-updates
         patterns:
           - "*"
         update-types:
@@ -72,6 +105,9 @@ updates:
       # (#1572). Bump the major by hand in the same PR that moves Node.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # Suspende atualizações rotineiras de versão major; atualizações de segurança permanecem ativas.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: "docker"
     directory: "/"
@@ -79,6 +115,7 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+    open-pull-requests-limit: 3
     ignore:
       # Base-image majors are deliberate migrations, not routine bumps:
       # Node moves between LTS lines on purpose (#1381, #1406), and a SurrealDB
@@ -88,10 +125,17 @@ updates:
         update-types: ["version-update:semver-major"]
       - dependency-name: "surrealdb/surrealdb"
         update-types: ["version-update:semver-major"]
+      # Suspende atualizações rotineiras de versão major para quaisquer outras imagens base.
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       all-docker:
+        applies-to: version-updates
         patterns:
           - "*"
+        update-types:
+          - "minor"
+          - "patch"
       docker-security:
         applies-to: security-updates
         patterns:

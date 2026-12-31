@@ -134,8 +134,15 @@ class BackupService:
         self.last_tested_restore_at: Optional[datetime] = None
 
     def _verified_quiesce_state(self) -> Dict[str, object]:
-        """Confirma trava de backup ativa + ausência de writers/jobs ativos."""
+        """Confirma trava de backup ativa + ausência de writers/jobs e operações físicas do Vault."""
         if self.backend is None:
+            if (
+                self.library_service is not None
+                and self.library_service.inflight_physical_ops_count() > 0
+            ):
+                raise BackupNotQuiescedError(
+                    "Backup recusado: há operação(ões) física(s) do Vault em andamento."
+                )
             return {"verified": True, "fencing_token": None, "restore_epoch": 1}
         row = self.backend.get_by_id("backup_lock:singleton", table="backup_lock")
         if not row:
@@ -165,6 +172,118 @@ class BackupService:
             raise BackupNotQuiescedError(
                 f"Backup recusado: {running_count} job(s) em execução durante a janela de quiesce."
             )
+        vault_ops_rows = self.backend.query(
+            """
+            RETURN {
+                file_object_deleting: (
+                    SELECT count() AS total FROM file_object
+                    WHERE quarantine_status = 'deleting'
+                      AND delete_claim_token != NONE
+                      AND delete_claim_expires_at != NONE
+                      AND delete_claim_expires_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                physical_unlink_inflight: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'physical_unlink_inflight'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                replaced_original_deleting: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'replaced_original_deleting'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                prepared_original_deleting: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'prepared_original_deleting'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                prepared_original_publishing: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'prepared_original_active'
+                      AND lease_until != NONE
+                      AND lease_until > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                rag_index_cleaning: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'rag_index_cleaning'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                expired_rag_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'rag_index_cleaning'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                expired_prep_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'prepared_original_deleting'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                pending_prep_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'prepared_original_pending_unlink'
+                       OR (
+                           state = 'prepared_original_active'
+                           AND lease_until != NONE
+                           AND lease_until <= time::now()
+                       )
+                ),
+                expired_phys_unlink_keys: (
+                    SELECT VALUE (details.os_lock_key ?? key) FROM system_state
+                    WHERE state = 'physical_unlink_inflight'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                expired_repdel_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'replaced_original_deleting'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                )
+            };
+            """
+        )
+        if not vault_ops_rows or not isinstance(vault_ops_rows[0], dict):
+            raise BackupNotQuiescedError(
+                "Backup recusado: falha ao consultar operações físicas do Vault em andamento (fail-closed)."
+            )
+        from open_notebook.vault.library import finalize_vault_inflight_ops_counts
+
+        storage = getattr(self.library_service, "storage", None)
+        local_inflight = (
+            self.library_service.inflight_physical_ops_count()
+            if self.library_service is not None
+            else 0
+        )
+        vo_counts = finalize_vault_inflight_ops_counts(
+            vault_ops_rows[0],
+            storage=storage,
+            local_inflight=local_inflight,
+            fail_closed_error_cls=BackupNotQuiescedError,
+            include_totals=False,
+        )
+        vo_total = max(sum(vo_counts.values()), local_inflight)
+        if vo_total > 0:
+            vo_counts["local_inflight_ops"] = local_inflight
+            raise BackupNotQuiescedError(
+                f"Backup recusado: {vo_total} operação(ões) física(s) do Vault em andamento "
+                f"durante a janela de quiesce ({vo_counts})."
+            )
         runtime = self.backend.get_by_id("system_state:runtime", table="system_state")
         if not runtime:
             raise BackupNotQuiescedError(
@@ -191,11 +310,7 @@ class BackupService:
             self.library_service.storage.verify_original_integrity(fobj.storage_key, fobj.sha256)
             file_hashes[fobj.storage_key] = fobj.sha256
 
-        quiesce = self._verified_quiesce_state() if self.backend is not None else {
-            "verified": True,
-            "fencing_token": None,
-            "restore_epoch": 1,
-        }
+        quiesce = self._verified_quiesce_state()
         if not quiesce.get("verified"):
             raise BackupNotQuiescedError("Quiescência não comprovada; manifesto não será consistente.")
         raw_fence = quiesce.get("fencing_token")

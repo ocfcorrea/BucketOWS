@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import math
 import os
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Literal, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Literal, Optional, Set, Tuple, TypeVar
 from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
@@ -2143,9 +2144,11 @@ async def routes_inventory(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     """Inventário real das rotas registradas no aplicativo FastAPI para auditoria de autorização."""
+    from api.bucketows_app import iter_registered_routes
+
     require_permission(rt, actor, PermissionCatalog.SYSTEM_SECURITY_READ)
     items = []
-    for route in request.app.routes:
+    for route in iter_registered_routes(request.app.routes):
         path = getattr(route, "path", None)
         methods = sorted(getattr(route, "methods", set()) or [])
         if not path or not methods:
@@ -2194,15 +2197,25 @@ def _verify_backup_coord_token(token: Optional[str]) -> None:
         )
 
 
-@internal_backup_router.post("/quiesce")
-async def backup_quiesce_acquire(
-    request: Request,
-    x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
-    x_backup_owner_token: Optional[str] = Header(default=None, alias="X-Backup-Owner-Token"),
-    ttl_seconds: int = Query(default=180, ge=15, le=900),
-    holder: str = Query(default="bucketows-backup"),
-    rt: BucketOWSRuntime = Depends(get_runtime),
-):
+_T = TypeVar("_T")
+
+
+def _safe_abort_backend(
+    be: Any, *, permanent: bool = True, op_token: Optional[str] = None
+) -> None:
+    fn = getattr(be, "abort_connection", None)
+    if not callable(fn):
+        return
+    try:
+        if permanent:
+            fn(permanent=True)
+        else:
+            fn(permanent=False, expected_op_token=op_token)
+    except Exception:
+        pass
+
+
+def _validate_internal_backup_request(request: Request, coord_token: Optional[str]) -> None:
     if request.headers.get("x-bucketows-via-web-proxy") == "1":
         raise HTTPException(
             status_code=403,
@@ -2213,15 +2226,309 @@ async def backup_quiesce_acquire(
             status_code=400,
             detail="Tokens de coordenação não devem ser enviados na query string; utilize cabeçalhos HTTP.",
         )
-    _verify_backup_coord_token(x_backup_coord_token)
+    _verify_backup_coord_token(coord_token)
+
+
+def _resolve_backup_coord_timeout() -> float:
+    from open_notebook.database.state_store import get_surreal_backup_coord_timeout
+
     try:
-        lease = rt.acquire_backup_quiesce_lease(
-            holder=holder, ttl_seconds=ttl_seconds, owner_token=x_backup_owner_token
+        return get_surreal_backup_coord_timeout()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Configuração inválida de timeout de coordenação de backup no servidor: {exc}",
+        ) from exc
+
+
+async def _run_isolated_backend_call(
+    rt: BucketOWSRuntime,
+    fn: Callable[[], _T],
+    *,
+    timeout_seconds: float,
+    op_prefix: str,
+    apply_timeout_scope: bool = False,
+    outer_timeout: Optional[float] = None,
+) -> _T:
+    """Executa operação síncrona em thread dedicada com conexão isolada e timeout finito."""
+    backend_obj = getattr(rt, "backend", None)
+    open_indep_fn = getattr(backend_obj, "open_independent_backend", None)
+    scoped_backend_fn = getattr(rt, "_scoped_backend", None)
+
+    dedicated_be: Any = (
+        open_indep_fn(connect_timeout=timeout_seconds, rpc_timeout=timeout_seconds)
+        if callable(open_indep_fn) and callable(scoped_backend_fn)
+        else None
+    )
+    op_token: Optional[str] = None
+    if dedicated_be is None and callable(getattr(backend_obj, "operation_scope", None)):
+        op_token = f"{op_prefix}:{os.urandom(8).hex()}"
+    timeout_scope_fn = getattr(backend_obj, "timeout_scope", None) if apply_timeout_scope else None
+
+    def _run() -> _T:
+        if dedicated_be is not None and callable(scoped_backend_fn):
+            try:
+                with scoped_backend_fn(dedicated_be):
+                    return fn()
+            finally:
+                _safe_abort_backend(dedicated_be, permanent=True)
+        if op_token is not None and backend_obj is not None:
+            with backend_obj.operation_scope(op_token):
+                if callable(timeout_scope_fn):
+                    with timeout_scope_fn(timeout_seconds):
+                        return fn()
+                return fn()
+        if callable(timeout_scope_fn):
+            with timeout_scope_fn(timeout_seconds):
+                return fn()
+        return fn()
+
+    effective_outer_timeout = max(
+        0.2,
+        outer_timeout if outer_timeout is not None else timeout_seconds + 0.5,
+    )
+    try:
+        return await asyncio.wait_for(
+            asyncio.to_thread(_run),
+            timeout=effective_outer_timeout,
+        )
+    except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError):
+        if dedicated_be is not None:
+            _safe_abort_backend(dedicated_be, permanent=True)
+        elif op_token is not None and backend_obj is not None:
+            _safe_abort_backend(backend_obj, permanent=False, op_token=op_token)
+        raise
+    finally:
+        if dedicated_be is not None:
+            _safe_abort_backend(dedicated_be, permanent=True)
+
+
+async def _isolated_count_inflight_vault_ops(rt: BucketOWSRuntime) -> Dict[str, int]:
+    """Conta operações físicas do Vault em execução de forma isolada e limitada por timeout."""
+    try:
+        raw_timeout = os.environ.get("BACKUP_INFLIGHT_QUERY_TIMEOUT_SECONDS", "10.0")
+        inflight_timeout = float(raw_timeout)
+        if not math.isfinite(inflight_timeout) or inflight_timeout <= 0:
+            raise ValueError("Timeout inválido para consulta de operações em andamento.")
+        counts = await _run_isolated_backend_call(
+            rt,
+            rt.count_inflight_vault_physical_ops,
+            timeout_seconds=inflight_timeout,
+            op_prefix="inflight",
+            apply_timeout_scope=True,
+        )
+        pending_fn = getattr(rt, "pending_backup_audit_writes_count", None)
+        if (
+            isinstance(counts, dict)
+            and int(counts.get("total", -1)) >= 0
+            and "pending_backup_audit_writes" not in counts
+            and callable(pending_fn)
+        ):
+            pending_audit = int(pending_fn())
+            counts = dict(counts)
+            counts["pending_backup_audit_writes"] = pending_audit
+            counts["total"] = int(counts.get("total") or 0) + pending_audit
+        return counts
+    except Exception:
+        return {"total": -1}
+
+
+def _settle_audit_guard_on_server(
+    audit_backend: Any,
+    guard_key: str,
+    timeout_seconds: float,
+) -> bool:
+    """Confirma no servidor que a cerca de auditoria terminou em `committed` ou `aborted`."""
+    if audit_backend is None:
+        return False
+    from open_notebook.database.state_store import to_record_id
+
+    open_indep_fn = getattr(audit_backend, "open_independent_backend", None)
+    fence_be = (
+        open_indep_fn(connect_timeout=timeout_seconds, rpc_timeout=timeout_seconds)
+        if callable(open_indep_fn)
+        else audit_backend
+    )
+    is_dedicated = fence_be is not audit_backend
+    try:
+        q_fn = getattr(fence_be, "query_with_retry", None) or getattr(fence_be, "query", None)
+        if not callable(q_fn):
+            return False
+        sql = """
+UPSERT $guard_rid SET
+    key = $gk,
+    state = (IF state == 'committed' THEN 'committed' ELSE 'aborted' END),
+    updated_at = $now
+RETURN AFTER;
+"""
+        params = {
+            "guard_rid": to_record_id("system_state", guard_key),
+            "gk": guard_key,
+            "now": datetime.now(timezone.utc),
+        }
+        if callable(getattr(fence_be, "query_with_retry", None)):
+            rows = fence_be.query_with_retry(
+                sql, params, retry_already_exists=True, idempotent=True
+            )
+        else:
+            rows = fence_be.query(sql, params)
+        return bool(
+            rows
+            and isinstance(rows[0], dict)
+            and rows[0].get("state") in ("committed", "aborted")
+        )
+    except Exception:
+        return False
+    finally:
+        if is_dedicated:
+            _safe_abort_backend(fence_be, permanent=True)
+
+
+async def _record_backup_audit_bounded(
+    rt: BucketOWSRuntime,
+    *,
+    timeout_seconds: float,
+    op_prefix: str,
+    **audit_kwargs: Any,
+) -> None:
+    """Registra auditoria de coordenação com isolamento, cerca transacional e rastreamento de drenagem."""
+    audit_obj = getattr(rt, "audit", None)
+    record_fn = getattr(audit_obj, "record", None)
+    if not callable(record_fn):
+        return
+    eff_fn = getattr(audit_obj, "_effective_backend", None)
+    audit_backend = eff_fn() if callable(eff_fn) else getattr(audit_obj, "_backend", None)
+    open_indep_fn = getattr(audit_backend, "open_independent_backend", None)
+    scoped_audit_fn = getattr(audit_obj, "_scoped_backend", None)
+    guard_cm_fn = getattr(audit_obj, "_backup_write_guard", None)
+    dedicated_be: Any = (
+        open_indep_fn(connect_timeout=timeout_seconds, rpc_timeout=timeout_seconds)
+        if callable(open_indep_fn) and callable(scoped_audit_fn)
+        else None
+    )
+    timeout_scope_fn = (
+        getattr(audit_backend, "timeout_scope", None) if dedicated_be is None else None
+    )
+    op_token: Optional[str] = None
+    if dedicated_be is None and callable(getattr(audit_backend, "operation_scope", None)):
+        op_token = f"{op_prefix}:{os.urandom(8).hex()}"
+
+    use_guard = (
+        callable(guard_cm_fn)
+        and audit_backend is not None
+        and callable(getattr(audit_backend, "run_transaction", None))
+    )
+    guard_key = f"backup_audit_guard_{os.urandom(12).hex()}" if use_guard else ""
+    guard_state: Dict[str, Any] = {"sent": False}
+
+    def _invoke_with_guard() -> None:
+        if use_guard and callable(guard_cm_fn):
+            with guard_cm_fn(guard_key, guard_state):
+                record_fn(**audit_kwargs)
+        else:
+            record_fn(**audit_kwargs)
+
+    def _run() -> None:
+        settled = False
+        try:
+            if dedicated_be is not None and callable(scoped_audit_fn):
+                try:
+                    with scoped_audit_fn(dedicated_be):
+                        _invoke_with_guard()
+                finally:
+                    _safe_abort_backend(dedicated_be, permanent=True)
+            elif op_token is not None and audit_backend is not None:
+                with audit_backend.operation_scope(op_token):
+                    if callable(timeout_scope_fn):
+                        with timeout_scope_fn(timeout_seconds):
+                            _invoke_with_guard()
+                    else:
+                        _invoke_with_guard()
+            elif callable(timeout_scope_fn):
+                with timeout_scope_fn(timeout_seconds):
+                    _invoke_with_guard()
+            else:
+                _invoke_with_guard()
+            settled = True
+        except BaseException:
+            if not guard_state.get("sent"):
+                settled = True
+        finally:
+            if not settled and use_guard:
+                settled = _settle_audit_guard_on_server(
+                    audit_backend, guard_key, timeout_seconds
+                )
+            if settled:
+                end_fn = getattr(rt, "end_backup_audit_write", None)
+                if callable(end_fn):
+                    end_fn()
+            else:
+                reg_fn = getattr(rt, "register_unresolved_audit_guard", None)
+                if callable(reg_fn):
+                    reg_fn(guard_key)
+
+    begin_fn = getattr(rt, "begin_backup_audit_write", None)
+    if callable(begin_fn):
+        begin_fn()
+    loop = asyncio.get_running_loop()
+    try:
+        fut = loop.run_in_executor(None, _run)
+    except BaseException:
+        end_fn = getattr(rt, "end_backup_audit_write", None)
+        if callable(end_fn):
+            end_fn()
+        if dedicated_be is not None:
+            _safe_abort_backend(dedicated_be, permanent=True)
+        return
+    try:
+        await asyncio.wait_for(asyncio.shield(fut), timeout=max(0.2, timeout_seconds))
+    except asyncio.CancelledError:
+        if dedicated_be is not None:
+            _safe_abort_backend(dedicated_be, permanent=True)
+        elif op_token is not None and audit_backend is not None:
+            _safe_abort_backend(audit_backend, permanent=False, op_token=op_token)
+        raise
+    except Exception:
+        if dedicated_be is not None:
+            _safe_abort_backend(dedicated_be, permanent=True)
+        elif op_token is not None and audit_backend is not None:
+            _safe_abort_backend(audit_backend, permanent=False, op_token=op_token)
+
+
+@internal_backup_router.post("/quiesce")
+async def backup_quiesce_acquire(
+    request: Request,
+    x_backup_coord_token: Optional[str] = Header(default=None, alias="X-Backup-Coord-Token"),
+    x_backup_owner_token: Optional[str] = Header(default=None, alias="X-Backup-Owner-Token"),
+    ttl_seconds: int = Query(default=180, ge=15, le=900),
+    holder: str = Query(default="bucketows-backup"),
+    include_inflight: bool = Query(default=True),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    _validate_internal_backup_request(request, x_backup_coord_token)
+    coord_timeout = _resolve_backup_coord_timeout()
+    # Aquisição em conexão dedicada executa handshake WS + signin + use + _ensure_exists +
+    # get_by_id + fases 1/2 + releitura (connect + 7+ RPCs) e settling/verify.
+    acquire_outer_timeout = max(0.2, coord_timeout * 8.0 + 0.5)
+    audit_timeout = max(0.2, min(coord_timeout + 0.5, 2.0))
+    try:
+        lease = await _run_isolated_backend_call(
+            rt,
+            lambda: rt.acquire_backup_quiesce_lease(
+                holder=holder, ttl_seconds=ttl_seconds, owner_token=x_backup_owner_token
+            ),
+            timeout_seconds=coord_timeout,
+            op_prefix="acquire",
+            apply_timeout_scope=True,
+            outer_timeout=acquire_outer_timeout,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except BackupLockConflictError as exc:
-        rt.audit.record(
+        await _record_backup_audit_bounded(
+            rt,
+            timeout_seconds=audit_timeout,
+            op_prefix="audit-quiesce-conflict",
             action="backup.quiesce.conflict",
             resource_type="backup_lock",
             resource_id="backup_lock:singleton",
@@ -2230,7 +2537,18 @@ async def backup_quiesce_acquire(
             reason=str(exc),
         )
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    rt.audit.record(
+    except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Falha/timeout de transporte ao adquirir trava de quiesce de backup no banco: {exc}",
+        ) from exc
+
+    # Aquisição já concluída: falha na auditoria ou na contagem não pode descartar tokens nem a trava;
+    # qualquer escrita de auditoria ainda pendente continua bloqueando a confirmação de drenagem em /renew.
+    await _record_backup_audit_bounded(
+        rt,
+        timeout_seconds=audit_timeout,
+        op_prefix="audit-quiesce-acquire",
         action="backup.quiesce.acquire",
         resource_type="backup_lock",
         resource_id="backup_lock:singleton",
@@ -2238,7 +2556,7 @@ async def backup_quiesce_acquire(
         actor_id=holder,
         details={"ttl_seconds": ttl_seconds, "fencing_token": lease.fencing_token},
     )
-    return {
+    payload: Dict[str, Any] = {
         "quiesce_active": True,
         "holder": lease.holder,
         "owner_token": lease.owner_token,
@@ -2246,6 +2564,9 @@ async def backup_quiesce_acquire(
         "version": lease.version,
         "until": lease.expires_at.isoformat(),
     }
+    if include_inflight:
+        payload["inflight_vault_ops"] = await _isolated_count_inflight_vault_ops(rt)
+    return payload
 
 
 @internal_backup_router.post("/renew")
@@ -2256,25 +2577,27 @@ async def backup_quiesce_renew(
     x_backup_fencing_token: Optional[int] = Header(default=None, alias="X-Backup-Fencing-Token"),
     ttl_seconds: int = Query(default=180, ge=15, le=900),
     holder: str = Query(default="bucketows-backup"),
+    include_inflight: bool = Query(default=True),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    if request.headers.get("x-bucketows-via-web-proxy") == "1":
-        raise HTTPException(
-            status_code=403,
-            detail="Acesso externo a endpoints internos de coordenação é proibido.",
-        )
-    if "owner_token" in request.query_params or "fencing_token" in request.query_params:
-        raise HTTPException(
-            status_code=400,
-            detail="Tokens de coordenação não devem ser enviados na query string; utilize cabeçalhos HTTP.",
-        )
-    _verify_backup_coord_token(x_backup_coord_token)
+    _validate_internal_backup_request(request, x_backup_coord_token)
+    coord_timeout = _resolve_backup_coord_timeout()
+    # Renovação em conexão fria executa connect + authenticate/signin + use + get_by_id +
+    # UPDATE + releitura de confirmação (6 etapas + margem CAS dentro de cas_deadline).
+    renew_outer_timeout = max(0.2, coord_timeout * 6.0 + 0.5)
     try:
-        lease = rt.renew_backup_quiesce_lease(
-            holder=holder,
-            ttl_seconds=ttl_seconds,
-            owner_token=x_backup_owner_token,
-            fencing_token=x_backup_fencing_token,
+        lease = await _run_isolated_backend_call(
+            rt,
+            lambda: rt.renew_backup_quiesce_lease(
+                holder=holder,
+                ttl_seconds=ttl_seconds,
+                owner_token=x_backup_owner_token,
+                fencing_token=x_backup_fencing_token,
+            ),
+            timeout_seconds=coord_timeout,
+            op_prefix="renew",
+            apply_timeout_scope=False,
+            outer_timeout=renew_outer_timeout,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -2282,7 +2605,12 @@ async def backup_quiesce_renew(
         # Renovação é heartbeat de coordenação durante o snapshot: não gravar eventos
         # de negócio/auditoria no banco enquanto a fronteira de backup está congelada.
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {
+    except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Falha/timeout de transporte ao renovar trava de quiesce de backup no banco: {exc}",
+        ) from exc
+    payload: Dict[str, Any] = {
         "quiesce_active": True,
         "holder": lease.holder,
         "owner_token": lease.owner_token,
@@ -2290,6 +2618,9 @@ async def backup_quiesce_renew(
         "version": lease.version,
         "until": lease.expires_at.isoformat(),
     }
+    if include_inflight:
+        payload["inflight_vault_ops"] = await _isolated_count_inflight_vault_ops(rt)
+    return payload
 
 
 @internal_backup_router.post("/resume")
@@ -2301,25 +2632,31 @@ async def backup_quiesce_release(
     holder: str = Query(default="bucketows-backup"),
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
-    if request.headers.get("x-bucketows-via-web-proxy") == "1":
-        raise HTTPException(
-            status_code=403,
-            detail="Acesso externo a endpoints internos de coordenação é proibido.",
-        )
-    if "owner_token" in request.query_params or "fencing_token" in request.query_params:
-        raise HTTPException(
-            status_code=400,
-            detail="Tokens de coordenação não devem ser enviados na query string; utilize cabeçalhos HTTP.",
-        )
-    _verify_backup_coord_token(x_backup_coord_token)
+    _validate_internal_backup_request(request, x_backup_coord_token)
+    coord_timeout = _resolve_backup_coord_timeout()
+    audit_timeout = max(0.2, min(coord_timeout + 0.5, 1.0))
+    # Liberação em conexão dedicada executa connect + signin + use + get_by_id + UPDATE (5 etapas).
+    release_outer_timeout = max(0.2, coord_timeout * 5.0 + 0.5)
     try:
-        released = rt.release_backup_quiesce(
-            holder=holder, owner_token=x_backup_owner_token, fencing_token=x_backup_fencing_token
+        released = await _run_isolated_backend_call(
+            rt,
+            lambda: rt.release_backup_quiesce(
+                holder=holder,
+                owner_token=x_backup_owner_token,
+                fencing_token=x_backup_fencing_token,
+            ),
+            timeout_seconds=coord_timeout,
+            op_prefix="release",
+            apply_timeout_scope=True,
+            outer_timeout=release_outer_timeout,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except BackupLockOwnershipError as exc:
-        rt.audit.record(
+        await _record_backup_audit_bounded(
+            rt,
+            timeout_seconds=audit_timeout,
+            op_prefix="audit-quiesce-release-denied",
             action="backup.quiesce.release_denied",
             resource_type="backup_lock",
             resource_id="backup_lock:singleton",
@@ -2328,7 +2665,15 @@ async def backup_quiesce_release(
             reason=str(exc),
         )
         raise HTTPException(status_code=403, detail=str(exc)) from exc
-    rt.audit.record(
+    except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Falha/timeout de transporte ao liberar trava de quiesce de backup no banco: {exc}",
+        ) from exc
+    await _record_backup_audit_bounded(
+        rt,
+        timeout_seconds=audit_timeout,
+        op_prefix="audit-quiesce-release",
         action="backup.quiesce.release",
         resource_type="backup_lock",
         resource_id="backup_lock:singleton",

@@ -7,11 +7,13 @@ RUN groupadd --gid 10001 bucketows \
     && useradd --uid 10001 --gid 10001 --shell /bin/false --create-home bucketows
 
 RUN python -m venv /app/.venv \
+    && /app/.venv/bin/pip install --no-cache-dir --upgrade "pip>=26.2.2" \
     && /app/.venv/bin/pip install --no-cache-dir \
-    fastapi==0.136.3 \
+    fastapi==0.168.5 \
+    starlette==1.11.2 \
     uvicorn==0.40.0 \
     httpx==0.28.1 \
-    pydantic==2.12.5 \
+    pydantic==2.14.4 \
     loguru==0.7.3
 
 COPY --chown=10001:10001 open_notebook/security/egress.py ./open_notebook/security/egress.py

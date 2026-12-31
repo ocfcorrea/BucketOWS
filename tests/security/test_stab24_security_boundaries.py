@@ -121,14 +121,16 @@ async def test_stab24_notebooks_surrealql_allowlist_and_sources_cleanup_containm
 def test_stab25_production_app_routes_exclude_legacy_and_openapi(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from starlette.routing import Route
-
-    from api.bucketows_app import create_bucketows_app
+    from api.bucketows_app import create_bucketows_app, iter_registered_routes
 
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.delenv("ALLOW_DEV_SECRET_FALLBACK", raising=False)
     app = create_bucketows_app()
-    paths = {r.path for r in app.routes if isinstance(r, Route)}
+    paths = {
+        str(getattr(r, "path", ""))
+        for r in iter_registered_routes(app.routes)
+        if getattr(r, "path", None) and getattr(r, "methods", None)
+    }
 
     assert "/" in paths
     assert "/health" in paths

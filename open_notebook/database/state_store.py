@@ -7,11 +7,14 @@ garantindo consistência entre API, worker, transcriber e reinicializações.
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -31,10 +34,20 @@ from typing import (
 )
 from uuid import uuid4
 
+import websockets
+import websockets.sync.client as ws_sync
 from loguru import logger
 from pydantic import BaseModel
 from surrealdb import RecordID, Surreal  # type: ignore
+from surrealdb.data.cbor import decode as _cbor_decode  # type: ignore
 from surrealdb.data.types.datetime import Datetime as SurrealDatetime  # type: ignore
+
+from open_notebook.database.session_tokens import (
+    credential_cache_key,
+    get_cached_token,
+    invalidate_token,
+    store_token,
+)
 
 M = TypeVar("M", bound=BaseModel)
 
@@ -408,6 +421,87 @@ class DistributedLockConflictError(RuntimeError):
     """Indica conflito, expiração ou perda de exclusividade em trava distribuída."""
 
 
+class SurrealTransportTimeoutError(TimeoutError):
+    """Timeout explícito de conexão ou RPC WebSocket contra o SurrealDB."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        operation: str = "",
+        indeterminate: bool = False,
+    ) -> None:
+        super().__init__(message)
+        self.operation = operation
+        self.indeterminate = indeterminate
+
+
+class SurrealMutationIndeterminateError(SurrealTransportTimeoutError):
+    """Timeout após transmissão de mutação/transação ao SurrealDB (resultado no servidor indeterminado)."""
+
+    def __init__(self, message: str, *, operation: str = "query") -> None:
+        super().__init__(message, operation=operation, indeterminate=True)
+
+
+class SurrealTransportAbortedError(ConnectionError):
+    """Conexão WebSocket SurrealDB abortada explicitamente sem aguardar fila travada."""
+
+
+DEFAULT_SURREAL_CONNECT_TIMEOUT_SECONDS = 10.0
+DEFAULT_SURREAL_RPC_TIMEOUT_SECONDS = 30.0
+DEFAULT_SURREAL_HEARTBEAT_TIMEOUT_SECONDS = 5.0
+DEFAULT_SURREAL_BACKUP_COORD_TIMEOUT_SECONDS = 5.0
+
+_SURREAL_RPC_TIMEOUT_OVERRIDE: ContextVar[Optional[float]] = ContextVar(
+    "bucketows_surreal_rpc_timeout", default=None
+)
+_SURREAL_OP_TOKEN: ContextVar[Optional[str]] = ContextVar(
+    "bucketows_surreal_op_token", default=None
+)
+
+
+def _validate_positive_timeout(value: float, name: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"{name} deve ser um número positivo e finito; recebido={value!r}.")
+    return parsed
+
+
+def _parse_timeout_env(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return _validate_positive_timeout(float(raw.strip()), name)
+
+
+def get_surreal_connect_timeout() -> float:
+    return _parse_timeout_env(
+        "SURREAL_CONNECT_TIMEOUT_SECONDS", DEFAULT_SURREAL_CONNECT_TIMEOUT_SECONDS
+    )
+
+
+def get_surreal_rpc_timeout() -> float:
+    return _parse_timeout_env(
+        "SURREAL_RPC_TIMEOUT_SECONDS", DEFAULT_SURREAL_RPC_TIMEOUT_SECONDS
+    )
+
+
+def get_surreal_heartbeat_timeout() -> float:
+    rpc_default = min(DEFAULT_SURREAL_HEARTBEAT_TIMEOUT_SECONDS, get_surreal_rpc_timeout())
+    return _parse_timeout_env("SURREAL_HEARTBEAT_TIMEOUT_SECONDS", rpc_default)
+
+
+def get_surreal_backup_coord_timeout() -> float:
+    rpc_default = min(
+        DEFAULT_SURREAL_BACKUP_COORD_TIMEOUT_SECONDS, get_surreal_rpc_timeout()
+    )
+    return _parse_timeout_env("SURREAL_BACKUP_COORD_TIMEOUT_SECONDS", rpc_default)
+
+
+class RagClaimAuthorityLostError(RuntimeError):
+    """Autoridade do claim `rag_index_cleaning` perdida ou expirada durante remoção paginada."""
+
+
 class DistributedLockOwnershipError(PermissionError):
     """Indica tentativa de operação de trava por proprietário ou fence inválido."""
 
@@ -468,6 +562,8 @@ class SurrealBackend:
         password: Optional[str] = None,
         auth_scope: Optional[str] = None,
         storage_engine: Optional[str] = None,
+        connect_timeout: Optional[float] = None,
+        rpc_timeout: Optional[float] = None,
     ) -> None:
         self.url = url or _get_database_url()
         self.namespace = namespace or _get_database_namespace()
@@ -475,6 +571,16 @@ class SurrealBackend:
         self.username = username or os.environ.get("SURREAL_USER", "bucketows_app")
         self.password = password or _get_database_password()
         self.auth_scope = (auth_scope or os.environ.get("SURREAL_AUTH_SCOPE", "auto")).strip().lower()
+        self.connect_timeout = (
+            _validate_positive_timeout(connect_timeout, "connect_timeout")
+            if connect_timeout is not None
+            else get_surreal_connect_timeout()
+        )
+        self.rpc_timeout = (
+            _validate_positive_timeout(rpc_timeout, "rpc_timeout")
+            if rpc_timeout is not None
+            else get_surreal_rpc_timeout()
+        )
         raw_engine = (
             storage_engine
             if storage_engine is not None
@@ -487,57 +593,540 @@ class SurrealBackend:
         else:
             self.storage_engine = "rocksdb"
         self._lock = threading.RLock()
+        self._socket_ref_lock = threading.Lock()
+        self._conn_usage_local = threading.local()
+        self._aborted = threading.Event()
+        self._conn_generation = 0
         self._conn: Any = None
+        self._connecting_conns: Dict[int, Tuple[Any, Optional[str]]] = {}
+        self._active_op_token: Optional[str] = None
+        self._live_op_tokens: Dict[str, int] = {}
+        self._aborted_op_tokens: set[str] = set()
+
+    def _is_op_or_backend_aborted(self, op_token: Optional[str] = None) -> bool:
+        tok = _SURREAL_OP_TOKEN.get() if op_token is None else op_token
+        with self._socket_ref_lock:
+            return self._aborted.is_set() or (
+                tok is not None and tok in self._aborted_op_tokens
+            )
 
     @property
     def is_memory_engine(self) -> bool:
         return self.storage_engine == "memory"
 
-    def _connect(self) -> Any:
-        db = Surreal(self.url)
-        if self.auth_scope == "root":
-            db.signin({"username": self.username, "password": self.password})
-        elif self.auth_scope == "database":
-            db.signin(
-                {
-                    "username": self.username,
-                    "password": self.password,
-                    "namespace": self.namespace,
-                    "database": self.database,
-                }
-            )
+    def is_aborted(self) -> bool:
+        return self._aborted.is_set()
+
+    def effective_rpc_timeout(self) -> float:
+        override = _SURREAL_RPC_TIMEOUT_OVERRIDE.get()
+        if override is not None:
+            return override
+        return self.rpc_timeout
+
+    @contextmanager
+    def timeout_scope(self, seconds: float) -> Iterator[None]:
+        """Sobrescreve o timeout RPC por thread/coroutine sem vazar entre chamadores."""
+        validated = _validate_positive_timeout(seconds, "timeout")
+        token = _SURREAL_RPC_TIMEOUT_OVERRIDE.set(validated)
+        try:
+            yield
+        finally:
+            _SURREAL_RPC_TIMEOUT_OVERRIDE.reset(token)
+
+    def open_independent_backend(
+        self,
+        *,
+        rpc_timeout: Optional[float] = None,
+        connect_timeout: Optional[float] = None,
+    ) -> "SurrealBackend":
+        """Cria instância independente de SurrealBackend com `_lock` e conexão WebSocket próprios.
+
+        Reutiliza o cache de JWT em `session_tokens` (sem novo SIGNIN Argon2) e deve ser
+        encerrada explicitamente via `abort_connection(permanent=True)` ao final do uso.
+        """
+        return SurrealBackend(
+            url=self.url,
+            namespace=self.namespace,
+            database=self.database,
+            username=self.username,
+            password=self.password,
+            auth_scope=self.auth_scope,
+            storage_engine=self.storage_engine,
+            connect_timeout=(
+                connect_timeout if connect_timeout is not None else self.connect_timeout
+            ),
+            rpc_timeout=rpc_timeout if rpc_timeout is not None else self.rpc_timeout,
+        )
+
+    @staticmethod
+    def _close_ws_transport_obj(sock: Any) -> None:
+        """Fecha objeto WebSocket subjacente fora de seção crítica sem handshake bloqueante."""
+        if sock is None:
+            return
+        close_sock_fn = getattr(sock, "close_socket", None)
+        if callable(close_sock_fn):
+            try:
+                close_sock_fn()
+                return
+            except Exception:
+                pass
+        raw_sock = getattr(sock, "socket", None)
+        if raw_sock is not None:
+            try:
+                import socket as _stdlib_socket
+
+                raw_sock.shutdown(_stdlib_socket.SHUT_RDWR)
+            except Exception:
+                pass
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
         else:
             try:
-                db.signin(
-                    {
-                        "username": self.username,
-                        "password": self.password,
-                        "namespace": self.namespace,
-                        "database": self.database,
-                    }
+                sock.close()
+            except Exception:
+                pass
+
+    @classmethod
+    def _hard_close_ws_socket(cls, conn: Any, *, expected_sock: Any = None) -> None:
+        """Fecha o socket subjacente imediatamente sem aguardar handshake close nem adquirir locks de I/O."""
+        if conn is None:
+            return
+        sock = getattr(conn, "socket", None)
+        if sock is None:
+            if expected_sock is None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            return
+        if expected_sock is not None and sock is not expected_sock:
+            return
+        try:
+            conn.socket = None
+        except Exception:
+            pass
+        cls._close_ws_transport_obj(sock)
+
+    def _discard_conn_on_error(self, *, expected_conn: Any = None) -> None:
+        with self._socket_ref_lock:
+            cur = self._conn
+            if cur is None:
+                return
+            if expected_conn is not None and cur is not expected_conn:
+                return
+            self._conn = None
+            self._conn_generation += 1
+        self._hard_close_ws_socket(cur)
+
+    def abort_connection(
+        self,
+        *,
+        permanent: bool = False,
+        expected_conn: Any = None,
+        expected_op_token: Optional[str] = None,
+    ) -> bool:
+        """Aborta a conexão ativa (e conexões em estabelecimento) sem bloquear em `self._lock`.
+
+        Quando ``expected_conn`` e/ou ``expected_op_token`` são informados, só encerra
+        conexões que ainda pertençam exatamente à instância/operação esperada, evitando
+        interromper requisições concorrentes que reutilizaram o backend compartilhado.
+        """
+        connecting_to_abort: List[Any] = []
+        op_marked_aborted = False
+        with self._socket_ref_lock:
+            if permanent:
+                self._aborted.set()
+                connecting_to_abort.extend(
+                    entry_db for entry_db, _tok in self._connecting_conns.values()
                 )
-            except Exception as exc:
-                msg = str(exc).lower()
-                if "authentication" in msg or "namespace" in msg:
-                    db.signin({"username": self.username, "password": self.password})
+                self._connecting_conns.clear()
+            elif expected_op_token is not None:
+                connecting_hit = False
+                for cid, (entry_db, entry_tok) in list(self._connecting_conns.items()):
+                    if entry_tok == expected_op_token:
+                        connecting_to_abort.append(entry_db)
+                        self._connecting_conns.pop(cid, None)
+                        connecting_hit = True
+                active_hit = self._active_op_token == expected_op_token
+                live_hit = expected_op_token in self._live_op_tokens
+                if connecting_hit or active_hit or live_hit:
+                    if len(self._aborted_op_tokens) >= 256:
+                        self._aborted_op_tokens.clear()
+                    self._aborted_op_tokens.add(expected_op_token)
+                    op_marked_aborted = True
+
+            conn = self._conn
+            matches = True
+            if expected_conn is not None and conn is not expected_conn:
+                matches = False
+            if expected_op_token is not None and self._active_op_token != expected_op_token:
+                matches = False
+            if matches:
+                self._conn = None
+                self._conn_generation += 1
+            else:
+                conn = None
+
+        for c_db in connecting_to_abort:
+            self._hard_close_ws_socket(c_db)
+        if conn is not None:
+            self._hard_close_ws_socket(conn)
+        return (
+            conn is not None
+            or bool(connecting_to_abort)
+            or op_marked_aborted
+            or (expected_conn is None and expected_op_token is None)
+        )
+
+    @contextmanager
+    def operation_scope(self, op_token: Optional[str] = None) -> Iterator[str]:
+        """Associa token único de operação à thread/corrotina atual para fencing de abort."""
+        tok = op_token or f"op:{uuid4().hex}"
+        with self._socket_ref_lock:
+            self._live_op_tokens[tok] = self._live_op_tokens.get(tok, 0) + 1
+        ctx_tok = _SURREAL_OP_TOKEN.set(tok)
+        try:
+            yield tok
+        finally:
+            _SURREAL_OP_TOKEN.reset(ctx_tok)
+            with self._socket_ref_lock:
+                remaining = self._live_op_tokens.get(tok, 1) - 1
+                if remaining <= 0:
+                    self._live_op_tokens.pop(tok, None)
+                    self._aborted_op_tokens.discard(tok)
                 else:
+                    self._live_op_tokens[tok] = remaining
+
+    @contextmanager
+    def track_connection_usage(self, bucket: List[Any]) -> Iterator[None]:
+        """Registra na thread atual as conexões internas usadas dentro do bloco."""
+        previous = getattr(self._conn_usage_local, "bucket", None)
+        self._conn_usage_local.bucket = bucket
+        try:
+            yield
+        finally:
+            self._conn_usage_local.bucket = previous
+
+    def _install_bounded_transport(self, db: Any) -> Any:
+        """Instala limites finitos de conexão/envio/recepção no cliente WS 1.0.8 sem alterar semântica RPC."""
+        if not (
+            hasattr(db, "raw_url")
+            and hasattr(db, "_lock")
+            and hasattr(db, "check_response_for_error")
+            and hasattr(db, "_send")
+        ):
+            return db
+
+        backend_ref = self
+
+        def _bounded_send(
+            message: Any, process: str, bypass: bool = False
+        ) -> Dict[str, Any]:
+            if backend_ref._is_op_or_backend_aborted():
+                raise SurrealTransportAbortedError(
+                    f"Operação SurrealDB '{process}' recusada: conexão ou operação abortada."
+                )
+            rpc_budget = backend_ref.effective_rpc_timeout()
+            conn_budget = backend_ref.connect_timeout
+            deadline = time.monotonic() + rpc_budget
+            with db._lock:
+                usage_bucket = getattr(backend_ref._conn_usage_local, "bucket", None)
+                if usage_bucket is not None and not any(
+                    existing is db for existing in usage_bucket
+                ):
+                    usage_bucket.append(db)
+                if backend_ref._is_op_or_backend_aborted():
+                    backend_ref._hard_close_ws_socket(db)
+                    raise SurrealTransportAbortedError(
+                        f"Operação SurrealDB '{process}' abortada antes do envio."
+                    )
+                if db.socket is None:
+                    open_rem = min(conn_budget, max(0.05, deadline - time.monotonic()))
+                    try:
+                        ws_conn = ws_sync.connect(
+                            db.raw_url,
+                            max_size=None,
+                            subprotocols=[websockets.Subprotocol("cbor")],
+                            open_timeout=open_rem,
+                            close_timeout=min(1.0, open_rem),
+                        )
+                    except TimeoutError as exc:
+                        backend_ref._hard_close_ws_socket(db)
+                        raise SurrealTransportTimeoutError(
+                            f"Timeout ao conectar WebSocket SurrealDB ({process}) após {open_rem:.2f}s.",
+                            operation=process,
+                            indeterminate=False,
+                        ) from exc
+                    except (websockets.exceptions.WebSocketException, OSError) as exc:
+                        backend_ref._hard_close_ws_socket(db)
+                        if backend_ref._is_op_or_backend_aborted():
+                            raise SurrealTransportAbortedError(
+                                f"Conexão SurrealDB abortada durante '{process}'."
+                            ) from exc
+                        raise
+                    op_token = _SURREAL_OP_TOKEN.get()
+                    with backend_ref._socket_ref_lock:
+                        op_aborted = backend_ref._aborted.is_set() or (
+                            op_token is not None and op_token in backend_ref._aborted_op_tokens
+                        )
+                        if not op_aborted:
+                            db.socket = ws_conn
+                    if op_aborted:
+                        backend_ref._close_ws_transport_obj(ws_conn)
+                        raise SurrealTransportAbortedError(
+                            f"Conexão SurrealDB abortada imediatamente após handshake ('{process}')."
+                        )
+
+                sock = db.socket
+                if sock is None:
+                    raise SurrealTransportAbortedError(
+                        f"Socket WebSocket SurrealDB indisponível durante '{process}'."
+                    )
+                rem_before_send = deadline - time.monotonic()
+                if rem_before_send <= 0:
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+                    backend_ref._discard_conn_on_error(expected_conn=db)
+                    raise SurrealTransportTimeoutError(
+                        f"Tempo limite RPC SurrealDB esgotado antes de transmitir '{process}' ({rpc_budget:.2f}s).",
+                        operation=process,
+                        indeterminate=False,
+                    )
+                sent_to_wire = False
+                send_attempted = False
+                send_timeout = threading.Event()
+                send_state_lock = threading.Lock()
+                send_finished = False
+
+                def _expire_send() -> None:
+                    nonlocal send_finished
+                    with send_state_lock:
+                        if send_finished:
+                            return
+                        send_timeout.set()
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+
+                send_timer = threading.Timer(
+                    max(0.001, rem_before_send), _expire_send
+                )
+                send_timer.daemon = True
+                send_timer.start()
+                try:
+                    try:
+                        send_attempted = True
+                        sock.send(message.WS_CBOR_DESCRIPTOR)
+                        sent_to_wire = True
+                    finally:
+                        with send_state_lock:
+                            send_finished = True
+                        send_timer.cancel()
+                    if send_timeout.is_set():
+                        raise TimeoutError("Deadline RPC excedido durante a transmissão.")
+                    rem_after_send = deadline - time.monotonic()
+                    if send_timeout.is_set() or rem_after_send <= 0:
+                        raise TimeoutError("Deadline RPC excedido durante/após transmissão.")
+                    try:
+                        data = sock.recv(timeout=rem_after_send)
+                    except TypeError:
+                        data = sock.recv()
+                except TimeoutError as exc:
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+                    backend_ref._discard_conn_on_error(expected_conn=db)
+                    possibly_sent = bool(sent_to_wire or send_attempted or send_timeout.is_set())
+                    if possibly_sent and process == "query":
+                        raise SurrealMutationIndeterminateError(
+                            f"Timeout SurrealDB após envio da operação '{process}' ({rpc_budget:.2f}s); estado no servidor é indeterminado.",
+                            operation=process,
+                        ) from exc
+                    raise SurrealTransportTimeoutError(
+                        f"Timeout SurrealDB durante '{process}' ({rpc_budget:.2f}s).",
+                        operation=process,
+                        indeterminate=possibly_sent,
+                    ) from exc
+                except (websockets.exceptions.WebSocketException, OSError) as exc:
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+                    backend_ref._discard_conn_on_error(expected_conn=db)
+                    if send_timeout.is_set():
+                        if process == "query":
+                            raise SurrealMutationIndeterminateError(
+                                f"Timeout SurrealDB durante envio da operação '{process}' ({rpc_budget:.2f}s); estado no servidor é indeterminado.",
+                                operation=process,
+                            ) from exc
+                        raise SurrealTransportTimeoutError(
+                            f"Timeout SurrealDB durante envio de '{process}' ({rpc_budget:.2f}s).",
+                            operation=process,
+                            indeterminate=True,
+                        ) from exc
+                    if backend_ref._is_op_or_backend_aborted():
+                        raise SurrealTransportAbortedError(
+                            f"Conexão SurrealDB abortada durante '{process}'."
+                        ) from exc
                     raise
-        db.use(self.namespace, self.database)
+
+                response = _cbor_decode(
+                    data if isinstance(data, bytes) else data.encode()
+                )
+                response_id = response.get("id")
+                if response_id is not None and response_id != message.id:
+                    backend_ref._hard_close_ws_socket(db, expected_sock=sock)
+                    backend_ref._discard_conn_on_error(expected_conn=db)
+                    raise RuntimeError(
+                        f"Response ID mismatch: expected {message.id}, got {response_id}."
+                    )
+                if bypass is False:
+                    db.check_response_for_error(response, process)
+                return response
+
+        db._send = _bounded_send
         return db
 
+    def _connect(self) -> Any:
+        op_token = _SURREAL_OP_TOKEN.get()
+        db = self._install_bounded_transport(Surreal(self.url))
+        conn_key = id(db)
+        with self._socket_ref_lock:
+            if self._aborted.is_set() or (
+                op_token is not None and op_token in self._aborted_op_tokens
+            ):
+                raise SurrealTransportAbortedError(
+                    "Instância ou operação SurrealBackend já foi abortada e não aceita novas conexões."
+                )
+            self._connecting_conns[conn_key] = (db, op_token)
+
+        def _cache_key(scope: str):
+            return credential_cache_key(
+                url=self.url,
+                username=self.username,
+                password=self.password,
+                scope=scope,
+            )
+
+        def _authenticate_cached(key) -> bool:
+            token = get_cached_token(key)
+            if not token:
+                return False
+            try:
+                db.authenticate(token)
+            except Exception:
+                invalidate_token(key, token)
+                raise
+            return True
+
+        try:
+            if self.auth_scope == "root":
+                root_key = _cache_key("root")
+                if not _authenticate_cached(root_key):
+                    token = db.signin({"username": self.username, "password": self.password})
+                    if token:
+                        store_token(root_key, token)
+            elif self.auth_scope == "database":
+                db_key = _cache_key(f"db:{self.namespace}:{self.database}")
+                if not _authenticate_cached(db_key):
+                    token = db.signin(
+                        {
+                            "username": self.username,
+                            "password": self.password,
+                            "namespace": self.namespace,
+                            "database": self.database,
+                        }
+                    )
+                    if token:
+                        store_token(db_key, token)
+            else:
+                db_key = _cache_key(f"db:{self.namespace}:{self.database}")
+                root_key = _cache_key("root")
+                # Modo auto: nunca aceita JWT root em cache antes de tentar o escopo de banco.
+                cached_token = get_cached_token(db_key)
+                if cached_token is not None:
+                    try:
+                        db.authenticate(cached_token)
+                    except Exception:
+                        invalidate_token(db_key, cached_token)
+                        raise
+                else:
+                    try:
+                        token = db.signin(
+                            {
+                                "username": self.username,
+                                "password": self.password,
+                                "namespace": self.namespace,
+                                "database": self.database,
+                            }
+                        )
+                        if token:
+                            store_token(db_key, token)
+                    except Exception as exc:
+                        msg = str(exc).lower()
+                        if "authentication" in msg or "namespace" in msg:
+                            cached_root = get_cached_token(root_key)
+                            if cached_root is not None:
+                                try:
+                                    db.authenticate(cached_root)
+                                except Exception:
+                                    invalidate_token(root_key, cached_root)
+                                    raise
+                            else:
+                                token = db.signin(
+                                    {"username": self.username, "password": self.password}
+                                )
+                                if token:
+                                    store_token(root_key, token)
+                        else:
+                            raise
+            db.use(self.namespace, self.database)
+            with self._socket_ref_lock:
+                op_aborted = self._aborted.is_set() or (
+                    op_token is not None and op_token in self._aborted_op_tokens
+                )
+            if op_aborted:
+                raise SurrealTransportAbortedError(
+                    "Conexão SurrealDB abortada durante estabelecimento da sessão."
+                )
+            return db
+        except BaseException:
+            self._hard_close_ws_socket(db)
+            raise
+        finally:
+            with self._socket_ref_lock:
+                self._connecting_conns.pop(conn_key, None)
+
     def _get_conn(self) -> Any:
-        if self._conn is None:
-            self._conn = self._connect()
-        return self._conn
+        cur_op_tok = _SURREAL_OP_TOKEN.get()
+        with self._socket_ref_lock:
+            if self._aborted.is_set() or (
+                cur_op_tok is not None and cur_op_tok in self._aborted_op_tokens
+            ):
+                raise SurrealTransportAbortedError(
+                    "Conexão SurrealDB abortada durante estabelecimento da sessão."
+                )
+            existing = self._conn
+        if existing is not None:
+            return existing
+        new_conn = self._connect()
+        with self._socket_ref_lock:
+            op_aborted = self._aborted.is_set() or (
+                cur_op_tok is not None and cur_op_tok in self._aborted_op_tokens
+            )
+            if not op_aborted and self._conn is None:
+                self._conn = new_conn
+                return new_conn
+            chosen = None if op_aborted else self._conn
+        self._hard_close_ws_socket(new_conn)
+        if chosen is None:
+            raise SurrealTransportAbortedError(
+                "Conexão SurrealDB abortada durante estabelecimento da sessão."
+            )
+        return chosen
 
     def reset_connection(self) -> None:
         with self._lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                except Exception:
-                    pass
+            with self._socket_ref_lock:
+                conn = self._conn
                 self._conn = None
+                self._conn_generation += 1
+            if conn is not None:
+                self._hard_close_ws_socket(conn)
 
     def query(
         self,
@@ -545,10 +1134,24 @@ class SurrealBackend:
         params: Optional[Dict[str, Any]] = None,
         *,
         idempotent: bool = False,
+        timeout: Optional[float] = None,
     ) -> List[Any]:
+        if timeout is not None:
+            with self.timeout_scope(timeout):
+                return self.query(sql, params, idempotent=idempotent)
         is_read_only = sql.lstrip().upper().startswith(("SELECT", "RETURN", "INFO"))
         with self._lock:
             for attempt in range(2):
+                cur_op_tok = _SURREAL_OP_TOKEN.get()
+                with self._socket_ref_lock:
+                    if self._aborted.is_set() or (
+                        cur_op_tok is not None and cur_op_tok in self._aborted_op_tokens
+                    ):
+                        raise SurrealTransportAbortedError(
+                            "Instância ou operação SurrealBackend abortada; consulta recusada."
+                        )
+                    self._active_op_token = cur_op_tok
+                conn: Any = None
                 try:
                     conn = self._get_conn()
                     res = conn.query(sql, params or {})
@@ -571,23 +1174,53 @@ class SurrealBackend:
                             clean_rows.append(item)
                         return clean_rows
                     return [normalized]
+                except SurrealTransportAbortedError:
+                    self._discard_conn_on_error(expected_conn=conn)
+                    raise
                 except Exception as exc:
-                    is_conn_err = any(
-                        tok in str(exc).lower()
-                        for tok in ("closed", "broken pipe", "connection", "eof", "timeout")
+                    msg_lower = str(exc).lower()
+                    is_conn_err = isinstance(
+                        exc,
+                        (TimeoutError, ConnectionError, websockets.exceptions.WebSocketException, OSError),
+                    ) or any(
+                        tok in msg_lower
+                        for tok in ("closed", "broken pipe", "connection", "eof", "timeout", "timed out")
                     )
                     if is_conn_err:
-                        self.reset_connection()
-                        if attempt == 0 and (is_read_only or idempotent):
+                        self._discard_conn_on_error(expected_conn=conn)
+                        with self._socket_ref_lock:
+                            op_aborted = self._aborted.is_set() or (
+                                cur_op_tok is not None
+                                and cur_op_tok in self._aborted_op_tokens
+                            )
+                        if op_aborted:
+                            raise SurrealTransportAbortedError(
+                                "Operação ou conexão SurrealBackend abortada durante consulta."
+                            ) from exc
+                        if isinstance(exc, SurrealMutationIndeterminateError) and not (
+                            is_read_only or idempotent
+                        ):
+                            raise
+                        if (
+                            attempt == 0
+                            and (is_read_only or idempotent)
+                            and not op_aborted
+                        ):
                             logger.warning("Reconectando ao SurrealDB após erro transitório: {}", exc)
                             continue
                     raise
+                finally:
+                    with self._socket_ref_lock:
+                        if self._active_op_token == cur_op_tok:
+                            self._active_op_token = None
             return []
 
     def run_transaction(
         self,
         sql: str,
         params: Optional[Dict[str, Any]] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> List[Any]:
         """Executa um script transacional SEM retentativas automáticas.
 
@@ -595,15 +1228,38 @@ class SurrealBackend:
         marcadores ``THROW`` (ex.: ``GROUP_VERSION_CONFLICT``). Transações condicionais
         nunca são repetidas com autorização/versão obsoletas (FIX-002).
         """
+        if timeout is not None:
+            with self.timeout_scope(timeout):
+                return self.run_transaction(sql, params)
         with self._lock:
+            cur_op_tok = _SURREAL_OP_TOKEN.get()
+            with self._socket_ref_lock:
+                if self._aborted.is_set() or (
+                    cur_op_tok is not None and cur_op_tok in self._aborted_op_tokens
+                ):
+                    raise SurrealTransportAbortedError(
+                        "Instância ou operação SurrealBackend abortada; transação recusada."
+                    )
+                self._active_op_token = cur_op_tok
+            conn: Any = None
             try:
                 conn = self._get_conn()
                 raw = conn.query_raw(sql, params or {})
             except Exception as exc:
                 msg = str(exc).lower()
-                if any(tok in msg for tok in ("closed", "broken pipe", "connection", "eof")):
-                    self.reset_connection()
+                if isinstance(
+                    exc,
+                    (TimeoutError, ConnectionError, websockets.exceptions.WebSocketException, OSError),
+                ) or any(
+                    tok in msg
+                    for tok in ("closed", "broken pipe", "connection", "eof", "timeout", "timed out", "abort")
+                ):
+                    self._discard_conn_on_error(expected_conn=conn)
                 raise
+            finally:
+                with self._socket_ref_lock:
+                    if self._active_op_token == cur_op_tok:
+                        self._active_op_token = None
             if isinstance(raw, str):
                 raise SurrealTransactionError([raw])
             if isinstance(raw, dict):
@@ -686,6 +1342,10 @@ class SurrealBackend:
         raw = model.model_dump(mode="python")
         clean = _prepare_payload(table, raw)
         rid = to_record_id(table, record_id)
+        # CONTENT substitui o registro inteiro com o snapshot do chamador. Repetir esse
+        # UPSERT após conflito/resposta perdida pode sobrescrever alterações concorrentes
+        # mais recentes com dados desatualizados; escritas de atualização concorrentes
+        # devem usar transações/CAS específicos (ex.: upload de novas versões).
         self.query("UPSERT $rid CONTENT $data;", {"rid": rid, "data": clean})
 
     def patch_fields(
@@ -773,15 +1433,73 @@ class SurrealBackend:
         value: Any,
         *,
         target_table: Optional[str] = None,
+        batch_size: Optional[int] = None,
+        before_batch: Optional[Callable[[], None]] = None,
+        claim_guard: Optional[Dict[str, Any]] = None,
     ) -> int:
         safe_table = _validate_surreal_ident(table, "tabela")
         safe_field = _validate_surreal_ident(field, "campo")
         val = _to_surreal_value(value, target_table=target_table)
-        rows = self.query(
-            f"DELETE FROM {safe_table} WHERE {safe_field} = $val RETURN BEFORE;",
-            {"val": val},
-        )
-        return len(rows)
+        if batch_size is None and before_batch is None and claim_guard is None:
+            rows = self.query(
+                f"DELETE FROM {safe_table} WHERE {safe_field} = $val RETURN BEFORE;",
+                {"val": val},
+            )
+            return len(rows)
+
+        limit = max(1, int(batch_size or 200))
+        total_deleted = 0
+        while True:
+            if before_batch is not None:
+                before_batch()
+            params: Dict[str, Any] = {"val": val, "batch_limit": limit}
+            guard_sql = ""
+            if claim_guard is not None:
+                lease_secs = max(5, int(claim_guard.get("lease_seconds") or 60))
+                params["claim_rid"] = claim_guard["rid"]
+                params["claim_key"] = str(claim_guard["rkey"])
+                params["claim_owner"] = str(claim_guard["ctok"])
+                guard_sql = (
+                    f"LET $candidate_exp = time::now() + {lease_secs}s;\n"
+                    "LET $claim = (\n"
+                    "    UPDATE $claim_rid SET\n"
+                    "        finished_at = IF finished_at > $candidate_exp THEN finished_at ELSE $candidate_exp END,\n"
+                    "        version = (version ?? 1) + 1,\n"
+                    "        updated_at = time::now()\n"
+                    "    WHERE key = $claim_key\n"
+                    "      AND state = 'rag_index_cleaning'\n"
+                    "      AND owner = $claim_owner\n"
+                    "      AND finished_at != NONE\n"
+                    "      AND finished_at > time::now()\n"
+                    "    RETURN AFTER\n"
+                    ");\n"
+                    "IF array::len($claim) != 1 {\n"
+                    "    THROW \"RAG_CLAIM_AUTHORITY_LOST\";\n"
+                    "};\n"
+                )
+            tx_sql = (
+                "BEGIN TRANSACTION;\n"
+                + guard_sql
+                + f"LET $ids = (SELECT VALUE id FROM {safe_table} WHERE {safe_field} = $val LIMIT $batch_limit);\n"
+                + "IF array::len($ids) > 0 {\n"
+                + f"    DELETE FROM {safe_table} WHERE id IN $ids;\n"
+                + "};\n"
+                + "COMMIT TRANSACTION;\n"
+                + "RETURN array::len($ids);\n"
+            )
+            try:
+                res = self.run_transaction(tx_sql, params)
+            except SurrealTransactionError as exc:
+                if exc.has_marker("RAG_CLAIM_AUTHORITY_LOST"):
+                    raise RagClaimAuthorityLostError(
+                        "Autoridade do claim RAG expirada ou revogada no SurrealDB durante exclusão paginada."
+                    ) from exc
+                raise
+            batch_deleted = int(res[0] or 0) if res else 0
+            total_deleted += batch_deleted
+            if batch_deleted < limit:
+                break
+        return total_deleted
 
     def _gpu_lock(self) -> "DistributedLeaseLock":
         return DistributedLeaseLock(
@@ -1077,88 +1795,135 @@ class DistributedLeaseLock:
         if not clean_holder:
             raise ValueError("Identificador do proprietário da trava é obrigatório.")
         ttl = max(1, int(ttl_seconds))
+        eff_rpc_fn = getattr(self.backend, "effective_rpc_timeout", None)
+        cas_budget = max(0.2, float(eff_rpc_fn()) * 1.6) if callable(eff_rpc_fn) else 10.0
+        cas_deadline = time.monotonic() + cas_budget
+        pinned_owner_token: Optional[str] = owner_token
+        pinned_fencing_token: Optional[int] = fencing_token
 
-        cur = self.backend.get_by_id(self.full_id, table=self.table)
-        now = datetime.now(timezone.utc)
-        if not cur or str(cur.get("lock_state") or "") != "active":
-            raise DistributedLockConflictError("Trava inexistente ou inativa para renovação.")
-        cur_exp = _parse_utc_dt(cur.get("expires_at"))
-        if cur_exp is None or cur_exp <= now:
-            raise DistributedLockConflictError("Trava expirada; não é possível renovar.")
-        if cur.get(self.holder_field) != clean_holder:
-            raise DistributedLockConflictError("Trava pertence a outro operador.")
-        if owner_token is not None and cur.get("owner_token") != owner_token:
-            raise DistributedLockConflictError("Token de propriedade divergente na renovação.")
-        cur_fence = int(cur.get("fencing_token") or 0)
-        if fencing_token is not None and cur_fence != fencing_token:
-            raise DistributedLockConflictError("Fencing token antigo ou inválido na renovação.")
+        for cas_attempt in range(8):
+            if cas_attempt > 0 and time.monotonic() >= cas_deadline:
+                raise DistributedLockConflictError(
+                    "Prazo limite excedido durante tentativas concorrentes de renovação da trava."
+                )
+            cur = self.backend.get_by_id(self.full_id, table=self.table)
+            now = datetime.now(timezone.utc)
+            if not cur or str(cur.get("lock_state") or "") != "active":
+                raise DistributedLockConflictError("Trava inexistente ou inativa para renovação.")
+            cur_exp = _parse_utc_dt(cur.get("expires_at"))
+            if cur_exp is None or cur_exp <= now:
+                raise DistributedLockConflictError("Trava expirada; não é possível renovar.")
+            if cur.get(self.holder_field) != clean_holder:
+                raise DistributedLockConflictError("Trava pertence a outro operador.")
+            cur_tok = str(cur.get("owner_token") or "")
+            if pinned_owner_token is not None and cur_tok != pinned_owner_token:
+                raise DistributedLockConflictError("Token de propriedade divergente na renovação.")
+            if pinned_owner_token is None:
+                pinned_owner_token = cur_tok
+            cur_fence = int(cur.get("fencing_token") or 0)
+            if pinned_fencing_token is not None and cur_fence != pinned_fencing_token:
+                raise DistributedLockConflictError("Fencing token antigo ou inválido na renovação.")
+            if pinned_fencing_token is None:
+                pinned_fencing_token = cur_fence
 
-        cur_ver = int(cur.get("version") or 0)
-        next_ver = cur_ver + 1
-        new_exp = now + timedelta(seconds=ttl)
-        tok = str(cur.get("owner_token") or "")
+            cur_ver = int(cur.get("version") or 0)
+            next_ver = cur_ver + 1
+            new_exp = now + timedelta(seconds=ttl)
+            tok = cur_tok
 
-        try:
-            rows = self.backend.query(
-                f"""
-                UPDATE $rid SET
-                    expires_at = $exp,
-                    version = $v_next,
-                    updated_at = $now
-                WHERE version == $v_cur
-                  AND lock_state == 'active'
-                  AND {self.holder_field} == $h
-                  AND owner_token == $tok
-                  AND fencing_token == $fence
-                  AND expires_at > $now
-                RETURN AFTER;
-                """,
-                {
-                    "rid": self.rid,
-                    "exp": new_exp,
-                    "v_next": next_ver,
-                    "v_cur": cur_ver,
-                    "h": clean_holder,
-                    "tok": tok,
-                    "fence": cur_fence,
-                    "now": now,
+            conflict_exc: Optional[Exception] = None
+            try:
+                rows = self.backend.query(
+                    f"""
+                    UPDATE $rid SET
+                        expires_at = $exp,
+                        version = $v_next,
+                        updated_at = $now
+                    WHERE version == $v_cur
+                      AND lock_state == 'active'
+                      AND {self.holder_field} == $h
+                      AND owner_token == $tok
+                      AND fencing_token == $fence
+                      AND expires_at > $now
+                    RETURN AFTER;
+                    """,
+                    {
+                        "rid": self.rid,
+                        "exp": new_exp,
+                        "v_next": next_ver,
+                        "v_cur": cur_ver,
+                        "h": clean_holder,
+                        "tok": tok,
+                        "fence": cur_fence,
+                        "now": now,
+                    },
+                )
+            except Exception as exc:
+                if _is_retryable_db_conflict(exc):
+                    rows = []
+                    conflict_exc = exc
+                else:
+                    raise
+
+            renewed = validate_single_record(
+                rows,
+                expected_id=self.full_id,
+                required_fields={
+                    self.holder_field: clean_holder,
+                    "owner_token": tok,
+                    "lock_state": "active",
+                    "fencing_token": cur_fence,
+                    "version": next_ver,
                 },
             )
-        except Exception as exc:
-            if _is_retryable_db_conflict(exc):
-                raise DistributedLockConflictError("Conflito concorrente durante renovação da trava.") from exc
-            raise
+            if renewed is not None:
+                verified = self.backend.get_by_id(self.full_id, table=self.table)
+                ver_exp = _parse_utc_dt(verified.get("expires_at")) if verified else None
+                if (
+                    verified
+                    and verified.get("owner_token") == tok
+                    and int(verified.get("version") or -1) == next_ver
+                    and ver_exp is not None
+                    and ver_exp > datetime.now(timezone.utc)
+                ):
+                    return DistributedLockResult(
+                        holder=clean_holder,
+                        owner_token=tok,
+                        fencing_token=cur_fence,
+                        version=next_ver,
+                        expires_at=ver_exp,
+                    )
 
-        renewed = validate_single_record(
-            rows,
-            expected_id=self.full_id,
-            required_fields={
-                self.holder_field: clean_holder,
-                "owner_token": tok,
-                "lock_state": "active",
-                "fencing_token": cur_fence,
-                "version": next_ver,
-            },
-        )
-        if renewed is None:
-            raise DistributedLockConflictError("Falha ao confirmar renovação exclusiva da trava.")
-        verified = self.backend.get_by_id(self.full_id, table=self.table)
-        ver_exp = _parse_utc_dt(verified.get("expires_at")) if verified else None
-        if (
-            not verified
-            or verified.get("owner_token") != tok
-            or int(verified.get("version") or -1) != next_ver
-            or ver_exp is None
-            or ver_exp <= datetime.now(timezone.utc)
-        ):
+            # Retry estritamente limitado somente se releitura confirmar que o mesmo
+            # proprietário ativo + owner_token + fencing_token avançaram a versão CAS.
+            if cas_attempt < 7:
+                latest = self.backend.get_by_id(self.full_id, table=self.table)
+                latest_exp = _parse_utc_dt(latest.get("expires_at")) if latest else None
+                if (
+                    latest
+                    and str(latest.get("lock_state") or "") == "active"
+                    and latest.get(self.holder_field) == clean_holder
+                    and str(latest.get("owner_token") or "") == pinned_owner_token
+                    and int(latest.get("fencing_token") or -1) == pinned_fencing_token
+                    and int(latest.get("version") or 0) > cur_ver
+                    and latest_exp is not None
+                    and latest_exp > datetime.now(timezone.utc)
+                ):
+                    if time.monotonic() >= cas_deadline:
+                        raise DistributedLockConflictError(
+                            "Prazo limite excedido durante tentativas concorrentes de renovação da trava."
+                        )
+                    continue
+            if conflict_exc is not None:
+                raise DistributedLockConflictError(
+                    "Conflito concorrente durante renovação da trava."
+                ) from conflict_exc
+            if renewed is None:
+                raise DistributedLockConflictError(
+                    "Falha ao confirmar renovação exclusiva da trava."
+                )
             raise DistributedLockConflictError("Leitura pós-renovação não confirmou exclusividade.")
-        return DistributedLockResult(
-            holder=clean_holder,
-            owner_token=tok,
-            fencing_token=cur_fence,
-            version=next_ver,
-            expires_at=ver_exp,
-        )
+        raise DistributedLockConflictError("Falha ao confirmar renovação exclusiva da trava.")
 
     def release(
         self,

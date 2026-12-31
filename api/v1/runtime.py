@@ -9,10 +9,12 @@ import os
 import secrets
 import stat
 import threading
+import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, Iterator, Optional, Set
 from uuid import uuid4
 
 from fastapi import Cookie, Depends, Header, HTTPException, Request
@@ -257,12 +259,11 @@ class BucketOWSRuntime:
                 enc_key = enc_key or persisted_enc
                 session_secret = session_secret or persisted_ses
 
-        self.audit = AuditLogger(backend=self.backend)
-        prev_enc_keys = sec_provider.get_secret("OPEN_NOTEBOOK_PREVIOUS_ENCRYPTION_KEYS")
-        self.keyring = KeyRing.from_env(
+        self.keyring = KeyRing.from_secret_provider(
             active_secret=enc_key,
-            previous_raw=prev_enc_keys,
+            provider=sec_provider,
         )
+        self.audit = AuditLogger(backend=self.backend)
         self.cipher = SecretCipher(self.keyring)
         self.pdp = PolicyDecisionPoint(backend=self.backend)
         self.auth = AuthService(
@@ -290,6 +291,7 @@ class BucketOWSRuntime:
             audit=self.audit,
             backend=self.backend,
         )
+        self.library.set_backup_quiesce_checker(self.is_backup_quiesce_active)
         # Resolve nós reais (biblioteca/diretório/documento) para validar concessões de grupo
         # no recurso correspondente (FIX-006).
         self.pdp.set_resource_resolver(self._resolve_resource_node)
@@ -323,6 +325,10 @@ class BucketOWSRuntime:
         )
         self._readiness_lock = threading.Lock()
         self._readiness_inflight: Optional[concurrent.futures.Future] = None
+        self._op_backend_local = threading.local()
+        self._backup_audit_lock = threading.Lock()
+        self._pending_backup_audit_writes: int = 0
+        self._unresolved_audit_guards: Set[str] = set()
         self._flag_lock = threading.RLock()
         self._maintenance_mode: bool = False
         self._uploads_blocked: bool = False
@@ -557,11 +563,26 @@ class BucketOWSRuntime:
             "last_published_count": reconciler.last_published_count,
         }
 
+    def _effective_backend(self) -> Any:
+        scoped = getattr(self._op_backend_local, "backend", None)
+        return scoped if scoped is not None else self.backend
+
+    @contextmanager
+    def _scoped_backend(self, backend: Any) -> Iterator[None]:
+        """Sobrescreve temporariamente o backend utilizado pela thread atual em operações isoladas."""
+        prev = getattr(self._op_backend_local, "backend", None)
+        self._op_backend_local.backend = backend
+        try:
+            yield
+        finally:
+            self._op_backend_local.backend = prev
+
     def _backup_lock(self) -> DistributedLeaseLock:
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             raise RuntimeError("Backend SurrealDB indisponível para trava distribuída.")
         return DistributedLeaseLock(
-            backend=self.backend,
+            backend=be,
             table="backup_lock",
             record_key="singleton",
             holder_field="holder",
@@ -676,7 +697,8 @@ class BucketOWSRuntime:
         if not clean_holder:
             raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
         ttl = max(1, int(ttl_seconds))
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             with self._flag_lock:
                 now = datetime.now(timezone.utc)
                 until = now + timedelta(seconds=ttl)
@@ -699,11 +721,24 @@ class BucketOWSRuntime:
                 )
 
         try:
-            lease = self._backup_lock().acquire(
-                holder=clean_holder,
-                ttl_seconds=ttl,
-                owner_token=owner_token,
+            from open_notebook.database.state_store import (
+                SurrealBackend,
+                get_surreal_backup_coord_timeout,
             )
+
+            if isinstance(be, SurrealBackend):
+                with be.timeout_scope(get_surreal_backup_coord_timeout()):
+                    lease = self._backup_lock().acquire(
+                        holder=clean_holder,
+                        ttl_seconds=ttl,
+                        owner_token=owner_token,
+                    )
+            else:
+                lease = self._backup_lock().acquire(
+                    holder=clean_holder,
+                    ttl_seconds=ttl,
+                    owner_token=owner_token,
+                )
         except DistributedLockConflictError as exc:
             raise BackupLockConflictError(str(exc)) from exc
 
@@ -737,7 +772,8 @@ class BucketOWSRuntime:
         if not clean_holder:
             raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
         ttl = max(1, int(ttl_seconds))
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             with self._flag_lock:
                 now = datetime.now(timezone.utc)
                 until = now + timedelta(seconds=ttl)
@@ -761,12 +797,26 @@ class BucketOWSRuntime:
                 )
 
         try:
-            lease = self._backup_lock().renew(
-                holder=clean_holder,
-                ttl_seconds=ttl,
-                owner_token=owner_token,
-                fencing_token=fencing_token,
+            from open_notebook.database.state_store import (
+                SurrealBackend,
+                get_surreal_backup_coord_timeout,
             )
+
+            if isinstance(be, SurrealBackend):
+                with be.timeout_scope(get_surreal_backup_coord_timeout()):
+                    lease = self._backup_lock().renew(
+                        holder=clean_holder,
+                        ttl_seconds=ttl,
+                        owner_token=owner_token,
+                        fencing_token=fencing_token,
+                    )
+            else:
+                lease = self._backup_lock().renew(
+                    holder=clean_holder,
+                    ttl_seconds=ttl,
+                    owner_token=owner_token,
+                    fencing_token=fencing_token,
+                )
         except DistributedLockConflictError as exc:
             raise BackupLockConflictError(str(exc)) from exc
         with self._flag_lock:
@@ -799,7 +849,8 @@ class BucketOWSRuntime:
         clean_holder = holder.strip()
         if not clean_holder:
             raise ValueError("Identificador do proprietário da trava de backup é obrigatório.")
-        if self.backend is None:
+        be = self._effective_backend()
+        if be is None:
             with self._flag_lock:
                 now = datetime.now(timezone.utc)
                 is_live = self._backup_quiesce_until is not None and self._backup_quiesce_until > now
@@ -823,11 +874,24 @@ class BucketOWSRuntime:
                 return False
 
         try:
-            released = self._backup_lock().release(
-                holder=clean_holder,
-                owner_token=owner_token,
-                fencing_token=fencing_token,
+            from open_notebook.database.state_store import (
+                SurrealBackend,
+                get_surreal_backup_coord_timeout,
             )
+
+            if isinstance(be, SurrealBackend):
+                with be.timeout_scope(get_surreal_backup_coord_timeout()):
+                    released = self._backup_lock().release(
+                        holder=clean_holder,
+                        owner_token=owner_token,
+                        fencing_token=fencing_token,
+                    )
+            else:
+                released = self._backup_lock().release(
+                    holder=clean_holder,
+                    owner_token=owner_token,
+                    fencing_token=fencing_token,
+                )
         except DistributedLockOwnershipError as exc:
             raise BackupLockOwnershipError(str(exc)) from exc
         except DistributedLockConflictError as exc:
@@ -885,6 +949,272 @@ class BucketOWSRuntime:
 
     def is_backup_quiesce_active(self) -> bool:
         return bool(self.get_backup_quiesce_status()["active"])
+
+    def begin_backup_audit_write(self) -> None:
+        with self._backup_audit_lock:
+            self._pending_backup_audit_writes += 1
+
+    def end_backup_audit_write(self) -> None:
+        with self._backup_audit_lock:
+            self._pending_backup_audit_writes = max(
+                0, self._pending_backup_audit_writes - 1
+            )
+
+    def register_unresolved_audit_guard(self, guard_key: str) -> None:
+        with self._backup_audit_lock:
+            self._unresolved_audit_guards.add(guard_key)
+
+    def resolve_pending_audit_guards(self, be: Any) -> None:
+        """Liquida cercas de auditoria pendentes antes de liberar drenagem de backup."""
+        if be is None or not callable(getattr(be, "query_with_retry", None)):
+            return
+        with self._backup_audit_lock:
+            guards = list(self._unresolved_audit_guards)
+        if not guards:
+            return
+        for gk in guards:
+            try:
+                rows = be.query_with_retry(
+                    """
+                    UPSERT $guard_rid SET
+                        key = $gk,
+                        state = (IF state == 'committed' THEN 'committed' ELSE 'aborted' END),
+                        updated_at = $now
+                    RETURN AFTER;
+                    """,
+                    {
+                        "guard_rid": to_record_id("system_state", gk),
+                        "gk": gk,
+                        "now": datetime.now(timezone.utc),
+                    },
+                    retry_already_exists=True,
+                    idempotent=True,
+                )
+            except Exception:
+                continue
+            if rows and isinstance(rows[0], dict) and rows[0].get("state") in ("committed", "aborted"):
+                with self._backup_audit_lock:
+                    if gk in self._unresolved_audit_guards:
+                        self._unresolved_audit_guards.remove(gk)
+                        self._pending_backup_audit_writes = max(
+                            0, self._pending_backup_audit_writes - 1
+                        )
+
+    def pending_backup_audit_writes_count(self) -> int:
+        with self._backup_audit_lock:
+            return int(self._pending_backup_audit_writes)
+
+    def count_inflight_vault_physical_ops(self) -> Dict[str, int]:
+        """Conta operações físicas do Vault e limpezas RAG admitidas e em andamento."""
+        be = self._effective_backend()
+        if be is None:
+            in_mem = self.library.inflight_physical_ops_count()
+            pending_audit = self.pending_backup_audit_writes_count()
+            return {
+                "file_object_deleting": in_mem,
+                "physical_unlink_inflight": 0,
+                "replaced_original_deleting": 0,
+                "prepared_original_deleting": 0,
+                "prepared_original_publishing": 0,
+                "rag_index_cleaning": 0,
+                "pending_backup_audit_writes": pending_audit,
+                "total": in_mem + pending_audit,
+            }
+        self.resolve_pending_audit_guards(be)
+        rows = be.query(
+            """
+            RETURN {
+                file_object_deleting: (
+                    SELECT count() AS total FROM file_object
+                    WHERE quarantine_status = 'deleting'
+                      AND delete_claim_token != NONE
+                      AND delete_claim_expires_at != NONE
+                      AND delete_claim_expires_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                physical_unlink_inflight: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'physical_unlink_inflight'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                replaced_original_deleting: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'replaced_original_deleting'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                prepared_original_deleting: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'prepared_original_deleting'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                prepared_original_publishing: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'prepared_original_active'
+                      AND lease_until != NONE
+                      AND lease_until > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                rag_index_cleaning: (
+                    SELECT count() AS total FROM system_state
+                    WHERE state = 'rag_index_cleaning'
+                      AND owner != NONE
+                      AND finished_at != NONE
+                      AND finished_at > time::now()
+                    GROUP ALL
+                )[0].total ?? 0,
+                expired_rag_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'rag_index_cleaning'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                expired_prep_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'prepared_original_deleting'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                pending_prep_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'prepared_original_pending_unlink'
+                       OR (
+                           state = 'prepared_original_active'
+                           AND lease_until != NONE
+                           AND lease_until <= time::now()
+                       )
+                ),
+                expired_phys_unlink_keys: (
+                    SELECT VALUE (details.os_lock_key ?? key) FROM system_state
+                    WHERE state = 'physical_unlink_inflight'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                ),
+                expired_repdel_keys: (
+                    SELECT VALUE key FROM system_state
+                    WHERE state = 'replaced_original_deleting'
+                      AND owner != NONE
+                      AND (finished_at == NONE OR finished_at <= time::now())
+                )
+            };
+            """
+        )
+        if not rows or not isinstance(rows[0], dict):
+            raise RuntimeError(
+                "Falha ao consultar operações físicas do Vault em andamento no SurrealDB (fail-closed)."
+            )
+        from open_notebook.vault.library import finalize_vault_inflight_ops_counts
+
+        counts = finalize_vault_inflight_ops_counts(
+            rows[0],
+            storage=self.storage,
+            local_inflight=self.library.inflight_physical_ops_count(),
+            fail_closed_error_cls=RuntimeError,
+            include_totals=True,
+        )
+        pending_audit = self.pending_backup_audit_writes_count()
+        counts["pending_backup_audit_writes"] = pending_audit
+        counts["total"] = int(counts.get("total") or 0) + pending_audit
+        return counts
+
+    def wait_for_backup_quiesce_drain(
+        self,
+        *,
+        timeout_seconds: float = 15.0,
+        poll_interval: float = 0.1,
+        holder: Optional[str] = None,
+        owner_token: Optional[str] = None,
+        fencing_token: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Aguarda drenagem de jobs e operações físicas do Vault após aquisição de backup_lock."""
+        from open_notebook.backup.service import BackupNotQuiescedError
+
+        deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+        step = max(0.02, min(1.0, float(poll_interval)))
+        pin_holder = holder is not None
+        expected_holder: Optional[str] = holder
+        pin_owner_token = owner_token is not None
+        expected_owner_token: Optional[str] = owner_token
+        expected_fencing_token: Optional[int] = (
+            int(fencing_token) if fencing_token is not None else None
+        )
+        while True:
+            status = self.get_backup_quiesce_status()
+            if not status.get("active"):
+                raise BackupNotQuiescedError(
+                    "Trava de quiesce de backup inativa ou expirada durante a drenagem."
+                )
+            cur_holder = status.get("holder")
+            if pin_holder and cur_holder != expected_holder:
+                raise BackupNotQuiescedError(
+                    f"Trava de quiesce pertence a '{cur_holder}', não a '{expected_holder}'."
+                )
+            if not pin_holder:
+                expected_holder = cur_holder
+                pin_holder = True
+
+            cur_owner_token = status.get("owner_token")
+            if pin_owner_token and cur_owner_token != expected_owner_token:
+                raise BackupNotQuiescedError(
+                    "Token de propriedade da trava de quiesce divergente durante a drenagem."
+                )
+            if not pin_owner_token:
+                expected_owner_token = cur_owner_token
+                pin_owner_token = True
+
+            cur_fence = int(status.get("fencing_token") or 0)
+            if expected_fencing_token is not None and cur_fence != expected_fencing_token:
+                raise BackupNotQuiescedError(
+                    "Fencing token da trava de quiesce divergente durante a drenagem."
+                )
+            if expected_fencing_token is None:
+                expected_fencing_token = cur_fence
+
+            if self.backend is not None:
+                running_rows = self.backend.query(
+                    "SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL;"
+                )
+                running_jobs = (
+                    int(running_rows[0].get("total") or 0)
+                    if running_rows and isinstance(running_rows[0], dict)
+                    else 0
+                )
+            else:
+                running_jobs = 0
+
+            vault_ops = self.count_inflight_vault_physical_ops()
+            if running_jobs == 0 and vault_ops["total"] == 0:
+                status_after = self.get_backup_quiesce_status()
+                if (
+                    not status_after.get("active")
+                    or status_after.get("holder") != expected_holder
+                    or status_after.get("owner_token") != expected_owner_token
+                    or int(status_after.get("fencing_token") or 0) != expected_fencing_token
+                ):
+                    raise BackupNotQuiescedError(
+                        "Trava de quiesce de backup expirou ou mudou de titularidade durante a verificação de drenagem."
+                    )
+                return {
+                    "drained": True,
+                    "running_jobs": 0,
+                    "vault_physical_ops": vault_ops,
+                    "fencing_token": expected_fencing_token,
+                }
+            if time.monotonic() >= deadline:
+                raise BackupNotQuiescedError(
+                    f"Drenagem de quiesce expirou com {running_jobs} job(s) e "
+                    f"{vault_ops['total']} operação(ões) física(s) do Vault em andamento "
+                    f"({vault_ops})."
+                )
+            time.sleep(step)
 
 
 _runtime_instance: Optional[BucketOWSRuntime] = None

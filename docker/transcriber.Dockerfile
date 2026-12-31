@@ -10,10 +10,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && useradd --uid 10001 --gid 10001 --shell /bin/false --create-home bucketows
 
 RUN python -m venv /app/.venv \
+    && /app/.venv/bin/pip install --no-cache-dir --upgrade "pip>=26.2.2" \
     && /app/.venv/bin/pip install --no-cache-dir \
     faster-whisper==1.2.1 \
-    fastapi==0.136.3 \
-    pydantic==2.12.5 \
+    fastapi==0.168.5 \
+    starlette==1.11.2 \
+    pydantic==2.14.4 \
     httpx==0.28.1 \
     argon2-cffi==25.1.0 \
     cryptography==50.0.0 \

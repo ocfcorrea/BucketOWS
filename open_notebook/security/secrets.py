@@ -35,6 +35,17 @@ class SecretProvider(ABC):
     def get_secret(self, name: str, default: Optional[str] = None) -> Optional[str]:
         """Obtém o valor de um segredo pelo nome lógico."""
 
+    def get_secret_with_source(
+        self, name: str, default: Optional[str] = None
+    ) -> tuple[Optional[str], str]:
+        """Retorna o valor e a procedência categórica, sem expor o material."""
+        value = self.get_secret(name, None)
+        if value is None:
+            if default is not None:
+                return default, "padrao"
+            return None, "ausente"
+        return value, "provedor"
+
     def require_secret(self, name: str, min_length: int = 16) -> str:
         """Obtém segredo obrigatório validando tamanho mínimo e proibindo placeholders."""
         value = self.get_secret(name)
@@ -57,18 +68,27 @@ class SecretProvider(ABC):
 class DockerSecretsProvider(SecretProvider):
     """Lê `<NAME>_FILE` (Docker/Coolify Secrets) com fallback para variável de ambiente."""
 
-    def get_secret(self, name: str, default: Optional[str] = None) -> Optional[str]:
+    def get_secret_with_source(
+        self, name: str, default: Optional[str] = None
+    ) -> tuple[Optional[str], str]:
         file_path = os.environ.get(f"{name}_FILE")
         if file_path:
             path = Path(file_path)
             if path.exists() and path.is_file():
                 content = path.read_text(encoding="utf-8").rstrip("\r\n")
                 if content:
-                    return content
+                    return content, "arquivo"
                 logger.warning("Arquivo de segredo vazio para {}", name)
             else:
                 logger.warning("Caminho de segredo inexistente para {}", name)
-        return os.environ.get(name, default)
+        if name in os.environ:
+            return os.environ.get(name), "ambiente"
+        if default is not None:
+            return default, "padrao"
+        return None, "ausente"
+
+    def get_secret(self, name: str, default: Optional[str] = None) -> Optional[str]:
+        return self.get_secret_with_source(name, default)[0]
 
 
 class EnvironmentSecretProvider(DockerSecretsProvider):
@@ -217,7 +237,9 @@ class OpenBaoSecretProvider(SecretProvider):
         if isinstance(data, dict):
             self._cache = {str(k): str(v) for k, v in data.items() if v is not None}
 
-    def get_secret(self, name: str, default: Optional[str] = None) -> Optional[str]:
+    def get_secret_with_source(
+        self, name: str, default: Optional[str] = None
+    ) -> tuple[Optional[str], str]:
         if not self._cache:
             try:
                 self.refresh()
@@ -226,10 +248,20 @@ class OpenBaoSecretProvider(SecretProvider):
                     f"Falha ao consultar OpenBao para '{name}': {type(exc).__name__}"
                 ) from exc
         if name in self._cache:
-            return self._cache[name]
+            return self._cache[name], "openbao_kv"
         if self.allow_env_fallback:
-            return DockerSecretsProvider().get_secret(name, default)
-        return default
+            value, source = DockerSecretsProvider().get_secret_with_source(name, default)
+            if source == "arquivo":
+                return value, "openbao_fallback_arquivo"
+            if source == "ambiente":
+                return value, "openbao_fallback_ambiente"
+            return value, source
+        if default is not None:
+            return default, "padrao"
+        return None, "ausente"
+
+    def get_secret(self, name: str, default: Optional[str] = None) -> Optional[str]:
+        return self.get_secret_with_source(name, default)[0]
 
 
 def load_secret_env(name: str, default: Optional[str] = None) -> Optional[str]:

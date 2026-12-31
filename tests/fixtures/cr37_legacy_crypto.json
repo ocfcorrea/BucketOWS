@@ -1,0 +1,12 @@
+{
+  "source_commit": "48ed2e639c64424bdefba9d8b7205fdbbde6b919",
+  "username": "operador.legado05",
+  "active_secret": "cr37-05-chavemestra-sintetica-ativa",
+  "historical_secret": "  cr37-05-chavemestra-sintetica-historica,$  ",
+  "totp_secret": "JBSWY3DPEHPK3PXP",
+  "ciphertexts": {
+    "k1": "aesgcmv1:k1:z7IOgeNbYL0txqE0:MhL0Px2gIH6zp-x1Jo3_7lU3P0zF0afMCLXkVc6tqtg=",
+    "k0": "aesgcmv1:k0:xoNqoicW79YJVu0k:B2_Fl8Mkk-zghJZTx5aAfs2WiOcWsjaf1s2QVIDgTwc=",
+    "k2": "aesgcmv1:k2:d68nlkAIhWqUf__f:LmgdOeQgx1NfSasGn6eLsSdB5N09wx3LvId16vZs52o="
+  }
+}

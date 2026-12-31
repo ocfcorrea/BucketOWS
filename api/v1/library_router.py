@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 from typing import Any, Awaitable, Callable, List, Optional
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from loguru import logger
 from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import ClientDisconnect
@@ -27,7 +29,11 @@ from open_notebook.upload_limits import (
     UPLOAD_CHUNK_SIZE_BYTES,
     get_max_upload_size_bytes,
 )
-from open_notebook.vault.library import LibraryKind
+from open_notebook.vault.library import (
+    LibraryKind,
+    PurgeAuditError,
+    RagIndexCleanupError,
+)
 from open_notebook.vault.quarantine import QuarantineSecurityError
 from open_notebook.vault.storage import (
     StorageQuotaError,
@@ -274,20 +280,22 @@ def _upload_operation_identity(
     document_id: str,
     version_id: Optional[str],
     idempotency_key: str,
+    include_recovery_command: bool = True,
 ) -> dict[str, Any]:
-    from open_notebook.processing.queue import upload_recovery_command
-
-    recovery_command = upload_recovery_command(
-        document_id=document_id, document_version_id=version_id
-    )
-    return {
+    identity: dict[str, Any] = {
         "operation_id": idempotency_key,
         "document_id": document_id,
         "document_version_id": version_id,
         "version_id": version_id,
         "idempotency_key": idempotency_key,
-        "recovery_command": recovery_command,
     }
+    if include_recovery_command:
+        from open_notebook.processing.queue import upload_recovery_command
+
+        identity["recovery_command"] = upload_recovery_command(
+            document_id=document_id, document_version_id=version_id
+        )
+    return identity
 
 
 def _upload_error_response(
@@ -298,11 +306,13 @@ def _upload_error_response(
     idempotency_key: str,
     recovery_required: bool,
     extra: Optional[dict[str, Any]] = None,
+    include_recovery_command: bool = True,
 ) -> JSONResponse:
     operation = _upload_operation_identity(
         document_id=document_id,
         version_id=version_id,
         idempotency_key=idempotency_key,
+        include_recovery_command=include_recovery_command,
     )
     content: dict[str, Any] = {
         "detail": detail,
@@ -431,9 +441,75 @@ async def _run_upload(
         if q_file:
             q_file[0].unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except BaseException:
+    except BaseException as exc:
         if q_file:
             q_file[0].unlink(missing_ok=True)
+        from open_notebook.processing.queue import build_upload_admission_request
+        from open_notebook.vault.library import UploadPersistenceIndeterminateError
+
+        if isinstance(exc, UploadPersistenceIndeterminateError):
+            idem = ""
+            if exc.document_id and exc.version_id:
+                ext = Path(filename).suffix.lstrip(".").lower() or "txt"
+                idem = str(
+                    build_upload_admission_request(
+                        document_id=exc.document_id,
+                        document_version_id=exc.version_id,
+                        document_format=ext,
+                        library_id=library_id,
+                        actor_id=actor.actor_id,
+                    )["idempotency_key"]
+                )
+            document_state = str(exc.document_state or "unknown")
+            if document_state == "absent":
+                reconciliation_required = exc.reservation_reconciliation_required
+                # Ausência confirmada: não há documento/versão para resume-upload.
+                # A reserva de arquivo preservada exige reconciliação separada.
+                return _upload_error_response(
+                    detail=(
+                        "Persistência do upload não confirmou documento nem versão "
+                        "(ausência confirmada no banco). Não há documento/versão a "
+                        "retomar. "
+                        + ("Reserva pendente de reconciliação automática pelo Vault."
+                           if reconciliation_required else "Reserva compensada.")
+                    ),
+                    document_id=exc.document_id,
+                    version_id=exc.version_id,
+                    idempotency_key=idem or f"upload:{exc.document_id}:{exc.version_id or 'pending'}",
+                    recovery_required=False,
+                    include_recovery_command=False,
+                    extra={
+                        "document_state": "absent",
+                        "persisted_confirmed": False,
+                        "file_object_id": exc.file_object_id,
+                        "reservation_reconciliation_required": reconciliation_required,
+                        "reservation_reconciliation": {
+                            "required": reconciliation_required,
+                            "file_object_id": exc.file_object_id,
+                            "operation": "reconcile_file_object_references",
+                        },
+                    },
+                )
+            response = _upload_error_response(
+                detail=(
+                    str(exc) + " Confirme a existência da versão antes de executar a retomada. "
+                    "Não reenvie o arquivo enquanto o resultado estiver indeterminado."
+                    if document_state == "unknown" else str(exc)
+                ),
+                document_id=exc.document_id,
+                version_id=exc.version_id,
+                idempotency_key=idem or f"upload:{exc.document_id}:{exc.version_id or 'pending'}",
+                recovery_required=True,
+                extra={
+                    "document_state": document_state,
+                    "persisted_confirmed": exc.persisted_confirmed,
+                    "file_object_id": exc.file_object_id,
+                    "recovery_command": exc.recovery_command,
+                },
+            )
+            # A recuperação é da operação identificada, não um retry do POST de upload.
+            del response.headers["Retry-After"]
+            return response
         raise
     finally:
         semaphore.release()
@@ -760,6 +836,41 @@ async def upload_document_stream(
     )
 
 
+def _ensure_confined_original_path(file_path: Path, rt: BucketOWSRuntime) -> Path:
+    """Defesa em profundidade no router HTTP: garante confinamento estrito sob `originals/`."""
+    raw = Path(file_path)
+    if raw.is_symlink():
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso a link simbólico fora do cofre de originais bloqueado.",
+        )
+    allowed_root = os.path.realpath(str(rt.storage.subdir("originals")))
+    allowed_prefix = allowed_root if allowed_root.endswith(os.sep) else f"{allowed_root}{os.sep}"
+    resolved = os.path.realpath(str(raw))
+    if not resolved.startswith(allowed_prefix):
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso a caminho fora do cofre de originais bloqueado.",
+        )
+    try:
+        common = os.path.commonpath([allowed_root, resolved])
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso a caminho fora do cofre de originais bloqueado.",
+        ) from exc
+    if (
+        common != allowed_root
+        or resolved == allowed_root
+        or not os.path.isfile(resolved)
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Acesso a caminho fora do cofre de originais bloqueado.",
+        )
+    return Path(resolved)
+
+
 @router.get("/documents/{document_id}/download")
 async def download_document(
     document_id: str,
@@ -779,13 +890,14 @@ async def download_document(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    safe_file_path = _ensure_confined_original_path(file_path, rt)
     raw_name = "".join(ch for ch in (doc.original_filename or "documento") if ord(ch) >= 32 and ch != "\x7f")
     raw_name = raw_name.replace("/", "_").replace("\\", "_").replace('"', "").replace(";", "_").strip() or "documento"
     ascii_fallback = "".join(ch if 32 <= ord(ch) < 127 else "_" for ch in raw_name) or "documento"
     encoded_utf8 = quote(raw_name, safe="")
 
     def _iter_file():
-        with open(file_path, "rb") as fh:
+        with open(safe_file_path, "rb") as fh:
             while True:
                 chunk = fh.read(UPLOAD_CHUNK_SIZE_BYTES)
                 if not chunk:
@@ -879,6 +991,7 @@ async def stream_document(
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    safe_file_path = _ensure_confined_original_path(file_path, rt)
     fmt = (doc.format or "").lower()
     media_type = _STREAM_MEDIA_TYPES.get(fmt)
     if media_type is None:
@@ -887,7 +1000,7 @@ async def stream_document(
             detail="Formato não suportado para reprodução em streaming.",
         )
 
-    total = file_path.stat().st_size
+    total = safe_file_path.stat().st_size
     range_header = request.headers.get("range") or request.headers.get("Range") or ""
     start, end = 0, total - 1
     status_code = 200
@@ -906,7 +1019,7 @@ async def stream_document(
 
     def _iter_range():
         remaining = length
-        with open(file_path, "rb") as fh:
+        with open(safe_file_path, "rb") as fh:
             fh.seek(start)
             while remaining > 0:
                 chunk = fh.read(min(UPLOAD_CHUNK_SIZE_BYTES, remaining))
@@ -1146,6 +1259,7 @@ async def purge_document(
     rt: BucketOWSRuntime = Depends(get_runtime),
 ):
     _ensure_writable(rt)
+    had_doc = rt.library.documents.get(document_id) is not None
     try:
         rt.library.purge_document(
             actor_id=actor.actor_id,
@@ -1153,14 +1267,323 @@ async def purge_document(
             confirmed=confirmed,
             token_scopes=actor.token_scopes,
         )
-        rt.rag.remove_document_index(document_id)
-        return {"message": "Documento excluído definitivamente e tombstone registrado."}
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except PermissionError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RagIndexCleanupError as chunk_err:
+        try:
+            close_res = rt.library.execute_post_purge_rag_cleanup(
+                document_id=document_id,
+                rag_engine=rt.rag,
+                actor_id=actor.actor_id,
+            )
+        except Exception as rag_exc:
+            queued = rt.library.record_pending_rag_cleanup(
+                document_id=document_id,
+                actor_id=actor.actor_id,
+                error=rag_exc,
+            )
+            logger.error(
+                "Falha persistente na limpeza do índice RAG após erro de chunks no purge de '{}' "
+                "(reconciliação_enfileirada={}): {}",
+                document_id,
+                queued,
+                rag_exc,
+            )
+            rt.audit.record(
+                action="rag.index.cleanup",
+                resource_type="document",
+                resource_id=document_id,
+                outcome="failure",
+                actor_id=actor.actor_id,
+                reason=(
+                    "Remoção lógica e física concluídas, mas limpeza de chunks e índice RAG "
+                    f"falhou (reconciliação_enfileirada={queued}): {rag_exc}"
+                ),
+            )
+            raise HTTPException(
+                status_code=500,
+                detail={
+                    "message": (
+                        "Documento removido lógica e fisicamente, mas a limpeza dos chunks/índice "
+                        "RAG falhou e foi registrada para reconciliação."
+                        if queued
+                        else (
+                            "Documento removido lógica e fisicamente, mas a limpeza dos chunks/índice "
+                            "RAG falhou e o registro da pendência de reconciliação não pôde ser confirmado."
+                        )
+                    ),
+                    "document_id": document_id,
+                    "logical_deleted": True,
+                    "physical_deleted": True,
+                    "rag_index_deleted": False,
+                    "rag_reconciliation_queued": queued,
+                    "chunk_delete_error": (
+                        f"{type(chunk_err.original_error).__name__}: {chunk_err.original_error}"
+                    ),
+                    "rag_cleanup_error": f"{type(rag_exc).__name__}: {rag_exc}",
+                },
+            ) from chunk_err
+        rt.audit.record(
+            action="rag.index.cleanup",
+            resource_type="document",
+            resource_id=document_id,
+            outcome="success",
+            actor_id=actor.actor_id,
+            reason="Limpeza do índice RAG recuperada imediatamente após erro inicial de chunks.",
+        )
+        return {
+            "message": "Documento excluído definitivamente e tombstone registrado.",
+            "logical_deleted": True,
+            "physical_deleted": True,
+            "rag_index_deleted": True,
+            "reconciliation_cleared": bool(close_res.get("reconciliation_cleared", True)),
+            "claim_closed": bool(close_res.get("claim_closed", True)),
+            "claim_close_status": str(close_res.get("claim_close_status", "closed")),
+            "obligation_recoverable": bool(close_res.get("obligation_recoverable", False)),
+        }
+    except PurgeAuditError as audit_err:
+        rag_deleted = False
+        rag_queued = False
+        rag_err_str: Optional[str] = None
+        try:
+            rt.library.execute_post_purge_rag_cleanup(
+                document_id=document_id,
+                rag_engine=rt.rag,
+                actor_id=actor.actor_id,
+            )
+            rag_deleted = True
+        except Exception as rag_exc:
+            rag_queued = rt.library.record_pending_rag_cleanup(
+                document_id=document_id,
+                actor_id=actor.actor_id,
+                error=rag_exc,
+            )
+            rag_err_str = f"{type(rag_exc).__name__}: {rag_exc}"
+            logger.error(
+                "Falha na limpeza RAG após erro de auditoria pós-purge de '{}' "
+                "(reconciliação_enfileirada={}): {}",
+                document_id,
+                rag_queued,
+                rag_exc,
+            )
+        detail_payload: dict[str, Any] = {
+            "message": (
+                "Documento removido lógica e fisicamente, mas ocorreu falha ao gravar o evento de auditoria."
+                if rag_deleted
+                else (
+                    "Documento removido lógica e fisicamente, mas falharam a gravação de auditoria "
+                    "e a limpeza do índice RAG; reconciliação durável registrada."
+                    if rag_queued
+                    else (
+                        "Documento removido lógica e fisicamente, mas falharam a gravação de auditoria "
+                        "e a limpeza do índice RAG; o registro da pendência de reconciliação não pôde ser confirmado."
+                    )
+                )
+            ),
+            "document_id": document_id,
+            "logical_deleted": True,
+            "physical_deleted": True,
+            "rag_index_deleted": rag_deleted,
+            "rag_reconciliation_queued": rag_queued,
+            "audit_recorded": False,
+            "audit_error": (
+                f"{type(audit_err.original_error).__name__}: {audit_err.original_error}"
+            ),
+        }
+        if rag_err_str is not None:
+            detail_payload["rag_cleanup_error"] = rag_err_str
+        raise HTTPException(status_code=500, detail=detail_payload) from audit_err
+    except Exception as orig_exc:
+        if had_doc and rt.library.documents.get(document_id) is None:
+            try:
+                rt.library.execute_post_purge_rag_cleanup(
+                    document_id=document_id,
+                    rag_engine=rt.rag,
+                    actor_id=actor.actor_id,
+                )
+            except Exception as rag_exc:
+                queued = rt.library.record_pending_rag_cleanup(
+                    document_id=document_id,
+                    actor_id=actor.actor_id,
+                    error=rag_exc,
+                )
+                logger.error(
+                    "Falha secundária na limpeza RAG de '{}' após erro primário no purge "
+                    "(orig={}: {}; reconciliação_enfileirada={}): {}",
+                    document_id,
+                    type(orig_exc).__name__,
+                    orig_exc,
+                    queued,
+                    rag_exc,
+                )
+                rt.audit.record(
+                    action="rag.index.cleanup",
+                    resource_type="document",
+                    resource_id=document_id,
+                    outcome="failure",
+                    actor_id=actor.actor_id,
+                    reason=(
+                        f"Falha na limpeza do índice RAG após erro primário de purge "
+                        f"({type(orig_exc).__name__}: {orig_exc}; "
+                        f"reconciliação_enfileirada={queued}): {rag_exc}"
+                    ),
+                )
+                raise HTTPException(
+                    status_code=500,
+                    detail={
+                        "message": (
+                            "Documento removido logicamente com tombstone, mas falharam a "
+                            "limpeza física e a limpeza do índice RAG; reconciliação durável "
+                            "registrada."
+                            if queued
+                            else (
+                                "Documento removido logicamente com tombstone, mas falharam a "
+                                "limpeza física e a limpeza do índice RAG; o registro da pendência "
+                                "de reconciliação não pôde ser confirmado."
+                            )
+                        ),
+                        "document_id": document_id,
+                        "logical_deleted": True,
+                        "physical_deleted": False,
+                        "rag_index_deleted": False,
+                        "rag_reconciliation_queued": queued,
+                        "original_error": f"{type(orig_exc).__name__}: {orig_exc}",
+                        "rag_cleanup_error": f"{type(rag_exc).__name__}: {rag_exc}",
+                    },
+                ) from orig_exc
+            rt.audit.record(
+                action="rag.index.cleanup",
+                resource_type="document",
+                resource_id=document_id,
+                outcome="success",
+                actor_id=actor.actor_id,
+                reason="Índice RAG removido após purge com falha na limpeza física.",
+            )
+        raise
+
+    try:
+        close_res = rt.library.execute_post_purge_rag_cleanup(
+            document_id=document_id,
+            rag_engine=rt.rag,
+            actor_id=actor.actor_id,
+        )
+    except Exception as rag_exc:
+        queued = rt.library.record_pending_rag_cleanup(
+            document_id=document_id,
+            actor_id=actor.actor_id,
+            error=rag_exc,
+        )
+        logger.error(
+            "Falha na limpeza do índice RAG após purge confirmado de '{}' "
+            "(reconciliação_enfileirada={}): {}",
+            document_id,
+            queued,
+            rag_exc,
+        )
+        rt.audit.record(
+            action="rag.index.cleanup",
+            resource_type="document",
+            resource_id=document_id,
+            outcome="failure",
+            actor_id=actor.actor_id,
+            reason=(
+                "Remoção lógica e física concluídas, mas limpeza do índice RAG falhou "
+                f"(reconciliação_enfileirada={queued}): {rag_exc}"
+            ),
+        )
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": (
+                    "Documento removido lógica e fisicamente, mas a limpeza do índice RAG "
+                    "falhou e foi registrada para reconciliação."
+                    if queued
+                    else (
+                        "Documento removido lógica e fisicamente, mas a limpeza do índice RAG "
+                        "falhou e o registro da pendência de reconciliação não pôde ser confirmado."
+                    )
+                ),
+                "document_id": document_id,
+                "logical_deleted": True,
+                "physical_deleted": True,
+                "rag_index_deleted": False,
+                "rag_reconciliation_queued": queued,
+                "rag_cleanup_error": f"{type(rag_exc).__name__}: {rag_exc}",
+            },
+        ) from rag_exc
+
+    return {
+        "message": "Documento excluído definitivamente e tombstone registrado.",
+        "logical_deleted": True,
+        "physical_deleted": True,
+        "rag_index_deleted": True,
+        "reconciliation_cleared": bool(close_res.get("reconciliation_cleared", True)),
+        "claim_closed": bool(close_res.get("claim_closed", True)),
+        "claim_close_status": str(close_res.get("claim_close_status", "closed")),
+        "obligation_recoverable": bool(close_res.get("obligation_recoverable", False)),
+    }
+
+
+@router.post("/documents/{document_id}/rag-cleanup")
+async def reconcile_document_rag_cleanup(
+    document_id: str,
+    actor: AuthenticatedActor = Depends(get_current_actor),
+    rt: BucketOWSRuntime = Depends(get_runtime),
+):
+    """Reexecuta limpeza autorizada do índice RAG de um documento já purgado (F13-04/F14-01..03)."""
+    _ensure_writable(rt)
+    try:
+        result = rt.library.reconcile_document_rag_cleanup(
+            actor_id=actor.actor_id,
+            document_id=document_id,
+            rag_engine=rt.rag,
+            token_scopes=actor.token_scopes,
+        )
+        close_status = str(result.get("claim_close_status") or "closed")
+        if result.get("reconciliation_cleared"):
+            msg = "Limpeza do índice RAG concluída e obrigação encerrada; tombstone preservado."
+        elif close_status == "indeterminate":
+            msg = (
+                "Índice RAG removido e tombstone preservado, mas a confirmação do encerramento "
+                "do claim ficou indeterminada; a obrigação durável permanece recuperável."
+            )
+        else:
+            msg = (
+                "Índice RAG removido e tombstone preservado, mas o encerramento do claim não "
+                "pôde ser confirmado agora; a obrigação durável permanece recuperável."
+            )
+        return {
+            **result,
+            "message": msg,
+        }
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RagIndexCleanupError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "message": str(exc),
+                "document_id": exc.document_id,
+                "logical_deleted": exc.logical_deleted,
+                "rag_index_deleted": False,
+                "rag_reconciliation_queued": exc.reconciliation_queued,
+                "rag_cleanup_error": (
+                    f"{type(exc.original_error).__name__}: {exc.original_error}"
+                ),
+            },
+        ) from exc
+    except RuntimeError as exc:
+        if "quiesce" in str(exc).lower() or "andamento" in str(exc).lower():
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise
 
 
 @router.get("/transcripts/{document_id}")

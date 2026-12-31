@@ -512,6 +512,89 @@ RETURN {interrupted: array::len($updated)};
         return 0
 
 
+def _complete_drain_to_maintenance(
+    backend: SurrealBackend,
+    *,
+    reason: str,
+    expected_operation_id: str,
+    expected_fence: int,
+    expected_operation_revision: int,
+) -> Dict[str, Any]:
+    """Conclui drenagem -> manutenção validando identidade original e zero jobs running na mesma transação."""
+    sql = """
+BEGIN TRANSACTION;
+LET $schema_v = ((SELECT VALUE version FROM _sbl_migrations ORDER BY version DESC LIMIT 1)[0] ?? 0);
+LET $m = (SELECT state, version, details FROM system_state:maintenance LIMIT 1);
+LET $rt_rows = (SELECT operation_revision, restore_epoch FROM system_state:runtime LIMIT 1);
+IF array::len($m) != 1 { THROW "DRAIN_AUTHORITY_UNAVAILABLE"; };
+LET $rt_has_rev = (array::len($rt_rows) == 1 AND ($rt_rows[0].operation_revision ?? NONE) != NONE);
+IF $schema_v >= 39 AND $rt_has_rev != true {
+    THROW "DRAIN_AUTHORITY_UNAVAILABLE";
+};
+LET $observed_op_rev = IF $rt_has_rev THEN ($rt_rows[0].operation_revision ?? 0) ELSE 0 END;
+LET $current_state = ($m[0].state ?? 'unknown');
+LET $current_fence = ($m[0].version ?? -1);
+LET $current_op_id = ($m[0].details.operation_id ?? '');
+IF $current_state != 'draining'
+   OR $current_fence != $expected_fence
+   OR ($expected_op_id == '' AND $schema_v >= 39)
+   OR $current_op_id != $expected_op_id
+   OR $observed_op_rev != $expected_op_rev {
+    THROW "DRAIN_IDENTITY_CONFLICT";
+};
+LET $running_now = ((SELECT count() AS total FROM processing_job WHERE status = 'running' GROUP ALL)[0].total ?? 0);
+IF $running_now != 0 {
+    THROW "DRAIN_RUNNING_JOBS_PRESENT";
+};
+UPSERT system_state:maintenance SET
+    key = 'maintenance',
+    state = 'maintenance',
+    details = {
+        reason: $reason,
+        operation_id: $expected_op_id,
+        operation_type: 'maintenance_enter_full',
+        previous_maintenance_state: $current_state
+    },
+    updated_at = time::now(),
+    version = $current_fence + 1;
+UPSERT system_state:policy SET key = 'policy', state = 'normal', version = (version ?? 0) + 1, updated_at = time::now();
+UPSERT system_state:runtime SET key = 'runtime', state = 'normal',
+    operation_revision = $observed_op_rev + 1,
+    restore_epoch = (restore_epoch ?? 1),
+    version = (version ?? 0) + 1,
+    updated_at = time::now();
+COMMIT TRANSACTION;
+RETURN { state: 'maintenance', fence: $current_fence + 1, operation_id: $expected_op_id };
+"""
+    try:
+        _run_tx_with_conflict_retry(
+            backend,
+            sql,
+            {
+                "reason": reason,
+                "expected_op_id": str(expected_operation_id or ""),
+                "expected_fence": int(expected_fence),
+                "expected_op_rev": int(expected_operation_revision),
+            },
+        )
+    except SurrealTransactionError as exc:
+        if exc.has_marker("DRAIN_AUTHORITY_UNAVAILABLE"):
+            raise MaintenanceStateConflict(
+                "Autoridade operacional indisponível para concluir a drenagem."
+            ) from exc
+        if exc.has_marker("DRAIN_IDENTITY_CONFLICT"):
+            raise MaintenanceStateConflict(
+                "Drenagem obsoleta: identidade, estado, fence ou revisão mudou antes da "
+                "transição final para manutenção."
+            ) from exc
+        if exc.has_marker("DRAIN_RUNNING_JOBS_PRESENT"):
+            raise MaintenanceStateConflict(
+                "Transição para manutenção recusada: há jobs em execução nesta revisão."
+            ) from exc
+        raise
+    return read_system_state(backend)
+
+
 def enter_full_maintenance(
     backend: SurrealBackend,
     *,
@@ -522,7 +605,8 @@ def enter_full_maintenance(
 
     Jobs já admitidos podem concluir dentro do deadline; após expirá-lo são interrompidos
     de forma segura (claim limpo, status pending/error, sem publicação) e a outbox é drenada
-    de forma verificável antes da barreira final de manutenção.
+    de forma verificável antes da barreira final de manutenção. Preserva a identidade
+    original da drenagem (operation_id, fence e operation_revision) até a transição final.
     """
     started = time.monotonic()
     deadline_monotonic = started + max(0.0, float(timeout_seconds))
@@ -549,11 +633,12 @@ def enter_full_maintenance(
         time.sleep(0.05)
     remaining_timeout = max(1.0, deadline_monotonic - time.monotonic())
     drain_outbox_for_maintenance(backend, timeout_seconds=remaining_timeout)
-    state = read_system_state(backend)
-    expected_fence = int(state.get("fencing_token") or 0)
-    operation_id = _operation_id()
-    return _enter_transition_with_fence(
-        backend, "maintenance", reason, "draining", expected_fence, operation_id, "maintenance_enter_full"
+    return _complete_drain_to_maintenance(
+        backend,
+        reason=reason,
+        expected_operation_id=drain_operation_id,
+        expected_fence=drain_fence,
+        expected_operation_revision=drain_operation_revision,
     )
 
 

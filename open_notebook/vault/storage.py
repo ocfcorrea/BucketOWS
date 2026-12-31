@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import shutil
+import sys
 import threading
 import time
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Sequence, Set
+from typing import Any, Callable, Dict, Iterator, List, Literal, Optional, Sequence, Set
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -30,6 +33,10 @@ class UploadLimitExceededError(ValueError):
 
 class UploadIncompleteError(ValueError):
     """Upload interrompido ou truncado antes de completar o tamanho declarado."""
+
+
+class PreparedWriteLockBusyError(RuntimeError):
+    """Trava física de publicação da cópia preparada ainda detida por produtor ativo."""
 
 
 @dataclass(frozen=True)
@@ -141,6 +148,9 @@ class VaultStorage:
         except ValueError:
             max_conc = 2
         self._integrity_sem = threading.BoundedSemaphore(max_conc)
+        self._prealloc_local = threading.local()
+        self._prep_locks_guard = threading.Lock()
+        self._prep_locks: Dict[str, threading.Lock] = {}
         self.rehash_count = 0
         self.ensure_layout()
 
@@ -472,12 +482,28 @@ class VaultStorage:
             )
         return usage
 
+    @staticmethod
+    def _normalize_windows_long_path(path: Path) -> Path:
+        text = str(path)
+        if os.name == "nt":
+            if text.startswith("\\\\?\\UNC\\"):
+                text = "\\\\" + text[8:]
+            elif text.startswith("\\\\?\\"):
+                text = text[4:]
+        return Path(text)
+
+    @classmethod
+    def _resolved_path_key(cls, path: Path) -> str:
+        return os.path.normcase(str(cls._normalize_windows_long_path(path)))
+
     def resolve_safe_path(self, area: str, relative_key: str) -> Path:
         base = self.subdir(area).resolve()
         candidate = (base / relative_key).resolve()
-        if candidate != base and not str(candidate).startswith(str(base) + os.sep):
+        base_key = self._resolved_path_key(base)
+        candidate_key = self._resolved_path_key(candidate)
+        if candidate_key != base_key and not candidate_key.startswith(base_key + os.sep):
             raise ValueError("Path traversal detectado no acesso ao vault.")
-        return candidate
+        return self._normalize_windows_long_path(candidate)
 
     def write_quarantine_atomic(self, content: bytes) -> tuple[Path, str]:
         """Grava upload em quarentena de forma atômica e calcula SHA-256."""
@@ -490,7 +516,7 @@ class VaultStorage:
         digest = hashlib.sha256()
         try:
             with open(tmp_path, "wb") as fh:
-                self._restrict_file_mode(tmp_path)
+                self._restrict_fd_mode(fh.fileno(), tmp_path)
                 fh.write(content)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -502,6 +528,17 @@ class VaultStorage:
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             raise
+
+    @classmethod
+    def _restrict_fd_mode(cls, fd: int, path: Optional[Path] = None) -> None:
+        """Restringe permissões (0o640) diretamente pelo descritor aberto em POSIX."""
+        if os.name == "posix":
+            fchmod_fn = getattr(os, "fchmod", None)
+            if callable(fchmod_fn):
+                fchmod_fn(fd, 0o640)
+                return
+            if path is not None:
+                cls._restrict_file_mode(path)
 
     @staticmethod
     def _restrict_file_mode(path: Path) -> None:
@@ -533,7 +570,7 @@ class VaultStorage:
         total_bytes = 0
         try:
             with open(tmp_path, "wb") as fh:
-                self._restrict_file_mode(tmp_path)
+                self._restrict_fd_mode(fh.fileno(), tmp_path)
                 while True:
                     chunk = await read_chunk_coro(chunk_size)
                     if not chunk:
@@ -566,53 +603,436 @@ class VaultStorage:
             final_path.unlink(missing_ok=True)
             raise
 
+    def allocate_original_key(self, expected_sha256: str) -> str:
+        """Aloca chave opaca única e não reutilizável em originals/<prefix>/<uuid>."""
+        clean_sha = "".join(
+            ch
+            for ch in (expected_sha256 or "").strip().lower()
+            if ch in "0123456789abcdef"
+        )
+        if len(clean_sha) < 2:
+            raise ValueError(
+                "Hash SHA-256 inválido para alocação de chave em originals."
+            )
+        storage_key = f"{clean_sha[:2]}/{uuid4().hex}"
+        dest = self.resolve_safe_path("originals", storage_key)
+        if dest.exists():
+            storage_key = f"{clean_sha[:2]}/{uuid4().hex}"
+            self.resolve_safe_path("originals", storage_key)
+        return storage_key
+
+    def _prepared_lock_file_path(self, record_key: str) -> tuple[str, Path]:
+        clean_key = "".join(ch for ch in (record_key or "") if ch.isalnum() or ch == "_")[:64]
+        if not clean_key:
+            raise ValueError("Identificador de preparação inválido para trava física.")
+        locks_dir = self.subdir("tmp") / "prep_locks"
+        locks_dir.mkdir(parents=True, exist_ok=True)
+        return clean_key, locks_dir / f"{clean_key}.lock"
+
+    @contextmanager
+    def try_acquire_prepared_write_lock(
+        self, record_key: str, *, blocking: bool = False
+    ) -> Iterator[None]:
+        """Serializa publicação física e limpeza de cópia preparada entre threads e processos.
+
+        Combina ``threading.Lock`` por chave (isolamento intra-processo) e trava exclusiva
+        de arquivo do sistema operacional (``fcntl.flock`` em POSIX, ``msvcrt.locking`` em
+        Windows) em ``tmp/prep_locks/``, liberada automaticamente pelo kernel em ``SIGKILL``.
+        Valida identidade de inode após obter a trava OS para eliminar corrida ``flock``+``unlink``.
+        """
+        clean_key, lock_path = self._prepared_lock_file_path(record_key)
+        while True:
+            with self._prep_locks_guard:
+                tlock = self._prep_locks.get(clean_key)
+                if tlock is None:
+                    tlock = threading.Lock()
+                    self._prep_locks[clean_key] = tlock
+            if not tlock.acquire(blocking=blocking):
+                raise PreparedWriteLockBusyError(
+                    f"Produtor ainda ativo na publicação física de '{clean_key}'."
+                )
+            with self._prep_locks_guard:
+                if self._prep_locks.get(clean_key) is tlock:
+                    break
+            tlock.release()
+
+        fd: Optional[int] = None
+        os_locked = False
+        try:
+            for _attempt in range(8):
+                cur_fd: Optional[int] = None
+                cur_locked = False
+                try:
+                    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                    cur_fd = os.open(str(lock_path), open_flags, 0o600)
+                    self._restrict_fd_mode(cur_fd, lock_path)
+                    if os.fstat(cur_fd).st_size == 0:
+                        os.write(cur_fd, b"1")
+                    os.lseek(cur_fd, 0, os.SEEK_SET)
+                    if sys.platform != "win32":
+                        import fcntl
+
+                        flags = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        try:
+                            fcntl.flock(cur_fd, flags)
+                            cur_locked = True
+                        except OSError as exc:
+                            if isinstance(exc, BlockingIOError) or exc.errno in (
+                                errno.EACCES,
+                                errno.EAGAIN,
+                                errno.EWOULDBLOCK,
+                            ):
+                                raise PreparedWriteLockBusyError(
+                                    f"Trava OS de publicação física ocupada para '{clean_key}'."
+                                ) from exc
+                            raise
+                        try:
+                            st_fd = os.fstat(cur_fd)
+                            st_path = os.stat(lock_path)
+                        except FileNotFoundError:
+                            st_fd = None
+                            st_path = None
+                        if (
+                            st_fd is None
+                            or st_path is None
+                            or (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino)
+                        ):
+                            try:
+                                os.lseek(cur_fd, 0, os.SEEK_SET)
+                                fcntl.flock(cur_fd, fcntl.LOCK_UN)
+                            except OSError:
+                                pass
+                            try:
+                                os.close(cur_fd)
+                            except OSError:
+                                pass
+                            continue
+                    else:
+                        import msvcrt
+
+                        mode = msvcrt.LK_LOCK if blocking else msvcrt.LK_NBLCK
+                        try:
+                            msvcrt.locking(cur_fd, mode, 1)
+                            cur_locked = True
+                        except OSError as exc:
+                            if isinstance(exc, (BlockingIOError, PermissionError)) or exc.errno in (
+                                errno.EACCES,
+                                errno.EAGAIN,
+                                errno.EWOULDBLOCK,
+                                getattr(errno, "EDEADLK", 36),
+                            ):
+                                raise PreparedWriteLockBusyError(
+                                    f"Trava OS de publicação física ocupada para '{clean_key}'."
+                                ) from exc
+                            raise
+                    fd = cur_fd
+                    os_locked = cur_locked
+                    break
+                except BaseException:
+                    if cur_fd is not None:
+                        if cur_locked:
+                            try:
+                                os.lseek(cur_fd, 0, os.SEEK_SET)
+                                if sys.platform != "win32":
+                                    import fcntl
+
+                                    fcntl.flock(cur_fd, fcntl.LOCK_UN)
+                                else:
+                                    import msvcrt
+
+                                    msvcrt.locking(cur_fd, msvcrt.LK_UNLCK, 1)
+                            except OSError:
+                                pass
+                        try:
+                            os.close(cur_fd)
+                        except OSError:
+                            pass
+                    raise
+            if fd is None:
+                raise PreparedWriteLockBusyError(
+                    f"Contenção concorrente na remoção do arquivo de trava '{clean_key}'."
+                )
+            yield
+        finally:
+            if fd is not None:
+                if os_locked:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        if sys.platform != "win32":
+                            import fcntl
+
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        else:
+                            import msvcrt
+
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            tlock.release()
+
+    def cleanup_prepared_write_lock(self, record_key: str) -> None:
+        """Remove com segurança arquivo de trava e entrada `_prep_locks` somente quando ociosos."""
+        try:
+            clean_key, lock_path = self._prepared_lock_file_path(record_key)
+        except ValueError:
+            return
+        with self._prep_locks_guard:
+            tlock = self._prep_locks.get(clean_key)
+            if tlock is None:
+                tlock = threading.Lock()
+                tlock.acquire()
+                self._prep_locks[clean_key] = tlock
+            elif not tlock.acquire(blocking=False):
+                return
+
+        fd: Optional[int] = None
+        os_locked = False
+        should_pop = False
+        try:
+            try:
+                open_flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+                fd = os.open(str(lock_path), open_flags)
+            except FileNotFoundError:
+                should_pop = True
+                return
+            except OSError:
+                return
+
+            try:
+                if sys.platform != "win32":
+                    import fcntl
+
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        os_locked = True
+                    except OSError:
+                        return
+                    try:
+                        st_fd = os.fstat(fd)
+                        st_path = os.stat(lock_path)
+                    except FileNotFoundError:
+                        should_pop = True
+                        return
+                    except OSError:
+                        return
+                    if (st_fd.st_dev, st_fd.st_ino) != (st_path.st_dev, st_path.st_ino):
+                        return
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        return
+                    should_pop = not lock_path.exists()
+                else:
+                    import msvcrt
+
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                        os_locked = True
+                    except OSError:
+                        return
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        os_locked = False
+                    except OSError:
+                        pass
+                    try:
+                        os.close(fd)
+                        fd = None
+                    except OSError:
+                        return
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        return
+                    should_pop = not lock_path.exists()
+            finally:
+                if fd is not None:
+                    if os_locked:
+                        try:
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            if sys.platform != "win32":
+                                import fcntl
+
+                                fcntl.flock(fd, fcntl.LOCK_UN)
+                            else:
+                                import msvcrt
+
+                                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                        except OSError:
+                            pass
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        finally:
+            if should_pop:
+                with self._prep_locks_guard:
+                    if self._prep_locks.get(clean_key) is tlock:
+                        self._prep_locks.pop(clean_key, None)
+            tlock.release()
+
+    def is_operation_lock_held(self, record_key: str) -> bool:
+        """Verifica sem bloquear se existe thread ou processo vivo segurando a trava OS de `record_key`."""
+        clean_key = "".join(ch for ch in (record_key or "") if ch.isalnum() or ch == "_")[:64]
+        if not clean_key:
+            return False
+        with self._prep_locks_guard:
+            tlock = self._prep_locks.get(clean_key)
+            if tlock is not None and tlock.locked():
+                return True
+        lock_path = self.subdir("tmp") / "prep_locks" / f"{clean_key}.lock"
+        try:
+            os.stat(lock_path)
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise RuntimeError(
+                f"Falha indeterminada ao inspecionar trava OS '{clean_key}': {exc}"
+            ) from exc
+        try:
+            with self.try_acquire_prepared_write_lock(clean_key, blocking=False):
+                return False
+        except PreparedWriteLockBusyError:
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as exc:
+            raise RuntimeError(
+                f"Falha indeterminada ao sondar trava OS '{clean_key}': {exc}"
+            ) from exc
+
+    @contextmanager
+    def preallocated_original_key(
+        self,
+        storage_key: str,
+        *,
+        on_progress: Optional[Callable[[], None]] = None,
+        publish_guard: Optional[Callable[[], AbstractContextManager[None]]] = None,
+    ) -> Iterator[None]:
+        """Injeta chave pré-registrada e ganchos de coordenação para copy_quarantine_to_original."""
+        prev_key = getattr(self._prealloc_local, "storage_key", None)
+        prev_progress = getattr(self._prealloc_local, "on_progress", None)
+        prev_guard = getattr(self._prealloc_local, "publish_guard", None)
+        self._prealloc_local.storage_key = storage_key
+        self._prealloc_local.on_progress = on_progress
+        self._prealloc_local.publish_guard = publish_guard
+        try:
+            yield
+        finally:
+            self._prealloc_local.storage_key = prev_key
+            self._prealloc_local.on_progress = prev_progress
+            self._prealloc_local.publish_guard = prev_guard
+
     def copy_quarantine_to_original(
-        self, quarantine_path: Path, expected_sha256: str
+        self,
+        quarantine_path: Path,
+        expected_sha256: str,
+        *,
+        storage_key: Optional[str] = None,
     ) -> tuple[str, Path]:
         """Copia atomicamente arquivo validado da quarentena para originals/<prefix>/<uuid> mantendo a origem."""
+        preallocated = getattr(self._prealloc_local, "storage_key", None)
+        on_progress = getattr(self._prealloc_local, "on_progress", None)
+        publish_guard = getattr(self._prealloc_local, "publish_guard", None)
+        self._prealloc_local.storage_key = None
+        self._prealloc_local.on_progress = None
+        self._prealloc_local.publish_guard = None
         resolved_q = quarantine_path.resolve()
         q_root = self.subdir("quarantine").resolve()
-        if not str(resolved_q).startswith(str(q_root) + os.sep):
+        resolved_q_key = self._resolved_path_key(resolved_q)
+        q_root_key = self._resolved_path_key(q_root)
+        if not resolved_q_key.startswith(q_root_key + os.sep):
             raise ValueError("Arquivo fora da pasta de quarentena.")
         if not resolved_q.exists():
             raise FileNotFoundError("Arquivo em quarentena não encontrado.")
 
-        actual_sha = self.compute_sha256(resolved_q)
+        prev_hash_progress = getattr(self._prealloc_local, "hash_progress", None)
+        self._prealloc_local.hash_progress = on_progress
+        try:
+            actual_sha = self.compute_sha256(resolved_q)
+        finally:
+            self._prealloc_local.hash_progress = prev_hash_progress
         if actual_sha != expected_sha256:
             raise IntegrityMismatchError("Hash SHA-256 divergiu antes da promoção para originals.")
 
-        storage_key = f"{actual_sha[:2]}/{uuid4().hex}"
-        dest = self.resolve_safe_path("originals", storage_key)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp_dest = dest.parent / f".{dest.name}.part"
-        try:
-            # Quarentena e originals compartilham o mesmo volume persistente:
-            # hardlink atômico evita duplicar 2 GiB em disco quando possível.
+        chosen_key = (storage_key or preallocated or "").strip()
+        if chosen_key:
+            if not chosen_key.startswith(f"{actual_sha[:2]}/"):
+                raise ValueError(
+                    "Prefixo da chave pré-alocada diverge do SHA-256 validado."
+                )
+            dest = self.resolve_safe_path("originals", chosen_key)
+            if dest.exists():
+                raise FileExistsError(
+                    f"Chave pré-alocada já existe fisicamente em originals: {chosen_key}"
+                )
+            final_storage_key = chosen_key
+        else:
+            final_storage_key = f"{actual_sha[:2]}/{uuid4().hex}"
+            dest = self.resolve_safe_path("originals", final_storage_key)
+
+        guard_cm = publish_guard() if publish_guard is not None else nullcontext()
+        with guard_cm:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp_dest = dest.parent / f".{dest.name}.part"
             try:
-                os.link(resolved_q, tmp_dest)
+                # Quarentena e originals compartilham o mesmo volume persistente:
+                # hardlink atômico evita duplicar 2 GiB em disco quando possível.
+                try:
+                    os.link(resolved_q, tmp_dest)
+                    os.replace(tmp_dest, dest)
+                    self._restrict_file_mode(dest)
+                    return final_storage_key, dest
+                except OSError:
+                    tmp_dest.unlink(missing_ok=True)
+                self.assert_writable(incoming_bytes=resolved_q.stat().st_size, area="originals")
+                with open(resolved_q, "rb") as src, open(tmp_dest, "wb") as dst:
+                    self._restrict_fd_mode(dst.fileno(), tmp_dest)
+                    while True:
+                        buf = src.read(1024 * 1024)
+                        if not buf:
+                            break
+                        if on_progress is not None:
+                            on_progress()
+                        dst.write(buf)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                if on_progress is not None:
+                    on_progress()
                 os.replace(tmp_dest, dest)
                 self._restrict_file_mode(dest)
-                return storage_key, dest
-            except OSError:
+                return final_storage_key, dest
+            except BaseException:
                 tmp_dest.unlink(missing_ok=True)
-            self.assert_writable(incoming_bytes=resolved_q.stat().st_size, area="originals")
-            with open(resolved_q, "rb") as src, open(tmp_dest, "wb") as dst:
-                self._restrict_file_mode(tmp_dest)
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-                dst.flush()
-                os.fsync(dst.fileno())
-            os.replace(tmp_dest, dest)
-            self._restrict_file_mode(dest)
-            return storage_key, dest
-        except BaseException:
-            tmp_dest.unlink(missing_ok=True)
-            raise
+                raise
+
+    def delete_prepared_original_artifacts(self, storage_key: str) -> bool:
+        """Remove destino final e artefato parcial (.part) de cópia preparada não adotada."""
+        dest = self.resolve_safe_path("originals", storage_key)
+        tmp_dest = dest.parent / f".{dest.name}.part"
+        removed = False
+        if tmp_dest.exists():
+            tmp_dest.unlink()
+            removed = True
+        if dest.exists():
+            dest.unlink()
+            removed = True
+        return removed
 
     def promote_to_original(self, quarantine_path: Path, expected_sha256: str) -> tuple[str, Path]:
         """Move atomicamente arquivo validado da quarentena para originals/<prefix>/<uuid>."""
         resolved_q = quarantine_path.resolve()
         q_root = self.subdir("quarantine").resolve()
-        if not str(resolved_q).startswith(str(q_root) + os.sep):
+        resolved_q_key = self._resolved_path_key(resolved_q)
+        q_root_key = self._resolved_path_key(q_root)
+        if not resolved_q_key.startswith(q_root_key + os.sep):
             raise ValueError("Arquivo fora da pasta de quarentena.")
         if not resolved_q.exists():
             raise FileNotFoundError("Arquivo em quarentena não encontrado.")
@@ -627,10 +1047,18 @@ class VaultStorage:
         os.replace(resolved_q, dest)
         return storage_key, dest
 
-    def compute_sha256(self, file_path: Path) -> str:
+    def compute_sha256(
+        self,
+        file_path: Path,
+        *,
+        on_progress: Optional[Callable[[], None]] = None,
+    ) -> str:
+        progress_cb = on_progress or getattr(self._prealloc_local, "hash_progress", None)
         digest = hashlib.sha256()
         with open(file_path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                if progress_cb is not None:
+                    progress_cb()
                 digest.update(chunk)
         return digest.hexdigest()
 
@@ -681,10 +1109,12 @@ class VaultStorage:
         return False
 
     def cleanup_tmp(self) -> int:
-        """Limpa apenas arquivos temporários descartáveis (nunca exclui documentos originais)."""
+        """Limpa apenas arquivos temporários descartáveis (nunca exclui documentos originais nem travas ativas)."""
         tmp_dir = self.subdir("tmp")
         removed = 0
         for item in tmp_dir.iterdir():
+            if item.name == "prep_locks":
+                continue
             if item.is_file():
                 item.unlink(missing_ok=True)
                 removed += 1
